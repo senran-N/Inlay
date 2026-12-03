@@ -1,0 +1,2115 @@
+#include "inlay_ui_widgets_internal.h"
+
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+
+namespace {
+
+ModelSelectionEntry* find_or_add_model_selection(InlaySurface* s, uint32_t element_id) noexcept {
+    if (!s) return nullptr;
+    for (uint32_t i = 0u; i < s->model_selection_count; ++i) {
+        if (s->model_selections[i].element_id == element_id) {
+            s->model_selections[i].last_used_frame = s->frame_counter;
+            return &s->model_selections[i];
+        }
+    }
+    const uint32_t hard_cap = s->desc.max_nodes > 4096u ? s->desc.max_nodes : 4096u;
+    ModelSelectionEntry* entry = nullptr;
+    if (s->model_selection_count < hard_cap &&
+        inlay_grow_pod(s->model_selections, s->model_selection_cap,
+                       s->model_selection_count + 1u, 16u, hard_cap)) {
+        entry = &s->model_selections[s->model_selection_count++];
+    } else if (s->model_selection_count > 0u) {
+        uint32_t victim = 0u;
+        for (uint32_t i = 1u; i < s->model_selection_count; ++i) {
+            if (s->model_selections[i].last_used_frame < s->model_selections[victim].last_used_frame) {
+                victim = i;
+            }
+        }
+        entry = &s->model_selections[victim];
+    } else {
+        return nullptr;
+    }
+    *entry = {};
+    entry->element_id = element_id;
+    entry->last_used_frame = s->frame_counter;
+    return entry;
+}
+
+
+VirtualListWinEntry* find_vlist_cache(InlaySurface* s, uint32_t id) noexcept {
+    for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
+        if (s->vlist_cache[i].element_id == id) return &s->vlist_cache[i];
+    }
+    return nullptr;
+}
+
+inline uint32_t vlist_row_hash(uint32_t row_idx) noexcept {
+    uint32_t h = row_idx + 1u;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+void vlist_clear_measured_heights(VirtualListWinEntry* win) noexcept {
+    if (!win || !win->measured_rows || win->measured_row_cap == 0u) return;
+    std::memset(win->measured_rows, 0, size_t(win->measured_row_cap) * sizeof(VListMeasuredRow));
+    win->measured_row_count = 0u;
+}
+
+bool vlist_get_measured_height(const VirtualListWinEntry* win, uint32_t row_idx, float* out_h) noexcept {
+    if (!win || !win->measured_rows || win->measured_row_cap == 0u) return false;
+    const uint32_t key = row_idx + 1u;
+    const uint32_t mask = win->measured_row_cap - 1u;
+    uint32_t pos = vlist_row_hash(row_idx) & mask;
+    for (uint32_t step = 0u; step < win->measured_row_cap; ++step) {
+        const auto& slot = win->measured_rows[pos];
+        if (slot.row_plus1 == 0u) return false;
+        if (slot.row_plus1 == key) {
+            if (out_h) *out_h = slot.height_px;
+            return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return false;
+}
+
+void vlist_set_measured_height(VirtualListWinEntry* win, uint32_t row_idx, float h) noexcept {
+    if (!win || !(h > 0.f)) return;
+    constexpr uint32_t kMaxMeasuredCap = 16384u;
+    if (!win->measured_rows || (win->measured_row_count + 1u) * 10u >= win->measured_row_cap * 7u) {
+        if (win->measured_row_cap >= kMaxMeasuredCap) {
+            vlist_clear_measured_heights(win);
+        } else {
+            const uint32_t new_cap = win->measured_row_cap ? win->measured_row_cap * 2u : 64u;
+            auto* nb = static_cast<VListMeasuredRow*>(SDL_calloc(new_cap, sizeof(VListMeasuredRow)));
+            if (!nb) return;
+            const uint32_t nmask = new_cap - 1u;
+            if (win->measured_rows) {
+                for (uint32_t i = 0u; i < win->measured_row_cap; ++i) {
+                    const auto& old_s = win->measured_rows[i];
+                    if (old_s.row_plus1 == 0u) continue;
+                    uint32_t np = vlist_row_hash(old_s.row_plus1 - 1u) & nmask;
+                    while (nb[np].row_plus1 != 0u) np = (np + 1u) & nmask;
+                    nb[np] = old_s;
+                }
+                SDL_free(win->measured_rows);
+            }
+            win->measured_rows = nb;
+            win->measured_row_cap = new_cap;
+        }
+    }
+    const uint32_t key = row_idx + 1u;
+    const uint32_t mask = win->measured_row_cap - 1u;
+    uint32_t pos = vlist_row_hash(row_idx) & mask;
+    for (uint32_t step = 0u; step < win->measured_row_cap; ++step) {
+        auto& slot = win->measured_rows[pos];
+        if (slot.row_plus1 == 0u) {
+            slot.row_plus1 = key;
+            slot.height_px = h;
+            ++win->measured_row_count;
+            return;
+        }
+        if (slot.row_plus1 == key) {
+            slot.height_px = h;
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+VirtualListWinEntry* find_or_add_vlist_cache(InlaySurface* s, uint32_t id,
+                                             uint32_t init_first, uint32_t init_end) noexcept {
+    if (auto* existing = find_vlist_cache(s, id)) {
+        existing->last_used_frame = s->frame_counter;
+        return existing;
+    }
+    VirtualListWinEntry* entry = nullptr;
+    if (s->vlist_cache_count < kVListCacheCap) {
+        if (!inlay_grow_pod(s->vlist_cache, s->vlist_cache_cap, s->vlist_cache_count + 1u, 4u, kVListCacheCap))
+            return nullptr;
+        entry = &s->vlist_cache[s->vlist_cache_count++];
+        *entry = {};
+    } else {
+        uint32_t victim = 0u;
+        for (uint32_t i = 1u; i < s->vlist_cache_count; ++i) {
+            if (s->vlist_cache[i].last_used_frame < s->vlist_cache[victim].last_used_frame)
+                victim = i;
+        }
+        entry = &s->vlist_cache[victim];
+        SDL_free(entry->measured_rows);
+        *entry = {};
+    }
+    entry->element_id = id;
+    entry->first_index = init_first;
+    entry->end_index = init_end;
+    entry->last_used_frame = s->frame_counter;
+    return entry;
+}
+
+TableSortCache* find_or_add_table_sort_cache(InlaySurface* s, uint32_t id) noexcept {
+    for (uint32_t i = 0u; i < s->table_sort_cache_count; ++i) {
+        if (s->table_sort_cache[i].element_id == id) {
+            s->table_sort_cache[i].last_used_frame = s->frame_counter;
+            return &s->table_sort_cache[i];
+        }
+    }
+    TableSortCache* entry = nullptr;
+    if (s->table_sort_cache_count < kTableSortCacheCap) {
+        if (!inlay_grow_pod(s->table_sort_cache, s->table_sort_cache_cap,
+                            s->table_sort_cache_count + 1u, 4u, kTableSortCacheCap))
+            return nullptr;
+        entry = &s->table_sort_cache[s->table_sort_cache_count++];
+        *entry = {};
+    } else {
+        uint32_t victim = 0u;
+        for (uint32_t i = 1u; i < s->table_sort_cache_count; ++i) {
+            if (s->table_sort_cache[i].last_used_frame < s->table_sort_cache[victim].last_used_frame)
+                victim = i;
+        }
+        entry = &s->table_sort_cache[victim];
+        SDL_free(entry->row_order);
+        *entry = {};
+    }
+    entry->element_id = id;
+    entry->sort_col = UINT32_MAX;
+    entry->controlled_applied = false;
+    entry->last_controlled_col = -1;
+    entry->last_controlled_desc = false;
+    entry->last_used_frame = s->frame_counter;
+    return entry;
+}
+
+// ============================================================================
+// Native Table Sorting (Zero-JS-Tick Index Indirection, Stable O(N log N))
+// ============================================================================
+
+inline uint8_t to_lower_ascii(uint8_t c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32u) : c;
+}
+
+bool parse_numeric_cell(EtchStr s, double* out) noexcept {
+    if (!s.chars || s.length == 0u) return false;
+    uint32_t i = 0u;
+    while (i < s.length && (s.chars[i] == ' ' || s.chars[i] == '\t')) ++i;
+    char buf[64] = {};
+    uint32_t out_n = 0u;
+    if (i < s.length && (s.chars[i] == '+' || s.chars[i] == '-')) {
+        buf[out_n++] = s.chars[i++];
+    }
+    while (i < s.length && (s.chars[i] == ' ' || s.chars[i] == '$')) ++i;
+    // Skip UTF-8 currency prefixes (EUR, GBP, JPY) if present.
+    if (i + 2u < s.length && static_cast<uint8_t>(s.chars[i]) == 0xE2u &&
+        static_cast<uint8_t>(s.chars[i + 1u]) == 0x82u &&
+        static_cast<uint8_t>(s.chars[i + 2u]) == 0xACu) {
+        i += 3u;
+    } else if (i + 1u < s.length && static_cast<uint8_t>(s.chars[i]) == 0xC2u &&
+               (static_cast<uint8_t>(s.chars[i + 1u]) == 0xA3u ||
+                static_cast<uint8_t>(s.chars[i + 1u]) == 0xA5u)) {
+        i += 2u;
+    }
+    while (i < s.length && s.chars[i] == ' ') ++i;
+    if (out_n == 0u && i < s.length && (s.chars[i] == '+' || s.chars[i] == '-')) {
+        buf[out_n++] = s.chars[i++];
+    }
+    bool saw_digit = false;
+    while (i < s.length && out_n + 1u < sizeof(buf)) {
+        const char ch = s.chars[i];
+        if (ch >= '0' && ch <= '9') {
+            buf[out_n++] = ch;
+            saw_digit = true;
+            ++i;
+        } else if (ch == ',') {
+            ++i;
+        } else if (ch == '.' || ch == 'e' || ch == 'E' ||
+                   ((ch == '+' || ch == '-') && out_n > 0u &&
+                    (buf[out_n - 1u] == 'e' || buf[out_n - 1u] == 'E'))) {
+            buf[out_n++] = ch;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (!saw_digit) return false;
+    buf[out_n] = '\0';
+    char* end = nullptr;
+    const double v = std::strtod(buf, &end);
+    if (end == buf || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+int compare_table_rows(const InlaySurface* s, const TableSpec& spec,
+                       uint32_t sort_col, bool numeric_col, bool sort_desc,
+                       uint32_t row_a, uint32_t row_b) noexcept {
+    const EtchStr a = inlay_ui_slice(s, s->tree.table_cells[spec.cell_offset + row_a * spec.col_count + sort_col]);
+    const EtchStr b = inlay_ui_slice(s, s->tree.table_cells[spec.cell_offset + row_b * spec.col_count + sort_col]);
+    int cmp = 0;
+    if (numeric_col) {
+        double da = 0.0, db = 0.0;
+        const bool ok_a = parse_numeric_cell(a, &da);
+        const bool ok_b = parse_numeric_cell(b, &db);
+        if (ok_a && ok_b) {
+            cmp = (da < db) ? -1 : ((da > db) ? 1 : 0);
+        } else if (ok_a != ok_b) {
+            cmp = ok_a ? -1 : 1;
+        }
+    }
+    if (cmp == 0) {
+        const uint32_t n = a.length < b.length ? a.length : b.length;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint8_t ca = to_lower_ascii(static_cast<uint8_t>(a.chars[i]));
+            const uint8_t cb = to_lower_ascii(static_cast<uint8_t>(b.chars[i]));
+            if (ca != cb) {
+                cmp = (ca < cb) ? -1 : 1;
+                break;
+            }
+        }
+        if (cmp == 0 && a.length != b.length) {
+            cmp = (a.length < b.length) ? -1 : 1;
+        }
+    }
+    if (sort_desc) cmp = -cmp;
+    if (cmp == 0) cmp = (row_a < row_b) ? -1 : ((row_a > row_b) ? 1 : 0);
+    return cmp;
+}
+
+uint64_t compute_table_data_hash(const InlaySurface* s, const TableSpec& spec, uint32_t numeric_mask) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    const uint32_t hdr[3] = {spec.row_count, spec.col_count, numeric_mask};
+    h = inlay_fnv1a_64(hdr, sizeof(hdr), h);
+    const uint32_t total = spec.row_count * spec.col_count;
+    for (uint32_t i = 0u; i < total; ++i) {
+        const TextSlice sl = s->tree.table_cells[spec.cell_offset + i];
+        h = inlay_fnv1a_64(&sl.len, sizeof(sl.len), h);
+        if (sl.len > 0u) {
+            h = inlay_fnv1a_64(s->tree.text + sl.off, sl.len, h);
+        }
+    }
+    return h;
+}
+
+void rebuild_table_sort_order(const InlaySurface* s, TableSortCache* cache, const TableSpec& spec,
+                              uint32_t sort_col, bool numeric_col, bool sort_desc,
+                              bool do_sort, uint64_t data_hash) noexcept {
+    const uint32_t n = spec.row_count;
+    if (n > 0u && !inlay_grow_pod(cache->row_order, cache->row_cap, n, 32u, kTableRowHardCap)) return;
+    for (uint32_t i = 0u; i < n; ++i) cache->row_order[i] = i;
+
+    if (do_sort && n > 1u && sort_col < spec.col_count) {
+        auto* scratch = static_cast<uint32_t*>(SDL_malloc(size_t(n) * sizeof(uint32_t)));
+        if (scratch) {
+            uint32_t* src = cache->row_order;
+            uint32_t* dst = scratch;
+            for (uint32_t width = 1u; width < n; width <<= 1u) {
+                for (uint32_t left = 0u; left < n; left += (width << 1u)) {
+                    const uint32_t mid = (left + width < n) ? (left + width) : n;
+                    const uint32_t right = (mid + width < n) ? (mid + width) : n;
+                    uint32_t i = left;
+                    uint32_t j = mid;
+                    uint32_t k = left;
+                    while (i < mid && j < right) {
+                        if (compare_table_rows(s, spec, sort_col, numeric_col, sort_desc, src[i], src[j]) <= 0)
+                            dst[k++] = src[i++];
+                        else
+                            dst[k++] = src[j++];
+                    }
+                    while (i < mid) dst[k++] = src[i++];
+                    while (j < right) dst[k++] = src[j++];
+                }
+                uint32_t* tmp = src;
+                src = dst;
+                dst = tmp;
+            }
+            if (src != cache->row_order) {
+                std::memcpy(cache->row_order, src, size_t(n) * sizeof(uint32_t));
+            }
+            SDL_free(scratch);
+        }
+    }
+
+    cache->row_count = n;
+    cache->sort_col = do_sort ? sort_col : UINT32_MAX;
+    cache->sort_desc = sort_desc;
+    cache->data_hash = data_hash;
+}
+
+bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_props,
+                               NodeStyle& st, uint32_t path_id) {
+    const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.vlist_specs, s->tree.vlist_spec_count,
+                                             s->tree.vlist_spec_cap, 1u, s->desc.max_nodes);
+    if (idx == INLAY_UI_NONE) return false;
+    st.ext_idx = idx;
+
+    VirtualListSpec spec = {};
+    spec.path_id = path_id;
+    spec.item_height_px = 36.f;
+    spec.row_gap_px = (st.flags & NfHasGap) ? std::fmax(0.f, st.gap) : 0.f;
+    spec.overscan_rows = 8u;
+    spec.scroll_fade_px = 16.f;
+    spec.stick_to_bottom = false;
+    spec.show_scrollbar = true;
+    spec.on_range_handler = INLAY_UI_NONE;
+
+    if (has_props) {
+        bool has_count = inlay_ui_opt_uint_prop(s, props, "count", 10000000u, &spec.total_count);
+        if (JS_HasException(s->js)) return false;
+        if (!has_count) {
+            has_count = inlay_ui_opt_uint_prop(s, props, "itemCount", 10000000u, &spec.total_count);
+            if (JS_HasException(s->js)) return false;
+        }
+
+        bool has_win_start = inlay_ui_opt_uint_prop(s, props, "windowStart", 10000000u, &spec.window_start);
+        if (JS_HasException(s->js)) return false;
+        if (!has_win_start) {
+            has_win_start = inlay_ui_opt_uint_prop(s, props, "firstIndex", 10000000u, &spec.window_start);
+            if (JS_HasException(s->js)) return false;
+        }
+
+        const bool has_item_h = inlay_ui_opt_number_prop(s, props, "itemHeight", &spec.item_height_px, false, 8.0, 2048.0);
+        if (JS_HasException(s->js)) return false;
+        float est_h = 0.f;
+        const bool has_est_h = inlay_ui_opt_number_prop(s, props, "estimatedItemHeight", &est_h, false, 8.0, 2048.0);
+        if (JS_HasException(s->js)) return false;
+        if (has_est_h && !has_item_h) spec.item_height_px = est_h;
+        bool var_h = false;
+        const bool has_var_h = inlay_ui_opt_bool_prop(s, props, "variableHeight", &var_h);
+        if (has_var_h) {
+            spec.variable_height = var_h;
+        } else if (has_est_h) {
+            spec.variable_height = true;
+        }
+        inlay_ui_opt_number_prop(s, props, "rowGap", &spec.row_gap_px, false, 0.0, 256.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_uint_prop(s, props, "overscan", 256u, &spec.overscan_rows);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_number_prop(s, props, "scrollFade", &spec.scroll_fade_px, false, 0.0, 128.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_bool_prop(s, props, "stickToBottom", &spec.stick_to_bottom);
+        inlay_ui_opt_bool_prop(s, props, "showScrollbar", &spec.show_scrollbar);
+
+        if (!inlay_ui_parse_event_prop(s, props, "onRange", &spec.on_range_action, &spec.on_range_handler)) {
+            if (!inlay_ui_parse_event_prop(s, props, "onRangeChange", &spec.on_range_action, &spec.on_range_handler)) {
+                inlay_ui_parse_event_prop(s, props, "onVisibleRange", &spec.on_range_action, &spec.on_range_handler);
+            }
+        }
+        if (JS_HasException(s->js)) return false;
+
+        if (!has_event(st.action, st.handler)) {
+            if (!inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler)) {
+                inlay_ui_parse_event_prop(s, props, "onItemClick", &st.action, &st.handler);
+            }
+            if (JS_HasException(s->js)) return false;
+        }
+
+        const TextSlice model_name = inlay_ui_string_slice_prop(s, props, "model");
+        if (JS_HasException(s->js)) return false;
+        if (model_name.len > 0u) {
+            spec.mode = VListModel;
+            spec.model_name = model_name;
+            int32_t sel_idx = -1;
+            if (inlay_ui_opt_int_prop(s, props, "selectedRow", -1, 100000000, &sel_idx) ||
+                inlay_ui_opt_int_prop(s, props, "selectedIndex", -1, 100000000, &sel_idx)) {
+                spec.controlled_selection = true;
+                spec.selected_index = sel_idx;
+            }
+            if (JS_HasException(s->js)) return false;
+        } else {
+            const JSValue render_fn = JS_GetPropertyStr(s->js, props, "renderItem");
+            if (JS_IsFunction(s->js, render_fn)) {
+                spec.mode = VListRenderItem;
+                if (!has_win_start) {
+                    if (const auto* win = find_vlist_cache(s, path_id)) {
+                        spec.window_start = win->first_index;
+                    }
+                }
+            }
+            JS_FreeValue(s->js, render_fn);
+
+            const JSValue items_v = JS_GetPropertyStr(s->js, props, "items");
+            if (!JS_IsArray(items_v) && !has_var_h && !has_item_h && !has_est_h) {
+                spec.variable_height = true;
+            }
+            if (JS_IsArray(items_v)) {
+                uint32_t arr_len = 0u;
+                if (read_array_length(s, items_v, &arr_len)) {
+                    constexpr uint32_t kMaxDataItems = kTableCellHardCap / 4u;
+                    const uint32_t data_count = arr_len > kMaxDataItems ? kMaxDataItems : arr_len;
+                    spec.mode = VListDataItems;
+                    spec.data_count = data_count;
+                    if (data_count > 0u) {
+                        const uint32_t cell_off = inlay_ui_alloc_pool(
+                            s, s->tree.table_cells, s->tree.table_cell_count, s->tree.table_cell_cap,
+                            data_count * 4u, kTableCellHardCap);
+                        if (cell_off == INLAY_UI_NONE) {
+                            JS_FreeValue(s->js, items_v);
+                            return false;
+                        }
+                        spec.data_offset = cell_off;
+
+                        for (uint32_t i = 0u; i < data_count; ++i) {
+                            if ((i & 63u) == 0u && inlay_ui_check_watchdog(s)) {
+                                JS_ThrowInternalError(s->js, "UI conversion deadline exceeded");
+                                JS_FreeValue(s->js, items_v);
+                                return false;
+                            }
+                            const JSValue iv = JS_GetPropertyUint32(s->js, items_v, i);
+                            TextSlice title = {};
+                            TextSlice subtitle = {};
+                            TextSlice badge = {};
+                            TextSlice meta = {};
+                            if (JS_IsObject(iv) && !JS_IsNull(iv)) {
+                                title = inlay_ui_string_slice_prop(s, iv, "title");
+                                if (!title.len && !JS_HasException(s->js))
+                                    title = inlay_ui_string_slice_prop(s, iv, "label");
+                                if (!JS_HasException(s->js)) {
+                                    subtitle = inlay_ui_string_slice_prop(s, iv, "subtitle");
+                                    if (!subtitle.len && !JS_HasException(s->js))
+                                        subtitle = inlay_ui_string_slice_prop(s, iv, "desc");
+                                }
+                                if (!JS_HasException(s->js))
+                                    badge = inlay_ui_string_slice_prop(s, iv, "badge");
+                                if (!JS_HasException(s->js))
+                                    meta = inlay_ui_string_slice_prop(s, iv, "meta");
+                            } else if (!JS_IsUndefined(iv) && !JS_IsNull(iv)) {
+                                title = inlay_ui_copy_text_slice(s, iv);
+                            }
+                            JS_FreeValue(s->js, iv);
+                            if (JS_HasException(s->js)) {
+                                JS_FreeValue(s->js, items_v);
+                                return false;
+                            }
+                            s->tree.table_cells[cell_off + i * 4u + 0u] = title;
+                            s->tree.table_cells[cell_off + i * 4u + 1u] = subtitle;
+                            s->tree.table_cells[cell_off + i * 4u + 2u] = badge;
+                            s->tree.table_cells[cell_off + i * 4u + 3u] = meta;
+                        }
+                    }
+                    if (!has_count) spec.total_count = data_count;
+                }
+            }
+            JS_FreeValue(s->js, items_v);
+        }
+    }
+
+    s->tree.vlist_specs[idx] = spec;
+    return true;
+}
+
+bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
+                        NodeStyle& st) {
+    const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.table_specs, s->tree.table_spec_count,
+                                             s->tree.table_spec_cap, 1u, s->desc.max_nodes);
+    if (idx == INLAY_UI_NONE) return false;
+    st.ext_idx = idx;
+
+    TableSpec spec = {};
+    spec.header_height_px = 36.f;
+    spec.row_height_px = 34.f;
+    spec.cell_padding_x = 12.f;
+    spec.selected_row = -1;
+    spec.sort_col = -1;
+    spec.zebra = true;
+    spec.on_sort_handler = INLAY_UI_NONE;
+    uint32_t numeric_mask = 0u;
+
+    if (has_props) {
+        inlay_ui_opt_number_prop(s, props, "headerHeight", &spec.header_height_px, false, 18.0, 256.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_number_prop(s, props, "rowHeight", &spec.row_height_px, false, 18.0, 256.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_number_prop(s, props, "cellPaddingX", &spec.cell_padding_x, false, 0.0, 128.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_int_prop(s, props, "selectedRow", -1, 1000000, &spec.selected_row);
+        if (JS_HasException(s->js)) return false;
+
+        if (inlay_ui_opt_int_prop(s, props, "sortColumn", 0, int32_t(ETCH_MAX_TABLE_COLUMNS) - 1, &spec.sort_col) ||
+            inlay_ui_opt_int_prop(s, props, "sortCol", 0, int32_t(ETCH_MAX_TABLE_COLUMNS) - 1, &spec.sort_col)) {
+            spec.has_sort = true;
+        }
+        if (JS_HasException(s->js)) return false;
+        if (!inlay_ui_opt_bool_prop(s, props, "sortDesc", &spec.sort_desc)) {
+            inlay_ui_opt_bool_prop(s, props, "sortDescending", &spec.sort_desc);
+        }
+        if (!inlay_ui_opt_bool_prop(s, props, "striped", &spec.zebra)) {
+            inlay_ui_opt_bool_prop(s, props, "zebra", &spec.zebra);
+        }
+        if (!inlay_ui_opt_bool_prop(s, props, "showColumnLines", &spec.show_column_lines)) {
+            inlay_ui_opt_bool_prop(s, props, "columnLines", &spec.show_column_lines);
+        }
+        inlay_ui_opt_bool_prop(s, props, "horizontalScroll", &spec.horizontal_scroll);
+        spec.sticky_header = inlay_ui_bool_prop(s, props, "stickyHeader");
+
+        parse_color_prop(s, props, "headerBg", &spec.header_bg);
+        parse_color_prop(s, props, "zebraBg", &spec.zebra_bg);
+        parse_color_prop(s, props, "hoverRowBg", &spec.hover_row_bg);
+        parse_color_prop(s, props, "selectedRowBg", &spec.selected_row_bg);
+
+        inlay_ui_parse_event_prop(s, props, "onSort", &spec.on_sort_action, &spec.on_sort_handler);
+        if (JS_HasException(s->js)) return false;
+        if (!has_event(st.action, st.handler)) {
+            if (!inlay_ui_parse_event_prop(s, props, "onRowClick", &st.action, &st.handler)) {
+                inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler);
+            }
+            if (JS_HasException(s->js)) return false;
+        }
+
+        // Parse columns (up to ETCH_MAX_TABLE_COLUMNS = 16).
+        const JSValue cols_v = JS_GetPropertyStr(s->js, props, "columns");
+        if (JS_IsArray(cols_v)) {
+            uint32_t raw_cols = 0u;
+            if (read_array_length(s, cols_v, &raw_cols) && raw_cols > 0u) {
+                const uint32_t col_count =
+                    raw_cols > uint32_t(ETCH_MAX_TABLE_COLUMNS) ? uint32_t(ETCH_MAX_TABLE_COLUMNS) : raw_cols;
+                const uint32_t col_off = inlay_ui_alloc_pool(
+                    s, s->tree.table_cols, s->tree.table_col_count, s->tree.table_col_cap, col_count, kTableColHardCap);
+                if (col_off == INLAY_UI_NONE) {
+                    JS_FreeValue(s->js, cols_v);
+                    return false;
+                }
+                spec.col_offset = col_off;
+                spec.col_count = col_count;
+
+                for (uint32_t c = 0u; c < col_count; ++c) {
+                    TableColSpec cs = {};
+                    cs.width_px = 1.f;
+                    cs.min_width_px = 48.f;
+                    cs.max_width_px = 4096.f;
+                    cs.align_x = uint8_t(ETCH_ALIGN_X_LEFT);
+                    cs.sizing = uint8_t(ETCH_TABLE_COL_STRETCH);
+                    cs.resizable = true;
+                    cs.sortable = true;
+
+                    const JSValue cv = JS_GetPropertyUint32(s->js, cols_v, c);
+                    if (JS_IsObject(cv) && !JS_IsNull(cv)) {
+                        cs.title = inlay_ui_string_slice_prop(s, cv, "title");
+                        if (!cs.title.len && !JS_HasException(s->js))
+                            cs.title = inlay_ui_string_slice_prop(s, cv, "label");
+                        if (!JS_HasException(s->js))
+                            cs.key = inlay_ui_string_slice_prop(s, cv, "key");
+                        if (!cs.title.len) cs.title = cs.key;
+                        if (!cs.key.len) cs.key = cs.title;
+
+                        const bool is_num = inlay_ui_bool_prop(s, cv, "numeric");
+                        if (is_num) numeric_mask |= (1u << c);
+
+                        float w = 0.f;
+                        if (inlay_ui_opt_number_prop(s, cv, "width", &w, false, 1.0, 4096.0)) {
+                            cs.sizing = uint8_t(ETCH_TABLE_COL_FIXED);
+                            cs.width_px = w;
+                            if (w < cs.min_width_px) cs.min_width_px = w;
+                        }
+                        if (!JS_HasException(s->js)) {
+                            inlay_ui_opt_number_prop(s, cv, "minWidth", &cs.min_width_px, false, 0.0, 4096.0);
+                        }
+                        if (!JS_HasException(s->js)) {
+                            inlay_ui_opt_number_prop(s, cv, "maxWidth", &cs.max_width_px, false, 0.0, 8192.0);
+                        }
+                        if (cs.max_width_px < cs.min_width_px) cs.max_width_px = cs.min_width_px;
+                        if (cs.sizing == uint8_t(ETCH_TABLE_COL_FIXED) && cs.width_px > cs.max_width_px) {
+                            cs.max_width_px = cs.width_px;
+                        }
+
+                        EtchAlignX ax = is_num ? ETCH_ALIGN_X_RIGHT : ETCH_ALIGN_X_LEFT;
+                        peek_str_prop(s, cv, "align", [&](const char* ch, size_t n) noexcept {
+                            return parse_align_x_token(ch, n, &ax);
+                        });
+                        cs.align_x = static_cast<uint8_t>(ax);
+
+                        inlay_ui_opt_bool_prop(s, cv, "sortable", &cs.sortable);
+                        inlay_ui_opt_bool_prop(s, cv, "resizable", &cs.resizable);
+                    } else if (!JS_IsUndefined(cv) && !JS_IsNull(cv)) {
+                        cs.title = inlay_ui_copy_text_slice(s, cv);
+                        cs.key = cs.title;
+                    }
+                    JS_FreeValue(s->js, cv);
+                    if (JS_HasException(s->js)) {
+                        JS_FreeValue(s->js, cols_v);
+                        return false;
+                    }
+                    s->tree.table_cols[col_off + c] = cs;
+                }
+            }
+        }
+        JS_FreeValue(s->js, cols_v);
+
+        // Parse rows (array of arrays or array of objects keyed by col.key).
+        if (spec.col_count > 0u) {
+            const JSValue rows_v = JS_GetPropertyStr(s->js, props, "rows");
+            if (JS_IsArray(rows_v)) {
+                uint32_t raw_rows = 0u;
+                if (read_array_length(s, rows_v, &raw_rows) && raw_rows > 0u) {
+                    const uint32_t max_rows_cells = kTableCellHardCap / spec.col_count;
+                    const uint32_t max_rows = max_rows_cells > kTableRowHardCap ? kTableRowHardCap : max_rows_cells;
+                    const uint32_t row_count = raw_rows > max_rows ? max_rows : raw_rows;
+                    const uint32_t cell_off = inlay_ui_alloc_pool(
+                        s, s->tree.table_cells, s->tree.table_cell_count, s->tree.table_cell_cap,
+                        row_count * spec.col_count, kTableCellHardCap);
+                    if (cell_off == INLAY_UI_NONE) {
+                        JS_FreeValue(s->js, rows_v);
+                        return false;
+                    }
+                    spec.cell_offset = cell_off;
+                    spec.row_count = row_count;
+
+                    JSAtom col_atoms[ETCH_MAX_TABLE_COLUMNS] = {};
+                    for (uint32_t c = 0u; c < spec.col_count; ++c) {
+                        const EtchStr key = inlay_ui_slice(s, s->tree.table_cols[spec.col_offset + c].key);
+                        col_atoms[c] = key.length > 0u
+                            ? JS_NewAtomLen(s->js, key.chars, key.length)
+                            : JS_ATOM_NULL;
+                    }
+
+                    bool ok = true;
+                    for (uint32_t r = 0u; r < row_count && ok; ++r) {
+                        if ((r & 63u) == 0u && inlay_ui_check_watchdog(s)) {
+                            JS_ThrowInternalError(s->js, "UI conversion deadline exceeded");
+                            ok = false;
+                            break;
+                        }
+                        const JSValue rv = JS_GetPropertyUint32(s->js, rows_v, r);
+                        const bool is_arr = JS_IsArray(rv);
+                        const bool is_obj = !is_arr && JS_IsObject(rv) && !JS_IsNull(rv);
+                        for (uint32_t c = 0u; c < spec.col_count && ok; ++c) {
+                            TextSlice cell = {};
+                            if (is_arr) {
+                                const JSValue cv = JS_GetPropertyUint32(s->js, rv, c);
+                                if (!JS_IsUndefined(cv) && !JS_IsNull(cv)) {
+                                    cell = inlay_ui_copy_text_slice(s, cv);
+                                    if (JS_HasException(s->js)) ok = false;
+                                }
+                                JS_FreeValue(s->js, cv);
+                            } else if (is_obj && col_atoms[c] != JS_ATOM_NULL) {
+                                const JSValue cv = JS_GetProperty(s->js, rv, col_atoms[c]);
+                                if (!JS_IsUndefined(cv) && !JS_IsNull(cv)) {
+                                    cell = inlay_ui_copy_text_slice(s, cv);
+                                    if (JS_HasException(s->js)) ok = false;
+                                }
+                                JS_FreeValue(s->js, cv);
+                            } else if (c == 0u && !JS_IsUndefined(rv) && !JS_IsNull(rv)) {
+                                cell = inlay_ui_copy_text_slice(s, rv);
+                                if (JS_HasException(s->js)) ok = false;
+                            }
+                            s->tree.table_cells[cell_off + r * spec.col_count + c] = cell;
+                        }
+                        JS_FreeValue(s->js, rv);
+                    }
+
+                    for (uint32_t c = 0u; c < spec.col_count; ++c) {
+                        if (col_atoms[c] != JS_ATOM_NULL) JS_FreeAtom(s->js, col_atoms[c]);
+                    }
+                    if (!ok) {
+                        JS_FreeValue(s->js, rows_v);
+                        return false;
+                    }
+                }
+            }
+            JS_FreeValue(s->js, rows_v);
+        }
+    }
+
+    spec.numeric_mask = numeric_mask & 0xFFFFu;
+    s->tree.table_specs[idx] = spec;
+    return true;
+}
+
+bool parse_tree_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st) {
+    const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.tree_specs, s->tree.tree_spec_count,
+                                             s->tree.tree_spec_cap, 1u, s->desc.max_nodes);
+    if (idx == INLAY_UI_NONE) return false;
+    st.ext_idx = idx;
+
+    TreeSpec spec = {};
+    if (has_props) {
+        bool guide = true;
+        if (inlay_ui_opt_bool_prop(s, props, "showIndentGuide", &guide)) {
+            spec.show_indent_guide = guide ? 1 : -1;
+        }
+        spec.model_name = inlay_ui_string_slice_prop(s, props, "model");
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_number_prop(s, props, "rowHeight", &spec.row_height_px, false, 16.0, 128.0);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_number_prop(s, props, "indent", &spec.indent_px, false, 4.0, 64.0);
+        if (JS_HasException(s->js)) return false;
+        if (!has_event(st.action, st.handler)) {
+            if (!inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler)) {
+                inlay_ui_parse_event_prop(s, props, "onClick", &st.action, &st.handler);
+            }
+            if (JS_HasException(s->js)) return false;
+        }
+    }
+    s->tree.tree_specs[idx] = spec;
+    return true;
+}
+
+bool parse_tree_item_widget(InlaySurface* s, JSValueConst props, bool has_props,
+                            InlayUiNode& node, NodeStyle& st) {
+    const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.tree_item_specs, s->tree.tree_item_spec_count,
+                                             s->tree.tree_item_spec_cap, 1u, s->desc.max_nodes);
+    if (idx == INLAY_UI_NONE) return false;
+    st.ext_idx = idx;
+
+    TreeItemSpec spec = {};
+    spec.on_toggle_handler = INLAY_UI_NONE;
+    if (!has_props) {
+        s->tree.tree_item_specs[idx] = spec;
+        return true;
+    }
+
+    if (node.text.length == 0u) {
+        const EtchStr lbl = inlay_ui_string_prop(s, props, "label");
+        if (JS_HasException(s->js)) return false;
+        if (lbl.length > 0u) {
+            node.text = lbl;
+        } else {
+            const EtchStr tx = inlay_ui_string_prop(s, props, "text");
+            if (JS_HasException(s->js)) return false;
+            if (tx.length > 0u) node.text = tx;
+        }
+    }
+
+    inlay_ui_opt_bool_prop(s, props, "defaultOpen", &spec.default_open);
+    if (inlay_ui_opt_bool_prop(s, props, "open", &spec.open)) {
+        spec.controlled_open = true;
+    }
+    inlay_ui_opt_bool_prop(s, props, "selected", &spec.selected);
+    if (inlay_ui_opt_bool_prop(s, props, "leaf", &spec.leaf)) {
+        spec.leaf_explicit = true;
+    }
+
+    uint32_t icon_u = 0u;
+    if (inlay_ui_opt_uint_prop(s, props, "iconId", ETCH_MAX_VECTOR_ICONS - 1u, &icon_u)) {
+        st.icon_id = static_cast<uint16_t>(icon_u);
+        st.flags2 |= Nf2HasIcon;
+    }
+    if (JS_HasException(s->js)) return false;
+
+    if (inlay_ui_opt_bool_prop(s, props, "showIndentGuide", &spec.show_indent_guide)) {
+        spec.guide_explicit = true;
+    }
+    inlay_ui_opt_number_prop(s, props, "rowHeight", &spec.row_height_px, false, 16.0, 128.0);
+    if (JS_HasException(s->js)) return false;
+    inlay_ui_opt_number_prop(s, props, "indent", &spec.indent_px, false, 4.0, 64.0);
+    if (JS_HasException(s->js)) return false;
+
+    if (!has_event(st.action, st.handler)) {
+        if (!inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler)) {
+            inlay_ui_parse_event_prop(s, props, "onClick", &st.action, &st.handler);
+        }
+        if (JS_HasException(s->js)) return false;
+    }
+
+    inlay_ui_parse_event_prop(s, props, "onToggle", &spec.on_toggle_action, &spec.on_toggle_handler);
+    if (JS_HasException(s->js)) return false;
+
+    s->tree.tree_item_specs[idx] = spec;
+    return true;
+}
+
+void draw_vlist_standard_row(uint32_t row_id, float row_h, float font_px, uint16_t font_id,
+                             EtchColor primary_fg, EtchColor hover_bg, const EtchTheme& theme,
+                             bool is_selected, bool focusable, bool emit_a11y, bool has_content,
+                             EtchStr label_ft, EtchStr detail_ft, EtchStr badge_ft, EtchStr meta_ft) {
+    auto row = etch_box_desc_default();
+    row.id = row_id;
+    row.axis = ETCH_AXIS_ROW;
+    row.width = etch_sizing_grow(0.f, 0.f);
+    row.height = etch_sizing_fixed(row_h);
+    row.padding = etch_padding_xy(12.f, 0.f);
+    row.gap = 10.f;
+    row.align_y = ETCH_ALIGN_Y_CENTER;
+    row.background = is_selected ? theme.surface_selected : EtchColor{};
+    row.hover_background = is_selected ? theme.surface_selected : hover_bg;
+    row.border_sides = {0.f, 0.f, 0.f, 1.f};
+    row.border_color = theme.border_subtle;
+    row.focusable = focusable;
+    etch_begin_box(&row);
+
+    if (emit_a11y) {
+        etch_emit_a11y_node(row_id, ETCH_A11Y_LIST_ITEM, label_ft, detail_ft,
+                            is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u, 3u, 0.f, {});
+    }
+    if (has_content) {
+        auto left = etch_box_desc_default();
+        left.axis = ETCH_AXIS_COL;
+        left.width = etch_sizing_grow(0.f, 0.f);
+        left.height = etch_sizing_fit(0.f, 0.f);
+        left.gap = 1.f;
+        left.shrink_width = true;
+        etch_begin_box(&left);
+
+        if (label_ft.length > 0u) {
+            auto td = etch_text_desc_default();
+            td.font_size_px = font_px;
+            td.font_id = font_id;
+            td.color = primary_fg;
+            td.wrap = false;
+            td.ellipsis = true;
+            etch_text(label_ft, &td);
+        }
+        if (detail_ft.length > 0u) {
+            auto sd = etch_text_desc_default();
+            sd.font_size_px = std::fmax(10.f, font_px - 2.f);
+            sd.color = theme.text_muted;
+            sd.wrap = false;
+            sd.ellipsis = true;
+            etch_text(detail_ft, &sd);
+        }
+        etch_end_box();
+
+        if (badge_ft.length > 0u) {
+            auto b = etch_box_desc_default();
+            b.padding = etch_padding_xy(7.f, 2.f);
+            b.background = theme.surface_subtle;
+            b.border_width = 1.f;
+            b.border_color = theme.border_subtle;
+            b.radius = etch_corners_all(theme.radius_small_px);
+            b.align_y = ETCH_ALIGN_Y_CENTER;
+            etch_begin_box(&b);
+            auto bt = etch_text_desc_default();
+            bt.font_size_px = 11.f;
+            bt.font_id = uint16_t(ETCH_FONT_MEDIUM);
+            bt.color = theme.text_secondary;
+            bt.wrap = false;
+            etch_text(badge_ft, &bt);
+            etch_end_box();
+        }
+        if (meta_ft.length > 0u) {
+            auto mt = etch_text_desc_default();
+            mt.font_size_px = 11.5f;
+            mt.font_id = uint16_t(ETCH_FONT_MONO);
+            mt.opentype_flags = ETCH_OT_TABULAR_NUMS;
+            mt.color = theme.text_muted;
+            mt.wrap = false;
+            etch_text(meta_ft, &mt);
+        }
+    }
+    etch_end_box();
+}
+
+void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
+                              uint32_t id, const EtchTheme& theme, WidgetEvents* events) {
+    if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.vlist_spec_count) return;
+    const VirtualListSpec& spec = s->tree.vlist_specs[st.ext_idx];
+    const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
+
+    const bool model_mode = (spec.mode == VListModel) && spec.model_name.len > 0u;
+    const bool data_mode = (spec.mode == VListDataItems);
+    const bool has_render_item = (spec.mode == VListRenderItem);
+
+    const InlayModel* model = nullptr;
+    if (model_mode) {
+        const uint32_t ci = inlay_ui_content_index(s, INLAY_UI_VIRTUAL_LIST, inlay_ui_slice(s, spec.model_name));
+        if (ci < s->content_count) model = static_cast<const InlayModel*>(s->content[ci].resource);
+    }
+
+    uint32_t child_count = 0u;
+    if (!model_mode && !data_mode) {
+        for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            ++child_count;
+        }
+    }
+
+    const uint32_t total_count = model_mode
+        ? (model ? inlay_model_count(model) : 0u)
+        : (spec.total_count > 0u ? spec.total_count : (data_mode ? spec.data_count : child_count));
+
+    auto vd = etch_virtual_list_desc_default();
+    vd.id = id;
+    vd.item_count = total_count;
+    vd.item_height_px = spec.item_height_px > 0.f ? spec.item_height_px : 36.f;
+    vd.row_gap_px = spec.row_gap_px;
+    vd.overscan_rows = spec.overscan_rows;
+    vd.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
+    vd.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(320.f));
+    if (st.flags & NfHasPadding) vd.padding = st.padding;
+    if (st.bg.set) vd.background = inlay_ui_resolve_color(st.bg, theme, theme.bg_surface);
+    if (st.border_color.set) vd.border_color = inlay_ui_resolve_color(st.border_color, theme, theme.border_subtle);
+    if (st.flags & NfHasBorderWidth) vd.border_width = std::fmax(0.f, st.border_width);
+    if (st.flags & NfRadiusSet) vd.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_panel_px);
+    vd.show_scrollbar = spec.show_scrollbar;
+    vd.scroll_fade_px = spec.scroll_fade_px;
+    vd.stick_to_bottom = spec.stick_to_bottom;
+
+    const double stride = double(vd.item_height_px) +
+                          double(vd.row_gap_px > 0.f ? std::round(vd.row_gap_px) : 0.f);
+    ModelSelectionEntry* sel = model_mode ? find_or_add_model_selection(s, id) : nullptr;
+    bool has_post_scroll_target = false;
+    double post_scroll_target_y = 0.0;
+    if (model_mode && model && sel) {
+        const uint64_t cur_rev = inlay_model_revision(model);
+        if (sel->last_model == model && sel->last_model_rev != cur_rev) {
+            if (!(vd.stick_to_bottom && etch_virtual_list_is_at_bottom(id))) {
+                const double cur_y = etch_virtual_list_scroll_offset(id);
+                const double adj_y = cur_y > double(vd.padding.top) ? (cur_y - double(vd.padding.top)) : 0.0;
+                const uint32_t first_visible =
+                    stride > 0.0 ? static_cast<uint32_t>(std::floor(adj_y / stride)) : 0u;
+                int64_t row_delta = 0;
+                if (inlay_ui_model_replay_scroll_delta(model, sel->last_model_rev,
+                                                       first_visible, &row_delta)) {
+                    const double target_y = std::fmax(0.0, cur_y + double(row_delta) * stride);
+                    etch_set_virtual_list_scroll_offset(id, target_y, true);
+                    has_post_scroll_target = true;
+                    post_scroll_target_y = target_y;
+                }
+            }
+            sel->last_model_rev = cur_rev;
+        } else if (sel->last_model != model) {
+            sel->last_model = model;
+            sel->last_model_rev = cur_rev;
+        }
+    }
+
+    const EtchVirtualListSlice slice = etch_begin_virtual_list(&vd);
+    if (has_post_scroll_target && post_scroll_target_y > slice.scroll_y + 0.5 &&
+        post_scroll_target_y <= slice.max_scroll_y + 0.5) {
+        etch_set_virtual_list_scroll_offset(id, post_scroll_target_y, true);
+        etch_request_redraw(s->etch);
+    }
+
+    if (model_mode || data_mode) {
+        const bool dark = inlay_is_dark_theme(theme);
+        const EtchColor hover_bg = (cold && cold->hover_bg.set)
+            ? inlay_ui_resolve_color(cold->hover_bg, theme, theme.surface_hover)
+            : (dark ? etch_rgba8(255, 255, 255, 10)
+                    : etch_rgba8(theme.text_primary.r, theme.text_primary.g, theme.text_primary.b, 8u));
+        const float font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.5f;
+        const uint16_t font_id = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
+        const EtchColor primary_fg = resolve_ref(st.color, theme, theme.text_primary);
+        const bool has_select_ev = has_event(st.action, st.handler);
+
+        for (uint32_t i = slice.first_index; i < slice.end_index; ++i) {
+            if (model_mode) {
+                InlayModelRow mrow = {};
+                const bool has_row = model && inlay_ui_model_read(model, i, &mrow);
+                const bool is_selected = spec.controlled_selection
+                    ? (spec.selected_index >= 0 && static_cast<uint32_t>(spec.selected_index) == i)
+                    : (sel && sel->has_selection &&
+                       (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (sel->selected_index == i)));
+                const uint32_t row_key = (has_row && mrow.row_id != 0u)
+                    ? static_cast<uint32_t>(mrow.row_id ^ (mrow.row_id >> 32))
+                    : (0x710000u + i);
+                const uint32_t row_id = etch_id_index(id, row_key);
+                const EtchStr label_ft = (has_row && mrow.label.length > 0u) ? inlay_ui_frame_text(s, mrow.label) : EtchStr{};
+                const EtchStr detail_ft = (has_row && mrow.detail.length > 0u) ? inlay_ui_frame_text(s, mrow.detail) : EtchStr{};
+                const EtchStr badge_ft = (has_row && mrow.badge.length > 0u) ? inlay_ui_frame_text(s, mrow.badge) : EtchStr{};
+                draw_vlist_standard_row(row_id, vd.item_height_px, font_px, font_id, primary_fg, hover_bg,
+                                        theme, is_selected, true, true, has_row, label_ft, detail_ft, badge_ft, {});
+                if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+                if (is_activated(row_id)) {
+                    if (!spec.controlled_selection && sel) {
+                        sel->has_selection = true;
+                        sel->selected_row_id = has_row ? mrow.row_id : 0u;
+                        sel->selected_index = i;
+                        etch_request_redraw(s->etch);
+                    }
+                    if (has_select_ev) {
+                        auto jb = frame_json_begin(s->etch, frame_json_cap(label_ft.length, 64u));
+                        frame_json_lit(jb, "{\"index\":");
+                        frame_json_u32(jb, i);
+                        frame_json_lit(jb, ",\"rowId\":");
+                        frame_json_u64(jb, has_row ? mrow.row_id : 0u);
+                        frame_json_lit(jb, ",\"label\":");
+                        frame_json_quoted(jb, label_ft);
+                        frame_json_lit(jb, "}");
+                        queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+                    }
+                }
+            } else {
+                const uint32_t row_id = etch_id_index(id, 0x710000u + i);
+                const bool has_item = i < spec.data_count;
+                EtchStr label_ft = {}, detail_ft = {}, badge_ft = {}, meta_ft = {};
+                if (has_item) {
+                    label_ft = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.table_cells[spec.data_offset + i * 4u + 0u]));
+                    detail_ft = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.table_cells[spec.data_offset + i * 4u + 1u]));
+                    badge_ft = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.table_cells[spec.data_offset + i * 4u + 2u]));
+                    meta_ft = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.table_cells[spec.data_offset + i * 4u + 3u]));
+                }
+                draw_vlist_standard_row(row_id, vd.item_height_px, font_px, font_id, primary_fg, hover_bg,
+                                        theme, false, has_select_ev, false, has_item, label_ft, detail_ft, badge_ft, meta_ft);
+                if (has_select_ev) {
+                    if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+                    if (is_activated(row_id)) {
+                        auto jb = frame_json_begin(s->etch, 32u);
+                        frame_json_lit(jb, "{\"index\":");
+                        frame_json_u32(jb, i);
+                        frame_json_lit(jb, "}");
+                        queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+                    }
+                }
+            }
+        }
+        etch_end_virtual_list();
+        return;
+    }
+
+    // Windowed child / renderItem mode (keyed by root-relative spec.path_id so separate panes never collide).
+    const bool has_on_range = has_event(spec.on_range_action, spec.on_range_handler);
+    const uint32_t cache_key = spec.path_id ? spec.path_id : id;
+    VirtualListWinEntry* win = (has_render_item || has_on_range || spec.variable_height)
+        ? find_or_add_vlist_cache(s, cache_key, spec.window_start, spec.window_start + child_count)
+        : nullptr;
+    if (win) {
+        if (spec.variable_height) {
+            const EtchRect lb = etch_element_bounds(id);
+            if (lb.w > 1.f) {
+                if (win->last_width_px > 1.f && std::fabs(lb.w - win->last_width_px) > 1.f) {
+                    etch_virtual_list_invalidate_heights(id);
+                    vlist_clear_measured_heights(win);
+                }
+                win->last_width_px = lb.w;
+            }
+        }
+        win->total_count = total_count;
+        win->item_height_px = vd.item_height_px;
+        win->scroll_y = slice.scroll_y;
+    }
+
+    uint32_t* child_indices = nullptr;
+    if (child_count > 0u) {
+        child_indices = static_cast<uint32_t*>(
+            etch_frame_arena_alloc(s->etch, size_t(child_count) * sizeof(uint32_t), alignof(uint32_t)));
+        if (child_indices) {
+            uint32_t k = 0u;
+            for (uint32_t at = node.first_child; at != INLAY_UI_NONE && k < child_count; at = s->tree.nodes[at].next_sibling) {
+                child_indices[k++] = at;
+            }
+        }
+    }
+
+    const uint32_t win_end = spec.window_start + child_count;
+    bool any_height_updated = false;
+    bool need_measure_frame = false;
+    const bool prev_col = s->draw_parent_col;
+    s->draw_parent_col = true;
+    for (uint32_t row_idx = slice.first_index; row_idx < slice.end_index; ++row_idx) {
+        if (child_indices && row_idx >= spec.window_start && row_idx < win_end) {
+            const uint32_t child_idx = child_indices[row_idx - spec.window_start];
+            inlay_ui_draw_node(s, child_idx, id, theme, events);
+            if (spec.variable_height && win) {
+                const uint32_t child_drawn_id = etch_id_index(id, s->tree.nodes[child_idx].id);
+                const EtchRect rb = etch_element_bounds(child_drawn_id);
+                if (rb.h > 0.5f) {
+                    float cached_h = vd.item_height_px;
+                    const bool had_cached = vlist_get_measured_height(win, row_idx, &cached_h);
+                    if (!had_cached || std::fabs(rb.h - cached_h) > 0.5f) {
+                        vlist_set_measured_height(win, row_idx, rb.h);
+                        if (std::fabs(rb.h - cached_h) > 0.5f) {
+                            etch_virtual_list_set_item_height(id, row_idx, rb.h);
+                            any_height_updated = true;
+                        }
+                    }
+                } else {
+                    float dummy_h = 0.f;
+                    if (!vlist_get_measured_height(win, row_idx, &dummy_h)) {
+                        need_measure_frame = true;
+                    }
+                }
+            }
+        } else {
+            auto ph = etch_box_desc_default();
+            ph.width = etch_sizing_grow(0.f, 0.f);
+            ph.height = etch_sizing_fixed(vd.item_height_px);
+            etch_box(&ph);
+        }
+    }
+    s->draw_parent_col = prev_col;
+
+    etch_end_virtual_list();
+    if (any_height_updated || need_measure_frame) {
+        etch_request_redraw(s->etch);
+    }
+
+    // If scrolling escapes materialized child window, request one bounded window refill.
+    const bool escaped = (slice.end_index > slice.first_index) &&
+                         (slice.first_index < spec.window_start || slice.end_index > win_end);
+    if (escaped && total_count > 0u && win && (has_render_item || has_on_range)) {
+        constexpr uint32_t kPrefetchWindow = 256u;
+        uint32_t buf = spec.overscan_rows > 0u ? spec.overscan_rows * 2u : 16u;
+        const uint32_t vis = slice.end_index - slice.first_index;
+        if (vis >= kPrefetchWindow) {
+            buf = 0u;
+        } else if (buf * 2u > kPrefetchWindow - vis) {
+            buf = (kPrefetchWindow - vis) / 2u;
+        }
+        const uint32_t want_first = (slice.first_index > buf) ? (slice.first_index - buf) : 0u;
+        const uint32_t want_end = (slice.end_index + buf < total_count) ? (slice.end_index + buf) : total_count;
+        if (win->first_index != want_first || win->end_index != want_end) {
+            win->first_index = want_first;
+            win->end_index = want_end;
+            if (has_on_range) {
+                auto jb = frame_json_begin(s->etch, 128u);
+                frame_json_lit(jb, "{\"first\":");
+                frame_json_u32(jb, want_first);
+                frame_json_lit(jb, ",\"end\":");
+                frame_json_u32(jb, want_end);
+                frame_json_lit(jb, ",\"visibleFirst\":");
+                frame_json_u32(jb, slice.first_index);
+                frame_json_lit(jb, ",\"visibleEnd\":");
+                frame_json_u32(jb, slice.end_index);
+                frame_json_lit(jb, ",\"total\":");
+                frame_json_u32(jb, total_count);
+                frame_json_lit(jb, "}");
+                const EtchStr payload = frame_json_finish(jb);
+                if (payload.length > 0u) {
+                    queue_slice_event(s, events, spec.on_range_action, spec.on_range_handler, payload);
+                }
+            } else if (has_render_item) {
+                etch_request_redraw(s->etch);
+            }
+        }
+    }
+}
+
+void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st, uint32_t id,
+                       const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
+    if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.table_spec_count) return;
+    const TableSpec& spec = s->tree.table_specs[st.ext_idx];
+    const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
+
+    // Composable <Table><TableHeader>...</TableHeader><TableRow><TableCell>...</TableCell></TableRow></Table>
+    if (node.first_child != INLAY_UI_NONE) {
+        const EtchGridTrack* tracks = nullptr;
+        uint32_t track_count = 0u;
+        if (cold && (cold->cflags2 & Cf2HasGridColTracks) && cold->grid_col_track_cnt > 0u &&
+            cold->grid_col_track_off + cold->grid_col_track_cnt <= s->tree.grid_track_count) {
+            tracks = s->tree.grid_tracks + cold->grid_col_track_off;
+            track_count = cold->grid_col_track_cnt;
+        } else if (spec.col_count > 0u) {
+            auto* tr = static_cast<EtchGridTrack*>(
+                etch_frame_arena_alloc(s->etch, size_t(spec.col_count) * sizeof(EtchGridTrack), alignof(EtchGridTrack)));
+            if (tr) {
+                for (uint32_t c = 0u; c < spec.col_count; ++c) {
+                    const TableColSpec& cs = s->tree.table_cols[spec.col_offset + c];
+                    tr[c] = (cs.sizing == uint8_t(ETCH_TABLE_COL_FIXED))
+                        ? etch_grid_px(cs.width_px)
+                        : etch_grid_fr(cs.width_px > 0.f ? cs.width_px : 1.f, cs.min_width_px, 0.f);
+                }
+                tracks = tr;
+                track_count = spec.col_count;
+            }
+        } else {
+            uint32_t inferred = 0u;
+            for (uint32_t r = node.first_child; r != INLAY_UI_NONE && inferred == 0u; r = s->tree.nodes[r].next_sibling) {
+                if (s->tree.nodes[r].kind == INLAY_UI_TABLE_HEADER || s->tree.nodes[r].kind == INLAY_UI_TABLE_ROW) {
+                    for (uint32_t c = s->tree.nodes[r].first_child; c != INLAY_UI_NONE; c = s->tree.nodes[c].next_sibling) {
+                        ++inferred;
+                    }
+                }
+            }
+            if (inferred > 0u) {
+                if (inferred > 32u) inferred = 32u;
+                auto* tr = static_cast<EtchGridTrack*>(
+                    etch_frame_arena_alloc(s->etch, size_t(inferred) * sizeof(EtchGridTrack), alignof(EtchGridTrack)));
+                if (tr) {
+                    for (uint32_t c = 0u; c < inferred; ++c) tr[c] = etch_grid_fr(1.f, 0.f, 0.f);
+                    tracks = tr;
+                    track_count = inferred;
+                }
+            }
+        }
+
+        const bool sticky_hdr = spec.sticky_header;
+        const float cell_pad_x = spec.cell_padding_x;
+        const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
+        const bool dark = inlay_is_dark_theme(theme);
+
+        auto outer = etch_box_desc_default();
+        outer.axis = ETCH_AXIS_COL;
+        outer.width = etch_sizing_grow(0.f, 0.f);
+        outer.height = etch_sizing_fit(0.f, 0.f);
+        outer.background = theme.bg_table;
+        outer.border_color = theme.border_subtle;
+        outer.border_width = 1.f;
+        outer.radius = etch_corners_all(theme.radius_table_px);
+        outer.continuous_corners = true;
+        outer.clip_children = true;
+        inlay_ui_populate_box_desc(s, st, theme, id, outer, use_layer);
+        outer.axis = ETCH_AXIS_COL;
+        outer.grid_tracks = nullptr;
+        outer.grid_track_count = 0u;
+        outer.grid_columns = 0u;
+        etch_begin_box(&outer);
+
+        const auto draw_table_cells = [&](uint32_t row_node_idx, uint32_t row_eid, bool is_header) {
+            const auto& rnode = s->tree.nodes[row_node_idx];
+            uint32_t ci = 0u;
+            for (uint32_t at = rnode.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling, ++ci) {
+                const auto& cnode = s->tree.nodes[at];
+                const auto& cst = s->tree.styles[at];
+                const uint32_t cid = etch_id_index(row_eid, cnode.id);
+                if (cnode.kind != INLAY_UI_TABLE_CELL) {
+                    inlay_ui_draw_node(s, at, row_eid, theme, events);
+                    continue;
+                }
+                inlay_ui_stamp_drawn(s, at, cid);
+                auto cell = etch_box_desc_default();
+                cell.axis = ETCH_AXIS_ROW;
+                cell.width = etch_sizing_grow(0.f, 0.f);
+                cell.height = etch_sizing_fit(0.f, 0.f);
+                cell.align_y = ETCH_ALIGN_Y_CENTER;
+                cell.padding = etch_padding_xy(cell_pad_x, is_header ? 7.f : 8.f);
+                cell.gap = 6.f;
+                if (ci < spec.col_count && (cst.flags & NfHasAlignX) == 0u) {
+                    cell.align_x = static_cast<EtchAlignX>(s->tree.table_cols[spec.col_offset + ci].align_x);
+                }
+                inlay_ui_populate_box_desc(s, cst, theme, cid, cell, false);
+                etch_begin_box(&cell);
+
+                bool pushed_cinh = false;
+                auto* e = inlay_ui_ext(s);
+                if (e->text_inherit_depth < kMaxTextInherit) {
+                    InheritedTextStyle cinh = e->text_inherit_depth > 0u
+                        ? e->text_inherit_stack[e->text_inherit_depth - 1u]
+                        : InheritedTextStyle{};
+                    cinh.has_color = true;
+                    cinh.color = is_header ? theme.text_muted : resolve_ref(cst.color, theme, theme.text_primary);
+                    cinh.has_font_size = true;
+                    cinh.font_size = is_header ? std::fmax(10.5f, cell_font_px - 1.5f) : cell_font_px;
+                    cinh.has_font_id = true;
+                    cinh.font_id = (cst.flags & NfHasFontId) ? cst.font_id
+                                 : static_cast<uint16_t>(is_header ? ETCH_FONT_SEMIBOLD : ETCH_FONT_SANS);
+                    e->text_inherit_stack[e->text_inherit_depth++] = cinh;
+                    pushed_cinh = true;
+                }
+                const bool prev_col = s->draw_parent_col;
+                s->draw_parent_col = (cell.axis == ETCH_AXIS_COL);
+                if (cnode.first_child != INLAY_UI_NONE) {
+                    for (uint32_t ch = cnode.first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
+                        inlay_ui_draw_node(s, ch, cid, theme, events);
+                    }
+                } else if (cnode.text.length > 0u) {
+                    auto td = etch_text_desc_default();
+                    td.font_size_px = is_header ? std::fmax(10.5f, cell_font_px - 1.5f) : cell_font_px;
+                    td.font_id = (cst.flags & NfHasFontId) ? cst.font_id
+                               : static_cast<uint16_t>(is_header ? ETCH_FONT_SEMIBOLD : ETCH_FONT_SANS);
+                    td.color = is_header ? theme.text_muted : resolve_ref(cst.color, theme, theme.text_primary);
+                    td.wrap = false;
+                    td.ellipsis = true;
+                    etch_text(inlay_ui_frame_text(s, cnode.text), &td);
+                }
+                s->draw_parent_col = prev_col;
+                if (pushed_cinh) --e->text_inherit_depth;
+                etch_end_box();
+            }
+        };
+
+        const auto init_header_row = [&](EtchBoxDesc& hrow, EtchSizing height_sizing) noexcept {
+            hrow.axis = ETCH_AXIS_ROW;
+            hrow.width = etch_sizing_grow(0.f, 0.f);
+            hrow.height = height_sizing;
+            hrow.align_y = ETCH_ALIGN_Y_CENTER;
+            hrow.background = spec.header_bg.set ? inlay_ui_resolve_color(spec.header_bg, theme, theme.bg_elevated)
+                                                 : (dark ? etch_rgba8(255u, 255u, 255u, 6u) : theme.surface_subtle);
+            hrow.border_sides = {0.f, 0.f, 0.f, 1.f};
+            hrow.border_color = theme.border_line;
+            if (tracks && track_count > 0u) {
+                hrow.grid_tracks = tracks;
+                hrow.grid_track_count = track_count;
+                hrow.grid_columns = static_cast<uint16_t>(track_count);
+            }
+        };
+
+        bool has_explicit_header = false;
+        for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            if (s->tree.nodes[at].kind != INLAY_UI_TABLE_HEADER) continue;
+            has_explicit_header = true;
+            const uint32_t hid = etch_id_index(id, s->tree.nodes[at].id);
+            inlay_ui_stamp_drawn(s, at, hid);
+            auto hrow = etch_box_desc_default();
+            init_header_row(hrow, etch_sizing_fit(spec.header_height_px, 0.f));
+            inlay_ui_populate_box_desc(s, s->tree.styles[at], theme, hid, hrow, false);
+            etch_begin_box(&hrow);
+            draw_table_cells(at, hid, true);
+            etch_end_box();
+        }
+        if (!has_explicit_header && spec.col_count > 0u) {
+            auto hrow = etch_box_desc_default();
+            hrow.id = etch_id_index(id, 0x7AB9u);
+            init_header_row(hrow, etch_sizing_fixed(spec.header_height_px));
+            etch_begin_box(&hrow);
+            for (uint32_t c = 0u; c < spec.col_count; ++c) {
+                const TableColSpec& cs = s->tree.table_cols[spec.col_offset + c];
+                auto hcell = etch_box_desc_default();
+                hcell.axis = ETCH_AXIS_ROW;
+                hcell.width = etch_sizing_grow(0.f, 0.f);
+                hcell.height = etch_sizing_grow(0.f, 0.f);
+                hcell.align_x = static_cast<EtchAlignX>(cs.align_x);
+                hcell.align_y = ETCH_ALIGN_Y_CENTER;
+                hcell.padding = etch_padding_xy(cell_pad_x, 0.f);
+                etch_begin_box(&hcell);
+                auto td = etch_text_desc_default();
+                td.font_size_px = std::fmax(10.5f, cell_font_px - 1.5f);
+                td.font_id = uint16_t(ETCH_FONT_SEMIBOLD);
+                td.color = theme.text_muted;
+                td.wrap = false;
+                td.ellipsis = true;
+                etch_text(inlay_ui_frame_text(s, inlay_ui_slice(s, cs.title)), &td);
+                etch_end_box();
+            }
+            etch_end_box();
+        }
+
+        // Pass 2: Body rows (optionally inside a sticky-header scroll box)
+        if (sticky_hdr) {
+            auto sc = etch_box_desc_default();
+            sc.id = etch_id_index(id, 0x7ABAu);
+            sc.axis = ETCH_AXIS_COL;
+            sc.width = etch_sizing_grow(0.f, 0.f);
+            sc.height = etch_sizing_grow(0.f, 0.f);
+            sc.scroll_y = true;
+            sc.clip_children = true;
+            sc.show_scrollbar = true;
+            sc.animate_children = (st.flags3 & Nf3AnimateChildren) != 0u;
+            etch_begin_box(&sc);
+        }
+        uint32_t row_idx = 0u;
+        for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            if (s->tree.nodes[at].kind == INLAY_UI_TABLE_HEADER) continue;
+            if (s->tree.nodes[at].kind != INLAY_UI_TABLE_ROW) {
+                inlay_ui_draw_node(s, at, id, theme, events);
+                continue;
+            }
+            const auto& rst = s->tree.styles[at];
+            const ColdVisualStyle* rcold = inlay_ui_get_cold(s, rst);
+            const uint32_t rid = etch_id_index(id, s->tree.nodes[at].id);
+            const bool is_sel = ((rst.flags2 & Nf2Selected) != 0u) ||
+                                (spec.selected_row >= 0 && int32_t(row_idx) == spec.selected_row);
+            inlay_ui_stamp_drawn(s, at, rid);
+
+            auto rbox = etch_box_desc_default();
+            rbox.axis = ETCH_AXIS_ROW;
+            rbox.width = etch_sizing_grow(0.f, 0.f);
+            rbox.height = etch_sizing_fit(spec.row_height_px, 0.f);
+            rbox.align_y = ETCH_ALIGN_Y_CENTER;
+            rbox.background = is_sel
+                ? resolve_ref(spec.selected_row_bg, theme, theme.surface_selected)
+                : ((spec.zebra && (row_idx & 1u) != 0u) ? resolve_ref(spec.zebra_bg, theme, theme.zebra_row) : etch_color_transparent());
+            rbox.hover_background = resolve_ref(spec.hover_row_bg, theme, theme.surface_hover);
+            if (s->tree.nodes[at].next_sibling != INLAY_UI_NONE) {
+                rbox.border_sides = {0.f, 0.f, 0.f, 1.f};
+                rbox.border_color = theme.border_line;
+            }
+            if (tracks && track_count > 0u) {
+                rbox.grid_tracks = tracks;
+                rbox.grid_track_count = track_count;
+                rbox.grid_columns = static_cast<uint16_t>(track_count);
+            }
+            if (has_event(rst.action, rst.handler) || has_event(st.action, st.handler)) {
+                rbox.focusable = true;
+            }
+            inlay_ui_populate_box_desc(s, rst, theme, rid, rbox, false);
+
+            // Push group hover state if <TableRow cls="group"> is used!
+            auto* e = inlay_ui_ext(s);
+            bool pushed_rg = false;
+            if (rcold && (rcold->cflags2 & Cf2Group) && e->group_depth < kMaxGroupStack) {
+                e->group_stack[e->group_depth++] = {rcold->group_name_hash, etch_hovered(rid), etch_pressed(rid)};
+                pushed_rg = true;
+            }
+            etch_begin_box(&rbox);
+            draw_table_cells(at, rid, false);
+            etch_end_box();
+            if (pushed_rg) --e->group_depth;
+
+            if (etch_hovered(rid) && (has_event(rst.action, rst.handler) || has_event(st.action, st.handler))) {
+                etch_set_cursor(ETCH_CURSOR_HAND);
+            }
+            if (is_activated(rid)) {
+                if (has_event(rst.action, rst.handler)) {
+                    queue_slice_event(s, events, rst.action, rst.handler, ETCH_STR_LIT("null"), true);
+                }
+                if (has_event(st.action, st.handler)) {
+                    auto jb = frame_json_begin(s->etch, 32u);
+                    frame_json_lit(jb, "{\"row\":");
+                    frame_json_u32(jb, row_idx);
+                    frame_json_lit(jb, "}");
+                    queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+                }
+            }
+            ++row_idx;
+        }
+        if (sticky_hdr) etch_end_box();
+        etch_end_box();
+        return;
+    }
+
+    if (spec.col_count == 0u) {
+        auto empty = etch_box_desc_default();
+        empty.id = id;
+        empty.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
+        empty.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(spec.header_height_px + spec.row_height_px));
+        empty.background = resolve_ref(st.bg, theme, theme.bg_table);
+        empty.border_color = resolve_ref(st.border_color, theme, theme.border_line);
+        empty.border_width = 1.f;
+        empty.radius = etch_corners_all(theme.radius_table_px);
+        etch_box(&empty);
+        return;
+    }
+
+    const uint32_t numeric_mask = spec.numeric_mask & 0xFFFFu;
+    EtchTableColumnDesc cols[ETCH_MAX_TABLE_COLUMNS] = {};
+    for (uint32_t c = 0u; c < spec.col_count; ++c) {
+        const TableColSpec& cs = s->tree.table_cols[spec.col_offset + c];
+        cols[c] = etch_table_column_desc_default();
+        cols[c].id = etch_id_index(id, 0x7AB0u + c);
+        cols[c].title = inlay_ui_frame_text(s, inlay_ui_slice(s, cs.title));
+        cols[c].sizing = static_cast<EtchTableColumnSizing>(cs.sizing);
+        cols[c].width = cs.width_px;
+        cols[c].min_width = cs.min_width_px;
+        cols[c].max_width = cs.max_width_px;
+        cols[c].align_x = static_cast<EtchAlignX>(cs.align_x);
+        cols[c].resizable = cs.resizable;
+        cols[c].sortable = cs.sortable;
+    }
+
+    const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
+    const float auto_h = std::fmin(
+        420.f,
+        spec.header_height_px + float(spec.row_count > 0u ? spec.row_count : 1u) * spec.row_height_px + 4.f);
+
+    auto td = etch_table_desc_default();
+    td.id = id;
+    td.columns = cols;
+    td.column_count = spec.col_count;
+    td.item_count = spec.row_count;
+    td.header_height_px = spec.header_height_px;
+    td.row_height_px = spec.row_height_px;
+    td.cell_padding_x = spec.cell_padding_x;
+    td.header_font_size_px = std::fmax(10.f, cell_font_px - 1.f);
+    td.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
+    td.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(auto_h));
+    if (st.flags & NfHasPadding) td.padding = st.padding;
+    if (st.bg.set) td.background = inlay_ui_resolve_color(st.bg, theme, theme.bg_table);
+    if (spec.header_bg.set) td.header_background = inlay_ui_resolve_color(spec.header_bg, theme, theme.bg_elevated);
+    if (!spec.zebra) td.zebra_color = etch_color_transparent();
+    else if (spec.zebra_bg.set) td.zebra_color = inlay_ui_resolve_color(spec.zebra_bg, theme, theme.zebra_row);
+    if (spec.hover_row_bg.set) td.hover_row_color = inlay_ui_resolve_color(spec.hover_row_bg, theme, theme.selection_hover);
+    if (spec.selected_row_bg.set) td.selected_row_color = inlay_ui_resolve_color(spec.selected_row_bg, theme, theme.surface_selected);
+    if (st.border_color.set) td.border_color = inlay_ui_resolve_color(st.border_color, theme, theme.border_line);
+    if (st.flags & NfHasBorderWidth) td.border_width = std::fmax(0.f, st.border_width);
+    if (st.flags & NfRadiusSet) td.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_table_px);
+    td.show_scrollbar = true;
+    td.show_column_lines = spec.show_column_lines;
+    td.horizontal_scroll = spec.horizontal_scroll;
+    td.keyboard_navigation = true;
+    td.scroll_fade_px = 12.f;
+    TableSortCache* cache = find_or_add_table_sort_cache(s, id);
+    bool synced_controlled_sort = false;
+    if (spec.has_sort && spec.sort_col >= 0 && uint32_t(spec.sort_col) < spec.col_count) {
+        const uint32_t want_col = static_cast<uint32_t>(spec.sort_col);
+        td.default_sort_column = want_col;
+        td.default_sort_descending = spec.sort_desc;
+        if (cache && (!cache->controlled_applied ||
+                      cache->last_controlled_col != spec.sort_col ||
+                      cache->last_controlled_desc != spec.sort_desc)) {
+            etch_set_table_sort(id, want_col, spec.sort_desc);
+            cache->controlled_applied = true;
+            cache->last_controlled_col = spec.sort_col;
+            cache->last_controlled_desc = spec.sort_desc;
+            synced_controlled_sort = true;
+        }
+    } else if (cache) {
+        cache->controlled_applied = false;
+        cache->last_controlled_col = -1;
+        cache->last_controlled_desc = false;
+    }
+
+    const EtchTableResult res = etch_begin_table(&td);
+
+    // Maintain cached index-indirection sort order (0 JS ticks when sorting natively).
+    const bool sort_col_valid = res.sort_column < spec.col_count &&
+                                s->tree.table_cols[spec.col_offset + res.sort_column].sortable;
+    const uint64_t data_hash = compute_table_data_hash(s, spec, numeric_mask);
+    const uint32_t target_sort_col = sort_col_valid ? res.sort_column : UINT32_MAX;
+    if (cache && (cache->data_hash != data_hash || cache->row_count != spec.row_count ||
+                  cache->sort_col != target_sort_col || cache->sort_desc != res.sort_descending)) {
+        const bool is_num = sort_col_valid && ((numeric_mask & (1u << res.sort_column)) != 0u);
+        rebuild_table_sort_order(s, cache, spec, res.sort_column, is_num, res.sort_descending,
+                                 sort_col_valid, data_hash);
+    }
+
+    const EtchColor cell_fg = resolve_ref(st.color, theme, theme.text_primary);
+    const EtchColor sel_bg = resolve_ref(spec.selected_row_bg, theme, theme.surface_selected);
+    const uint16_t base_font = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
+
+    uint32_t peek_disp = res.slice.first_index;
+    uint32_t disp_row = 0u;
+    int32_t clicked_orig_row = -1;
+
+    while (peek_disp < res.slice.end_index) {
+        const uint32_t orig_row =
+            (cache && cache->row_order && peek_disp < cache->row_count) ? cache->row_order[peek_disp] : peek_disp;
+        const EtchColor row_bg = (spec.selected_row >= 0 && int32_t(orig_row) == spec.selected_row)
+            ? sel_bg
+            : EtchColor{};
+        if (!etch_table_next_row(&disp_row, row_bg, {})) break;
+
+        for (uint32_t c = 0u; c < spec.col_count && etch_table_next_column(); ++c) {
+            const TextSlice cell_sl = s->tree.table_cells[spec.cell_offset + orig_row * spec.col_count + c];
+            const bool is_num = (numeric_mask & (1u << c)) != 0u;
+            auto tx = etch_text_desc_default();
+            tx.font_size_px = cell_font_px;
+            tx.font_id = is_num ? uint16_t(ETCH_FONT_MONO) : base_font;
+            if (is_num) tx.opentype_flags = ETCH_OT_TABULAR_NUMS;
+            tx.color = cell_fg;
+            tx.align_x = static_cast<EtchAlignX>(s->tree.table_cols[spec.col_offset + c].align_x);
+            tx.wrap = false;
+            tx.ellipsis = true;
+            etch_text(inlay_ui_frame_text(s, inlay_ui_slice(s, cell_sl)), &tx);
+        }
+
+        const EtchTableRowResult rr = etch_table_row_result(id, disp_row);
+        if (rr.clicked) clicked_orig_row = static_cast<int32_t>(orig_row);
+        ++peek_disp;
+    }
+
+    etch_end_table();
+
+    if (res.sort_changed && !synced_controlled_sort && has_event(spec.on_sort_action, spec.on_sort_handler)) {
+        const EtchStr key = (res.sort_column < spec.col_count)
+            ? inlay_ui_slice(s, s->tree.table_cols[spec.col_offset + res.sort_column].key)
+            : EtchStr{};
+        auto jb = frame_json_begin(s->etch, frame_json_cap(key.length, 80u));
+        frame_json_lit(jb, "{\"column\":");
+        frame_json_u32(jb, res.sort_column);
+        frame_json_lit(jb, ",\"key\":");
+        frame_json_quoted(jb, key);
+        frame_json_lit(jb, ",\"descending\":");
+        frame_json_bool(jb, res.sort_descending);
+        frame_json_lit(jb, "}");
+        const EtchStr payload = frame_json_finish(jb);
+        if (payload.length > 0u) {
+            queue_slice_event(s, events, spec.on_sort_action, spec.on_sort_handler, payload);
+        }
+    }
+
+    if (clicked_orig_row >= 0 && has_event(st.action, st.handler)) {
+        auto jb = frame_json_begin(s->etch, 32u);
+        frame_json_lit(jb, "{\"row\":");
+        frame_json_i32(jb, clicked_orig_row);
+        frame_json_lit(jb, "}");
+        queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+    }
+}
+
+void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
+                      uint32_t id, const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
+    const TreeSpec empty_tree = {};
+    const TreeSpec& spec = (st.ext_idx != INLAY_UI_NONE && st.ext_idx < s->tree.tree_spec_count)
+        ? s->tree.tree_specs[st.ext_idx]
+        : empty_tree;
+    const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
+    const bool model_mode = spec.model_name.len > 0u;
+
+    if (model_mode) {
+        const InlayModel* model = nullptr;
+        const uint32_t ci = inlay_ui_content_index(s, INLAY_UI_VIRTUAL_LIST, inlay_ui_slice(s, spec.model_name));
+        if (ci < s->content_count) model = static_cast<const InlayModel*>(s->content[ci].resource);
+
+        const uint32_t total = model ? inlay_model_count(model) : 0u;
+        const float row_h = spec.row_height_px > 0.f ? spec.row_height_px : 28.f;
+        const float indent_px = spec.indent_px > 0.f ? spec.indent_px : 16.f;
+        const float font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
+        const uint16_t font_id = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
+        const EtchColor fg_col = resolve_ref(st.color, theme, theme.text_primary);
+        const EtchColor hov_col = (cold && cold->hover_bg.set)
+            ? inlay_ui_resolve_color(cold->hover_bg, theme, theme.surface_hover)
+            : theme.surface_hover;
+        const bool has_select_ev = has_event(st.action, st.handler);
+        ModelSelectionEntry* sel = find_or_add_model_selection(s, id);
+
+        const auto draw_row = [&](uint32_t i) {
+            InlayModelRow mrow = {};
+            const bool has_row = model && inlay_ui_model_read(model, i, &mrow);
+            const bool is_selected = sel && sel->has_selection &&
+                (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (sel->selected_index == i));
+            const uint32_t depth = has_row ? (mrow.depth > 32u ? 32u : mrow.depth) : 0u;
+            const uint32_t row_id = etch_id_index(id, 0x730000u + i);
+
+            auto row = etch_box_desc_default();
+            row.id = row_id;
+            row.axis = ETCH_AXIS_ROW;
+            row.width = etch_sizing_grow(0.f, 0.f);
+            row.height = etch_sizing_fixed(row_h);
+            row.padding = {8.f + float(depth) * indent_px, 8.f, 0.f, 0.f};
+            row.gap = 6.f;
+            row.align_y = ETCH_ALIGN_Y_CENTER;
+            row.radius = etch_corners_all(theme.radius_small_px);
+            row.background = is_selected ? theme.surface_selected : EtchColor{};
+            row.hover_background = is_selected ? theme.surface_selected : hov_col;
+            row.focusable = true;
+            etch_begin_box(&row);
+
+            const EtchStr label_ft = (has_row && mrow.label.length > 0u) ? inlay_ui_frame_text(s, mrow.label) : EtchStr{};
+            const EtchStr detail_ft = (has_row && mrow.detail.length > 0u) ? inlay_ui_frame_text(s, mrow.detail) : EtchStr{};
+            const EtchStr badge_ft = (has_row && mrow.badge.length > 0u) ? inlay_ui_frame_text(s, mrow.badge) : EtchStr{};
+            const uint32_t a11y_states = (is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |
+                                         (has_row && mrow.has_children && mrow.expanded ? uint32_t(ETCH_A11Y_STATE_EXPANDED) : 0u);
+            etch_emit_a11y_node(row_id, ETCH_A11Y_TREE_ITEM, label_ft, detail_ft, a11y_states, 3u, 0.f, {});
+
+            auto chev = etch_box_desc_default();
+            chev.width = etch_sizing_fixed(12.f);
+            chev.height = etch_sizing_fixed(row_h);
+            etch_begin_box(&chev);
+            if (has_row && mrow.has_children) {
+                const float cy = row_h * 0.5f;
+                const EtchVec2 pts_col[3] = {{4.f, cy - 3.5f}, {8.f, cy}, {4.f, cy + 3.5f}};
+                const EtchVec2 pts_exp[3] = {{2.5f, cy - 2.f}, {6.f, cy + 2.f}, {9.5f, cy - 2.f}};
+                auto pl = etch_polyline_desc_default();
+                pl.points = mrow.expanded ? pts_exp : pts_col;
+                pl.point_count = 3u;
+                pl.color = theme.text_muted;
+                pl.thickness = 1.4f;
+                etch_draw_polyline(&pl);
+            }
+            etch_end_box();
+
+            if (label_ft.length > 0u) {
+                auto td = etch_text_desc_default();
+                td.font_size_px = font_px;
+                td.font_id = font_id;
+                td.color = fg_col;
+                td.wrap = false;
+                td.ellipsis = true;
+                etch_text(label_ft, &td);
+            }
+            if (detail_ft.length > 0u) {
+                auto sd = etch_text_desc_default();
+                sd.font_size_px = std::fmax(10.f, font_px - 1.5f);
+                sd.color = theme.text_muted;
+                sd.wrap = false;
+                sd.ellipsis = true;
+                etch_text(detail_ft, &sd);
+            }
+            if (badge_ft.length > 0u) {
+                auto b = etch_box_desc_default();
+                b.padding = etch_padding_xy(6.f, 1.f);
+                b.background = theme.surface_subtle;
+                b.radius = etch_corners_all(theme.radius_small_px);
+                etch_begin_box(&b);
+                auto bt = etch_text_desc_default();
+                bt.font_size_px = 10.5f;
+                bt.color = theme.text_secondary;
+                bt.wrap = false;
+                etch_text(badge_ft, &bt);
+                etch_end_box();
+            }
+            etch_end_box();
+
+            if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+            if (is_activated(row_id)) {
+                if (sel) {
+                    sel->has_selection = true;
+                    sel->selected_row_id = has_row ? mrow.row_id : 0u;
+                    sel->selected_index = i;
+                    etch_request_redraw(s->etch);
+                }
+                if (has_select_ev) {
+                    const uint32_t cap = frame_json_cap(label_ft.length, 96u);
+                    auto jb = frame_json_begin(s->etch, cap);
+                    frame_json_lit(jb, "{\"index\":");
+                    frame_json_u32(jb, i);
+                    frame_json_lit(jb, ",\"rowId\":");
+                    frame_json_u64(jb, has_row ? mrow.row_id : 0u);
+                    frame_json_lit(jb, ",\"depth\":");
+                    frame_json_u32(jb, depth);
+                    frame_json_lit(jb, ",\"label\":");
+                    frame_json_quoted(jb, label_ft);
+                    frame_json_lit(jb, ",\"expanded\":");
+                    frame_json_bool(jb, has_row && mrow.expanded);
+                    frame_json_lit(jb, "}");
+                    queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+                }
+            }
+        };
+
+        if (has_explicit_h(s, st, cold)) {
+            auto vd = etch_virtual_list_desc_default();
+            vd.id = id;
+            vd.item_count = total;
+            vd.item_height_px = row_h;
+            vd.row_gap_px = (st.flags & NfHasGap) ? std::fmax(0.f, st.gap) : 1.f;
+            vd.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
+            vd.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(240.f));
+            if (st.flags & NfHasPadding) vd.padding = st.padding;
+            else vd.padding = etch_padding_all(4.f);
+            if (st.bg.set) vd.background = inlay_ui_resolve_color(st.bg, theme, theme.bg_surface);
+            if (st.border_color.set) vd.border_color = inlay_ui_resolve_color(st.border_color, theme, theme.border_subtle);
+            if (st.flags & NfHasBorderWidth) vd.border_width = std::fmax(0.f, st.border_width);
+            if (st.flags & NfRadiusSet) vd.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_panel_px);
+            const EtchVirtualListSlice slice = etch_begin_virtual_list(&vd);
+            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, 0u, 0u, 0.f, {});
+            for (uint32_t i = slice.first_index; i < slice.end_index; ++i) draw_row(i);
+            etch_end_virtual_list();
+        } else {
+            auto box = etch_box_desc_default();
+            box.width = etch_sizing_grow(0.f, 0.f);
+            box.height = etch_sizing_fit(0.f, 0.f);
+            box.padding = etch_padding_all(4.f);
+            box.gap = 1.f;
+            inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+            box.axis = ETCH_AXIS_COL;
+            etch_begin_box(&box);
+            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, 0u, 0u, 0.f, {});
+            const uint32_t limit = total < 512u ? total : 512u;
+            for (uint32_t i = 0u; i < limit; ++i) draw_row(i);
+            etch_end_box();
+        }
+        return;
+    }
+
+    auto box = etch_box_desc_default();
+    box.width = etch_sizing_grow(0.f, 0.f);
+    box.height = etch_sizing_fit(0.f, 0.f);
+    box.padding = etch_padding_all(4.f);
+    box.gap = 1.f;
+    inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+    box.axis = ETCH_AXIS_COL;
+
+    const bool show_guide = (spec.show_indent_guide >= 0);
+    const bool previous = s->hide_tree_guide;
+    s->hide_tree_guide = !show_guide;
+
+    etch_begin_box(&box);
+    EtchA11yOverrideDesc ov = {};
+    ov.element_id = id;
+    ov.role = ETCH_A11Y_TREE;
+    ov.has_role = true;
+    etch_set_a11y_override(&ov);
+
+    const bool prev_col = s->draw_parent_col;
+    s->draw_parent_col = true;
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        inlay_ui_draw_node(s, at, id, theme, events);
+    }
+    s->draw_parent_col = prev_col;
+    etch_end_box();
+
+    s->hide_tree_guide = previous;
+}
+
+void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
+                           uint32_t id, const EtchTheme& theme, WidgetEvents* events) {
+    TreeItemSpec empty_item = {};
+    empty_item.on_toggle_handler = INLAY_UI_NONE;
+    const TreeItemSpec& spec = (st.ext_idx != INLAY_UI_NONE && st.ext_idx < s->tree.tree_item_spec_count)
+        ? s->tree.tree_item_specs[st.ext_idx]
+        : empty_item;
+    const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
+
+    if (spec.controlled_open && etch_is_tree_open(id) != spec.open) {
+        etch_set_tree_open(id, spec.open);
+    }
+
+    auto td = etch_tree_node_desc_default();
+    td.id = id;
+    td.label = inlay_ui_frame_text(s, node.text);
+    td.icon_id = (st.flags2 & Nf2HasIcon) ? st.icon_id : uint16_t(ETCH_INVALID_ICON);
+    td.default_open = spec.controlled_open ? spec.open : spec.default_open;
+    td.selected = spec.selected;
+    td.leaf = spec.leaf_explicit ? spec.leaf : (node.first_child == INLAY_UI_NONE);
+    td.show_indent_guide = spec.guide_explicit ? spec.show_indent_guide : !s->hide_tree_guide;
+    td.row_height_px = spec.row_height_px > 0.f ? spec.row_height_px : 28.f;
+    if (spec.indent_px > 0.f) td.indent_px = spec.indent_px;
+    if ((st.flags & NfHasSize) && st.font_size > 0.f) td.font_size_px = st.font_size;
+    if (st.flags & NfHasFontId) td.font_id = st.font_id;
+    if (st.color.set) td.text_color = inlay_ui_resolve_color(st.color, theme, theme.text_secondary);
+    if (st.bg.set) td.selected_bg = inlay_ui_resolve_color(st.bg, theme, theme.surface_selected);
+    if (cold && cold->hover_bg.set) td.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, theme.surface_active);
+
+    const EtchTreeNodeResult tr = etch_begin_tree_node(&td);
+    if (tr.hovered) etch_set_cursor(ETCH_CURSOR_HAND);
+
+    if (tr.open) {
+        const bool prev_col = s->draw_parent_col;
+        s->draw_parent_col = true;
+        for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            inlay_ui_draw_node(s, at, id, theme, events);
+        }
+        s->draw_parent_col = prev_col;
+        etch_end_tree_node();
+    }
+
+    if (tr.clicked && has_event(st.action, st.handler)) {
+        auto jb = frame_json_begin(s->etch, frame_json_cap(node.text.length, 64u));
+        frame_json_lit(jb, "{\"label\":");
+        frame_json_quoted(jb, node.text);
+        frame_json_lit(jb, ",\"open\":");
+        frame_json_bool(jb, tr.open);
+        frame_json_lit(jb, "}");
+        const EtchStr payload = frame_json_finish(jb);
+        if (payload.length > 0u) {
+            queue_slice_event(s, events, st.action, st.handler, payload, true);
+        }
+    }
+
+    if (tr.toggled && has_event(spec.on_toggle_action, spec.on_toggle_handler)) {
+        auto jb = frame_json_begin(s->etch, 32u);
+        frame_json_lit(jb, "{\"open\":");
+        frame_json_bool(jb, tr.open);
+        frame_json_lit(jb, "}");
+        queue_slice_event(s, events, spec.on_toggle_action, spec.on_toggle_handler, frame_json_finish(jb));
+    }
+}
+
+void free_data_widget_caches(InlaySurface* s) noexcept {
+    SDL_free(s->model_selections);
+    s->model_selections = nullptr;
+    s->model_selection_count = 0u;
+    s->model_selection_cap = 0u;
+
+    if (s->vlist_cache) {
+        for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
+            SDL_free(s->vlist_cache[i].measured_rows);
+            s->vlist_cache[i].measured_rows = nullptr;
+        }
+        SDL_free(s->vlist_cache);
+        s->vlist_cache = nullptr;
+    }
+    s->vlist_cache_count = 0u;
+    s->vlist_cache_cap = 0u;
+
+    if (s->table_sort_cache) {
+        for (uint32_t i = 0u; i < s->table_sort_cache_count; ++i) {
+            SDL_free(s->table_sort_cache[i].row_order);
+            s->table_sort_cache[i].row_order = nullptr;
+        }
+        SDL_free(s->table_sort_cache);
+        s->table_sort_cache = nullptr;
+    }
+    s->table_sort_cache_count = 0u;
+    s->table_sort_cache_cap = 0u;
+}
+
+} // namespace
+
+bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
+    switch (kind) {
+        case INLAY_UI_DOC:
+        case INLAY_UI_TERMINAL:
+        case INLAY_UI_VIRTUAL_LIST:
+        case INLAY_UI_TABLE:
+        case INLAY_UI_TREE:
+        case INLAY_UI_TREE_ITEM:
+        case INLAY_UI_MENU:
+        case INLAY_UI_CONTEXT_MENU:
+        case INLAY_UI_AVATAR:
+        case INLAY_UI_TOAST:
+        case INLAY_UI_ACCORDION:
+        case INLAY_UI_SKELETON:
+        case INLAY_UI_PORTAL:
+        case INLAY_UI_DOCK_SPACE:
+        case INLAY_UI_DOCK_PANE:
+        case INLAY_UI_SHEET:
+        case INLAY_UI_HOVER_CARD:
+        case INLAY_UI_RADIO_GROUP:
+        case INLAY_UI_TOGGLE_GROUP:
+        case INLAY_UI_COLOR_PICKER:
+        case INLAY_UI_VIEW_ZONE:
+        case INLAY_UI_DIFF_VIEW:
+        case INLAY_UI_CANVAS:
+        case INLAY_UI_CANVAS_LINE:
+        case INLAY_UI_CANVAS_POLYLINE:
+        case INLAY_UI_CANVAS_AREA:
+        case INLAY_UI_CANVAS_BEZIER:
+        case INLAY_UI_CANVAS_PATH:
+        case INLAY_UI_CANVAS_POLYGON:
+        case INLAY_UI_CANVAS_RING:
+        case INLAY_UI_CANVAS_RECT:
+        case INLAY_UI_CANVAS_CIRCLE:
+        case INLAY_UI_CANVAS_TEXT:
+        case INLAY_UI_CANVAS_ICON:
+        case INLAY_UI_SWIPEABLE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void inlay_ui_free_widget_caches(InlaySurface* s) noexcept {
+    if (!s) return;
+    free_data_widget_caches(s);
+    inlay_ui_free_overlay_widget_caches(s);
+    inlay_ui_free_content_widget_caches(s);
+    inlay_ui_free_canvas_widget_caches(s);
+
+    if (s->editor_scroll_states) {
+        for (uint32_t i = 0u; i < s->editor_scroll_state_count; ++i) {
+            SDL_free(s->editor_scroll_states[i].applied_folds);
+            s->editor_scroll_states[i].applied_folds = nullptr;
+        }
+        SDL_free(s->editor_scroll_states);
+        s->editor_scroll_states = nullptr;
+    }
+    s->editor_scroll_state_count = 0u;
+    s->editor_scroll_state_cap = 0u;
+    SDL_free(s->drag_hover_states);
+    s->drag_hover_states = nullptr;
+    s->drag_hover_state_count = 0u;
+    s->drag_hover_state_cap = 0u;
+}
+
+bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
+                               InlayUiKind kind, InlayUiNode& node, NodeStyle& st,
+                               uint32_t path_id) {
+    const bool has_props = JS_IsObject(props) && !JS_IsNull(props);
+    switch (kind) {
+        case INLAY_UI_DOC:
+            if (!inlay_ui_parse_doc_widget(s, props, has_props, node, st)) return false;
+            s->tree.doc_specs[st.ext_idx].path_id = path_id;
+            s->tree.doc_specs[st.ext_idx].cache_index = INLAY_UI_NONE;
+            return true;
+        case INLAY_UI_TERMINAL:     return inlay_ui_parse_terminal_widget(s, props, has_props, node, st);
+        case INLAY_UI_VIRTUAL_LIST: return parse_virtual_list_widget(s, props, has_props, st, path_id);
+        case INLAY_UI_TABLE:        return parse_table_widget(s, props, has_props, st);
+        case INLAY_UI_TREE:         return parse_tree_widget(s, props, has_props, st);
+        case INLAY_UI_TREE_ITEM:    return parse_tree_item_widget(s, props, has_props, node, st);
+        case INLAY_UI_MENU:
+        case INLAY_UI_CONTEXT_MENU: return inlay_ui_parse_menu_widget(s, props, has_props, st);
+        case INLAY_UI_AVATAR:       return inlay_ui_parse_avatar_widget(s, props, has_props, node, st);
+        case INLAY_UI_TOAST:        return inlay_ui_parse_toast_widget(s, props, has_props, st);
+        case INLAY_UI_ACCORDION:    return inlay_ui_parse_accordion_widget(s, props, has_props, node, st);
+        case INLAY_UI_SKELETON:     return inlay_ui_parse_skeleton_widget(s, props, has_props, st);
+        case INLAY_UI_PORTAL:       return inlay_ui_parse_portal_widget(s, props, has_props, node, st);
+        case INLAY_UI_DOCK_SPACE:   return inlay_ui_parse_dock_space_widget(s, props, has_props, st);
+        case INLAY_UI_DOCK_PANE:    return inlay_ui_parse_dock_pane_widget(s, props, has_props, node, st);
+        case INLAY_UI_SHEET:        return inlay_ui_parse_sheet_widget(s, props, has_props, st);
+        case INLAY_UI_HOVER_CARD:   return inlay_ui_parse_hover_card_widget(s, props, has_props, st);
+        case INLAY_UI_RADIO_GROUP:  return inlay_ui_parse_radio_group_widget(s, props, has_props, st);
+        case INLAY_UI_TOGGLE_GROUP: return inlay_ui_parse_toggle_group_widget(s, props, has_props, st);
+        case INLAY_UI_COLOR_PICKER: return inlay_ui_parse_color_picker_widget(s, props, has_props, st);
+        case INLAY_UI_VIEW_ZONE:    return inlay_ui_parse_view_zone_widget(s, props, has_props, st);
+        case INLAY_UI_DIFF_VIEW:    return inlay_ui_parse_diff_view_widget(s, props, has_props, st);
+        case INLAY_UI_CANVAS:       return inlay_ui_parse_canvas_widget(s, props, has_props, st);
+        case INLAY_UI_CANVAS_LINE:
+        case INLAY_UI_CANVAS_POLYLINE:
+        case INLAY_UI_CANVAS_AREA:
+        case INLAY_UI_CANVAS_BEZIER:
+        case INLAY_UI_CANVAS_PATH:
+        case INLAY_UI_CANVAS_POLYGON:
+        case INLAY_UI_CANVAS_RING:
+        case INLAY_UI_CANVAS_RECT:
+        case INLAY_UI_CANVAS_CIRCLE:
+        case INLAY_UI_CANVAS_TEXT:
+        case INLAY_UI_CANVAS_ICON:  return inlay_ui_parse_canvas_child_widget(s, kind, props, has_props, st);
+        case INLAY_UI_SWIPEABLE:    return inlay_ui_parse_swipeable_widget(s, props, has_props, st);
+        default:                    return true;
+    }
+}
+
+void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint32_t parent_id,
+                              const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
+    const InlayUiNode& node = s->tree.nodes[index];
+    const NodeStyle& st = s->tree.styles[index];
+    switch (node.kind) {
+        case INLAY_UI_DOC:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_doc_widget(s, node, st, id, parent_id, theme, use_layer, events);
+            break;
+        case INLAY_UI_TERMINAL:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_terminal_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_VIRTUAL_LIST:
+            inlay_ui_stamp_drawn(s, index, id);
+            draw_virtual_list_widget(s, node, st, id, theme, events);
+            break;
+        case INLAY_UI_TABLE:
+            inlay_ui_stamp_drawn(s, index, id);
+            draw_table_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_TREE:
+            inlay_ui_stamp_drawn(s, index, id);
+            draw_tree_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_TREE_ITEM:
+            inlay_ui_stamp_drawn(s, index, id);
+            draw_tree_item_widget(s, node, st, id, theme, events);
+            break;
+        case INLAY_UI_MENU:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_menu_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_CONTEXT_MENU:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_context_menu_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_AVATAR:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_avatar_widget(s, index, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_TOAST:
+            inlay_ui_draw_toast_widget(s, index, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_ACCORDION:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_accordion_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_SKELETON:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_skeleton_widget(s, st, id, theme, use_layer);
+            break;
+        case INLAY_UI_PORTAL:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_portal_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_DOCK_SPACE:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_dock_space_widget(s, node, st, id, theme, events);
+            break;
+        case INLAY_UI_DOCK_PANE:
+            break;
+        case INLAY_UI_SHEET:
+            inlay_ui_draw_sheet_widget(s, index, node, st, id, theme, events);
+            break;
+        case INLAY_UI_HOVER_CARD:
+            inlay_ui_stamp_drawn(s, index, etch_id_index(id, 0x4C01u));
+            inlay_ui_draw_hover_card_widget(s, node, st, id, theme, events);
+            break;
+        case INLAY_UI_RADIO_GROUP:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_radio_group_widget(s, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_TOGGLE_GROUP:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_toggle_group_widget(s, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_COLOR_PICKER:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_color_picker_widget(s, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_VIEW_ZONE:
+            break;
+        case INLAY_UI_DIFF_VIEW:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_diff_view_widget(s, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_CANVAS:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_canvas_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_CANVAS_LINE:
+        case INLAY_UI_CANVAS_POLYLINE:
+        case INLAY_UI_CANVAS_AREA:
+        case INLAY_UI_CANVAS_BEZIER:
+        case INLAY_UI_CANVAS_PATH:
+        case INLAY_UI_CANVAS_POLYGON:
+        case INLAY_UI_CANVAS_RING:
+        case INLAY_UI_CANVAS_RECT:
+        case INLAY_UI_CANVAS_CIRCLE:
+        case INLAY_UI_CANVAS_TEXT:
+        case INLAY_UI_CANVAS_ICON:
+            break;
+        case INLAY_UI_SWIPEABLE:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_swipeable_widget(s, node, st, id, theme, use_layer, events);
+            break;
+        default:
+            break;
+    }
+}
+
+#endif // INLAY_ENABLE_SCRIPT

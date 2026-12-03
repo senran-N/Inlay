@@ -1,0 +1,2444 @@
+#include "inlay_ui_internal.h"
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include <SDL3/SDL_keycode.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+inline SurfaceStorage* ext(InlaySurface* s) noexcept { return inlay_ui_ext(s); }
+inline const SurfaceStorage* ext(const InlaySurface* s) noexcept { return inlay_ui_ext(s); }
+
+template <typename Fn>
+bool peek_str_prop(InlaySurface* s, JSValueConst object, const char* name, Fn&& fn) {
+    const JSValue v = JS_GetPropertyStr(s->js, object, name);
+    if (JS_IsUndefined(v) || JS_IsNull(v)) {
+        JS_FreeValue(s->js, v);
+        return false;
+    }
+    size_t n = 0u;
+    const char* chars = JS_ToCStringLen(s->js, &n, v);
+    bool matched = false;
+    if (chars) {
+        matched = fn(chars, n);
+        JS_FreeCString(s->js, chars);
+    }
+    JS_FreeValue(s->js, v);
+    return matched;
+}
+
+} // namespace
+
+void inlay_ui_release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool notify_host) noexcept {
+    JS_FreeValue(s->js, slot.settle[0]);
+    JS_FreeValue(s->js, slot.settle[1]);
+    SDL_free(slot.payload);
+    const uint32_t id = slot.id;
+    const bool notify = notify_host && slot.phase == AsyncActionPhase::Started;
+    slot = {};
+    if (notify) {
+        slot.id = id;
+        slot.phase = AsyncActionPhase::Cancelled;
+    }
+}
+
+void inlay_ui_retire_async_actions(InlaySurface* s) noexcept {
+    auto* storage = ext(s);
+    if (auto* slots = storage->async_actions) {
+        for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
+            auto& slot = slots[i];
+            if (slot.phase == AsyncActionPhase::Queued || slot.phase == AsyncActionPhase::Started) {
+                inlay_ui_release_async_action(s, slot, true);
+            }
+        }
+    }
+}
+
+AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexcept {
+    auto* storage = ext(s);
+    if (auto* slots = storage->async_actions) {
+        for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
+            if (slots[i].id == id) return &slots[i];
+        }
+    }
+    return nullptr;
+}
+
+
+
+// ============================================================================
+// Action Permission Policy, Audit Gate & JS Host Globals
+// ============================================================================
+
+namespace {
+
+// ============================================================================
+// Action Permission Policy & Audit Gate
+// ============================================================================
+
+const ActionPolicyEntry* find_action_policy(const InlaySurface* s, EtchStr name) noexcept {
+    const auto* storage = ext(s);
+    for (uint32_t i = 0u; i < storage->action_policy_count; ++i) {
+        if (inlay_ui_equal(name, storage->action_policies[i].name)) {
+            return &storage->action_policies[i];
+        }
+    }
+    return nullptr;
+}
+
+bool json_object_has_key(EtchStr payload, const char* key, size_t key_len) noexcept {
+    if (!payload.chars || payload.length < 2u || !key || key_len == 0u) return false;
+    const char* p = payload.chars;
+    const char* end = p + payload.length;
+    auto skip_ws = [&]() noexcept {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    };
+    auto skip_str = [&]() noexcept -> bool {
+        if (p >= end || *p != '"') return false;
+        ++p;
+        while (p < end) {
+            if (*p == '\\') {
+                ++p;
+                if (p < end) ++p;
+                continue;
+            }
+            if (*p == '"') {
+                ++p;
+                return true;
+            }
+            ++p;
+        }
+        return false;
+    };
+    skip_ws();
+    if (p >= end || *p != '{') return false;
+    ++p;
+    while (p < end) {
+        skip_ws();
+        if (p >= end || *p == '}') return false;
+        if (*p != '"') return false;
+        const char* kstart = p + 1;
+        if (!skip_str()) return false;
+        const char* kend = p - 1;
+        skip_ws();
+        if (p >= end || *p != ':') return false;
+        ++p;
+        if (size_t(kend - kstart) == key_len && std::memcmp(kstart, key, key_len) == 0) {
+            return true;
+        }
+        int depth = 0;
+        while (p < end) {
+            const char ch = *p;
+            if (ch == '"') {
+                if (!skip_str()) return false;
+                continue;
+            }
+            if (ch == '{' || ch == '[') {
+                ++depth;
+            } else if (ch == '}' || ch == ']') {
+                if (depth == 0) break;
+                --depth;
+            } else if (ch == ',' && depth == 0) {
+                ++p;
+                break;
+            }
+            ++p;
+        }
+    }
+    return false;
+}
+
+bool payload_satisfies_required_keys(const char* csv, EtchStr payload) noexcept {
+    if (!csv || !csv[0]) return true;
+    const char* p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        const char* tok = p;
+        while (*p && *p != ',') ++p;
+        const char* tok_end = p;
+        while (tok_end > tok && (tok_end[-1] == ' ' || tok_end[-1] == '\t')) --tok_end;
+        const size_t len = size_t(tok_end - tok);
+        if (len > 0u && !json_object_has_key(payload, tok, len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_action_authorized_impl(InlaySurface* s, EtchStr name, EtchStr payload) {
+    const ActionPolicyEntry* pol = find_action_policy(s, name);
+    const InlayActionPermission perm = pol ? pol->permission : INLAY_ACTION_READ;
+    const bool req_approval = pol ? pol->require_approval : false;
+    if (pol && pol->required_keys_csv[0] != '\0') {
+        if (!payload_satisfies_required_keys(pol->required_keys_csv, payload)) {
+            return false;
+        }
+    }
+    auto* storage = ext(s);
+    if (storage->audit_fn) {
+        InlaySurface* target = storage->host_surface ? storage->host_surface : s;
+        return storage->audit_fn(target, name, perm, req_approval, payload, storage->audit_user);
+    }
+    if (req_approval) return false;
+    return true;
+}
+
+JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (argc < 1) return JS_ThrowTypeError(js, "action requires a name");
+    const char* name = JS_ToCString(js, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    ActionBinding* binding = nullptr;
+    for (uint32_t i = 0u; i < s->action_count; ++i) {
+        if (!std::strcmp(name, s->actions[i].name)) {
+            binding = &s->actions[i];
+            break;
+        }
+    }
+    JS_FreeCString(js, name);
+    if (!binding) return JS_ThrowTypeError(js, "Action is not bound");
+    const JSValue json =
+        JS_JSONStringify(js, argc > 1 ? argv[1] : JS_NULL, JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(json)) return json;
+    if (JS_IsUndefined(json)) return JS_ThrowTypeError(js, "Action payload is not JSON serializable");
+    size_t length = 0u;
+    const char* payload = JS_ToCStringLen(js, &length, json);
+    bool allowed = false;
+    const uint32_t max_payload = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    if (payload && length <= max_payload) {
+        const EtchStr name_str = {binding->name, static_cast<uint32_t>(std::strlen(binding->name)), true};
+        const EtchStr payload_str = {payload, static_cast<uint32_t>(length), false};
+        if (check_action_authorized_impl(s, name_str, payload_str)) {
+            allowed = true;
+            InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
+            binding->callback(target, payload_str, binding->user);
+        }
+    } else if (payload) {
+        JS_ThrowTypeError(js, "Action payload exceeds max_state_bytes");
+    }
+    if (payload) JS_FreeCString(js, payload);
+    JS_FreeValue(js, json);
+    return JS_HasException(js) ? JS_EXCEPTION : JS_NewBool(js, allowed);
+}
+
+JSValue settle_async_action(InlaySurface* s, AsyncActionSlot& slot, JSValueConst result,
+                           bool success, bool notify_host) {
+    JSValue function = JS_DupValue(s->js, slot.settle[success ? 0 : 1]);
+    inlay_ui_release_async_action(s, slot, notify_host);
+    JSValue completed = JS_Call(s->js, function, JS_UNDEFINED, 1, &result);
+    JS_FreeValue(s->js, function);
+    return completed;
+}
+
+JSValue js_cancel_async_action(JSContext* js, JSValueConst, int, JSValueConst*, int, JSValueConst* data) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    uint32_t id = 0u;
+    if (JS_ToUint32(js, &id, data[0]) < 0) return JS_EXCEPTION;
+    auto* slot = inlay_ui_find_async_action(s, id);
+    if (!slot || slot->phase == AsyncActionPhase::Cancelled) return JS_NewBool(js, false);
+    const JSValue error = JS_NewError(js);
+    if (JS_IsException(error)) return error;
+    if (JS_SetPropertyStr(js, error, "name", JS_NewString(js, "AbortError")) < 0 ||
+        JS_SetPropertyStr(js, error, "message", JS_NewString(js, "Async action cancelled")) < 0) {
+        JS_FreeValue(js, error);
+        return JS_EXCEPTION;
+    }
+    JSValue done = settle_async_action(s, *slot, error, false, true);
+    JS_FreeValue(js, error);
+    if (JS_IsException(done)) return done;
+    JS_FreeValue(js, done);
+    return JS_NewBool(js, true);
+}
+
+JSValue js_request_async_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    auto* storage = ext(s);
+    if (s->stats.has_error) return JS_ThrowTypeError(js, "Surface has an error");
+    if (storage->async_actions_closed) return JS_ThrowTypeError(js, "Async actions are closed");
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(js, "request requires an action name");
+    size_t name_length = 0u;
+    const char* name = JS_ToCStringLen(js, &name_length, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    uint32_t name_index = 0u;
+    for (; name_index < storage->async_action_name_count; ++name_index) {
+        const char* allowed = storage->async_action_names[name_index].value;
+        if (name_length == std::strlen(allowed) && std::memcmp(name, allowed, name_length) == 0) break;
+    }
+    JS_FreeCString(js, name);
+    if (name_index == storage->async_action_name_count) {
+        return JS_ThrowTypeError(js, "Async action is not allowed");
+    }
+
+    const JSValue json = JS_JSONStringify(js, argc > 1 ? argv[1] : JS_NULL, JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(json)) return json;
+    if (JS_IsUndefined(json)) return JS_ThrowTypeError(js, "Async action payload must be JSON serializable");
+    size_t payload_length = 0u;
+    const char* payload = JS_ToCStringLen(js, &payload_length, json);
+    JS_FreeValue(js, json);
+    if (!payload) return JS_EXCEPTION;
+    if (payload_length > kAsyncPayloadLimit) {
+        JS_FreeCString(js, payload);
+        return JS_ThrowTypeError(js, "Async action payload exceeds 16 MiB");
+    }
+    {
+        const char* allowed_name = storage->async_action_names[name_index].value;
+        const EtchStr name_str = {allowed_name, static_cast<uint32_t>(std::strlen(allowed_name)), true};
+        const EtchStr payload_str = {payload, static_cast<uint32_t>(payload_length), false};
+        if (!check_action_authorized_impl(s, name_str, payload_str)) {
+            JS_FreeCString(js, payload);
+            return JS_ThrowTypeError(js, "Async action blocked by policy");
+        }
+    }
+    // JSON serialization can run toJSON and enqueue another action.
+    AsyncActionSlot* slot = nullptr;
+    for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
+        if (storage->async_actions[i].phase == AsyncActionPhase::Empty) {
+            slot = &storage->async_actions[i];
+            break;
+        }
+    }
+    if (!slot && storage->async_action_cap < kAsyncActionHardCap) {
+        const uint32_t old_cap = storage->async_action_cap;
+        if (inlay_ui_ensure_async_actions_cap(s, old_cap + 1u)) {
+            slot = &storage->async_actions[old_cap];
+        }
+    }
+    if (!slot || storage->next_async_action == UINT32_MAX) {
+        JS_FreeCString(js, payload);
+        return JS_ThrowInternalError(js, "Async action capacity exceeded");
+    }
+    auto* copy = static_cast<char*>(SDL_malloc(payload_length));
+    if (copy) std::memcpy(copy, payload, payload_length);
+    JS_FreeCString(js, payload);
+    if (!copy) return JS_ThrowOutOfMemory(js);
+
+    const JSValue promise = JS_NewPromiseCapability(js, slot->settle);
+    if (JS_IsException(promise)) {
+        SDL_free(copy);
+        return promise;
+    }
+    slot->id = ++storage->next_async_action;
+    slot->payload = copy;
+    slot->payload_length = static_cast<uint32_t>(payload_length);
+    slot->name_index = name_index;
+    slot->phase = AsyncActionPhase::Queued;
+    JSValue id = JS_NewUint32(js, slot->id);
+    const JSValue cancel = JS_NewCFunctionData(js, js_cancel_async_action, 0, 0, 1, &id);
+    if (JS_IsException(cancel) || JS_DefinePropertyValueStr(js, promise, "cancel", cancel, 0) < 0) {
+        inlay_ui_release_async_action(s, *slot, false);
+        JS_FreeValue(js, promise);
+        return JS_EXCEPTION;
+    }
+    return promise;
+}
+
+JSValue schedule_js_timer(JSContext* js, int argc, JSValueConst* argv, bool is_interval, bool is_raf) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    double delay = 0.0;
+    if (argc < 1 || !JS_IsFunction(js, argv[0])) {
+        return JS_ThrowTypeError(js, "Invalid timer");
+    }
+    if (!is_raf) {
+        if ((argc > 1 && JS_ToFloat64(js, &delay, argv[1]) < 0) || !std::isfinite(delay) ||
+            delay < 0.0 || delay > 86400000.0) {
+            return JS_ThrowTypeError(js, "Invalid timer");
+        }
+        if (is_interval && delay < 1.0) delay = 1.0;
+    }
+    TimerEntry* slot = nullptr;
+    for (uint32_t i = 0u; i < s->timer_cap; ++i) {
+        if (JS_IsUndefined(s->timers[i].function)) {
+            slot = &s->timers[i];
+            break;
+        }
+    }
+    if (!slot && s->timer_cap < kTimerHardCap) {
+        const uint32_t old_cap = s->timer_cap;
+        if (inlay_ui_ensure_timers_cap(s, old_cap + 1u)) {
+            slot = &s->timers[old_cap];
+        }
+    }
+    if (slot) {
+        slot->function = JS_DupValue(js, argv[0]);
+        slot->due = inlay_ui_now_ms(s) + (is_raf ? 0.0 : delay);
+        slot->interval_ms = is_interval ? delay : 0.0;
+        slot->id = ++s->next_timer;
+        slot->is_raf = is_raf;
+        if (is_raf && s->etch) etch_request_redraw(s->etch);
+        return JS_NewUint32(js, slot->id);
+    }
+    return JS_ThrowInternalError(js, "Timer capacity exceeded");
+}
+
+JSValue js_set_timeout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return schedule_js_timer(js, argc, argv, false, false);
+}
+
+JSValue js_set_interval(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return schedule_js_timer(js, argc, argv, true, false);
+}
+
+JSValue js_request_animation_frame(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return schedule_js_timer(js, argc, argv, false, true);
+}
+
+JSValue js_clear_timeout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    uint32_t id = 0u;
+    if (argc) JS_ToUint32(js, &id, argv[0]);
+    for (uint32_t i = 0u; i < s->timer_cap; ++i) {
+        auto& timer = s->timers[i];
+        if (timer.id == id && id != 0u) {
+            JS_FreeValue(js, timer.function);
+            timer.function = JS_UNDEFINED;
+            timer.due = 0.0;
+            timer.interval_ms = 0.0;
+            timer.id = 0u;
+            timer.is_raf = false;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_console_emit(JSContext* js, JSValueConst, int argc, JSValueConst* argv, int magic) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s) return JS_UNDEFINED;
+    char stack_buf[1024];
+    char* heap_buf = nullptr;
+    char* dst = stack_buf;
+    size_t cap = sizeof(stack_buf);
+    size_t len = 0u;
+    auto append = [&](const char* p, size_t n) {
+        if (!p || n == 0u) return;
+        if (len + n + 1u > cap) {
+            size_t ncap = cap * 2u;
+            while (ncap < len + n + 1u) ncap *= 2u;
+            if (ncap > 65536u) ncap = 65536u;
+            if (len + 1u >= ncap) return;
+            auto* nb = static_cast<char*>(heap_buf ? SDL_realloc(heap_buf, ncap) : SDL_malloc(ncap));
+            if (!nb) return;
+            if (!heap_buf && len > 0u) std::memcpy(nb, stack_buf, len);
+            heap_buf = nb;
+            dst = heap_buf;
+            cap = ncap;
+        }
+        const size_t avail = cap - 1u - len;
+        const size_t take = n < avail ? n : avail;
+        if (take > 0u) {
+            std::memcpy(dst + len, p, take);
+            len += take;
+        }
+    };
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) append(" ", 1u);
+        JSValue str_v = JS_UNDEFINED;
+        bool use_json = JS_IsObject(argv[i]) && !JS_IsNull(argv[i]) && !JS_IsFunction(js, argv[i]);
+        if (use_json) {
+            str_v = JS_JSONStringify(js, argv[i], JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(str_v)) {
+                JS_FreeValue(js, JS_GetException(js));
+                str_v = JS_UNDEFINED;
+                use_json = false;
+            } else if (JS_IsUndefined(str_v)) {
+                use_json = false;
+            }
+        }
+        size_t slen = 0u;
+        const char* cs = JS_ToCStringLen(js, &slen, use_json ? str_v : argv[i]);
+        if (cs) {
+            append(cs, slen);
+            JS_FreeCString(js, cs);
+        } else if (JS_HasException(js)) {
+            JS_FreeValue(js, JS_GetException(js));
+        }
+        if (use_json) JS_FreeValue(js, str_v);
+    }
+    dst[len] = '\0';
+    InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
+    const auto level = static_cast<InlayConsoleLevel>(magic);
+    inlay_ui_inspector_push_console(target, level, dst, static_cast<uint32_t>(len));
+    if (s->console_fn) {
+        s->console_fn(target, level, EtchStr{dst, static_cast<uint32_t>(len), false}, s->console_user_data);
+    }
+    SDL_free(heap_buf);
+    return JS_UNDEFINED;
+}
+
+uint32_t find_rendered_node_rec(const InlaySurface* s, uint32_t idx, uint32_t parent_id,
+                                uint32_t target_raw_id, uint32_t depth, uint32_t* out_node_idx) noexcept {
+    if (idx == INLAY_UI_NONE || idx >= s->tree.node_count || depth > 64u) return 0u;
+    const auto& n = s->tree.nodes[idx];
+    const uint32_t eid = etch_id_index(parent_id, n.id);
+    if (n.id == target_raw_id) {
+        if (out_node_idx) *out_node_idx = idx;
+        return eid;
+    }
+    for (uint32_t ch = n.first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
+        const uint32_t found = find_rendered_node_rec(s, ch, eid, target_raw_id, depth + 1u, out_node_idx);
+        if (found != 0u) return found;
+    }
+    return 0u;
+}
+
+uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueConst val,
+                               uint32_t* out_node_idx = nullptr) noexcept {
+    if (out_node_idx) *out_node_idx = INLAY_UI_NONE;
+    if (!s || JS_IsUndefined(val) || JS_IsNull(val)) return 0u;
+    if (JS_IsNumber(val)) {
+        uint32_t u = 0u;
+        return JS_ToUint32(js, &u, val) == 0 ? u : 0u;
+    }
+    size_t n = 0u;
+    const char* chars = JS_ToCStringLen(js, &n, val);
+    if (!chars || n == 0u) {
+        if (chars) JS_FreeCString(js, chars);
+        return 0u;
+    }
+    const uint32_t h = inlay_fnv1a_32(chars, n, 2166136261u);
+    const uint32_t raw_id = h ? h : 1u;
+    JS_FreeCString(js, chars);
+    if (s->tree.node_count > 0u && ext(s)->last_view_id != 0u) {
+        const uint32_t found = find_rendered_node_rec(s, 0u, ext(s)->last_view_id, raw_id, 0u, out_node_idx);
+        if (found != 0u) return found;
+    }
+    return raw_id;
+}
+
+JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
+    uint32_t nidx = INLAY_UI_NONE;
+    uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    if (!eid) return JS_NewBool(js, false);
+    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_TERMINAL) {
+        eid = etch_id_index(eid, 0x7E4Au);
+    }
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    etch_request_focus(eid);
+    etch_set_current_context(prev);
+    etch_request_redraw(s->etch);
+    return JS_NewBool(js, true);
+}
+
+JSValue js_blur_element(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch) return JS_UNDEFINED;
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    etch_request_focus(0u);
+    etch_set_current_context(prev);
+    etch_request_redraw(s->etch);
+    return JS_UNDEFINED;
+}
+
+JSValue js_scroll_to(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 3) return JS_NewBool(js, false);
+    uint32_t nidx = INLAY_UI_NONE;
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    double x = 0.0, y = 0.0;
+    if (!eid || JS_ToFloat64(js, &x, argv[1]) < 0 || JS_ToFloat64(js, &y, argv[2]) < 0 ||
+        !std::isfinite(x) || !std::isfinite(y)) {
+        return JS_NewBool(js, false);
+    }
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_VIRTUAL_LIST) {
+        etch_set_virtual_list_scroll_offset(eid, y < 0.0 ? 0.0 : y, true);
+    } else if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_CODE_EDITOR) {
+        etch_code_editor_set_scroll_offset(eid, {static_cast<float>(x), static_cast<float>(y)}, true);
+    } else {
+        etch_set_scroll_offset(eid, {static_cast<float>(x), static_cast<float>(y)}, true);
+    }
+    etch_set_current_context(prev);
+    etch_request_redraw(s->etch);
+    return JS_NewBool(js, true);
+}
+
+JSValue js_scroll_to_bottom(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
+    uint32_t nidx = INLAY_UI_NONE;
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    if (!eid) return JS_NewBool(js, false);
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_VIRTUAL_LIST) {
+        etch_virtual_list_scroll_to_bottom(eid, true);
+    } else if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_DOC) {
+        inlay_doc_view_scroll_to_bottom(etch_id_index(eid, 0xD0C0u), true);
+    } else {
+        const EtchVec2 mx = etch_scroll_max(eid);
+        const EtchVec2 cur = etch_scroll_offset(eid);
+        etch_set_scroll_offset(eid, {cur.x, mx.y}, true);
+        etch_set_scroll_stuck_to_bottom(eid, true);
+    }
+    etch_set_current_context(prev);
+    etch_request_redraw(s->etch);
+    return JS_NewBool(js, true);
+}
+
+JSValue js_scroll_into_view(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 2) return JS_NewBool(js, false);
+    const uint32_t sc_id = resolve_js_element_id(s, js, argv[0]);
+    const uint32_t item_id = resolve_js_element_id(s, js, argv[1]);
+    double margin = 8.0;
+    if (argc > 2 && JS_ToFloat64(js, &margin, argv[2]) < 0) margin = 8.0;
+    if (!sc_id || !item_id || !std::isfinite(margin)) return JS_NewBool(js, false);
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    etch_scroll_into_view(sc_id, item_id, static_cast<float>(margin));
+    etch_set_current_context(prev);
+    etch_request_redraw(s->etch);
+    return JS_NewBool(js, true);
+}
+
+JSValue js_measure_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NULL;
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0]);
+    if (!eid) return JS_NULL;
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    EtchElementGeometry geom = {};
+    const bool ok = etch_element_geometry(eid, &geom);
+    const EtchRect b = ok ? geom.bounds : etch_element_bounds(eid);
+    etch_set_current_context(prev);
+    if (!ok && b.w <= 0.f && b.h <= 0.f) return JS_NULL;
+    const JSValue obj = JS_NewObject(js);
+    if (JS_IsException(obj)) return obj;
+    JS_SetPropertyStr(js, obj, "x", JS_NewFloat64(js, double(b.x)));
+    JS_SetPropertyStr(js, obj, "y", JS_NewFloat64(js, double(b.y)));
+    JS_SetPropertyStr(js, obj, "w", JS_NewFloat64(js, double(b.w)));
+    JS_SetPropertyStr(js, obj, "h", JS_NewFloat64(js, double(b.h)));
+    JS_SetPropertyStr(js, obj, "visible", JS_NewBool(js, ok && geom.visible_bounds.w > 0.f && geom.visible_bounds.h > 0.f));
+    JS_SetPropertyStr(js, obj, "visibleX", JS_NewFloat64(js, double(geom.visible_bounds.x)));
+    JS_SetPropertyStr(js, obj, "visibleY", JS_NewFloat64(js, double(geom.visible_bounds.y)));
+    JS_SetPropertyStr(js, obj, "visibleW", JS_NewFloat64(js, double(geom.visible_bounds.w)));
+    JS_SetPropertyStr(js, obj, "visibleH", JS_NewFloat64(js, double(geom.visible_bounds.h)));
+    JS_SetPropertyStr(js, obj, "opacity", JS_NewFloat64(js, ok ? double(geom.opacity) : 1.0));
+    return obj;
+}
+
+JSValue js_open_url(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewBool(js, false);
+    size_t n = 0u;
+    const char* u = JS_ToCStringLen(js, &n, argv[0]);
+    if (!u) return JS_EXCEPTION;
+    const bool ok = etch_open_url({u, static_cast<uint32_t>(n), false});
+    JS_FreeCString(js, u);
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_notify_desktop(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
+    size_t tlen = 0u, blen = 0u;
+    const char* title = JS_ToCStringLen(js, &tlen, argv[0]);
+    const char* body = (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+        ? JS_ToCStringLen(js, &blen, argv[1]) : nullptr;
+    EtchDesktopNotificationDesc d = etch_desktop_notification_desc_default();
+    d.title = {title ? title : "", static_cast<uint32_t>(tlen), false};
+    d.body = {body ? body : "", static_cast<uint32_t>(blen), false};
+    if (argc > 2 && JS_IsObject(argv[2]) && !JS_IsNull(argv[2])) {
+        d.silent = inlay_ui_bool_prop(s, argv[2], "silent");
+        uint32_t tag = 0u;
+        if (inlay_ui_opt_uint_prop(s, argv[2], "tag", UINT32_MAX, &tag)) d.tag = tag;
+    }
+    const bool ok = etch_notify_desktop(s->etch, &d);
+    if (title) JS_FreeCString(js, title);
+    if (body) JS_FreeCString(js, body);
+    return JS_NewBool(js, ok);
+}
+
+JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_t kind) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    auto* stg = ext(s);
+    JSValue settle[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    const JSValue promise = JS_NewPromiseCapability(js, settle);
+    if (JS_IsException(promise)) return promise;
+
+    auto resolve_failed = [&]() -> JSValue {
+        JSValue res = JS_NewObject(js);
+        JS_SetPropertyStr(js, res, "cancelled", JS_NewBool(js, true));
+        JS_SetPropertyStr(js, res, "error", JS_NewBool(js, true));
+        JS_SetPropertyStr(js, res, "paths", JS_NewArray(js));
+        const JSValue call = JS_Call(js, settle[0], JS_UNDEFINED, 1, &res);
+        JS_FreeValue(js, call);
+        JS_FreeValue(js, res);
+        JS_FreeValue(js, settle[0]);
+        JS_FreeValue(js, settle[1]);
+        return promise;
+    };
+
+    PendingDialogSlot* slot = nullptr;
+    for (auto& d : stg->pending_dialogs) {
+        if (!d.active) { slot = &d; break; }
+    }
+    if (!slot || !s || !s->etch) return resolve_failed();
+
+    const char* def_loc = nullptr;
+    bool allow_many = false;
+    EtchFileDialogFilter filters[8] = {};
+    const char* filter_strs[16] = {};
+    uint32_t filter_count = 0u;
+    if (argc > 0 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+        const JSValue dv = JS_GetPropertyStr(js, argv[0], "defaultLocation");
+        if (JS_IsString(dv)) def_loc = JS_ToCString(js, dv);
+        JS_FreeValue(js, dv);
+        allow_many = inlay_ui_bool_prop(s, argv[0], "multiple");
+        const JSValue fv = JS_GetPropertyStr(js, argv[0], "filters");
+        if (JS_IsArray(fv)) {
+            const JSValue lv = JS_GetPropertyStr(js, fv, "length");
+            uint32_t n = 0u;
+            (void)JS_ToUint32(js, &n, lv);
+            JS_FreeValue(js, lv);
+            if (n > 8u) n = 8u;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const JSValue el = JS_GetPropertyUint32(js, fv, i);
+                if (JS_IsObject(el) && !JS_IsNull(el)) {
+                    const JSValue nv = JS_GetPropertyStr(js, el, "name");
+                    const JSValue pv = JS_GetPropertyStr(js, el, "pattern");
+                    const char* ns = JS_IsString(nv) ? JS_ToCString(js, nv) : nullptr;
+                    const char* ps = JS_IsString(pv) ? JS_ToCString(js, pv) : nullptr;
+                    if (ns && ps) {
+                        filter_strs[filter_count * 2u] = ns;
+                        filter_strs[filter_count * 2u + 1u] = ps;
+                        filters[filter_count++] = {ns, ps};
+                    } else {
+                        if (ns) JS_FreeCString(js, ns);
+                        if (ps) JS_FreeCString(js, ps);
+                    }
+                    JS_FreeValue(js, nv);
+                    JS_FreeValue(js, pv);
+                }
+                JS_FreeValue(js, el);
+            }
+        }
+        JS_FreeValue(js, fv);
+    }
+
+    const uint32_t tag = ++stg->next_dialog_tag;
+    bool started = false;
+    if (kind == 0u) {
+        started = etch_open_file_dialog(s->etch, nullptr, filter_count ? filters : nullptr, filter_count, def_loc, tag, allow_many);
+    } else if (kind == 1u) {
+        started = etch_open_folder_dialog(s->etch, nullptr, def_loc, tag, allow_many);
+    } else {
+        started = etch_open_save_file_dialog(s->etch, nullptr, filter_count ? filters : nullptr, filter_count, def_loc, tag);
+    }
+    if (def_loc) JS_FreeCString(js, def_loc);
+    for (uint32_t i = 0u; i < filter_count * 2u; ++i) {
+        if (filter_strs[i]) JS_FreeCString(js, filter_strs[i]);
+    }
+    if (!started) return resolve_failed();
+    slot->tag = tag;
+    slot->settle[0] = settle[0];
+    slot->settle[1] = settle[1];
+    slot->active = true;
+    return promise;
+}
+
+JSValue js_open_file_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return start_js_file_dialog(js, argc, argv, 0u);
+}
+JSValue js_open_folder_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return start_js_file_dialog(js, argc, argv, 1u);
+}
+JSValue js_save_file_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    return start_js_file_dialog(js, argc, argv, 2u);
+}
+
+JSValue js_clipboard_read_image(JSContext* js, JSValueConst, int, JSValueConst*) {
+    EtchArena arena = etch_arena_create(2u * 1024u * 1024u);
+    const EtchClipboardImageData img = etch_get_clipboard_image(&arena);
+    if (!img.bytes || img.size_bytes == 0u) {
+        etch_arena_destroy(&arena);
+        return JS_NULL;
+    }
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const size_t enc_len = ((size_t(img.size_bytes) + 2u) / 3u) * 4u;
+    auto* b64 = static_cast<char*>(SDL_malloc(enc_len + 1u));
+    if (!b64) {
+        etch_arena_destroy(&arena);
+        return JS_ThrowOutOfMemory(js);
+    }
+    size_t oi = 0u;
+    for (uint32_t i = 0u; i < img.size_bytes; i += 3u) {
+        const uint32_t b0 = img.bytes[i];
+        const uint32_t b1 = (i + 1u < img.size_bytes) ? img.bytes[i + 1u] : 0u;
+        const uint32_t b2 = (i + 2u < img.size_bytes) ? img.bytes[i + 2u] : 0u;
+        const uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
+        b64[oi++] = kB64[(trip >> 18) & 63u];
+        b64[oi++] = kB64[(trip >> 12) & 63u];
+        b64[oi++] = (i + 1u < img.size_bytes) ? kB64[(trip >> 6) & 63u] : '=';
+        b64[oi++] = (i + 2u < img.size_bytes) ? kB64[trip & 63u] : '=';
+    }
+    b64[oi] = '\0';
+    const JSValue obj = JS_NewObject(js);
+    if (!JS_IsException(obj)) {
+        JS_SetPropertyStr(js, obj, "mime", JS_NewStringLen(js, img.mime_type.chars ? img.mime_type.chars : "image/png",
+                                                           img.mime_type.chars ? img.mime_type.length : 9u));
+        JS_SetPropertyStr(js, obj, "sizeBytes", JS_NewUint32(js, img.size_bytes));
+        JS_SetPropertyStr(js, obj, "base64", JS_NewStringLen(js, b64, oi));
+    }
+    SDL_free(b64);
+    etch_arena_destroy(&arena);
+    return obj;
+}
+
+bool parse_shortcut_token(const char* str, size_t len, uint16_t* out_mods, uint32_t* out_key) noexcept {
+    *out_mods = 0u;
+    *out_key = 0u;
+    if (!str || len == 0u) return false;
+    size_t p = 0u;
+    while (p < len) {
+        size_t s = p;
+        while (p < len && str[p] != '+') ++p;
+        size_t tlen = p - s;
+        if (p < len && str[p] == '+') ++p;
+        while (tlen > 0u && str[s] == ' ') { ++s; --tlen; }
+        while (tlen > 0u && str[s + tlen - 1u] == ' ') --tlen;
+        if (tlen == 0u) continue;
+        const char* tok = str + s;
+        auto eq_ci = [&](const char* lit) noexcept -> bool {
+            const size_t ln = std::strlen(lit);
+            if (tlen != ln) return false;
+            for (size_t i = 0u; i < ln; ++i) {
+                char a = tok[i]; if (a >= 'A' && a <= 'Z') a = char(a - 'A' + 'a');
+                char b = lit[i]; if (b >= 'A' && b <= 'Z') b = char(b - 'A' + 'a');
+                if (a != b) return false;
+            }
+            return true;
+        };
+        if (eq_ci("ctrl") || eq_ci("control")) *out_mods |= ETCH_MOD_CTRL;
+        else if (eq_ci("shift")) *out_mods |= ETCH_MOD_SHIFT;
+        else if (eq_ci("alt") || eq_ci("option")) *out_mods |= ETCH_MOD_ALT;
+        else if (eq_ci("cmd") || eq_ci("meta") || eq_ci("super")) *out_mods |= ETCH_MOD_SUPER;
+        else if (eq_ci("primary") || eq_ci("mod")) *out_mods |= ETCH_MOD_PRIMARY;
+        else if (eq_ci("escape") || eq_ci("esc")) *out_key = SDLK_ESCAPE;
+        else if (eq_ci("enter") || eq_ci("return")) *out_key = SDLK_RETURN;
+        else if (eq_ci("tab")) *out_key = SDLK_TAB;
+        else if (eq_ci("space")) *out_key = SDLK_SPACE;
+        else if (eq_ci("backspace")) *out_key = SDLK_BACKSPACE;
+        else if (eq_ci("delete") || eq_ci("del")) *out_key = SDLK_DELETE;
+        else if (eq_ci("arrowup") || eq_ci("up")) *out_key = SDLK_UP;
+        else if (eq_ci("arrowdown") || eq_ci("down")) *out_key = SDLK_DOWN;
+        else if (eq_ci("arrowleft") || eq_ci("left")) *out_key = SDLK_LEFT;
+        else if (eq_ci("arrowright") || eq_ci("right")) *out_key = SDLK_RIGHT;
+        else if (eq_ci("home")) *out_key = SDLK_HOME;
+        else if (eq_ci("end")) *out_key = SDLK_END;
+        else if (eq_ci("pageup")) *out_key = SDLK_PAGEUP;
+        else if (eq_ci("pagedown")) *out_key = SDLK_PAGEDOWN;
+        else if (tlen == 2u && (tok[0] == 'F' || tok[0] == 'f') && tok[1] >= '1' && tok[1] <= '9') {
+            *out_key = SDLK_F1 + uint32_t(tok[1] - '1');
+        } else if (tlen == 3u && (tok[0] == 'F' || tok[0] == 'f') && tok[1] == '1' && tok[2] >= '0' && tok[2] <= '2') {
+            *out_key = SDLK_F10 + uint32_t(tok[2] - '0');
+        } else if (tlen == 1u) {
+            char c = tok[0];
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            *out_key = static_cast<uint32_t>(static_cast<uint8_t>(c));
+        }
+    }
+    return *out_key != 0u;
+}
+
+uint32_t resolve_command_id(SurfaceStorage* stg, JSContext* js, JSValueConst val, bool record_name) noexcept {
+    if (JS_IsNumber(val)) {
+        uint32_t u = 0u;
+        return JS_ToUint32(js, &u, val) == 0 ? u : 0u;
+    }
+    size_t n = 0u;
+    const char* str = JS_ToCStringLen(js, &n, val);
+    if (!str || n == 0u) {
+        if (str) JS_FreeCString(js, str);
+        return 0u;
+    }
+    const uint32_t h = inlay_fnv1a_32(str, n, 2166136261u);
+    const uint32_t cid = h ? h : 1u;
+    if (record_name && stg && n < sizeof(CommandNameEntry::name)) {
+        bool found = false;
+        for (uint32_t i = 0u; i < stg->command_name_count; ++i) {
+            if (stg->command_names[i].id == cid) {
+                std::memcpy(stg->command_names[i].name, str, n);
+                stg->command_names[i].name[n] = '\0';
+                found = true;
+                break;
+            }
+        }
+        if (!found && inlay_grow_pod(stg->command_names, stg->command_name_cap, stg->command_name_count + 1u, 16u, 512u)) {
+            auto& ent = stg->command_names[stg->command_name_count++];
+            ent.id = cid;
+            std::memcpy(ent.name, str, n);
+            ent.name[n] = '\0';
+        }
+    }
+    JS_FreeCString(js, str);
+    return cid;
+}
+
+JSValue js_register_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1 || !JS_IsObject(argv[0]) || JS_IsNull(argv[0])) {
+        return JS_NewBool(js, false);
+    }
+    const JSValue id_v = JS_GetPropertyStr(js, argv[0], "id");
+    const uint32_t cid = resolve_command_id(ext(s), js, id_v, true);
+    JS_FreeValue(js, id_v);
+    if (!cid) return JS_NewBool(js, false);
+    EtchCommandDesc desc = etch_command_desc_default();
+    desc.id = cid;
+    size_t nlen = 0u, tlen = 0u, clen = 0u;
+    const JSValue nv = JS_GetPropertyStr(js, argv[0], "name");
+    const JSValue tv = JS_GetPropertyStr(js, argv[0], "title");
+    const JSValue cv = JS_GetPropertyStr(js, argv[0], "category");
+    const char* ns = JS_IsString(nv) ? JS_ToCStringLen(js, &nlen, nv) : nullptr;
+    const char* ts = JS_IsString(tv) ? JS_ToCStringLen(js, &tlen, tv) : nullptr;
+    const char* cs = JS_IsString(cv) ? JS_ToCStringLen(js, &clen, cv) : nullptr;
+    if (ns) desc.name = {ns, static_cast<uint32_t>(nlen), false};
+    if (ts) desc.title = {ts, static_cast<uint32_t>(tlen), false};
+    if (cs) desc.category = {cs, static_cast<uint32_t>(clen), false};
+    if (!desc.name.length && desc.title.length) desc.name = desc.title;
+    bool en = true;
+    if (inlay_ui_opt_bool_prop(s, argv[0], "enabled", &en)) desc.enabled = en;
+    desc.allow_when_typing = inlay_ui_bool_prop(s, argv[0], "allowWhenTyping");
+    const JSValue scv = JS_GetPropertyStr(js, argv[0], "scope");
+    if (!JS_IsUndefined(scv) && !JS_IsNull(scv)) desc.scope_id = resolve_command_id(nullptr, js, scv, false);
+    JS_FreeValue(js, scv);
+    peek_str_prop(s, argv[0], "shortcut", [&](const char* str, size_t len) noexcept {
+        return parse_shortcut_token(str, len, &desc.shortcut_mods, &desc.shortcut_keycode);
+    });
+    peek_str_prop(s, argv[0], "chord", [&](const char* str, size_t len) noexcept {
+        return parse_shortcut_token(str, len, &desc.chord_mods, &desc.chord_keycode);
+    });
+    const bool ok = etch_register_command(s->etch, &desc);
+    if (ns) JS_FreeCString(js, ns);
+    if (ts) JS_FreeCString(js, ts);
+    if (cs) JS_FreeCString(js, cs);
+    JS_FreeValue(js, nv);
+    JS_FreeValue(js, tv);
+    JS_FreeValue(js, cv);
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_unregister_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
+    const uint32_t cid = resolve_command_id(nullptr, js, argv[0], false);
+    return JS_NewBool(js, cid ? etch_unregister_command(s->etch, cid) : false);
+}
+
+JSValue js_dispatch_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
+    const uint32_t cid = resolve_command_id(nullptr, js, argv[0], false);
+    const bool ok = cid ? etch_dispatch_command(s->etch, cid) : false;
+    if (ok) {
+        auto* stg = ext(s);
+        if (stg->pending_cmd_count < 8u) stg->pending_cmds[stg->pending_cmd_count++] = cid;
+        etch_request_redraw(s->etch);
+    }
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_push_command_scope(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_UNDEFINED;
+    const uint32_t sid = resolve_command_id(nullptr, js, argv[0], false);
+    if (!sid) return JS_UNDEFINED;
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    etch_push_command_scope(sid);
+    etch_set_current_context(prev);
+    return JS_UNDEFINED;
+}
+
+JSValue js_pop_command_scope(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch) return JS_UNDEFINED;
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    etch_pop_command_scope();
+    etch_set_current_context(prev);
+    return JS_UNDEFINED;
+}
+
+JSValue js_read_stream(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1 || !JS_IsString(argv[0])) return JS_NULL;
+    size_t nlen = 0u;
+    const char* name = JS_ToCStringLen(js, &nlen, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    StreamBinding* found = nullptr;
+    for (uint32_t i = 0u; i < s->stream_count; ++i) {
+        if (inlay_ui_str_eq(name, nlen, s->streams[i].name)) {
+            found = &s->streams[i];
+            break;
+        }
+    }
+    JS_FreeCString(js, name);
+    if (!found || !found->stream) return JS_NULL;
+    bool has_since = false;
+    uint64_t since = 0u;
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        double dv = 0.0;
+        if (JS_ToFloat64(js, &dv, argv[1]) == 0 && std::isfinite(dv) && dv >= 0.0) {
+            since = static_cast<uint64_t>(dv);
+            has_since = true;
+        }
+    }
+    const uint32_t need = has_since
+        ? inlay_stream_export_since_json(found->stream, since, nullptr, 0u)
+        : inlay_stream_export_json(found->stream, nullptr, 0u);
+    auto* buf = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
+    if (!buf) return JS_ThrowOutOfMemory(js);
+    if (has_since) inlay_stream_export_since_json(found->stream, since, buf, need + 1u);
+    else inlay_stream_export_json(found->stream, buf, need + 1u);
+    buf[need] = '\0';
+    found->last_seen_cursor = inlay_stream_cursor(found->stream);
+    const JSValue parsed = JS_ParseJSON(js, buf, need, "<stream>");
+    SDL_free(buf);
+    return parsed;
+}
+
+JSValue js_save_dock_layout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 1) return JS_NewString(js, "");
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0]);
+    if (!eid) return JS_NewString(js, "");
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    char stack_buf[8192];
+    const uint32_t need = etch_dock_save_layout_json(eid, stack_buf, sizeof(stack_buf));
+    JSValue ret = JS_UNDEFINED;
+    if (need < sizeof(stack_buf)) {
+        ret = JS_NewStringLen(js, stack_buf, need);
+    } else {
+        auto* heap = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
+        if (heap) {
+            etch_dock_save_layout_json(eid, heap, need + 1u);
+            ret = JS_NewStringLen(js, heap, need);
+            SDL_free(heap);
+        } else {
+            ret = JS_ThrowOutOfMemory(js);
+        }
+    }
+    etch_set_current_context(prev);
+    return ret;
+}
+
+JSValue js_load_dock_layout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 2) return JS_NewBool(js, false);
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0]);
+    size_t len = 0u;
+    const char* json = JS_ToCStringLen(js, &len, argv[1]);
+    if (!eid || !json) {
+        if (json) JS_FreeCString(js, json);
+        return JS_NewBool(js, false);
+    }
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    const bool ok = etch_dock_load_layout_json(eid, {json, static_cast<uint32_t>(len), false});
+    etch_set_current_context(prev);
+    JS_FreeCString(js, json);
+    if (ok) etch_request_redraw(s->etch);
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_detach_dock_pane(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || !s->etch || argc < 2) return JS_NewBool(js, false);
+    const uint32_t dock_id = resolve_js_element_id(s, js, argv[0]);
+    uint32_t pane_id = 0u;
+    if (JS_IsNumber(argv[1])) {
+        (void)JS_ToUint32(js, &pane_id, argv[1]);
+    } else if (JS_IsString(argv[1])) {
+        size_t n = 0u;
+        const char* ps = JS_ToCStringLen(js, &n, argv[1]);
+        if (ps && n > 0u) {
+            const uint32_t h = inlay_fnv1a_32(ps, n, 2166136261u);
+            pane_id = h ? h : 1u;
+        }
+        if (ps) JS_FreeCString(js, ps);
+    }
+    if (!dock_id || !pane_id) return JS_NewBool(js, false);
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    const bool ok = etch_dock_detach_pane(dock_id, pane_id);
+    etch_set_current_context(prev);
+    if (ok) etch_request_redraw(s->etch);
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_encode_terminal_key(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewString(js, "");
+    uint32_t keycode = 0u, mods = 0u;
+    if (JS_ToUint32(js, &keycode, argv[0]) < 0) return JS_EXCEPTION;
+    if (argc > 1 && JS_ToUint32(js, &mods, argv[1]) < 0) return JS_EXCEPTION;
+    const bool app_cursor = argc > 2 && JS_ToBool(js, argv[2]) > 0;
+    char buf[32] = {};
+    const uint32_t len = etch_terminal_encode_key(keycode, static_cast<uint16_t>(mods), app_cursor, buf, sizeof(buf));
+    return JS_NewStringLen(js, buf, len < sizeof(buf) ? len : (sizeof(buf) - 1u));
+}
+
+JSValue js_encode_terminal_mouse_sgr(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 6) return JS_NewString(js, "");
+    uint32_t btn = 0u, mods = 0u;
+    int32_t col = 0, row = 0;
+    if (JS_ToUint32(js, &btn, argv[0]) < 0 || JS_ToInt32(js, &col, argv[1]) < 0 ||
+        JS_ToInt32(js, &row, argv[2]) < 0 || JS_ToUint32(js, &mods, argv[3]) < 0) {
+        return JS_EXCEPTION;
+    }
+    const bool pressed = JS_ToBool(js, argv[4]) > 0;
+    const bool motion = JS_ToBool(js, argv[5]) > 0;
+    char buf[48] = {};
+    const uint32_t len = etch_terminal_encode_mouse_sgr(static_cast<uint8_t>(btn), col, row,
+                                                        static_cast<uint16_t>(mods), pressed, motion,
+                                                        buf, sizeof(buf));
+    return JS_NewStringLen(js, buf, len < sizeof(buf) ? len : (sizeof(buf) - 1u));
+}
+
+JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_ThrowTypeError(js, "fuzzyMatch(pattern, candidate) requires 2 arguments");
+    size_t plen = 0u, clen = 0u;
+    const char* pat = JS_ToCStringLen(js, &plen, argv[0]);
+    const char* cand = JS_ToCStringLen(js, &clen, argv[1]);
+    if (!pat || !cand) {
+        if (pat) JS_FreeCString(js, pat);
+        if (cand) JS_FreeCString(js, cand);
+        return JS_EXCEPTION;
+    }
+    uint32_t pos[64] = {};
+    const EtchFuzzyMatchResult r = etch_fuzzy_match(
+        {pat, static_cast<uint32_t>(plen), false},
+        {cand, static_cast<uint32_t>(clen), false},
+        pos, 64u);
+    JS_FreeCString(js, pat);
+    JS_FreeCString(js, cand);
+    const JSValue obj = JS_NewObject(js);
+    if (JS_IsException(obj)) return obj;
+    JS_SetPropertyStr(js, obj, "matched", JS_NewBool(js, r.matched));
+    JS_SetPropertyStr(js, obj, "score", JS_NewInt32(js, r.score));
+    const JSValue arr = JS_NewArray(js);
+    const uint32_t n = r.match_count > 64u ? 64u : r.match_count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        JS_SetPropertyUint32(js, arr, i, JS_NewUint32(js, pos[i]));
+    }
+    JS_SetPropertyStr(js, obj, "positions", arr);
+    return obj;
+}
+
+JSValue js_clipboard_write(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewBool(js, false);
+    const char* txt = JS_ToCString(js, argv[0]);
+    if (!txt) return JS_EXCEPTION;
+    const bool ok = etch_set_clipboard_text(txt);
+    JS_FreeCString(js, txt);
+    return JS_NewBool(js, ok);
+}
+
+JSValue js_clipboard_read(JSContext* js, JSValueConst, int, JSValueConst*) {
+    char scratch[16384];
+    EtchArena arena = etch_arena_from_buffer(scratch, sizeof(scratch));
+    const EtchStr s = etch_get_clipboard_text(&arena);
+    return JS_NewStringLen(js, s.chars ? s.chars : "", s.length);
+}
+
+JSValue js_push_focus_restore(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    return JS_NewBool(js, s && s->etch ? etch_push_focus_restore_point(s->etch) : false);
+}
+
+JSValue js_pop_focus_restore(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    return JS_NewUint32(js, s && s->etch ? etch_pop_focus_restore_point(s->etch) : 0u);
+}
+
+JSValue js_set_ui_zoom(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    double z = 1.0;
+    if (argc < 1 || JS_ToFloat64(js, &z, argv[0]) < 0 || !std::isfinite(z)) {
+        return JS_ThrowTypeError(js, "setUiZoom expects a finite number");
+    }
+    if (s && s->etch) etch_set_ui_zoom(s->etch, static_cast<float>(z));
+    return JS_NewFloat64(js, s && s->etch ? double(etch_ui_zoom(s->etch)) : 1.0);
+}
+
+JSValue js_get_ui_zoom(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    return JS_NewFloat64(js, s && s->etch ? double(etch_ui_zoom(s->etch)) : 1.0);
+}
+
+
+
+// ============================================================================
+// Built-In Standard Web/JS Globals (performance, crypto, Base64, localStorage)
+// ============================================================================
+
+static JSValue js_perf_now(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    return JS_NewFloat64(js, s ? inlay_ui_now_ms(s) : 0.0);
+}
+
+static uint64_t splitmix64_next(uint64_t& x) noexcept {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static JSValue js_crypto_random_uuid(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    auto* owner = s ? ext(ext(s)->host_surface ? ext(s)->host_surface : s) : nullptr;
+    uint64_t seed = SDL_GetPerformanceCounter() ^ (uint64_t(uintptr_t(s)) * 0x517CC1B727220A95ULL);
+    if (owner) seed ^= (++owner->uuid_seq) * 0x9E3779B97F4A7C15ULL;
+    uint8_t b[16];
+    const uint64_t r0 = splitmix64_next(seed);
+    const uint64_t r1 = splitmix64_next(seed);
+    std::memcpy(b, &r0, 8u);
+    std::memcpy(b + 8u, &r1, 8u);
+    b[6] = static_cast<uint8_t>((b[6] & 0x0Fu) | 0x40u); // UUID v4
+    b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u); // RFC 4122 variant
+    char out[40];
+    std::snprintf(out, sizeof(out),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return JS_NewStringLen(js, out, 36u);
+}
+
+static JSValue js_btoa(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(js, "btoa requires 1 argument");
+    size_t len = 0u;
+    const char* raw = JS_ToCStringLen(js, &len, argv[0]);
+    if (!raw) return JS_EXCEPTION;
+    if (len > 1024u * 1024u) {
+        JS_FreeCString(js, raw);
+        return JS_ThrowRangeError(js, "btoa input too large");
+    }
+    // Decode UTF-8 input to Latin-1 code points (Web API btoa contract).
+    uint8_t* bytes = static_cast<uint8_t*>(SDL_malloc(len ? len : 1u));
+    if (!bytes) { JS_FreeCString(js, raw); return JS_ThrowOutOfMemory(js); }
+    size_t blen = 0u;
+    for (size_t i = 0u; i < len; ) {
+        const uint8_t c0 = static_cast<uint8_t>(raw[i]);
+        if (c0 < 0x80u) {
+            bytes[blen++] = c0;
+            ++i;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1u < len) {
+            const uint32_t cp = ((uint32_t(c0 & 0x1Fu) << 6) | uint32_t(static_cast<uint8_t>(raw[i + 1u]) & 0x3Fu));
+            if (cp > 0xFFu) {
+                SDL_free(bytes); JS_FreeCString(js, raw);
+                return JS_ThrowRangeError(js, "btoa: string contains character outside Latin-1 range");
+            }
+            bytes[blen++] = static_cast<uint8_t>(cp);
+            i += 2u;
+        } else {
+            SDL_free(bytes); JS_FreeCString(js, raw);
+            return JS_ThrowRangeError(js, "btoa: string contains character outside Latin-1 range");
+        }
+    }
+    JS_FreeCString(js, raw);
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const size_t out_len = ((blen + 2u) / 3u) * 4u;
+    char* out = static_cast<char*>(SDL_malloc(out_len + 1u));
+    if (!out) { SDL_free(bytes); return JS_ThrowOutOfMemory(js); }
+    size_t o = 0u;
+    for (size_t i = 0u; i < blen; i += 3u) {
+        const uint32_t v0 = bytes[i];
+        const uint32_t v1 = (i + 1u < blen) ? bytes[i + 1u] : 0u;
+        const uint32_t v2 = (i + 2u < blen) ? bytes[i + 2u] : 0u;
+        const uint32_t tri = (v0 << 16) | (v1 << 8) | v2;
+        out[o++] = kB64[(tri >> 18) & 0x3Fu];
+        out[o++] = kB64[(tri >> 12) & 0x3Fu];
+        out[o++] = (i + 1u < blen) ? kB64[(tri >> 6) & 0x3Fu] : '=';
+        out[o++] = (i + 2u < blen) ? kB64[tri & 0x3Fu] : '=';
+    }
+    out[o] = '\0';
+    SDL_free(bytes);
+    const JSValue res = JS_NewStringLen(js, out, o);
+    SDL_free(out);
+    return res;
+}
+
+static int b64_dec_val(uint8_t c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static JSValue js_atob(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(js, "atob requires 1 argument");
+    size_t len = 0u;
+    const char* raw = JS_ToCStringLen(js, &len, argv[0]);
+    if (!raw) return JS_EXCEPTION;
+    if (len > 2u * 1024u * 1024u) {
+        JS_FreeCString(js, raw);
+        return JS_ThrowRangeError(js, "atob input too large");
+    }
+    // Strip ASCII whitespace per WHATWG atob spec.
+    uint8_t* clean = static_cast<uint8_t*>(SDL_malloc(len ? len : 1u));
+    if (!clean) { JS_FreeCString(js, raw); return JS_ThrowOutOfMemory(js); }
+    size_t clen = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t ch = static_cast<uint8_t>(raw[i]);
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f') continue;
+        clean[clen++] = ch;
+    }
+    JS_FreeCString(js, raw);
+    if (clen % 4u == 1u) {
+        SDL_free(clean);
+        return JS_ThrowRangeError(js, "atob: invalid base64 length");
+    }
+    // Encode decoded Latin-1 bytes as UTF-8 (max 2 bytes per byte).
+    const size_t max_bytes = (clen * 3u) / 4u + 4u;
+    char* utf8 = static_cast<char*>(SDL_malloc(max_bytes * 2u + 1u));
+    if (!utf8) { SDL_free(clean); return JS_ThrowOutOfMemory(js); }
+    size_t uo = 0u;
+    auto push_latin1 = [&](uint8_t b) noexcept {
+        if (b < 0x80u) {
+            utf8[uo++] = static_cast<char>(b);
+        } else {
+            utf8[uo++] = static_cast<char>(0xC0u | (b >> 6));
+            utf8[uo++] = static_cast<char>(0x80u | (b & 0x3Fu));
+        }
+    };
+    bool ok = true;
+    for (size_t i = 0u; i < clen && ok; i += 4u) {
+        const size_t rem = clen - i;
+        const int v0 = b64_dec_val(clean[i]);
+        const int v1 = (rem > 1u) ? b64_dec_val(clean[i + 1u]) : -1;
+        const bool p2 = (rem <= 2u) || clean[i + 2u] == '=';
+        const bool p3 = (rem <= 3u) || clean[i + 3u] == '=';
+        const int v2 = p2 ? 0 : b64_dec_val(clean[i + 2u]);
+        const int v3 = p3 ? 0 : b64_dec_val(clean[i + 3u]);
+        if (v0 < 0 || v1 < 0 || (!p2 && v2 < 0) || (!p3 && v3 < 0) || (p2 && !p3)) {
+            ok = false;
+            break;
+        }
+        const uint32_t tri = (uint32_t(v0) << 18) | (uint32_t(v1) << 12) | (uint32_t(v2) << 6) | uint32_t(v3);
+        push_latin1(static_cast<uint8_t>((tri >> 16) & 0xFFu));
+        if (!p2) push_latin1(static_cast<uint8_t>((tri >> 8) & 0xFFu));
+        if (!p3) push_latin1(static_cast<uint8_t>(tri & 0xFFu));
+    }
+    SDL_free(clean);
+    if (!ok) {
+        SDL_free(utf8);
+        return JS_ThrowRangeError(js, "atob: invalid base64 character");
+    }
+    utf8[uo] = '\0';
+    const JSValue res = JS_NewStringLen(js, utf8, uo);
+    SDL_free(utf8);
+    return res;
+}
+
+static SurfaceStorage* ls_owner(JSContext* js) noexcept {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s) return nullptr;
+    InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
+    return ext(target);
+}
+
+static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* stg = ls_owner(js);
+    if (!stg || argc < 1) return JS_NULL;
+    size_t klen = 0u;
+    const char* key = JS_ToCStringLen(js, &klen, argv[0]);
+    if (!key) return JS_EXCEPTION;
+    if (stg->storage_get_fn) {
+        const uint32_t cap = 65536u;
+        char* buf = static_cast<char*>(SDL_malloc(cap + 1u));
+        if (!buf) { JS_FreeCString(js, key); return JS_ThrowOutOfMemory(js); }
+        uint32_t out_len = 0u;
+        const bool found = stg->storage_get_fn({key, static_cast<uint32_t>(klen), false},
+                                               buf, cap, &out_len, stg->storage_user);
+        JS_FreeCString(js, key);
+        if (!found) { SDL_free(buf); return JS_NULL; }
+        const uint32_t n = out_len <= cap ? out_len : cap;
+        const JSValue res = JS_NewStringLen(js, buf, n);
+        SDL_free(buf);
+        return res;
+    }
+    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
+        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
+            JS_FreeCString(js, key);
+            return JS_NewString(js, stg->ls_entries[i].value ? stg->ls_entries[i].value : "");
+        }
+    }
+    JS_FreeCString(js, key);
+    return JS_NULL;
+}
+
+static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* stg = ls_owner(js);
+    if (!stg || argc < 2) return JS_UNDEFINED;
+    size_t klen = 0u, vlen = 0u;
+    const char* key = JS_ToCStringLen(js, &klen, argv[0]);
+    if (!key) return JS_EXCEPTION;
+    const char* val = JS_ToCStringLen(js, &vlen, argv[1]);
+    if (!val) { JS_FreeCString(js, key); return JS_EXCEPTION; }
+    if (klen > 256u || vlen > 65536u) {
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_ThrowRangeError(js, "localStorage entry exceeds limit");
+    }
+    if (stg->storage_set_fn) {
+        (void)stg->storage_set_fn({key, static_cast<uint32_t>(klen), false},
+                                  {val, static_cast<uint32_t>(vlen), false}, stg->storage_user);
+    }
+    // Always mirror in local table too so `length` and `key(i)` work consistently.
+    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
+        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
+            char* nv = SDL_strdup(val);
+            if (nv) {
+                SDL_free(stg->ls_entries[i].value);
+                stg->ls_entries[i].value = nv;
+            }
+            JS_FreeCString(js, key);
+            JS_FreeCString(js, val);
+            return JS_UNDEFINED;
+        }
+    }
+    if (inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, 16u, 256u)) {
+        char* nk = SDL_strdup(key);
+        char* nv = SDL_strdup(val);
+        if (nk && nv) {
+            stg->ls_entries[stg->ls_count++] = {nk, nv};
+        } else {
+            SDL_free(nk);
+            SDL_free(nv);
+        }
+    }
+    JS_FreeCString(js, key);
+    JS_FreeCString(js, val);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ls_remove_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* stg = ls_owner(js);
+    if (!stg || argc < 1) return JS_UNDEFINED;
+    size_t klen = 0u;
+    const char* key = JS_ToCStringLen(js, &klen, argv[0]);
+    if (!key) return JS_EXCEPTION;
+    if (stg->storage_remove_fn) {
+        (void)stg->storage_remove_fn({key, static_cast<uint32_t>(klen), false}, stg->storage_user);
+    }
+    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
+        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
+            SDL_free(stg->ls_entries[i].key);
+            SDL_free(stg->ls_entries[i].value);
+            stg->ls_entries[i] = stg->ls_entries[--stg->ls_count];
+            break;
+        }
+    }
+    JS_FreeCString(js, key);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ls_clear(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* stg = ls_owner(js);
+    if (!stg) return JS_UNDEFINED;
+    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
+        if (stg->storage_remove_fn && stg->ls_entries[i].key) {
+            (void)stg->storage_remove_fn({stg->ls_entries[i].key,
+                static_cast<uint32_t>(std::strlen(stg->ls_entries[i].key)), false}, stg->storage_user);
+        }
+        SDL_free(stg->ls_entries[i].key);
+        SDL_free(stg->ls_entries[i].value);
+    }
+    stg->ls_count = 0u;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ls_key(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* stg = ls_owner(js);
+    if (!stg || argc < 1) return JS_NULL;
+    uint32_t idx = 0u;
+    if (JS_ToUint32(js, &idx, argv[0]) != 0 || idx >= stg->ls_count) return JS_NULL;
+    return JS_NewString(js, stg->ls_entries[idx].key ? stg->ls_entries[idx].key : "");
+}
+
+static JSValue js_ls_length(JSContext* js, JSValueConst, int, JSValueConst*) {
+    auto* stg = ls_owner(js);
+    return JS_NewUint32(js, stg ? stg->ls_count : 0u);
+}
+
+
+
+} // namespace
+
+bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload) {
+    return check_action_authorized_impl(s, name, payload);
+}
+
+void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
+    JS_SetPropertyStr(s->js, global, "action", JS_NewCFunction(s->js, js_action, "action", 2));
+    JS_SetPropertyStr(s->js, global, "request", JS_NewCFunction(s->js, js_request_async_action, "request", 2));
+    JS_SetPropertyStr(s->js, global, "setTimeout",
+                      JS_NewCFunction(s->js, js_set_timeout, "setTimeout", 2));
+    JS_SetPropertyStr(s->js, global, "clearTimeout",
+                      JS_NewCFunction(s->js, js_clear_timeout, "clearTimeout", 1));
+    JS_SetPropertyStr(s->js, global, "setInterval",
+                      JS_NewCFunction(s->js, js_set_interval, "setInterval", 2));
+    JS_SetPropertyStr(s->js, global, "clearInterval",
+                      JS_NewCFunction(s->js, js_clear_timeout, "clearInterval", 1));
+    JS_SetPropertyStr(s->js, global, "requestAnimationFrame",
+                      JS_NewCFunction(s->js, js_request_animation_frame, "requestAnimationFrame", 1));
+    JS_SetPropertyStr(s->js, global, "cancelAnimationFrame",
+                      JS_NewCFunction(s->js, js_clear_timeout, "cancelAnimationFrame", 1));
+    {
+        const JSValue con = JS_NewObject(s->js);
+        JS_SetPropertyStr(s->js, con, "debug",
+                          JS_NewCFunctionMagic(s->js, js_console_emit, "debug", 1, JS_CFUNC_generic_magic, INLAY_CONSOLE_DEBUG));
+        JS_SetPropertyStr(s->js, con, "log",
+                          JS_NewCFunctionMagic(s->js, js_console_emit, "log", 1, JS_CFUNC_generic_magic, INLAY_CONSOLE_INFO));
+        JS_SetPropertyStr(s->js, con, "info",
+                          JS_NewCFunctionMagic(s->js, js_console_emit, "info", 1, JS_CFUNC_generic_magic, INLAY_CONSOLE_INFO));
+        JS_SetPropertyStr(s->js, con, "warn",
+                          JS_NewCFunctionMagic(s->js, js_console_emit, "warn", 1, JS_CFUNC_generic_magic, INLAY_CONSOLE_WARN));
+        JS_SetPropertyStr(s->js, con, "error",
+                          JS_NewCFunctionMagic(s->js, js_console_emit, "error", 1, JS_CFUNC_generic_magic, INLAY_CONSOLE_ERROR));
+        JS_SetPropertyStr(s->js, global, "console", con);
+    }
+    JS_SetPropertyStr(s->js, global, "fuzzyMatch",
+                      JS_NewCFunction(s->js, js_fuzzy_match, "fuzzyMatch", 2));
+    JS_SetPropertyStr(s->js, global, "clipboardWrite",
+                      JS_NewCFunction(s->js, js_clipboard_write, "clipboardWrite", 1));
+    JS_SetPropertyStr(s->js, global, "clipboardRead",
+                      JS_NewCFunction(s->js, js_clipboard_read, "clipboardRead", 0));
+    JS_SetPropertyStr(s->js, global, "clipboardReadImage",
+                      JS_NewCFunction(s->js, js_clipboard_read_image, "clipboardReadImage", 0));
+    JS_SetPropertyStr(s->js, global, "pushFocusRestorePoint",
+                      JS_NewCFunction(s->js, js_push_focus_restore, "pushFocusRestorePoint", 0));
+    JS_SetPropertyStr(s->js, global, "popFocusRestorePoint",
+                      JS_NewCFunction(s->js, js_pop_focus_restore, "popFocusRestorePoint", 0));
+    JS_SetPropertyStr(s->js, global, "setUiZoom",
+                      JS_NewCFunction(s->js, js_set_ui_zoom, "setUiZoom", 1));
+    JS_SetPropertyStr(s->js, global, "getUiZoom",
+                      JS_NewCFunction(s->js, js_get_ui_zoom, "getUiZoom", 0));
+    JS_SetPropertyStr(s->js, global, "focusElement",
+                      JS_NewCFunction(s->js, js_focus_element, "focusElement", 1));
+    JS_SetPropertyStr(s->js, global, "blurElement",
+                      JS_NewCFunction(s->js, js_blur_element, "blurElement", 0));
+    JS_SetPropertyStr(s->js, global, "scrollTo",
+                      JS_NewCFunction(s->js, js_scroll_to, "scrollTo", 3));
+    JS_SetPropertyStr(s->js, global, "scrollToBottom",
+                      JS_NewCFunction(s->js, js_scroll_to_bottom, "scrollToBottom", 1));
+    JS_SetPropertyStr(s->js, global, "scrollIntoView",
+                      JS_NewCFunction(s->js, js_scroll_into_view, "scrollIntoView", 3));
+    JS_SetPropertyStr(s->js, global, "measureElement",
+                      JS_NewCFunction(s->js, js_measure_element, "measureElement", 1));
+    JS_SetPropertyStr(s->js, global, "openUrl",
+                      JS_NewCFunction(s->js, js_open_url, "openUrl", 1));
+    JS_SetPropertyStr(s->js, global, "notifyDesktop",
+                      JS_NewCFunction(s->js, js_notify_desktop, "notifyDesktop", 3));
+    JS_SetPropertyStr(s->js, global, "openFileDialog",
+                      JS_NewCFunction(s->js, js_open_file_dialog, "openFileDialog", 1));
+    JS_SetPropertyStr(s->js, global, "openFolderDialog",
+                      JS_NewCFunction(s->js, js_open_folder_dialog, "openFolderDialog", 1));
+    JS_SetPropertyStr(s->js, global, "saveFileDialog",
+                      JS_NewCFunction(s->js, js_save_file_dialog, "saveFileDialog", 1));
+    JS_SetPropertyStr(s->js, global, "registerCommand",
+                      JS_NewCFunction(s->js, js_register_command, "registerCommand", 1));
+    JS_SetPropertyStr(s->js, global, "unregisterCommand",
+                      JS_NewCFunction(s->js, js_unregister_command, "unregisterCommand", 1));
+    JS_SetPropertyStr(s->js, global, "dispatchCommand",
+                      JS_NewCFunction(s->js, js_dispatch_command, "dispatchCommand", 1));
+    JS_SetPropertyStr(s->js, global, "pushCommandScope",
+                      JS_NewCFunction(s->js, js_push_command_scope, "pushCommandScope", 1));
+    JS_SetPropertyStr(s->js, global, "popCommandScope",
+                      JS_NewCFunction(s->js, js_pop_command_scope, "popCommandScope", 0));
+    JS_SetPropertyStr(s->js, global, "readStream",
+                      JS_NewCFunction(s->js, js_read_stream, "readStream", 2));
+    JS_SetPropertyStr(s->js, global, "saveDockLayout",
+                      JS_NewCFunction(s->js, js_save_dock_layout, "saveDockLayout", 1));
+    JS_SetPropertyStr(s->js, global, "loadDockLayout",
+                      JS_NewCFunction(s->js, js_load_dock_layout, "loadDockLayout", 2));
+    JS_SetPropertyStr(s->js, global, "detachDockPane",
+                      JS_NewCFunction(s->js, js_detach_dock_pane, "detachDockPane", 2));
+    JS_SetPropertyStr(s->js, global, "encodeTerminalKey",
+                      JS_NewCFunction(s->js, js_encode_terminal_key, "encodeTerminalKey", 3));
+    JS_SetPropertyStr(s->js, global, "encodeTerminalMouseSgr",
+                      JS_NewCFunction(s->js, js_encode_terminal_mouse_sgr, "encodeTerminalMouseSgr", 6));
+    {
+        const JSValue perf = JS_NewObject(s->js);
+        JS_SetPropertyStr(s->js, perf, "now", JS_NewCFunction(s->js, js_perf_now, "now", 0));
+        JS_SetPropertyStr(s->js, global, "performance", perf);
+    }
+    {
+        const JSValue cry = JS_NewObject(s->js);
+        JS_SetPropertyStr(s->js, cry, "randomUUID", JS_NewCFunction(s->js, js_crypto_random_uuid, "randomUUID", 0));
+        JS_SetPropertyStr(s->js, global, "crypto", cry);
+    }
+    JS_SetPropertyStr(s->js, global, "btoa", JS_NewCFunction(s->js, js_btoa, "btoa", 1));
+    JS_SetPropertyStr(s->js, global, "atob", JS_NewCFunction(s->js, js_atob, "atob", 1));
+    {
+        const JSValue ls = JS_NewObject(s->js);
+        JS_SetPropertyStr(s->js, ls, "getItem", JS_NewCFunction(s->js, js_ls_get_item, "getItem", 1));
+        JS_SetPropertyStr(s->js, ls, "setItem", JS_NewCFunction(s->js, js_ls_set_item, "setItem", 2));
+        JS_SetPropertyStr(s->js, ls, "removeItem", JS_NewCFunction(s->js, js_ls_remove_item, "removeItem", 1));
+        JS_SetPropertyStr(s->js, ls, "clear", JS_NewCFunction(s->js, js_ls_clear, "clear", 0));
+        JS_SetPropertyStr(s->js, ls, "key", JS_NewCFunction(s->js, js_ls_key, "key", 1));
+        const JSAtom len_atom = JS_NewAtom(s->js, "length");
+        const JSValue len_get = JS_NewCFunction(s->js, js_ls_length, "get length", 0);
+        JS_DefinePropertyGetSet(s->js, ls, len_atom, len_get, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(s->js, len_atom);
+        JS_SetPropertyStr(s->js, global, "localStorage", ls);
+    }
+    JS_SetPropertyStr(s->js, global, "Atomics", JS_UNDEFINED);
+    JS_SetPropertyStr(s->js, global, "SharedArrayBuffer", JS_UNDEFINED);
+}
+
+// ============================================================================
+// Public C ABI Host Bindings, Async Actions, Action Policies & .d.ts Export
+// ============================================================================
+
+extern "C" {
+INLAY_API bool inlay_surface_bind_action(InlaySurface* s, EtchStr name, InlayActionFn fn, void* user) {
+    if (!s || !name.chars || !name.length || name.length >= 64u || !fn ||
+        std::memchr(name.chars, 0, name.length)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < s->action_count; ++i) {
+        if (inlay_ui_equal(name, s->actions[i].name)) {
+            s->actions[i].callback = fn;
+            s->actions[i].user = user;
+            return true;
+        }
+    }
+    if (!inlay_grow_pod(s->actions, s->action_cap, s->action_count + 1u, 16u, 512u)) return false;
+    auto& a = s->actions[s->action_count++];
+    std::memcpy(a.name, name.chars, name.length);
+    a.name[name.length] = '\0';
+    a.callback = fn;
+    a.user = user;
+    return true;
+}
+
+INLAY_API bool inlay_surface_allow_async_action(InlaySurface* s, EtchStr name) {
+    if (!s || s->running || s->drawing || !name.chars || !name.length ||
+        name.length >= sizeof(AsyncActionName::value) || std::memchr(name.chars, 0, name.length)) return false;
+    auto* storage = ext(s);
+    if (storage->async_actions_closed) return false;
+    for (uint32_t i = 0u; i < storage->async_action_name_count; ++i) {
+        if (inlay_ui_equal(name, storage->async_action_names[i].value)) return true;
+    }
+    if (!inlay_grow_pod(storage->async_action_names, storage->async_action_name_cap,
+                        storage->async_action_name_count + 1u, 8u, kAsyncActionHardCap)) return false;
+    auto& allowed = storage->async_action_names[storage->async_action_name_count++];
+    std::memcpy(allowed.value, name.chars, name.length);
+    allowed.value[name.length] = '\0';
+    return true;
+}
+
+INLAY_API InlayAsyncActionEvent inlay_surface_poll_async_action(InlaySurface* s) {
+    InlayAsyncActionEvent event = {sizeof(InlayAsyncActionEvent), INLAY_ASYNC_ACTION_NONE, 0u, {}, {}};
+    if (!s || s->running || s->drawing || !ext(s)->async_actions) return event;
+    auto* storage = ext(s);
+    AsyncActionSlot* next = nullptr;
+    for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
+        auto& slot = storage->async_actions[i];
+        if ((slot.phase == AsyncActionPhase::Queued || slot.phase == AsyncActionPhase::Cancelled) &&
+            (!next || slot.id < next->id)) next = &slot;
+    }
+    if (!next) return event;
+    event.request_id = next->id;
+    if (next->phase == AsyncActionPhase::Cancelled) {
+        event.kind = INLAY_ASYNC_ACTION_CANCEL;
+        *next = {};
+    } else {
+        event.kind = INLAY_ASYNC_ACTION_START;
+        const char* name = storage->async_action_names[next->name_index].value;
+        event.name = {name, static_cast<uint32_t>(std::strlen(name)), true};
+        event.payload_json = {next->payload, next->payload_length, false};
+        next->phase = AsyncActionPhase::Started;
+    }
+    return event;
+}
+
+INLAY_API bool inlay_surface_complete_async_action(InlaySurface* s, uint32_t id, bool success, EtchStr json) {
+    if (!s || !s->loaded || s->stats.has_error || s->running || s->drawing ||
+        !id || !json.chars || !json.length || json.length > kAsyncPayloadLimit) return false;
+    auto* slot = inlay_ui_find_async_action(s, id);
+    if (!slot || slot->phase != AsyncActionPhase::Started) return false;
+    const JSValue result = inlay_ui_parse_json(s, json, static_cast<uint32_t>(kAsyncPayloadLimit));
+    if (JS_IsException(result)) {
+        JS_FreeValue(s->js, JS_GetException(s->js));
+        return false;
+    }
+    const uint64_t start = SDL_GetPerformanceCounter();
+    inlay_ui_begin_tick(s);
+    const JSValue done = settle_async_action(s, *slot, result, success, false);
+    bool ok = !JS_IsException(done);
+    JS_FreeValue(s->js, done);
+    JS_FreeValue(s->js, result);
+    if (ok) ok = inlay_ui_rebuild(s, false);
+    ok = inlay_ui_finish_tick(s, start) && ok;
+    etch_request_redraw(s->etch);
+    return ok;
+}
+
+INLAY_API void inlay_surface_close_async_actions(InlaySurface* s) {
+    if (!s || s->running || s->drawing) return;
+    ext(s)->async_actions_closed = true;
+    inlay_ui_retire_async_actions(s);
+}
+
+INLAY_API bool inlay_surface_bind_slot_ex(InlaySurface* s, EtchStr name, InlaySlotRenderFn fn,
+                                          InlaySlotMeasureFn measure_fn, EtchA11yRole a11y_role,
+                                          EtchStr a11y_label, void* user) {
+    if (!s || !name.chars || !name.length || name.length >= 64u || !fn ||
+        std::memchr(name.chars, 0, name.length)) {
+        return false;
+    }
+    if (a11y_label.length > 0u && (!a11y_label.chars || std::memchr(a11y_label.chars, 0, a11y_label.length))) {
+        return false;
+    }
+    SlotBinding* slot = nullptr;
+    for (uint32_t i = 0u; i < s->slot_count; ++i) {
+        if (inlay_ui_equal(name, s->slots[i].name)) {
+            slot = &s->slots[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (!inlay_grow_pod(s->slots, s->slot_cap, s->slot_count + 1u, kSlotInitCap, kSlotHardCap)) return false;
+        slot = &s->slots[s->slot_count++];
+        *slot = {};
+        std::memcpy(slot->name, name.chars, name.length);
+        slot->name[name.length] = '\0';
+    }
+    slot->callback = fn;
+    slot->measure_callback = measure_fn;
+    slot->a11y_role = a11y_role;
+    slot->a11y_label[0] = '\0';
+    if (a11y_label.length > 0u) {
+        const uint32_t copy_n = a11y_label.length < (sizeof(slot->a11y_label) - 1u)
+            ? a11y_label.length
+            : uint32_t(sizeof(slot->a11y_label) - 1u);
+        std::memcpy(slot->a11y_label, a11y_label.chars, copy_n);
+        slot->a11y_label[copy_n] = '\0';
+    }
+    slot->user = user;
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+INLAY_API bool inlay_surface_bind_slot(InlaySurface* s, EtchStr name, InlaySlotRenderFn fn, void* user) {
+    return inlay_surface_bind_slot_ex(s, name, fn, nullptr, ETCH_A11Y_NONE, {}, user);
+}
+
+INLAY_API bool inlay_surface_set_action_policy(InlaySurface* s, EtchStr name, const InlayActionPolicy* policy_in) {
+    if (!s || !name.chars || !name.length || name.length >= sizeof(ActionPolicyEntry::name) ||
+        std::memchr(name.chars, 0, name.length)) {
+        return false;
+    }
+    auto* storage = ext(s);
+    uint32_t found = storage->action_policy_count;
+    for (uint32_t i = 0u; i < storage->action_policy_count; ++i) {
+        if (inlay_ui_equal(name, storage->action_policies[i].name)) {
+            found = i;
+            break;
+        }
+    }
+    if (!policy_in) {
+        if (found < storage->action_policy_count) {
+            storage->action_policies[found] = storage->action_policies[--storage->action_policy_count];
+        }
+        return true;
+    }
+    InlayActionPolicy policy = inlay_action_policy_default();
+    if (!inlay_read_abi_struct(policy_in, &policy)) return false;
+    if (policy.required_keys_csv.length > 0u &&
+        (!policy.required_keys_csv.chars ||
+         policy.required_keys_csv.length >= sizeof(ActionPolicyEntry::required_keys_csv) ||
+         std::memchr(policy.required_keys_csv.chars, 0, policy.required_keys_csv.length))) {
+        return false;
+    }
+    if (found == storage->action_policy_count) {
+        if (!inlay_grow_pod(storage->action_policies, storage->action_policy_cap,
+                            storage->action_policy_count + 1u, 8u, 128u)) {
+            return false;
+        }
+        ++storage->action_policy_count;
+    }
+    auto& dst = storage->action_policies[found];
+    dst = {};
+    std::memcpy(dst.name, name.chars, name.length);
+    dst.name[name.length] = '\0';
+    dst.permission = policy.permission;
+    dst.require_approval = policy.require_approval;
+    if (policy.required_keys_csv.length > 0u) {
+        std::memcpy(dst.required_keys_csv, policy.required_keys_csv.chars, policy.required_keys_csv.length);
+        dst.required_keys_csv[policy.required_keys_csv.length] = '\0';
+    }
+    return true;
+}
+
+INLAY_API void inlay_surface_set_action_audit_hook(InlaySurface* s, InlayActionAuditFn fn, void* user_data) {
+    if (!s) return;
+    ext(s)->audit_fn = fn;
+    ext(s)->audit_user = user_data;
+}
+
+static bool bind_content(InlaySurface* s, EtchStr name, InlayUiKind kind, void* resource) {
+    if (!s || s->running || s->drawing || !name.chars || !name.length ||
+        name.length >= sizeof(ContentBinding::name) || std::memchr(name.chars, 0, name.length)) return false;
+    const uint32_t i = inlay_ui_content_index(s, kind, name);
+    if (i < s->content_count) {
+        if (resource) s->content[i].resource = resource;
+        else s->content[i] = s->content[--s->content_count];
+    } else {
+        if (!resource) return true;
+        if (!inlay_grow_pod(s->content, s->content_cap, i + 1u, 4u, 64u)) return false;
+        auto& binding = s->content[s->content_count++];
+        std::memcpy(binding.name, name.chars, name.length);
+        binding.name[name.length] = '\0';
+        binding.kind = kind;
+        binding.resource = resource;
+    }
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+INLAY_API bool inlay_surface_bind_model(InlaySurface* s, EtchStr name, InlayModel* model) {
+    const bool ok = bind_content(s, name, INLAY_UI_VIRTUAL_LIST, model);
+    if (ok) inlay_ui_model_bind_context_if_unset(model, s->etch);
+    return ok;
+}
+
+
+INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf, uint32_t cap) {
+    if (!s) {
+        if (out_buf && cap > 0u) out_buf[0] = '\0';
+        return 0u;
+    }
+    struct DtsWriter {
+        char* buf;
+        uint32_t cap;
+        uint32_t len;
+        void put_raw(const char* p, uint32_t n) noexcept {
+            if (buf && cap > 1u && len < cap - 1u) {
+                const uint32_t avail = (cap - 1u) - len;
+                const uint32_t take = n < avail ? n : avail;
+                std::memcpy(buf + len, p, take);
+            }
+            len += n;
+        }
+        void put(const char* lit) noexcept {
+            put_raw(lit, static_cast<uint32_t>(std::strlen(lit)));
+        }
+        void put_ts_str(const char* str) noexcept {
+            put_raw("'", 1u);
+            for (const char* p = str; *p; ++p) {
+                const char c = *p;
+                if (c == '\'' || c == '\\') {
+                    put_raw("\\", 1u);
+                    put_raw(&c, 1u);
+                } else if (c == '\n') {
+                    put_raw("\\n", 2u);
+                } else if (c == '\r') {
+                    put_raw("\\r", 2u);
+                } else {
+                    put_raw(&c, 1u);
+                }
+            }
+            put_raw("'", 1u);
+        }
+    };
+
+    DtsWriter w = {out_buf, cap, 0u};
+    const auto* storage = ext(s);
+    w.put("// Auto-generated Inlay surface declarations\n");
+
+    auto emit_content_union = [&](const char* type_name, InlayUiKind kind) noexcept {
+        w.put("export type ");
+        w.put(type_name);
+        w.put(" = ");
+        bool any = false;
+        for (uint32_t i = 0u; i < s->content_count; ++i) {
+            if (s->content[i].kind != kind) continue;
+            if (any) w.put(" | ");
+            w.put_ts_str(s->content[i].name);
+            any = true;
+        }
+        if (!any) w.put("never");
+        w.put(";\n");
+    };
+
+    w.put("export type ActionName = ");
+    if (s->action_count == 0u) {
+        w.put("never");
+    } else {
+        for (uint32_t i = 0u; i < s->action_count; ++i) {
+            if (i > 0u) w.put(" | ");
+            w.put_ts_str(s->actions[i].name);
+        }
+    }
+    w.put(";\n");
+
+    w.put("export type AsyncActionName = ");
+    if (storage->async_action_name_count == 0u) {
+        w.put("never");
+    } else {
+        for (uint32_t i = 0u; i < storage->async_action_name_count; ++i) {
+            if (i > 0u) w.put(" | ");
+            w.put_ts_str(storage->async_action_names[i].value);
+        }
+    }
+    w.put(";\n");
+
+    w.put("export type SlotName = ");
+    if (s->slot_count == 0u) {
+        w.put("never");
+    } else {
+        for (uint32_t i = 0u; i < s->slot_count; ++i) {
+            if (i > 0u) w.put(" | ");
+            w.put_ts_str(s->slots[i].name);
+        }
+    }
+    w.put(";\n");
+
+    emit_content_union("DocumentName", INLAY_UI_DOC);
+    emit_content_union("BufferName", INLAY_UI_CODE_EDITOR);
+    emit_content_union("ModelName", INLAY_UI_VIRTUAL_LIST);
+    emit_content_union("PortalName", INLAY_UI_PORTAL);
+    w.put("export type TerminalName = ");
+    if (s->terminal_count == 0u) {
+        w.put("never");
+    } else {
+        for (uint32_t i = 0u; i < s->terminal_count; ++i) {
+            if (i > 0u) w.put(" | ");
+            w.put_ts_str(s->terminals[i].name);
+        }
+    }
+    w.put(";\n");
+    w.put("export type StreamName = ");
+    if (s->stream_count == 0u) {
+        w.put("never");
+    } else {
+        for (uint32_t i = 0u; i < s->stream_count; ++i) {
+            if (i > 0u) w.put(" | ");
+            w.put_ts_str(s->streams[i].name);
+        }
+    }
+    w.put(";\n");
+
+    w.put(
+        "\n"
+        "export type IconName = 'chevron-down'|'chevron-up'|'chevron-left'|'chevron-right'|'chevrons-up-down'|'arrow-left'|'arrow-right'|'arrow-up'|'arrow-down'|'arrow-up-right'|'external-link'|'panel-left'|'panel-right'|'layout-grid'|'sidebar'|'home'|'menu'|'search'|'plus'|'minus'|'x'|'check'|'copy'|'clipboard'|'edit'|'trash'|'refresh-cw'|'download'|'upload'|'send'|'paperclip'|'sliders-horizontal'|'filter'|'more-horizontal'|'more-vertical'|'command'|'sparkles'|'play'|'pause'|'square'|'crosshair'|'undo'|'info'|'alert-circle'|'alert-triangle'|'check-circle'|'circle-dot'|'clock'|'calendar'|'sun'|'moon'|'eye'|'eye-off'|'lock'|'unlock'|'user'|'users'|'bell'|'star'|'heart'|'folder'|'file-text'|'code'|'terminal'|'settings'|'globe'|'zap'|'layers'|'inbox'|'tag'|(string & {});\n"
+        "export type InlayNode = { tag: string; props: Record<string, unknown>; children: unknown[] } | string | number | boolean | null | undefined | InlayNode[];\n"
+        "type Ev<T = unknown> = ActionName | ((v: T, state: unknown) => void);\n"
+        "export interface CommonProps {\n"
+        "  id?: string; key?: string | number; cls?: string; className?: string; width?: number | string; height?: number | string;\n"
+        "  position?: 'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow'; scrollWithParent?: boolean; selectionGroup?: boolean|string|number;\n"
+        "  inset?: number; top?: number; right?: number; bottom?: number; left?: number;\n"
+        "  heroId?: string | number; animateLayout?: boolean; animateChildren?: boolean; group?: boolean | string; gridCols?: number | string; gridRows?: number | string;\n"
+        "  alignItems?: 'top' | 'start' | 'center' | 'bottom' | 'end' | 'baseline'; alignSelf?: 'auto' | 'start' | 'center' | 'end' | 'stretch' | 'baseline';\n"
+        "  bg?: string; color?: string; opacity?: number; disabled?: boolean; stopPropagation?: boolean;\n"
+        "  draggable?: boolean; dragKind?: string; dragLabel?: string; dragData?: unknown; dropAccept?: string; globalKeys?: boolean; consumeKeys?: boolean;\n"
+        "  onClick?: ActionName | ((state: unknown) => void);\n"
+        "  onDrop?: Ev<{ kindHash: number; label: string; data: string }>;\n"
+        "  onFileDrop?: Ev<{ files: string[]; texts: string[] }>;\n"
+        "  onDragHover?: Ev<boolean>;\n"
+        "  onKeyDown?: Ev<{ key: string; keyCode: number; ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; repeat: boolean }>;\n"
+        "  onTextInput?: Ev<string>;\n"
+        "  [key: string]: unknown;\n"
+        "}\n"
+        "export interface ButtonProps extends CommonProps { variant?: 'default'|'primary'|'ghost'|'danger'; type?: 'button'|'submit'; icon?: IconName; iconId?: number; text?: string; }\n"
+        "export interface IconProps extends CommonProps { name?: IconName; iconId?: number; path?: string; d?: string; viewBox?: string|[number,number,number,number]; strokeWidth?: number; filled?: boolean; size?: number; secondaryColor?: string; }\n"
+        "export interface SvgProps extends IconProps {}\n"
+        "export interface KbdProps extends CommonProps { text?: string; }\n"
+        "export interface PresenceProps extends CommonProps { open?: boolean; show?: boolean; mounted?: boolean; exitScale?: number; exitY?: number; }\n"
+        "export interface TabsProps extends CommonProps { variant?: 'pill'|'underline'; value?: string|number; active?: string|number; selected?: string|number; items?: (string|{ label: string; disabled?: boolean })[]; onChange?: Ev<any>; }\n"
+        "export interface TabProps extends CommonProps { value?: string|number; label?: string; disabled?: boolean; }\n"
+        "export interface SelectProps extends CommonProps { value?: string|number; selected?: string|number; placeholder?: string; open?: boolean; items?: string[]; onChange?: Ev<any>; onOpenChange?: Ev<boolean>; }\n"
+        "export interface OptionProps extends CommonProps { value?: string|number; label?: string; disabled?: boolean; }\n"
+        "export interface MenuItemProps extends CommonProps { value?: string; label?: string; shortcut?: string; icon?: IconName; iconId?: number; checked?: boolean; danger?: boolean; destructive?: boolean; onSelect?: Ev<{ index: number; value: string; label: string }>; }\n"
+        "export interface TableProps extends CommonProps { columns?: (string|{ key?: string; title?: string; label?: string; width?: number; minWidth?: number; maxWidth?: number; align?: 'left'|'center'|'right'; numeric?: boolean; sortable?: boolean; resizable?: boolean })[]; rows?: unknown[]; headerHeight?: number; rowHeight?: number; cellPaddingX?: number; selectedRow?: number; stickyHeader?: boolean; striped?: boolean; onRowClick?: Ev<{ row: number }>; }\n"
+        "export interface TableRowProps extends CommonProps { selected?: boolean; }\n"
+        "export interface TableCellProps extends CommonProps { align?: 'left'|'center'|'right'; numeric?: boolean; }\n"
+        "export interface ModalProps extends CommonProps { open?: boolean; title?: string; headless?: boolean; bare?: boolean; onClose?: Ev<boolean>; }\n"
+        "export interface AvatarProps extends CommonProps { name?: string; initials?: string; src?: string; spriteId?: number; size?: number|'xs'|'sm'|'md'|'lg'|'xl'|'2xl'; shape?: 'circle'|'squircle'|'rounded'; status?: 'online'|'busy'|'away'|'offline'|'none'; statusColor?: string; ring?: boolean; ringColor?: string; }\n"
+        "export interface SpanProps extends CommonProps { bold?: boolean; italic?: boolean; underline?: boolean; strikethrough?: boolean; code?: boolean; }\n"
+        "export interface LinkProps extends SpanProps { href?: string; onClick?: Ev<string | null>; }\n"
+        "export interface FormProps extends CommonProps { resetKey?: string; onSubmit?: Ev<Record<string, string>>; onInvalid?: Ev<string[]>; }\n"
+        "export interface InputProps extends CommonProps {\n"
+        "  name?: string; value?: string; placeholder?: string; variant?: 'default'|'bare'|'unstyled'|'ghost'; bare?: boolean;\n"
+        "  leadingIcon?: IconName|number; trailingIcon?: IconName|number; required?: boolean; minLength?: number; maxLength?: number; error?: string;\n"
+        "  password?: boolean; multiline?: boolean; autoGrow?: boolean; minHeight?: number; maxHeight?: number; readOnly?: boolean;\n"
+        "  highlights?: { offset: number; length: number; color?: string; bg?: string; borderColor?: string; radius?: number; atomic?: boolean }[];\n"
+        "  ghostText?: string; ghostColor?: string; acceptGhostOnTab?: boolean;\n"
+        "  onAcceptGhost?: Ev<string>; onPasteImage?: Ev<boolean>; onCaret?: Ev<{ cursor: number; x: number; y: number; w: number; h: number }>; onChange?: Ev<string>; onSubmit?: Ev<string>;\n"
+        "}\n"
+        "export interface SlotProps extends CommonProps { name: SlotName; props?: unknown; }\n"
+        "export interface PortalProps extends CommonProps {\n"
+        "  name: PortalName; url?: string; html?: string; zoom?: number; findQuery?: string; findMatchCase?: boolean; findForward?: boolean;\n"
+        "  navAction?: string; evalScript?: string; initScript?: string; postMessage?: string;\n"
+        "  onStateChange?: Ev<{ loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; title: string; url: string; faviconUrl: string; find: { active: boolean; activeMatch: number; totalMatches: number } }>;\n"
+        "  onMessage?: Ev<unknown>; onNavigate?: Ev<{ url: string }>;\n"
+        "}\n"
+        "export interface DocProps extends CommonProps {\n"
+        "  document?: DocumentName; markdown?: string; streamingRepair?: boolean; findQuery?: string;\n"
+        "  onLinkClick?: Ev<{ url: string; text: string; kind: string }>;\n"
+        "  onSelectionChange?: Ev<{ active: boolean; text: string; markdown: string; rect: { x: number; y: number; w: number; h: number } }>;\n"
+        "  onFindResult?: Ev<{ count: number; activeIndex: number }>; onTaskToggle?: Ev<{ blockIndex: number; checked: boolean }>; onDiagramNodeClick?: Ev<{ nodeId: string; blockIndex: number }>;\n"
+        "}\n"
+        "export interface TerminalProps extends CommonProps {\n"
+        "  buffer?: TerminalName; ansi?: string; autoFit?: boolean; focusable?: boolean; interactiveSelection?: boolean; palette?: string[];\n"
+        "  captureInput?: boolean; bracketedPaste?: boolean; mouseReporting?: boolean; appCursor?: boolean;\n"
+        "  searchMatches?: { row: number; startCol: number; endCol: number; active?: boolean }[]; cursorShape?: 'underline'|'block'|'bar'|'hollow'; cursorVisible?: boolean;\n"
+        "  onCellClick?: Ev<{ col: number; row: number; right: boolean }>; onLinkClick?: Ev<{ hyperlinkId: number; col: number; row: number }>;\n"
+        "  onResize?: Ev<{ cols: number; rows: number }>; onSelectionChange?: Ev<{ hasSelection: boolean; startCol: number; startRow: number; endCol: number; endRow: number }>;\n"
+        "  onWheel?: Ev<{ deltaY: number }>; onInput?: Ev<{ text: string; keyCode: number; mods: number; repeat: boolean; vt: string }>;\n"
+        "  onPaste?: Ev<{ text: string }>; onMouse?: Ev<{ button: number; col: number; row: number; down: boolean; released: boolean; moved: boolean; sgr: string }>;\n"
+        "}\n"
+        "export interface CodeEditorProps extends CommonProps {\n"
+        "  buffer: BufferName; language?: string; highlightBrackets?: boolean; showIndentGuides?: boolean; showDiagnosticTooltips?: boolean;\n"
+        "  readOnly?: boolean; wordWrap?: boolean; autoHeight?: boolean; showOverviewRuler?: boolean; showMinimap?: boolean; minimap?: boolean;\n"
+        "  showLineNumbers?: boolean; lineNumbers?: boolean; fontSize?: number; stickyHeader?: string; ghostText?: string; inlineCompletion?: string;\n"
+        "  searchQuery?: string; searchCaseSensitive?: boolean; scrollX?: number; scrollY?: number;\n"
+        "  inlayHints?: { line: number; col?: number; colByte?: number; text: string; color?: string; bg?: string; borderColor?: string; radius?: number }[];\n"
+        "  inlineHighlights?: { line: number; startCol: number; endCol: number; bg?: string; borderColor?: string; radius?: number }[];\n"
+        "  overviewMarkers?: { line: number; color?: string; lane?: number }[];\n"
+        "  lineDecorations?: { line: number; rowBg?: string; gutterBar?: string; gutterTag?: string; gutterTagColor?: string }[];\n"
+        "  folds?: { start?: number; end?: number; startLine?: number; endLine?: number; collapsed?: boolean }[];\n"
+        "  viewZones?: { id: number; afterLine: number; height: number; aboveLine?: boolean; fillColor?: string }[];\n"
+        "  onScroll?: Ev<{ x: number; y: number }>; onCursorChange?: Ev<{ cursorByte: number; anchorByte: number; line: number; col: number; cursorCount: number }>;\n"
+        "  onCompletionAccept?: Ev<string>; onCompletionDismiss?: Ev<boolean>; onGutterClick?: Ev<{ line: number }>; onGutterRange?: Ev<{ startLine: number; endLine: number; dragging: boolean }>;\n"
+        "}\n"
+        "export interface DiffViewProps extends CommonProps {\n"
+        "  oldText: string; newText: string; language?: string; filePath?: string; mode?: 'split'|'unified'; contextLines?: number;\n"
+        "  collapseUnchanged?: boolean; wordDiff?: boolean; showOverviewRuler?: boolean; showMinimap?: boolean; showLineNumbers?: boolean; editable?: boolean;\n"
+        "  hunkActions?: { id: string; label: string }[];\n"
+        "  annotations?: { line: number; side?: 'old'|'new'; height?: number; author?: string; body: string; color?: string }[];\n"
+        "  onGutterClick?: Ev<{ line: number; side: string; origLine: number }>; onGutterRange?: Ev<{ startLine: number; endLine: number; dragging: boolean; side: string }>;\n"
+        "  onChange?: Ev<string>; onHunkAction?: Ev<{ hunkIndex: number; actionId: string; oldStart: number; oldCount: number; newStart: number; newCount: number }>;\n"
+        "}\n"
+        "export interface VirtualListProps extends CommonProps { model?: ModelName; count?: number; itemHeight?: number; estimatedItemHeight?: number; variableHeight?: boolean; rowGap?: number; overscan?: number; stickToBottom?: boolean; showScrollbar?: boolean; items?: unknown[]; renderItem?: (index: number) => InlayNode; onRange?: Ev<{ first: number; end: number }>; }\n"
+        "export interface TreeProps extends CommonProps { model?: ModelName; showIndentGuide?: boolean; rowHeight?: number; indent?: number; }\n");
+
+    w.put(
+        "\n"
+        "type _FileDlgOpts = { defaultLocation?: string; multiple?: boolean; filters?: { name: string; pattern: string }[] };\n"
+        "type _FileDlgRes = Promise<{ cancelled: boolean; error: boolean; selectedFilter?: number; paths: string[] }>;\n"
+        "type _CmdDesc = { id: string|number; title?: string; name?: string; category?: string; shortcut?: string; chord?: string; enabled?: boolean; allowWhenTyping?: boolean; scope?: string|number };\n"
+        "type _ElemRect = { x: number; y: number; w: number; h: number; visible: boolean; visibleX: number; visibleY: number; visibleW: number; visibleH: number; opacity: number } | null;\n"
+        "type _ConsoleApi = { debug(...a: unknown[]): void; log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };\n"
+        "type _StorageApi = { readonly length: number; getItem(k: string): string|null; setItem(k: string, v: string): void; removeItem(k: string): void; clear(): void; key(i: number): string|null };\n"
+        "declare function action(name: ActionName, payload?: unknown): boolean;\n"
+        "declare function request<T = unknown>(name: AsyncActionName, payload?: unknown): Promise<T> & { cancel(): boolean };\n"
+        "declare function setTimeout(fn: () => void, ms?: number): number;\n"
+        "declare function clearTimeout(id: number): void;\n"
+        "declare function setInterval(fn: () => void, ms?: number): number;\n"
+        "declare function clearInterval(id: number): void;\n"
+        "declare function requestAnimationFrame(fn: (nowMs: number) => void): number;\n"
+        "declare function cancelAnimationFrame(id: number): void;\n"
+        "declare const console: _ConsoleApi;\n"
+        "declare function fuzzyMatch(pattern: string, candidate: string): { matched: boolean; score: number; positions: number[] };\n"
+        "declare function clipboardWrite(text: string): boolean;\n"
+        "declare function clipboardRead(): string;\n"
+        "declare function clipboardReadImage(): { mime: string; sizeBytes: number; base64: string } | null;\n"
+        "declare function pushFocusRestorePoint(): boolean;\n"
+        "declare function popFocusRestorePoint(): number;\n"
+        "declare function setUiZoom(zoom: number): number;\n"
+        "declare function getUiZoom(): number;\n"
+        "declare function focusElement(id: string|number): boolean;\n"
+        "declare function blurElement(): void;\n"
+        "declare function scrollTo(id: string|number, x: number, y: number): boolean;\n"
+        "declare function scrollToBottom(id: string|number): boolean;\n"
+        "declare function scrollIntoView(scrollId: string|number, itemId: string|number, margin?: number): boolean;\n"
+        "declare function measureElement(id: string|number): _ElemRect;\n"
+        "declare function openUrl(url: string): boolean;\n"
+        "declare function notifyDesktop(title: string, body?: string, opts?: { tag?: number; silent?: boolean }): boolean;\n"
+        "declare function openFileDialog(opts?: _FileDlgOpts): _FileDlgRes;\n"
+        "declare function openFolderDialog(opts?: { defaultLocation?: string; multiple?: boolean }): Promise<{ cancelled: boolean; error: boolean; paths: string[] }>;\n"
+        "declare function saveFileDialog(opts?: { defaultLocation?: string; filters?: { name: string; pattern: string }[] }): _FileDlgRes;\n"
+        "declare function registerCommand(desc: _CmdDesc): boolean;\n"
+        "declare function unregisterCommand(id: string|number): boolean;\n"
+        "declare function dispatchCommand(id: string|number): boolean;\n"
+        "declare function pushCommandScope(id: string|number): void;\n"
+        "declare function popCommandScope(): void;\n"
+        "declare function readStream(name: StreamName, sinceCursor?: number): { cursor: number; items: unknown[] } | null;\n"
+        "declare function saveDockLayout(id: string|number): string;\n"
+        "declare function loadDockLayout(id: string|number, json: string): boolean;\n"
+        "declare function detachDockPane(dockId: string|number, paneId: string|number): boolean;\n"
+        "declare function encodeTerminalKey(keyCode: number, mods?: number, appCursor?: boolean): string;\n"
+        "declare function encodeTerminalMouseSgr(button: number, col: number, row: number, mods: number, pressed: boolean, motion: boolean): string;\n"
+        "declare const performance: { now(): number };\n"
+        "declare const crypto: { randomUUID(): string };\n"
+        "declare function btoa(data: string): string;\n"
+        "declare function atob(data: string): string;\n"
+        "declare function queueMicrotask(fn: () => void): void;\n"
+        "declare function structuredClone<T>(value: T): T;\n"
+        "declare const localStorage: _StorageApi;\n"
+        "declare class TextEncoder { readonly encoding: string; encode(input?: string): Uint8Array; encodeInto(source: string, dest: Uint8Array): { read: number; written: number }; }\n"
+        "declare class TextDecoder { readonly encoding: string; constructor(label?: string); decode(input?: ArrayBuffer | ArrayBufferView): string; }\n"
+        "declare class URLSearchParams implements Iterable<[string, string]> { readonly size: number; constructor(init?: string|string[][]|Record<string,string>|URLSearchParams); append(n: string, v: string): void; delete(n: string): void; get(n: string): string|null; getAll(n: string): string[]; has(n: string): boolean; set(n: string, v: string): void; sort(): void; entries(): IterableIterator<[string,string]>; keys(): IterableIterator<string>; values(): IterableIterator<string>; forEach(cb: (v: string, k: string, p: URLSearchParams) => void): void; [Symbol.iterator](): IterableIterator<[string,string]>; toString(): string; }\n"
+        "declare class URL { protocol: string; username: string; password: string; hostname: string; port: string; host: string; readonly origin: string; pathname: string; search: string; readonly searchParams: URLSearchParams; hash: string; readonly href: string; constructor(url: string, base?: string|URL); toString(): string; toJSON(): string; }\n"
+        "declare function useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];\n"
+        "declare function useReducer<S, A>(reducer: (state: S, action: A) => S, initialArg: S): [S, (action: A) => void];\n"
+        "declare function useReducer<S, I, A>(reducer: (state: S, action: A) => S, initialArg: I, init: (arg: I) => S): [S, (action: A) => void];\n"
+        "export interface Context<T> { defaultValue: T; Provider: (props: { value: T; render?: (v: T) => InlayNode; children?: ((v: T) => InlayNode) | InlayNode }) => InlayNode; }\n"
+        "declare function createContext<T>(defaultValue: T): Context<T>;\n"
+        "declare function useContext<T>(ctx: Context<T>): T;\n"
+        "declare function provideContext<T>(ctx: Context<T>, value: T): void;\n"
+        "declare function useRef<T>(init: T): { current: T };\n"
+        "declare function useMemo<T>(fn: () => T, deps?: readonly unknown[]): T;\n"
+        "declare function useCallback<T extends (...args: unknown[]) => unknown>(fn: T, deps?: readonly unknown[]): T;\n"
+        "declare function useEffect(fn: () => void | (() => void), deps?: readonly unknown[]): void;\n"
+        "declare function memo<P extends object>(component: (props: P) => InlayNode, equal?: (a: P, b: P) => boolean): (props: P) => InlayNode;\n"
+        "declare function h(tag: string | ((props: Record<string, unknown>) => InlayNode), props?: Record<string, unknown> | null, ...children: unknown[]): InlayNode;\n"
+        "declare function __jsx(tag: unknown, props: Record<string, unknown> | null, ...children: unknown[]): InlayNode;\n"
+        "declare function __frag(props?: { children?: unknown }, ...children: unknown[]): InlayNode[];\n"
+        "declare const state: Record<string, any>;\n"
+        "\n"
+        "type _N = InlayNode; type _C = CommonProps;\n"
+        "declare namespace ui {\n"
+        "  function box(p?: _C|_N, ...c: _N[]): _N; function row(p?: _C|_N, ...c: _N[]): _N; function col(p?: _C|_N, ...c: _N[]): _N;\n"
+        "  function card(p?: _C|_N, ...c: _N[]): _N; function form(p?: FormProps|_N, ...c: _N[]): _N; function spacer(p?: _C): _N;\n"
+        "  function text(p?: string|_C, ...c: _N[]): _N; function button(p?: string|ButtonProps, ...c: _N[]): _N; function input(p?: InputProps): _N;\n"
+        "  function toggle(p?: _C): _N; function checkbox(p?: _C): _N; function tabs(p?: TabsProps, ...c: _N[]): _N; function combobox(p?: SelectProps, ...c: _N[]): _N;\n"
+        "  function scroll(p?: _C|_N, ...c: _N[]): _N; function progress(p?: _C): _N; function slider(p?: _C): _N; function badge(p?: string|_C, ...c: _N[]): _N;\n"
+        "  function divider(p?: _C): _N; function image(p?: _C): _N; function modal(p?: ModalProps|_N, ...c: _N[]): _N; function popover(p?: _C|_N, ...c: _N[]): _N;\n"
+        "  function tooltip(p?: _C|_N, ...c: _N[]): _N; function split(p?: _C|_N, ...c: _N[]): _N; function math(p?: string|_C): _N; function diagram(p?: string|_C): _N;\n"
+        "  function slot(p?: SlotName|SlotProps): _N; function portal(p?: PortalName|PortalProps): _N; function doc(p?: string|DocProps): _N;\n"
+        "  function codeEditor(p?: BufferName|CodeEditorProps, ...c: _N[]): _N; function terminal(p?: string|TerminalProps): _N;\n"
+        "  function dockSpace(p?: _C|_N, ...c: _N[]): _N; function dockPane(p?: _C|_N, ...c: _N[]): _N; function sheet(p?: SheetProps|_N, ...c: _N[]): _N;\n"
+        "  function hoverCard(p?: _C|_N, ...c: _N[]): _N; function radioGroup(p?: _C): _N; function toggleGroup(p?: _C): _N;\n"
+        "  function colorPicker(p?: _C): _N; function viewZone(p?: { zoneId: number }, ...c: _N[]): _N;\n"
+        "  function diffView(p?: DiffViewProps): _N; function virtualList(p?: VirtualListProps, ...c: _N[]): _N; function table(p?: TableProps, ...c: _N[]): _N;\n"
+        "  function tree(p?: TreeProps, ...c: _N[]): _N; function treeItem(p?: string|_C, ...c: _N[]): _N; function menu(p?: _C, ...c: _N[]): _N;\n"
+        "  function contextMenu(p?: _C, ...c: _N[]): _N; function avatar(p?: string|AvatarProps): _N; function toast(p?: string|_C, ...c: _N[]): _N;\n"
+        "  function accordion(p?: string|_C, ...c: _N[]): _N; function skeleton(p?: _C): _N; function icon(p?: IconName|IconProps): _N;\n"
+        "  function svg(p?: string|SvgProps): _N; function kbd(p?: string|KbdProps): _N; function presence(p?: PresenceProps|_N, ...c: _N[]): _N;\n"
+        "  function tab(p?: TabProps|_N, ...c: _N[]): _N; function select(p?: SelectProps, ...c: _N[]): _N; function selectTrigger(p?: _C|_N, ...c: _N[]): _N;\n"
+        "  function option(p?: OptionProps, ...c: _N[]): _N; function dropdownMenu(p?: _C, ...c: _N[]): _N; function menuItem(p?: MenuItemProps, ...c: _N[]): _N;\n"
+        "  function menuSeparator(p?: _C): _N; function tableHeader(p?: _C, ...c: _N[]): _N; function tableRow(p?: TableRowProps, ...c: _N[]): _N;\n"
+        "  function tableCell(p?: TableCellProps, ...c: _N[]): _N; function inputGroup(p?: _C|_N, ...c: _N[]): _N; function dialog(p?: ModalProps|_N, ...c: _N[]): _N;\n"
+        "  function span(p?: string|SpanProps, ...c: _N[]): _N; function link(p?: string|LinkProps, ...c: _N[]): _N;\n"
+        "  function canvas(p?: CanvasProps|_N, ...c: _N[]): _N; function swipeable(p?: SwipeableProps|_N, ...c: _N[]): _N; function selectionGroup(p?: _C|_N, ...c: _N[]): _N;\n"
+        "  function errorBoundary(p: { resetKey?: unknown; render: () => _N; fallback?: (err: unknown, retry: () => void) => _N }): _N;\n"
+        "  function h(tag: string|((p: Record<string,unknown>) => _N), p?: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
+        "  function fragment(...c: _N[]): _N[];\n"
+        "}\n"
+        "\n"
+        "export interface SheetProps extends CommonProps {\n"
+        "  open?: boolean; edge?: 'bottom'|'left'|'right'; extent?: number; snapPoints?: number[]; snapIndex?: number;\n"
+        "  dismissOnBackdrop?: boolean; dismissOnEscape?: boolean; showHandle?: boolean; cornerRadius?: number; inset?: number; topInset?: number;\n"
+        "  backdropBlur?: number; backdropColor?: string; onClose?: Ev<boolean>; onSnapChange?: Ev<number>;\n"
+        "}\n"
+        "export type CanvasPt = [number, number] | { x: number; y: number };\n"
+        "export type CanvasPointerEv = { x: number; y: number; width: number; height: number; u: number; v: number; vx: number; vy: number; hovered: boolean };\n"
+        "export interface CanvasLineProps { from?: CanvasPt; to?: CanvasPt; x1?: number; y1?: number; x2?: number; y2?: number; color?: string; colorEnd?: string; thickness?: number; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
+        "export interface CanvasPolylineProps { points?: CanvasPt[]|number[]; color?: string; thickness?: number; closed?: boolean; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
+        "export interface CanvasAreaProps { points?: CanvasPt[]|number[]; baselineY?: number; topColor?: string; bottomColor?: string; lineColor?: string; lineThickness?: number; smooth?: boolean; foreground?: boolean; }\n"
+        "export interface CanvasBezierProps { p0?: CanvasPt; p1?: CanvasPt; p2?: CanvasPt; p3?: CanvasPt; cubic?: boolean; color?: string; colorEnd?: string; thickness?: number; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
+        "export interface CanvasPathProps { d?: string; path?: string; offset?: CanvasPt; x?: number; y?: number; scale?: number; fill?: string; fillEnd?: string; fillRule?: 'nonzero'|'evenodd'; stroke?: string; strokeWidth?: number; strokeCap?: 'round'|'butt'|'square'; strokeJoin?: 'round'|'miter'|'bevel'; strokeDash?: [number,number]|number; radialGradient?: boolean; foreground?: boolean; }\n"
+        "export interface CanvasPolygonProps { points?: CanvasPt[]|number[]; fill?: string; fillEnd?: string; stroke?: string; strokeWidth?: number; radialGradient?: boolean; foreground?: boolean; }\n"
+        "export interface CanvasRingProps { center?: CanvasPt; cx?: number; cy?: number; radius?: number; r?: number; thickness?: number; startAngle?: number; endAngle?: number; sweepAngle?: number; progress?: number; color?: string; colorEnd?: string; trackColor?: string; glowColor?: string; glowPx?: number; roundCaps?: boolean; foreground?: boolean; }\n"
+        "export interface CanvasRectProps { x?: number; y?: number; w?: number; h?: number; width?: number; height?: number; radius?: number; fill?: string; fillEnd?: string; borderColor?: string; borderWidth?: number; continuousCorners?: boolean; foreground?: boolean; }\n"
+        "export interface CanvasCircleProps { center?: CanvasPt; cx?: number; cy?: number; r?: number; radius?: number; fill?: string; stroke?: string; strokeWidth?: number; foreground?: boolean; }\n"
+        "export interface CanvasTextProps { x?: number; y?: number; text?: string; fontSize?: number; color?: string; font?: 'sans'|'mono'|'bold'|'semibold'|'italic'; align?: 'left'|'center'|'right'; alignY?: 'top'|'center'|'bottom'|'baseline'; maxWidth?: number; foreground?: boolean; }\n"
+        "export interface CanvasIconProps { x?: number; y?: number; name?: IconName; iconId?: number; size?: number; color?: string; angle?: number; foreground?: boolean; }\n"
+        "export interface CanvasPaintContext {\n"
+        "  line(from: CanvasPt|CanvasLineProps, to?: CanvasPt, opts?: CanvasLineProps): void;\n"
+        "  polyline(points: CanvasPt[]|number[]|CanvasPolylineProps, opts?: CanvasPolylineProps): void;\n"
+        "  area(points: CanvasPt[]|number[]|CanvasAreaProps, opts?: CanvasAreaProps): void;\n"
+        "  bezier(p0: CanvasPt|CanvasBezierProps, p1?: CanvasPt, p2?: CanvasPt, p3?: CanvasPt, opts?: CanvasBezierProps): void;\n"
+        "  path(d: string|CanvasPathProps, opts?: CanvasPathProps): void;\n"
+        "  polygon(points: CanvasPt[]|number[]|CanvasPolygonProps, opts?: CanvasPolygonProps): void;\n"
+        "  ring(center: CanvasPt|CanvasRingProps, radius?: number, opts?: CanvasRingProps): void;\n"
+        "  rect(x: number|CanvasRectProps, y?: number, w?: number, h?: number, opts?: CanvasRectProps): void;\n"
+        "  circle(cx: number|CanvasCircleProps, cy?: number, r?: number, opts?: CanvasCircleProps): void;\n"
+        "  text(x: number|CanvasTextProps, y?: number, text?: string, opts?: CanvasTextProps): void;\n"
+        "  icon(x: number|CanvasIconProps, y?: number, name?: IconName, opts?: CanvasIconProps): void;\n"
+        "}\n"
+        "export interface CanvasProps extends CommonProps { viewBox?: string|[number,number,number,number]; clip?: boolean; foreground?: boolean; onPaint?: (ctx: CanvasPaintContext, view: { width: number; height: number; dark: boolean }) => void; onClick?: Ev<CanvasPointerEv>; onHover?: Ev<CanvasPointerEv>; }\n"
+        "export interface SwipeableProps extends CommonProps {\n"
+        "  axis?: 'x'|'y'|'both'; threshold?: number; velocityThreshold?: number; maxLeft?: number; maxRight?: number;\n"
+        "  minX?: number; maxX?: number; minY?: number; maxY?: number; snapPoints?: number[]; snapIndex?: number;\n"
+        "  snapBack?: boolean; dismissOnSwipe?: boolean; handoffLayout?: boolean;\n"
+        "  leftBg?: string; rightBg?: string; leftLabel?: string; rightLabel?: string; leftIcon?: IconName; rightIcon?: IconName;\n"
+        "  onSwipeLeft?: Ev<string>; onSwipeRight?: Ev<string>; onSwipe?: Ev<string>; onSnapChange?: Ev<number>;\n"
+        "  onDragEnd?: Ev<{ x: number; y: number; vx: number; vy: number; snapIndex: number; direction?: string }>;\n"
+        "}\n");
+
+    w.put(
+        "\n"
+        "declare namespace JSX {\n"
+        "  type Element = InlayNode;\n"
+        "  interface ElementChildrenAttribute { children: {}; }\n"
+        "  interface IntrinsicElements {\n"
+        "    Box: _C; Row: _C; Col: _C; Card: _C; Form: FormProps; Text: _C; Button: ButtonProps; Input: InputProps; InputGroup: _C;\n"
+        "    Toggle: _C; Switch: _C; Checkbox: _C; Tabs: TabsProps; Tab: TabProps; Combobox: SelectProps; Select: SelectProps; SelectTrigger: _C; Option: OptionProps;\n"
+        "    Scroll: _C; Progress: _C; Slider: _C; Badge: _C; Divider: _C; Image: _C; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;\n"
+        "    Span: SpanProps; Link: LinkProps; Modal: ModalProps; Dialog: ModalProps; Popover: _C; Tooltip: _C; Split: _C; Spacer: _C; Math: _C; Diagram: _C;\n"
+        "    Slot: SlotProps; Portal: PortalProps; Doc: DocProps; CodeEditor: CodeEditorProps; Terminal: TerminalProps; VirtualList: VirtualListProps;\n"
+        "    Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: _C;\n"
+        "    Menu: _C; DropdownMenu: _C; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: _C; Avatar: AvatarProps; Toast: _C; Accordion: _C; Skeleton: _C;\n"
+        "    DockSpace: _C; DockPane: _C; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: _C; RadioGroup: _C; ToggleGroup: _C; ColorPicker: _C; ViewZone: _C; DiffView: DiffViewProps;\n"
+        "    Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;\n"
+        "    CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;\n"
+        "    b: SpanProps; strong: SpanProps; i: SpanProps; em: SpanProps; u: SpanProps; s: SpanProps; del: SpanProps; code: SpanProps; span: SpanProps; a: LinkProps; kbd: KbdProps;\n"
+        "    [elemName: string]: _C;\n"
+        "  }\n"
+        "}\n");
+
+    w.put(
+        "\n"
+        "type _InlayUiApi = typeof ui;\n"
+        "type _InlayJsxIntrinsicElements = JSX.IntrinsicElements;\n"
+        "type _InlayTextEncoder = TextEncoder; type _InlayTextEncoderCtor = typeof TextEncoder;\n"
+        "type _InlayTextDecoder = TextDecoder; type _InlayTextDecoderCtor = typeof TextDecoder;\n"
+        "type _InlayURLSearchParams = URLSearchParams; type _InlayURLSearchParamsCtor = typeof URLSearchParams;\n"
+        "type _InlayURL = URL; type _InlayURLCtor = typeof URL;\n"
+        "\n"
+        "declare global {\n"
+        "  namespace JSX {\n"
+        "    type Element = InlayNode;\n"
+        "    interface ElementChildrenAttribute { children: {}; }\n"
+        "    interface IntrinsicElements extends _InlayJsxIntrinsicElements {}\n"
+        "  }\n"
+        "  const ui: _InlayUiApi;\n"
+        "  function h(t: string|((p: Record<string,unknown>) => _N), p?: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
+        "  function __jsx(t: unknown, p: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
+        "  function __frag(p?: { children?: unknown }, ...c: unknown[]): _N[];\n"
+        "  const state: Record<string, any>;\n"
+        "  function useState<T>(init: T|(() => T)): [T, (next: T|((prev: T) => T)) => void];\n"
+        "  function useReducer<S, A>(r: (s: S, a: A) => S, init: S): [S, (a: A) => void];\n"
+        "  function useReducer<S, I, A>(r: (s: S, a: A) => S, arg: I, init: (a: I) => S): [S, (a: A) => void];\n"
+        "  function createContext<T>(v: T): Context<T>; function useContext<T>(c: Context<T>): T; function provideContext<T>(c: Context<T>, v: T): void;\n"
+        "  function useRef<T>(v: T): { current: T }; function useMemo<T>(fn: () => T, d?: readonly unknown[]): T;\n"
+        "  function useCallback<T extends (...a: unknown[]) => unknown>(fn: T, d?: readonly unknown[]): T;\n"
+        "  function useEffect(fn: () => void|(() => void), d?: readonly unknown[]): void;\n"
+        "  function memo<P extends object>(c: (p: P) => _N, eq?: (a: P, b: P) => boolean): (p: P) => _N;\n"
+        "  function action(name: ActionName, payload?: unknown): boolean;\n"
+        "  function request<T = unknown>(name: AsyncActionName, payload?: unknown): Promise<T> & { cancel(): boolean };\n"
+        "  const console: _ConsoleApi; const localStorage: _StorageApi;\n"
+        "  function setTimeout(fn: () => void, ms?: number): number; function clearTimeout(id: number): void;\n"
+        "  function setInterval(fn: () => void, ms?: number): number; function clearInterval(id: number): void;\n"
+        "  function requestAnimationFrame(fn: (ms: number) => void): number; function cancelAnimationFrame(id: number): void;\n"
+        "  type TextEncoder = _InlayTextEncoder; const TextEncoder: _InlayTextEncoderCtor;\n"
+        "  type TextDecoder = _InlayTextDecoder; const TextDecoder: _InlayTextDecoderCtor;\n"
+        "  type URLSearchParams = _InlayURLSearchParams; const URLSearchParams: _InlayURLSearchParamsCtor;\n"
+        "  type URL = _InlayURL; const URL: _InlayURLCtor;\n"
+        "  const crypto: { randomUUID(): string }; const performance: { now(): number };\n"
+        "  function btoa(d: string): string; function atob(d: string): string; function queueMicrotask(fn: () => void): void; function structuredClone<T>(v: T): T;\n"
+        "  function openFileDialog(o?: _FileDlgOpts): _FileDlgRes; function openFolderDialog(o?: { defaultLocation?: string; multiple?: boolean }): Promise<{ cancelled: boolean; error: boolean; paths: string[] }>; function saveFileDialog(o?: { defaultLocation?: string; filters?: { name: string; pattern: string }[] }): _FileDlgRes;\n"
+        "  function registerCommand(d: _CmdDesc): boolean; function unregisterCommand(id: string|number): boolean; function dispatchCommand(id: string|number): boolean; function pushCommandScope(id: string|number): void; function popCommandScope(): void;\n"
+        "  function measureElement(id: string|number): _ElemRect; function focusElement(id: string|number): boolean; function blurElement(): void;\n"
+        "  function scrollTo(id: string|number, x: number, y: number): boolean; function scrollToBottom(id: string|number): boolean; function scrollIntoView(s: string|number, i: string|number, m?: number): boolean;\n"
+        "  function clipboardWrite(text: string): boolean; function clipboardRead(): string; function clipboardReadImage(): { mime: string; sizeBytes: number; base64: string } | null;\n"
+        "  function fuzzyMatch(p: string, c: string): { matched: boolean; score: number; positions: number[] }; function openUrl(u: string): boolean;\n"
+        "  function notifyDesktop(t: string, b?: string, o?: { tag?: number; silent?: boolean }): boolean;\n"
+        "  function readStream(n: StreamName, c?: number): { cursor: number; items: unknown[] } | null;\n"
+        "  function saveDockLayout(id: string|number): string; function loadDockLayout(id: string|number, j: string): boolean; function detachDockPane(d: string|number, p: string|number): boolean;\n"
+        "  function encodeTerminalKey(k: number, m?: number, a?: boolean): string; function encodeTerminalMouseSgr(b: number, c: number, r: number, m: number, p: boolean, mv: boolean): string;\n"
+        "  function pushFocusRestorePoint(): boolean; function popFocusRestorePoint(): number; function setUiZoom(z: number): number; function getUiZoom(): number;\n"
+        "  const Canvas: ((p?: CanvasProps, ...c: _N[]) => _N) & { Line: string; Polyline: string; Area: string; Bezier: string; Path: string; Polygon: string; Ring: string; Rect: string; Circle: string; Text: string; Icon: string };\n"
+        "}\n");
+
+    if (out_buf && cap > 0u) {
+        const uint32_t nul_pos = w.len < cap - 1u ? w.len : (cap - 1u);
+        out_buf[nul_pos] = '\0';
+    }
+    return w.len;
+}
+
+INLAY_API bool inlay_surface_bind_document(InlaySurface* s, EtchStr name, InlayDoc* doc) {
+    if (doc && (!s || doc->context != s->etch)) return false;
+    return bind_content(s, name, INLAY_UI_DOC, doc);
+}
+
+INLAY_API bool inlay_surface_bind_text_buffer(InlaySurface* s, EtchStr name, EtchTextBuffer* buffer) {
+    return bind_content(s, name, INLAY_UI_CODE_EDITOR, buffer);
+}
+
+INLAY_API bool inlay_surface_bind_terminal(InlaySurface* s, EtchStr name, InlayTerminalReadFn read_fn, void* user_data) {
+    if (!s || s->running || s->drawing || !name.chars || !name.length ||
+        name.length >= sizeof(TerminalBinding::name) || std::memchr(name.chars, 0, name.length)) {
+        return false;
+    }
+    uint32_t found = s->terminal_count;
+    for (uint32_t i = 0u; i < s->terminal_count; ++i) {
+        if (inlay_ui_equal(name, s->terminals[i].name)) {
+            found = i;
+            break;
+        }
+    }
+    if (!read_fn) {
+        if (found < s->terminal_count) {
+            s->terminals[found] = s->terminals[--s->terminal_count];
+            etch_request_redraw(s->etch);
+        }
+        return true;
+    }
+    if (found == s->terminal_count) {
+        if (!inlay_grow_pod(s->terminals, s->terminal_cap, s->terminal_count + 1u, 4u, 64u)) return false;
+        ++s->terminal_count;
+    }
+    auto& dst = s->terminals[found];
+    dst = {};
+    std::memcpy(dst.name, name.chars, name.length);
+    dst.name[name.length] = '\0';
+    dst.read_fn = read_fn;
+    dst.user = user_data;
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+INLAY_API bool inlay_surface_bind_portal(InlaySurface* s, EtchStr name, InlayPortal* portal) {
+    if (portal && (!s || inlay_portal_context(portal) != s->etch)) return false;
+    return bind_content(s, name, INLAY_UI_PORTAL, portal);
+}
+
+INLAY_API bool inlay_surface_bind_stream(InlaySurface* s, EtchStr name, InlayStream* stream) {
+    if (!s || s->running || s->drawing || !name.chars || !name.length ||
+        name.length >= sizeof(StreamBinding::name) || std::memchr(name.chars, 0, name.length)) {
+        return false;
+    }
+    uint32_t found = s->stream_count;
+    for (uint32_t i = 0u; i < s->stream_count; ++i) {
+        if (inlay_ui_equal(name, s->streams[i].name)) {
+            found = i;
+            break;
+        }
+    }
+    if (!stream) {
+        if (found < s->stream_count) {
+            s->streams[found] = s->streams[--s->stream_count];
+            etch_request_redraw(s->etch);
+        }
+        return true;
+    }
+    if (found == s->stream_count) {
+        if (!inlay_grow_pod(s->streams, s->stream_cap, s->stream_count + 1u, 4u, 64u)) return false;
+        ++s->stream_count;
+    }
+    auto& dst = s->streams[found];
+    dst = {};
+    std::memcpy(dst.name, name.chars, name.length);
+    dst.name[name.length] = '\0';
+    dst.stream = stream;
+    dst.last_seen_cursor = UINT64_MAX;
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+INLAY_API void inlay_surface_set_console_callback(InlaySurface* s, InlayConsoleFn fn, void* user_data) {
+    if (!s) return;
+    s->console_fn = fn;
+    s->console_user_data = user_data;
+}
+
+INLAY_API void inlay_surface_set_storage_hooks(InlaySurface* s, InlayStorageGetFn get_fn,
+                                               InlayStorageSetFn set_fn, InlayStorageRemoveFn remove_fn,
+                                               void* user_data) {
+    if (!s) return;
+    auto* stg = ext(s);
+    stg->storage_get_fn = get_fn;
+    stg->storage_set_fn = set_fn;
+    stg->storage_remove_fn = remove_fn;
+    stg->storage_user = user_data;
+}
+
+INLAY_API void inlay_surface_set_code_tokenizer(InlaySurface* s, EtchSyntaxTokenizeFn fn, void* user_data) {
+    if (!s) return;
+    s->code_tok_fn = fn;
+    s->code_tok_user_data = user_data;
+    etch_request_redraw(s->etch);
+}
+
+INLAY_API void inlay_surface_set_doc_hooks(InlaySurface* s, InlayCodeHighlightFn hl_fn, void* hl_user,
+                                           InlayCustomFenceEstimateFn fence_est, InlayCustomFenceRenderFn fence_ren,
+                                           void* fence_user) {
+    if (!s) return;
+    s->doc_hl_fn = hl_fn;
+    s->doc_hl_user_data = hl_user;
+    s->doc_fence_est = fence_est;
+    s->doc_fence_ren = fence_ren;
+    s->doc_fence_user_data = fence_user;
+    etch_request_redraw(s->etch);
+}
+
+INLAY_API bool inlay_surface_register_module(InlaySurface* s, EtchStr module_name, EtchStr source_utf8) {
+    if (!s || s->running || s->drawing || !module_name.chars || !module_name.length ||
+        module_name.length >= sizeof(RegisteredModule::name) ||
+        std::memchr(module_name.chars, 0, module_name.length) ||
+        (!source_utf8.chars && source_utf8.length > 0u) ||
+        source_utf8.length > kMaxScriptBytes ||
+        (source_utf8.length > 0u && std::memchr(source_utf8.chars, 0, source_utf8.length))) {
+        return false;
+    }
+    auto* stg = ext(s);
+    uint32_t found = stg->module_count;
+    for (uint32_t i = 0u; i < stg->module_count; ++i) {
+        if (inlay_ui_equal(module_name, stg->modules[i].name)) {
+            found = i;
+            break;
+        }
+    }
+    char* copy = static_cast<char*>(SDL_malloc(size_t(source_utf8.length) + 1u));
+    if (!copy) return false;
+    if (source_utf8.length > 0u) {
+        std::memcpy(copy, source_utf8.chars, source_utf8.length);
+    }
+    copy[source_utf8.length] = '\0';
+    if (found == stg->module_count) {
+        if (!inlay_grow_pod(stg->modules, stg->module_cap, stg->module_count + 1u, 8u, 256u)) {
+            SDL_free(copy);
+            return false;
+        }
+        ++stg->module_count;
+        auto& dst = stg->modules[found];
+        dst = {};
+        std::memcpy(dst.name, module_name.chars, module_name.length);
+        dst.name[module_name.length] = '\0';
+        dst.source = copy;
+        dst.length = source_utf8.length;
+    } else {
+        SDL_free(stg->modules[found].source);
+        stg->modules[found].source = copy;
+        stg->modules[found].length = source_utf8.length;
+    }
+    return true;
+}
+
+INLAY_API bool inlay_surface_unregister_module(InlaySurface* s, EtchStr module_name) {
+    if (!s || s->running || s->drawing || !module_name.chars || !module_name.length ||
+        module_name.length >= sizeof(RegisteredModule::name) ||
+        std::memchr(module_name.chars, 0, module_name.length)) {
+        return false;
+    }
+    auto* stg = ext(s);
+    for (uint32_t i = 0u; i < stg->module_count; ++i) {
+        if (inlay_ui_equal(module_name, stg->modules[i].name)) {
+            SDL_free(stg->modules[i].source);
+            stg->modules[i] = stg->modules[--stg->module_count];
+            return true;
+        }
+    }
+    return false;
+}
+
+INLAY_API bool inlay_surface_set_image_resolver(InlaySurface* s, InlayImageResolverFn fn, void* user_data) {
+    if (!s) return false;
+    s->image_resolver_fn = fn;
+    s->image_resolver_user_data = user_data;
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+
+} // extern "C"
+
+#endif // INLAY_ENABLE_SCRIPT

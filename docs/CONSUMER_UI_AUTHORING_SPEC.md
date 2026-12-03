@@ -1,0 +1,235 @@
+# Inlay Consumer-Grade Composable UI & Authoring Specification
+
+> **Status**: Implemented in Inlay `0.1.0` (`INLAY_ABI_VERSION = 1`, on Etch `0.1.0`) — Normative Architecture, JSX/TSX & C++ Runtime Contract  
+> **Scope**: `Inlay` (`src/inlay_ui*.cpp`, `src/inlay_ui_internal.h`, `include/inlay/inlay_c.h`, `tools/inlay_dev.cpp`, `examples/`, `tests/ui_tests.cpp`)  
+> **Companion Kernel Spec**: `../../Etch/docs/CONSUMER_UI_SPEC.md`
+
+---
+
+## 1. Design Philosophy: "Presentation Belongs to the App, Mechanics Belong to the Primitive"
+
+Previously, `inlay_ui` mapped high-level JSX tags (`<Tabs>`, `<Combobox>`, `<Table>`, `<Input>`, `<Modal>`) onto closed C procedures accepting flat `EtchStr[]` arrays, lacked CSS `absolute/inset` and `baseline` layout, rendered `<Text>` as single-style strings, lacked parent-to-child hover/focus cascade (`group-hover`, `focus-within`, text style inheritance), cut off overlays on a single frame without exit animations, and required C-side numeric `icon_id` pre-registration.
+
+To achieve **GPUI / Zed / Linear / Raycast / shadcn-caliber** desktop UI craft while **strictly preserving Inlay's zero-idle-JS-tick, `< 2 ms` HMR, Orthodox C++20, and `< 10 MB` memory invariants**, `inlay_ui` MUST connect all 7 layers end-to-end.
+
+---
+
+## 2. Composable Headless & Slot-Capable Widget Model (100% Backward-Compatible)
+
+All existing prop-driven shorthands (`items={["A", "B"]}`, `rows={[...]}`) MUST continue to work unchanged. When **JSX children** are supplied, widgets switch into **Composable Compound Mode**:
+
+### 2.1 `<Tabs>` + `<Tab>` (With Automatic `heroId` Sliding Indicator)
+- **Composable JSX**:
+  ```tsx
+  <Tabs value={state.tab} onChange={setTab} variant="pill|underline">
+    <Tab value="overview"><Icon name="layout-grid" size={14} /><Text>Overview</Text></Tab>
+    <Tab value="issues"><Icon name="circle-dot" size={14} /><Text>Issues</Text><Badge>12</Badge></Tab>
+  </Tabs>
+  ```
+- **Mechanics**:
+  - Supports both integer index and string `value` matching (`active` resolved natively).
+  - Active background pill or bottom underline bar automatically binds a scoped `EtchBoxDesc::hero_id` (`etch_id_str(tabs_id, "active_pill")`), giving smooth spring shared-element gliding across tabs at 0% idle CPU.
+  - Full keyboard Left/Right/Home/End focus & ARIA `ETCH_A11Y_TAB_LIST` / `ETCH_A11Y_TAB` roles.
+
+### 2.2 Rich `<Select>` / `<Combobox>` / `<DropdownMenu>` (`<Option>` / `<MenuItem>`)
+- **Composable JSX**:
+  ```tsx
+  <Select value={state.model} onChange={setModel} placeholder="Choose model...">
+    <Option value="neon" label="Gemini 4 Neon">
+      <Row gap={8} alignItems="center" cls="w-full">
+        <Icon name="sparkles" size={14} cls="text-accent" />
+        <Col gap={2} cls="grow">
+          <Text cls="font-medium">Gemini 4 Neon</Text>
+          <Text cls="text-xs text-muted">Deep architectural reasoning</Text>
+        </Col>
+        <Kbd>⌘1</Kbd>
+      </Row>
+    </Option>
+  </Select>
+  ```
+- **Mechanics**:
+  - Trigger renders custom `<SelectTrigger>` child or clean default trigger (`label` of selected `<Option>` + `chevron-down` vector icon).
+  - Floating menu uses `AttachTo::Element`, viewport clamp + `flip_on_overflow`, `BlurGlass` / `Elevation::LG` popover surface, Up/Down/Enter/Escape keyboard navigation, automatic checkmark/active highlight, and `<Presence>` mount/unmount animation.
+  - Also expose `<DropdownMenu>` + `<MenuItem onSelect={...}>` + `<MenuSeparator />` for action menus and context menus.
+
+### 2.3 Composable `<Table>` (`<TableHeader>`, `<TableRow>`, `<TableCell>`)
+- When `<Table>` contains `<TableRow>` / `<TableCell>` children (instead of flat string `rows`), each cell lays out and draws **arbitrary JSX subtrees** (`<Avatar>`, `<Badge>`, `<Progress>`, `<Icon>`, `<Button variant="ghost">`, inline `<Text>`) aligned to shared column widths (`EtchGridTrack` / column flex specs), with row hover (`group` support!), selection state, and optional sticky header.
+
+### 2.4 Composable `<InputGroup>` & Bare `<Input>`
+- Wire `leadingIcon` / `trailingIcon` (accepting string icon names or numeric IDs) on `<Input>`.
+- Support `variant="bare"` / `cls="border-0 bg-transparent focus:ring-0"` on `<Input>` so `<Input>` can live seamlessly inside an `<InputGroup>` (`<Row cls="focus-within:border-accent ...">`) alongside prefix chips, `<Kbd>` hints, model selectors, and send buttons (Raycast / Cursor / Zed prompt bar pattern).
+
+### 2.5 Headless `<Dialog>` / `<Modal>` & `<Sheet>`
+- When `<Modal>` (or alias `<Dialog>`) has `headless` / `bare` or omits `title`, do **not** render forced legacy industrial titlebar chrome; render a clean `Elevation::XL` superellipse surface over a animated dimming/vibrancy backdrop so JSX authors have 100% control over header, body, and footer layout.
+
+---
+
+## 3. CSS Positioning, Baseline Alignment & Track-Based Grid in `inlay_ui`
+
+### 3.1 `relative` / `absolute` & Four-Edge `inset`
+- **Props**: `position="relative|absolute"`, `inset={number}`, `top={number}`, `right={number}`, `bottom={number}`, `left={number}`.
+- **`cls` Utilities**:
+  - `relative`, `absolute`
+  - `inset-0`, `inset-1`, `inset-2`, `inset-4`, `inset-[Npx]`, `inset-x-0`, `inset-y-0`, `inset-x-*`, `inset-y-*`
+  - `top-*`, `right-*`, `bottom-*`, `left-*` (supporting negative offsets `-top-1`, `-right-1` for corner notification badges!)
+- Maps directly to `EtchBoxDesc::position_mode = ETCH_POSITION_ABSOLUTE` and `EtchBoxDesc::insets`.
+
+### 3.2 Typographic Baseline Alignment
+- **Props**: `alignItems="baseline"`, `alignSelf="baseline"`.
+- **`cls` Utilities**: `items-baseline`, `self-baseline`.
+- Maps directly to `ETCH_ALIGN_Y_BASELINE` and `ETCH_ALIGN_SELF_BASELINE`.
+
+### 3.3 Full CSS Grid Track Templates
+- Support string track templates on `gridCols` / `gridRows` (e.g. `gridCols="220px 1fr auto"`, `gridCols="repeat(3, 1fr)"`, `cls="grid-cols-[240px_1fr_auto]"`) compiled into pooled `EtchGridTrack` slices (`etch_grid_px`, `etch_grid_fr`, `etch_grid_auto_fit`, `etch_grid_percent`) and passed to `EtchBoxDesc::grid_tracks` / `grid_row_tracks`!
+
+---
+
+## 4. Inline Rich Text (`<Text>` -> `etch_text_spans`) & Consumer Micro-Primitives
+
+### 4.1 Mixed Inline `<Text>` Compilation
+- When `<Text>` has only plain string children, keep the ultra-fast `etch_text` path.
+- When `<Text>` contains inline child nodes (`<Span>`, `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<s>`, `<code>`, `<Kbd>`, `<Link>`/`<a>`, `<Badge>`, or `<Icon>`):
+  - Flatten inline children in `inlay_ui_draw.cpp` into an `EtchTextSpan*` array allocated on `etch_frame_arena_alloc` and render via **`etch_text_spans(spans, count, &rich_desc)`**!
+  - Inherit parent `<Text>` `font_size_px`, `font_id`, `color`, `line_height_px`, `wrap`, `ellipsis`, and `max_lines`, while allowing per-span overrides:
+    - `<b>`/`<strong>` / `font-semibold` / `font-bold`: upgrades `font_id` (`ETCH_FONT_SEMIBOLD` / `ETCH_FONT_BOLD`).
+    - `<i>`/`<em>` / `italic`: `ETCH_FONT_ITALIC`.
+    - `<code>`: `ETCH_FONT_MONO`, `0.9em` size, subtle pill `background`, `padding_x = 4`, `padding_y = 1`, `bg_radius = 4`.
+    - `<Kbd>`: `ETCH_FONT_MONO` / `ETCH_FONT_MEDIUM`, `0.85em` size, keycap `background`, `border_color`, `padding_x = 5`, `padding_y = 1`, `bg_radius = 4`.
+    - `<Link>` / `<Span onClick={...}>`: assigns stable span `id`, hand cursor on hover, underline/hover color, and dispatches click events!
+    - Inline `<Icon name="..." />`: sets `EtchTextSpan::icon_id`, `icon_size_px`, `icon_color`.
+
+### 4.2 Standalone `<Kbd>` & `<Avatar>` Primitives
+- **`<Kbd>`**: Standalone or inline crisp keycap (`<Kbd>⌘K</Kbd>`) with subtle bottom key-lip border/inset highlight.
+- **`<Avatar>`**: `<Avatar src="..." name="Ada Lovelace" size={28} status="online" />` — renders circular or continuous-squircle mipmapped `Cover` image when `src` is loaded, deterministic pastel/neutral initials fallback (`AL`) when `src` is absent/loading, and optional corner status dot.
+
+---
+
+## 5. Native Zero-JS-Tick Cascade: `group-hover:`, `focus-within:`, & Text Style Inheritance
+
+### 5.1 `group` / `group-hover:*` & `group-active:*`
+- Any container with `group` prop or `cls="group"` (or named `cls="group/row"`) pushes its live Etch interaction state (`hovered = etch_hovered(id)`, `pressed = etch_pressed(id)`) onto a small fixed-depth stack in `InlaySurface` during `inlay_ui_draw_node`.
+- Descendants support `cls` prefixes **`group-hover:`** and **`group-active:`** for:
+  - `opacity-*` (e.g., `opacity-0 group-hover:opacity-100` for hover-reveal action buttons — interpolated smoothly when `transition` is set!),
+  - `bg-*`, `text-*`, `border-*`,
+  - `scale-*`, `translate-x-*`, `translate-y-*`.
+- **Zero QuickJS execution on hover!** Everything evaluates natively in C++ at display refresh rate.
+
+### 5.2 `focus-within:*`
+- Any container using `focus-within:*` checks whether `etch_focused_id()` belongs to itself or any descendant rendered inside its subtree (tracked cleanly in C++ across frames or via subtree ID range/parentage), enabling `focus-within:border-accent`, `focus-within:bg-*`, and `focus-within:ring-*` on `<InputGroup>` and composite editors without JS focus handlers.
+
+### 5.3 CSS-Like Cascading Text Context
+- Maintain an active `InheritedTextStyle` (`color`, `font_size`, `font_id`, `line_height`, `letter_spacing`) on the C++ draw stack.
+- When a `<Box>` / `<Row>` / `<Col>` / `<Card>` / `<Button>` / `<Tab>` / `<Option>` explicitly specifies `color` (`text-muted`, `hover:text-primary`, `group-hover:text-primary`), `fontSize` (`text-xs`, `text-sm`), or `fontWeight` (`font-medium`), child `<Text>` and `<Icon>` nodes without explicit overrides inherit them automatically!
+
+---
+
+## 6. Exit Motion (`<Presence>`) & Shared-Element Spring Glides (`heroId`)
+
+### 6.1 `<Presence>` & Overlay Unmount Transitions
+- Expose `heroId="string"` prop on all box/control elements -> hashes string via FNV-1a (`etch_id_str(0, str)`) into `EtchBoxDesc::hero_id`.
+- Expose `<Presence open={bool} exitScale={0.96} exitY={4}>...</Presence>` AND wire `etch_presence(id, is_open, spring)` into `<Modal>`, `<Popover>`, `<DropdownMenu>`, and `<Tooltip>`:
+  - Remove the abrupt single-frame `if (!open) return;` cutoff in `inlay_ui_draw.cpp`!
+  - While `etch_presence` reports `.visible == true` (including during `.exiting == true` after `open` turns `false` while cached children remain in the node pool, or for `<Modal>`/`<Popover>`/`<Presence>` nodes retained with `open={false}`), render inside an `EtchLayerDesc` with animated `opacity = pres.opacity` and subtle `scale = lerp(0.96f, 1.0f, pres.opacity)` + `pointer_passthrough = pres.exiting`.
+
+---
+
+## 7. Zero-Friction Vector Iconography (`<Icon>` & Inline `<Svg>`)
+
+- **`<Icon name="search" size={16} />`**: Resolves `name` via `etch_builtin_icon(s->etch, name)` and draws crisp Slug Bezier strokes inheriting the current text color (`InheritedTextStyle.color`) unless `color` / `cls="text-*"` overrides it!
+- **`<Icon path="M..." viewBox="0 0 24 24" />` / `<Svg ...>`**: Hashes custom SVG path data into a bounded per-surface icon cache (`<= 256` custom icons) backed by `etch_register_svg_stroke_icon` / `etch_register_svg_icon`, enabling custom brand/product icons directly from TSX with zero C++ recompilation!
+
+---
+
+## 8. Consumer Design Language, `.d.ts` Sync & Showcase Gate
+
+1. **TypeScript IntelliSense (`inlay_surface_export_dts`)**:
+   - Update `inlay_surface_export_dts` so `.inlay/inlay-env.d.ts` exports complete strongly-typed definitions for `<Tab>`, `<Select>`, `<Option>`, `<DropdownMenu>`, `<MenuItem>`, `<MenuSeparator>`, `<TableHeader>`, `<TableRow>`, `<TableCell>`, `<InputGroup>`, `<Dialog>`, `<Presence>`, `<Span>`, `<Kbd>`, `<Avatar>`, `<Svg>`, `IconName` union autocomplete, `heroId`, `position`/`inset`/`top`/`right`/`bottom`/`left`, and `group`/`group-hover:`/`focus-within:`.
+2. **Design Craft & Headless Visual Proof**:
+   - Eliminate "box-in-box 1px border spam" in `inlay-dev` toolbar/inspector and showcase templates: use borderless ghost buttons with crisp vector icons (`sun`/`moon`, `refresh-cw`, `crosshair`, `panel-left`), subtle surface luminance contrast, generous whitespace, and clear typographic weight rhythm.
+   - Render and visually inspect Light & Dark consumer UI screenshots under ignored `.ci/` (`direct3d12` + `vulkan`), verifying crisp iconography, baseline alignment, rich inline text, `group-hover` row actions, rich select popovers, and smooth tab pills.
+
+---
+
+## 9. First-Class `<Canvas>` 2D GPU Vector Escape Hatch (Zero Idle JS Ticks)
+
+`<Canvas>` lets TSX authors render telemetry sparklines, area charts, radial ring gauges, flamegraphs, audio waveforms, Bezier curves, and custom vector geometry directly onto Etch's GPU vector pipeline without writing a C++ `slot` and without bitmap caching:
+
+### 9.1 Unified Dual-Mode Authoring (`CanvasCmd` Flat POD Pool)
+Both authoring modes compile into the exact same per-surface flat POD `CanvasCmd` and `EtchVec2` vertex pools (`s->canvas_cmds`, `s->canvas_points`):
+1. **Declarative JSX Sub-Primitives** (top-level tags `<CanvasArea>`, `<CanvasPolyline>`, `<CanvasRing>`, `<CanvasBezier>`, `<CanvasPath>`, `<CanvasPolygon>`, `<CanvasLine>`, `<CanvasRect>`, `<CanvasCircle>`, `<CanvasText>`, `<CanvasIcon>`, dotted namespace `<Canvas.Area>` / `<Canvas.Ring>` / ..., and `ui.canvas` builders):
+   ```tsx
+   <Canvas width={340} height={58} viewBox="0 0 340 58" clip onClick={...} onHover={...}>
+     <CanvasArea points={pts} baselineY={56} topColor="#6366f155" bottomColor="#6366f100" />
+     <CanvasPolyline points={pts} color="#818cf8" thickness={2} />
+     <CanvasRing center={[304, 30]} radius={20} thickness={3.5} startAngle={-90} progress={0.94} color="var(--etch-accent)" roundCaps />
+     <CanvasText x={304} y={24} text="94%" fontSize={10} font="semibold" align="center" />
+   </Canvas>
+   ```
+2. **Imperative Build-Time Recorder (`onPaint={(ctx, view) => ...}`)**:
+   - Receives a native C-backed recorder `ctx` (`ctx.line`, `ctx.polyline`, `ctx.area`, `ctx.bezier`, `ctx.path`, `ctx.polygon`, `ctx.ring`, `ctx.rect`, `ctx.circle`, `ctx.text`, `ctx.icon`) supporting both positional arguments and options objects, plus `view = { width, height, dark }`.
+   - **Performance Invariant**: `onPaint` runs **strictly during JS rebuilds** (never on idle frames, ordinary hover frames, or compositor repaints). During frames, `inlay_ui_canvas.cpp` replays the cached `CanvasCmd` span in C++ at **0 QuickJS ticks**.
+
+### 9.2 Zero-Lag Coordinate Mapping, Frame-Arena Replay & Pointer Payloads
+- **Coordinate Mapping**: `viewBox` (string `"minX minY w h"` or tuple `[minX, minY, w, h]`; defaults to layout box dimensions) maps linearly (`sx = bounds.w / vb_w`, `sy = bounds.h / vb_h`) into the canvas's post-layout logical rectangle via **`etch_draw_after_layout`** on Frame 1 (eliminating 1-frame bounds lag), with `clip_children = true` enabled by default.
+- **GPU Primitives**: Replays directly onto `<etch/etch_c.h>` (`etch_draw_line`, `etch_draw_polyline`, `etch_draw_area_series`, `etch_draw_bezier`, `etch_draw_filled_path`, `etch_draw_filled_polygon`, `etch_draw_ring`, `etch_draw_rect`, `etch_draw_text`, `etch_draw_icon`), resolving `var(--etch-*)` tokens live against the active Light/Dark theme. All deferred callback buffers are copied into `etch_frame_arena_alloc` for zero per-frame heap churn.
+- **Overlay Children & Pointer Events**: Non-`Canvas*` JSX children inside `<Canvas>` render as normal overlaid UI elements. `onClick` and `onHover` dispatch `{ x, y, width, height, u, v, vx, vy, hovered }` in canvas-local logical coordinates (`u, v` normalized in `[0, 1]`), with `onHover` throttled to actual pointer enter/move/leave changes (0 idle JS ticks).
+
+---
+
+## 10. Container-Level FLIP & Interruptible Gesture Velocity Handoff
+
+Built directly on Etch `0.1.0`'s motion and velocity primitives (`EtchBoxDesc::animate_children`, `etch_pointer_velocity`, `etch_spring_handoff`, `etch_spring_vec2_handoff`, `etch_layout_handoff_offset`, and velocity-inherited `etch_begin_sheet`):
+
+### 10.1 Container-Level Auto-FLIP (`animateChildren` / `cls="animate-children"`)
+- Any container (`<Box>`, `<Row>`, `<Col>`, `<Card>`, and composable `<Table stickyHeader animateChildren>`) accepts `animateChildren` or `cls="animate-children"` (stored in `NodeStyle::flags3` without growing `sizeof(NodeStyle)` beyond 128 B).
+- Maps directly to `EtchBoxDesc::animate_children = true`. Reordering, sorting, filtering, inserting, or removing keyed children triggers smooth C++ spring FLIP glides and settles to idle at **0 QuickJS ticks**.
+
+### 10.2 Physics `<Sheet>` Drawer (`snapPoints` & Flick-to-Dismiss)
+- `<Sheet open={...} edge="bottom|right|left" extent={...} snapPoints={[340, 480]} snapIndex={...} onSnapChange={...} onClose={...} backdropBlur={...} cornerRadius={...} inset={...} topInset={...} backdropColor={...} zIndex={...}>` wires directly to `etch_begin_sheet` / `etch_end_sheet`.
+- `snapPoints` accepts either pixel extents (`[280, 520]`, normalized automatically against `max(extent, max_snap)` into strictly ascending `(0, 1]` fractions) or native `[0..1]` fractions, preserving Etch's velocity-projected snap detents and fast-flick dismissal.
+- Right- and left-edge sheets automatically size their inner column body to the active visible snap width (`extent * active_snap - handle_w`) so close buttons, charts, and controls never clip off-screen at intermediate snap detents.
+
+### 10.3 Interruptible Momentum `<Swipeable>` Container
+- `<Swipeable axis="x|y|both" threshold={60} velocityThreshold={240} snapPoints={[0, -96]} snapIndex={...} snapBack dismissOnSwipe handoffLayout leftBg leftIcon leftLabel rightBg rightIcon rightLabel onSwipeLeft onSwipeRight onSwipe onSnapChange onDragEnd>` provides native touch/pointer swipe gestures with 0 JS ticks during drag and spring settle:
+  - Pressing anywhere on the foreground subtree (`etch_pressed` + recursive child press detection) smoothly interrupts any in-flight spring at its current visual offset without stealing ordinary non-drag child button clicks (`> 3 px` drag threshold activates capture via `etch_set_active`).
+  - Rubber-band resistance clamps over-drag (`0.25x` beyond `[minX, maxX]` / `[minY, maxY]`) and renders optional left/right reveal action trays behind the sliding layer.
+  - On release, real release velocity from `etch_pointer_velocity()` projects forward (`cur + vel * 0.14s`) to pick the nearest detent or swipe threshold, then transfers position and velocity directly into Etch's spring solver via `etch_spring_vec2_handoff()` (and optional `etch_layout_handoff_offset()`). Settled detents clear `layer.animating` so idle CPU drops to 0%.
+
+---
+
+## 11. Consumer UI & Vector/Gesture Implementation Contract
+
+- **Public C99 ABI (`include/inlay/inlay_c.h`)**: Exposes distinct `InlayUiKind` enum entries for consumer micro-primitives & compound widgets (`INLAY_UI_ICON`, `INLAY_UI_SVG`, `INLAY_UI_KBD`, `INLAY_UI_PRESENCE`, `INLAY_UI_TAB`, `INLAY_UI_SELECT`, `INLAY_UI_SELECT_TRIGGER`, `INLAY_UI_OPTION`, `INLAY_UI_MENU_ITEM`, `INLAY_UI_MENU_SEPARATOR`, `INLAY_UI_TABLE_HEADER`, `INLAY_UI_TABLE_ROW`, `INLAY_UI_TABLE_CELL`, `INLAY_UI_INPUT_GROUP`, `INLAY_UI_SPAN`, `INLAY_UI_LINK`) and GPU vector/gesture primitives (`INLAY_UI_CANVAS`, `INLAY_UI_CANVAS_LINE`..`INLAY_UI_CANVAS_ICON`, `INLAY_UI_SWIPEABLE`) while maintaining strict `<stdbool.h>`/`<stddef.h>`/`<stdint.h>`/`<etch/etch_c.h>` C99 header hygiene and `static_assert(sizeof(NodeStyle) == 128)`.
+- **Stacking Semantics for CSS `absolute`**: Elements with `position="absolute"` / `cls="absolute"` default to `z_index = 0` (CSS declaration order alongside flow siblings) unless an explicit `zIndex` / `z-*` / `-z-*` is supplied, so background `heroId` pills declared before content paint behind while trailing corner badges paint above.
+- **Event Payload Consistency**: `<MenuItem onSelect>` dispatches its string `value` (falling back to label text), matching `<Select onChange>` and `<Tabs onChange>`, while parent `<DropdownMenu onSelect>` preserves the `{index, value, label}` payload.
+- **`.d.ts` Budget & IntelliSense**: `inlay_surface_export_dts` exports strongly-typed `CanvasProps`, `CanvasPaintContext`, `Canvas*Props`, `SheetProps`, `SwipeableProps`, `animateChildren`, global `Canvas` namespace, and all compound/inline/icon types while staying compactly under `40960` bytes.
+- **Verification**: Covered by `test_consumer_ui_primitives` and `test_consumer_ui_wave2` in `tests/ui_tests.cpp`, C99/C++20 consumer checks (`tests/consumer.c`, `tests/consumer.cpp`), 11/11 CTest suite, `inlay-dev --self-test`, `cmake/check_repo_guardrails.cmake`, and Light/Dark headless renders (including GPU `<Canvas>` sparkline/ring gauge and settled open right-edge `<Sheet>` with `onPaint` + `<Swipeable>`) on both `direct3d12` and `vulkan`.
+
+---
+
+## 12. Elastic Restraint & Kernel Parity Contract
+
+### 12.1 Elastic Restraint Runtime Architecture
+- **Soft vs. Hard JS Tick Watchdog**: `inlay_surface_desc_default().max_tick_ms` defaults to `100.0f` ms (configurable in `(0..5000]`) so complex UIs on power-saving CPUs never abort on a `4.2 ms` tick, while true infinite loops still terminate reliably. Any tick exceeding the `4.0 ms` soft frame budget increments `InlaySurfaceStats::slow_ticks` without discarding the live UI tree.
+- **Small-Start Geometric Pools**: `InlaySurface` removes fixed-capacity deadlock arrays across `nodes` (`256` initial -> default `32,768`, hard cap `262,144`), `text` (`8 KiB` initial -> default `1 MiB`, hard cap `16 MiB`), `max_state_bytes` (default `256 KiB`, hard cap `16 MiB`), scripts (`4 MiB` source / `8 MiB` transpiled JSX), `async_actions` (`16..1,024` active requests, `16 MiB` JSON payload ceiling), `<Input>` `edit_buffer` (`512 B..1 MiB`), `slots` (`8..512`), `timers` (`16..1,024`), `select_states` (`16..1,024`), `form_states` (`8..256`), `container_widths` (`16..512`), `memo_cache` (`32..512`, `8 MiB` total), and `ColdVisualStyle::item_count` (`uint32_t`, lifting the 255-item `<Combobox>`/`<Select>` cap while keeping `sizeof(NodeStyle) == 128`).
+- **GPU Icon Slot Recycling**: `svg_icon_cache` invokes `etch_unregister_icon(s->etch, evicted_icon_id)` on both LRU eviction and `inlay_surface_destroy`, eliminating icon-slot exhaustion across repeated HMR cycles.
+
+### 12.2 Dynamic `<VirtualList>`, TSX Completeness & Unmount Snapshots
+- **Variable-Height `<VirtualList>`**: `<VirtualList variableHeight estimatedItemHeight={48} ...>` (or auto-enabled when JSX row children omit fixed `itemHeight`) measures each visible row root's post-layout height via `etch_element_bounds(child_drawn_id).h` and pushes delta updates (`> 0.5 px`) into Etch's Fenwick tree via `etch_virtual_list_set_item_height` at **0 QuickJS ticks**, automatically invalidating cached measurements on container width reflow.
+- **TSX `enum` & Constructor Parameter Properties**: `src/inlay_ui_jsx.cpp` lowers `[export] [const] enum Name { ... }` into line-number-preserving IIFE objects (auto-incrementing, computed/self-referencing numeric members with reverse mapping, and string enums) and injects `this.<name> = <name>;` assignments for `constructor(public/private/protected/readonly ...)` parameters (placed after `super(...)` when present).
+- **Anonymous Function Component Identity**: Anonymous arrow components (`tag.name === ""`) receive stable per-function IDs via a `WeakMap` (`'Anon' + (++id)`), preventing Hook `useState` slot collisions across conditional renders.
+- **`<Presence>` Conditional Unmount Snapshots**: `<Presence>{open && <Card/>}</Presence>` captures a compact POD subtree snapshot (nodes, cold styles, text slices, and grid tracks) while children are mounted and replays that snapshot through `etch_presence`'s `exiting` phase once the child becomes `null`/`false`, then releases it when the exit spring settles.
+
+### 12.3 `<SelectionGroup>`, `fixed`/`sticky`/`auto-fill` & `<CanvasPath>`
+- **Cross-Block Text Selection (`<SelectionGroup>`)**: `<SelectionGroup>` (new `INLAY_UI_SELECTION_GROUP`), `selectionGroup` prop, and `cls="select-text-group"` wrap subtrees in `etch_begin_selection_group` / `etch_end_selection_group` and default descendant `<Text>` nodes to `selectable = true` so users can drag-select and copy across chat bubbles, logs, and multi-block layouts.
+- **Layout & Responsive Auto-Grid**: `position="fixed|sticky"` and `cls="fixed"` / `cls="sticky"` map to `ETCH_POSITION_FIXED` / `ETCH_POSITION_STICKY`; `scrollWithParent` / `cls="scroll-with-parent"` maps to `EtchBoxDesc::absolute_scrolls_with_parent`; `gridCols="repeat(auto-fill, minmax(200px, 1fr))"` and `repeat(auto-fit, ...)` (and `cls="grid-cols-[...]"`) compute responsive column tracks from measured container width on Etch's frame arena.
+- **`<CanvasPath>` Fill Rules & Strokes**: Both declarative `<CanvasPath>` and `onPaint` `ctx.path(...)` accept `fillRule="nonzero|evenodd"`, `strokeCap="round|butt|square"`, `strokeJoin="round|miter|bevel"`, and `strokeDash={[on, off]}` (or `dashOn`/`dashOff`), forwarding directly to `EtchFilledPathDesc`.
+
+---
+
+## 13. Architecture Modularization & Typed Spec Contract
+
+- **Legacy `<Chart>` Removal**: `INLAY_UI_CHART` and `<Chart>` are removed across the C99 ABI, runtime, inspector, and `.d.ts` declarations; charts use `<Canvas>` (`<CanvasArea>`, `<CanvasPolyline>`, `<CanvasRing>`, `onPaint`).
+- **Explicit Domain Specs & Zero Flag Overloading**: Deleted `NodeStyle::item_count`, `Cf2PositionAbsolute`, `Cf2PositionRelative`, `Nf2Bare`, and `Nf2Leaf` while preserving `sizeof(NodeStyle) == 128`. Widget state (`VirtualListSpec::mode`/`model_name`, `TableSpec::sticky_header`/`numeric_mask`, `TreeSpec`, `TreeItemSpec`, `TermWidgetSpec::title`/`cell_width_px`/`show_chrome_mode`, `AvatarSpec::squircle`, `CoreNodeExtra::flags2`/`slot_props_json`) lives in typed fields rather than bit-packed flags or `ColdVisualStyle::placeholder`.
+- **Transactional `RebuildTreePools` & Modular Widgets**: All per-rebuild pools swap atomically through `RebuildTreePools` (`inlay_ui_reset_rebuild_pools`, `inlay_ui_destroy_rebuild_pools`, `inlay_ui_commit_staged_pools`, `inlay_ui_destroy_transient_state`), eliminating staged HMR `form_states` leaks and preserving measured `@container` widths across hot reloads. Extended widgets are split into `src/inlay_ui_widgets_data.cpp`, `src/inlay_ui_widgets_overlays.cpp`, `src/inlay_ui_widgets_content.cpp`, and `src/inlay_ui_canvas.cpp` sharing `src/inlay_ui_widgets_internal.h`.
+- **Modernized `inlay_genui`**: Declarative GenUI JSON supports `icon`, `kbd`, `avatar`, `select`/`option`, and `tabs`/`tab` plus safe `name` and `variant` string props under the existing strict allowlist.
