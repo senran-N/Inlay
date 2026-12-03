@@ -1,0 +1,198 @@
+# Inlay in 5 Minutes
+
+You can use **Inlay** in two ways:
+1. **Pure TSX Desktop App (`inlay-dev`)** — write multi-file TypeScript/TSX with instant hot reload and zero C++ boilerplate.
+2. **Embedded C99 / C++20 Library (`Inlay::inlay`)** — host reactive `InlaySurface` panels and streaming `InlayDoc` views inside your own native application.
+
+---
+
+## Path A: Build a Multi-File TSX Desktop App (`inlay-dev`)
+
+### 1. Scaffold & Launch
+
+```sh
+./build/inlay-dev init my-app
+./build/inlay-dev my-app
+```
+
+`inlay-dev init` creates an entry `index.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts` so VS Code / Cursor / Zed give full TypeScript autocomplete out of the box — with **no `npm install` or `node_modules`**.
+
+### 2. Edit `my-app/index.tsx` Live
+
+Save changes in your editor while `inlay-dev` is running; the staged HMR VM reloads in place while preserving your `useState` values:
+
+```tsx
+interface Task {
+  id: string;
+  title: string;
+  done: boolean;
+}
+
+export function render() {
+  const [query, setQuery] = useState<string>('');
+  const [tasks, setTasks] = useState<Task[]>([
+    { id: '1', title: 'Try pressing F12 for the Node Inspector', done: false },
+    { id: '2', title: 'Press Ctrl+Shift+L to switch Light / Dark', done: true },
+  ]);
+
+  const trend: [number, number][] = [[0, 42], [40, 28], [80, 34], [120, 16], [160, 10]];
+
+  return (
+    <Col cls="w-full h-full bg-canvas p-6 gap-4">
+      {/* Focus-within command bar */}
+      <InputGroup cls="w-full h-9 px-3 gap-2 items-center rounded-md bg-surface border border-subtle focus-within:border-accent">
+        <Icon name="search" size={14} cls="text-muted" />
+        <Input
+          variant="bare"
+          cls="flex-1"
+          value={query}
+          onChange={setQuery}
+          placeholder="Add a task and press Enter..."
+          onSubmit={() => {
+            if (!query.trim()) return;
+            setTasks(prev => [{ id: String(Date.now()), title: query.trim(), done: false }, ...prev]);
+            setQuery('');
+          }}
+        />
+        <Kbd>↵</Kbd>
+      </InputGroup>
+
+      {/* GPU 2D Vector Sparkline (0 idle JS ticks) */}
+      <Card cls="w-full p-4 flex-row items-center justify-between">
+        <Col cls="gap-1">
+          <Text cls="text-xs text-muted">GPU Frame Time</Text>
+          <Text cls="text-lg font-semibold">0.21 ms</Text>
+        </Col>
+        <Canvas width={160} height={48} viewBox="0 0 160 48">
+          <CanvasArea points={trend} baselineY={46} topColor="#6366f155" bottomColor="#6366f100" />
+          <CanvasPolyline points={trend} color="var(--etch-accent)" thickness={2} />
+        </Canvas>
+      </Card>
+
+      {/* Animated FLIP task list with zero-JS group-hover actions */}
+      <Col cls="w-full gap-2 animate-children">
+        {tasks.map(t => (
+          <Row
+            key={t.id}
+            group
+            cls="w-full px-3.5 py-2.5 rounded-md bg-surface border border-line items-center justify-between"
+          >
+            <Checkbox
+              checked={t.done}
+              label={t.title}
+              onChange={(checked: boolean) =>
+                setTasks(prev => prev.map(x => (x.id === t.id ? { ...x, done: checked } : x)))
+              }
+            />
+            <Button
+              variant="ghost"
+              icon="trash"
+              cls="w-7 h-7 p-0 opacity-0 group-hover:opacity-100 text-muted hover:text-primary"
+              onClick={() => setTasks(prev => prev.filter(x => x.id !== t.id))}
+            />
+          </Row>
+        ))}
+      </Col>
+    </Col>
+  );
+}
+```
+
+### Handy `inlay-dev` Shortcuts & Flags
+- **`F12`**: Toggle the live Declarative Node Inspector (`Ctrl+Shift+C` to pick an element on screen).
+- **`Ctrl+Shift+L`**: Toggle Dark and Light themes.
+- **`F11`**: Show/hide the compact dev toolbar (`--chromeless` starts hidden).
+- **`--headless out.png`**: Render deterministically offscreen and save a PNG screenshot for CI or visual review.
+
+---
+
+## Path B: Embed `InlaySurface` & `InlayDoc` in C++20 / C99
+
+When writing a native host in C, C++, Rust, or Zig, bind C callbacks to `action(name, payload)` and stream UTF-8 chunks directly into `InlayDoc`:
+
+```cpp
+#include <inlay/inlay.h>
+#include <SDL3/SDL.h>
+
+int main() {
+    if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
+
+    SDL_Window* win = etch::create_desktop_window("Embedded Inlay", 900, 600, SDL_WINDOW_RESIZABLE);
+    etch::Context* ctx = etch::create_context({.window = win});
+
+    // 1. Streaming Markdown + Math + Mermaid document
+    InlayDoc* doc = inlay::create_doc(ctx);
+    inlay_doc_append_utf8(doc, etch_str_cstr(
+        "## Streaming Native Report\n\n"
+        "- Quadratic roots: $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$\n"
+        "~~~mermaid\nflowchart LR\n  Host --> Inlay --> Etch\n~~~\n"));
+
+    // 2. Reactive TSX surface bound to that native document
+    InlaySurfaceDesc sdesc = inlay_surface_desc_default();
+    InlaySurface* surface = inlay::create_surface(ctx, &sdesc);
+    inlay_surface_bind_document(surface, etch_str_cstr("report"), doc);
+    inlay_surface_bind_action(surface, etch_str_cstr("appendChunk"),
+        [](InlaySurface*, EtchStr, void* ud) {
+            inlay_doc_append_utf8(static_cast<InlayDoc*>(ud),
+                                  etch_str_cstr("\n> Appended from native C++ host!\n"));
+        }, doc);
+
+    inlay_surface_set_script(surface, etch_str_cstr(R"TSX(
+        export function render() {
+          return (
+            <Col cls="w-full h-full bg-canvas p-5 gap-3">
+              <Row cls="w-full justify-between items-center">
+                <Text cls="text-lg font-semibold">Native C++ + TSX Bridge</Text>
+                <Button variant="primary" icon="plus" onClick={() => action('appendChunk')}>
+                  Stream Chunk
+                </Button>
+              </Row>
+              <Doc document="report" cls="w-full flex-1" />
+            </Col>
+          );
+        }
+    )TSX"));
+
+    uint64_t prev = SDL_GetTicksNS();
+    for (bool running = true; running;) {
+        SDL_Event ev;
+        if (!etch::wait_events(ctx, &ev, inlay_surface_next_timer_ms(surface))) break;
+        do {
+            etch::process_event(ctx, ev);
+            if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                running = false;
+        } while (SDL_PollEvent(&ev));
+        if (!running) break;
+
+        uint64_t now = SDL_GetTicksNS();
+        float dt = float(double(now - prev) / 1e9);
+        prev = now;
+
+        etch::begin_window_frame(ctx, win, dt);
+        InlaySurfaceViewDesc vdesc = inlay_surface_view_desc_default();
+        vdesc.id = etch::id("root-surface");
+        inlay::surface_view(surface, &vdesc);
+        etch::end_window_frame(ctx);
+        etch::render_window(ctx);
+    }
+
+    inlay_surface_bind_document(surface, etch_str_cstr("report"), nullptr);
+    inlay_surface_destroy(surface);
+    inlay_doc_destroy(doc);
+    etch::destroy_context(ctx);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}
+```
+
+> [!IMPORTANT]
+> Always unbind borrowed host objects (`inlay_surface_bind_document(..., nullptr)`, `inlay_surface_bind_text_buffer(..., nullptr)`) before destroying them while a surface is still alive, and pass `inlay_surface_next_timer_ms(surface)` to `etch::wait_events` so JS `setTimeout` timers wake the event loop cleanly without polling.
+
+---
+
+## Next Steps
+
+- **Full TSX Component & Styling Reference**: [docs/CONSUMER_UI_AUTHORING_SPEC.md](CONSUMER_UI_AUTHORING_SPEC.md)
+- **Full Native Workbench Example**: [examples/cromma_workbench_demo.cpp](../examples/cromma_workbench_demo.cpp)
+- **Public C99 ABI Reference**: [include/inlay/inlay_c.h](../include/inlay/inlay_c.h)

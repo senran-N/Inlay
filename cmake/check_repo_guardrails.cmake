@@ -9,7 +9,7 @@ file(GLOB_RECURSE source_vectors "${ROOT}/src/*.vectors.png"
 foreach(path IN LISTS root_pngs source_vectors)
  message(FATAL_ERROR "${path}: directory/artifact hygiene rule")
 endforeach()
-foreach(name LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md CLAUDE.md AGENTS.md)
+foreach(name LICENSE THIRD_PARTY_NOTICES.md README.md docs/QUICKSTART.md CHANGELOG.md CLAUDE.md AGENTS.md)
  if(NOT EXISTS "${ROOT}/${name}")
   message(FATAL_ERROR "${name}: required documentation missing")
  endif()

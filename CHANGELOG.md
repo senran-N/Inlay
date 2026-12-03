@@ -4,9 +4,13 @@ All notable changes to **Inlay** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-> **Versioning Policy**: Day-to-day features, bugfixes, and refactors accumulate under `## [Unreleased]` without bumping `INLAY_VERSION_*`, `project(inlay VERSION ...)`, or `INLAY_ABI_VERSION`. Version numbers are bumped only when explicitly cutting a release.
+> **Versioning Policy**: Day-to-day features, bugfixes, and refactors accumulate under `[Unreleased]` without bumping `INLAY_VERSION_*`, `project(inlay VERSION ...)`, or `INLAY_ABI_VERSION`. Version numbers are bumped only when explicitly cutting a release.
 
 ## [Unreleased]
+
+### Documentation
+
+- Streamline `README.md` with an inline TSX example, Mermaid architecture diagram, and documentation map, add the `docs/QUICKSTART.md` 5-minute guide (`inlay-dev` + C/C++ embedding), and remove brittle hardcoded capacity numbers from `AGENTS.md`, `CLAUDE.md`, and `docs/CONSUMER_UI_AUTHORING_SPEC.md` in favor of source constants and automated tests.
 
 ## [0.1.0] - 2026-12-03
 
