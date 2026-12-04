@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Resolve Markdown reference links when their definitions arrive across separate appends.
 - Keep visible `VirtualList` windows independent when multiple lists refill in one frame.
 - Update container queries inside memoized components when the measured container width changes.
+- Preserve in-memory and host-backed `localStorage` when hot reload rejects a candidate.
 
 ### Performance
 

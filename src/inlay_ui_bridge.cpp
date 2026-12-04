@@ -5,6 +5,12 @@
 #include <cstdio>
 #include <cstring>
 
+struct LocalStorageMutation {
+    LocalStorageMutation* previous;
+    EtchStr key;
+    EtchStr value;
+};
+
 namespace {
 
 inline SurfaceStorage* ext(InlaySurface* s) noexcept { return inlay_ui_ext(s); }
@@ -1340,26 +1346,104 @@ static JSValue js_atob(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     return res;
 }
 
-static SurfaceStorage* ls_owner(JSContext* js) noexcept {
-    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    if (!s) return nullptr;
-    InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
-    return ext(target);
+static SurfaceStorage* ls_owner(SurfaceStorage* storage) noexcept {
+    return storage->host_surface ? ext(storage->host_surface) : storage;
+}
+
+static void ls_clear_mirror(SurfaceStorage* storage) {
+    for (uint32_t i = 0u; i < storage->ls_count; ++i) {
+        SDL_free(storage->ls_entries[i].key);
+        SDL_free(storage->ls_entries[i].value);
+    }
+    storage->ls_count = 0u;
+}
+
+static bool ls_prepare_mirror(JSContext* js, SurfaceStorage* stage, const SurfaceStorage* owner) {
+    if (stage == owner || stage->ls_entries) return true;
+    const uint32_t needed = owner->ls_count ? owner->ls_count : 1u;
+    if (inlay_grow_pod(stage->ls_entries, stage->ls_cap, needed, kLocalStorageInitCap, kLocalStorageHardCap)) {
+        for (; stage->ls_count < owner->ls_count; ++stage->ls_count) {
+            const auto& original = owner->ls_entries[stage->ls_count];
+            char* key = SDL_strdup(original.key);
+            char* value = SDL_strdup(original.value);
+            if (key && value) {
+                stage->ls_entries[stage->ls_count] = {key, value};
+            } else {
+                SDL_free(key);
+                SDL_free(value);
+                break;
+            }
+        }
+        if (stage->ls_count == owner->ls_count) return true;
+        ls_clear_mirror(stage);
+        SDL_free(stage->ls_entries);
+        stage->ls_entries = nullptr;
+        stage->ls_cap = 0u;
+    }
+    JS_ThrowOutOfMemory(js);
+    return false;
+}
+
+static void ls_apply_host(SurfaceStorage* owner, EtchStr key, EtchStr value) {
+    if (value.chars) {
+        if (owner->storage_set_fn) (void)owner->storage_set_fn(key, value, owner->storage_user);
+    } else {
+        if (owner->storage_remove_fn) (void)owner->storage_remove_fn(key, owner->storage_user);
+    }
+}
+
+static bool ls_mutate(JSContext* js, SurfaceStorage* stage, SurfaceStorage* owner, EtchStr key, EtchStr value) {
+    if (stage == owner) {
+        ls_apply_host(owner, key, value);
+        return true;
+    }
+    if (!owner->storage_set_fn && !owner->storage_remove_fn) return true;
+    const size_t key_bytes = size_t(key.length) + 1u;
+    const size_t value_bytes = value.chars ? size_t(value.length) + 1u : 0u;
+    auto* mutation = static_cast<LocalStorageMutation*>(js_malloc(js, sizeof(LocalStorageMutation) + key_bytes + value_bytes));
+    if (!mutation) return false;
+    auto* bytes = reinterpret_cast<char*>(mutation + 1);
+    std::memcpy(bytes, key.chars, key_bytes);
+    if (value_bytes) std::memcpy(bytes + key_bytes, value.chars, value_bytes);
+    *mutation = {
+        stage->ls_mutations,
+        {bytes, key.length, false},
+        {value_bytes ? bytes + key_bytes : nullptr, value.length, false},
+    };
+    stage->ls_mutations = mutation;
+    return true;
+}
+
+static void ls_discard_mutations(JSContext* js, SurfaceStorage* stage, LocalStorageMutation* keep) {
+    while (stage->ls_mutations != keep) {
+        auto* mutation = stage->ls_mutations;
+        stage->ls_mutations = mutation->previous;
+        js_free(js, mutation);
+    }
 }
 
 static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    auto* stg = ls_owner(js);
-    if (!stg || argc < 1) return JS_NULL;
+    auto* stage = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    if (argc < 1) return JS_NULL;
+    auto* owner = ls_owner(stage);
     size_t klen = 0u;
     const char* key = JS_ToCStringLen(js, &klen, argv[0]);
     if (!key) return JS_EXCEPTION;
-    if (stg->storage_get_fn) {
-        const uint32_t cap = 65536u;
+    if (owner->storage_get_fn) {
+        for (auto* mutation = stage->ls_mutations; mutation; mutation = mutation->previous) {
+            const bool writes_host = mutation->value.chars ? owner->storage_set_fn != nullptr : owner->storage_remove_fn != nullptr;
+            if (writes_host && mutation->key.length == klen && std::memcmp(mutation->key.chars, key, klen) == 0) {
+                JS_FreeCString(js, key);
+                const EtchStr value = mutation->value;
+                return value.chars ? JS_NewStringLen(js, value.chars, value.length) : JS_NULL;
+            }
+        }
+        const uint32_t cap = kLocalStorageMaxValueBytes;
         char* buf = static_cast<char*>(SDL_malloc(cap + 1u));
         if (!buf) { JS_FreeCString(js, key); return JS_ThrowOutOfMemory(js); }
         uint32_t out_len = 0u;
-        const bool found = stg->storage_get_fn({key, static_cast<uint32_t>(klen), false},
-                                               buf, cap, &out_len, stg->storage_user);
+        const bool found = owner->storage_get_fn({key, static_cast<uint32_t>(klen), false},
+                                                 buf, cap, &out_len, owner->storage_user);
         JS_FreeCString(js, key);
         if (!found) { SDL_free(buf); return JS_NULL; }
         const uint32_t n = out_len <= cap ? out_len : cap;
@@ -1367,10 +1451,11 @@ static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueCons
         SDL_free(buf);
         return res;
     }
-    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
-        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
+    const auto* mirror = stage->ls_entries ? stage : owner;
+    for (uint32_t i = 0u; i < mirror->ls_count; ++i) {
+        if (std::strcmp(mirror->ls_entries[i].key, key) == 0) {
             JS_FreeCString(js, key);
-            return JS_NewString(js, stg->ls_entries[i].value ? stg->ls_entries[i].value : "");
+            return JS_NewString(js, mirror->ls_entries[i].value);
         }
     }
     JS_FreeCString(js, key);
@@ -1378,21 +1463,24 @@ static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueCons
 }
 
 static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    auto* stg = ls_owner(js);
-    if (!stg || argc < 2) return JS_UNDEFINED;
+    auto* stg = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    if (argc < 2) return JS_UNDEFINED;
     size_t klen = 0u, vlen = 0u;
     const char* key = JS_ToCStringLen(js, &klen, argv[0]);
     if (!key) return JS_EXCEPTION;
     const char* val = JS_ToCStringLen(js, &vlen, argv[1]);
     if (!val) { JS_FreeCString(js, key); return JS_EXCEPTION; }
-    if (klen > 256u || vlen > 65536u) {
+    if (klen > kLocalStorageMaxKeyBytes || vlen > kLocalStorageMaxValueBytes) {
         JS_FreeCString(js, key);
         JS_FreeCString(js, val);
         return JS_ThrowRangeError(js, "localStorage entry exceeds limit");
     }
-    if (stg->storage_set_fn) {
-        (void)stg->storage_set_fn({key, static_cast<uint32_t>(klen), false},
-                                  {val, static_cast<uint32_t>(vlen), false}, stg->storage_user);
+    auto* owner = ls_owner(stg);
+    if (!ls_prepare_mirror(js, stg, owner) ||
+        !ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {val, uint32_t(vlen), false})) {
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_EXCEPTION;
     }
     // Always mirror in local table too so `length` and `key(i)` work consistently.
     for (uint32_t i = 0u; i < stg->ls_count; ++i) {
@@ -1407,7 +1495,7 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
             return JS_UNDEFINED;
         }
     }
-    if (inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, 16u, 256u)) {
+    if (inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, kLocalStorageInitCap, kLocalStorageHardCap)) {
         char* nk = SDL_strdup(key);
         char* nv = SDL_strdup(val);
         if (nk && nv) {
@@ -1423,13 +1511,15 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
 }
 
 static JSValue js_ls_remove_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    auto* stg = ls_owner(js);
-    if (!stg || argc < 1) return JS_UNDEFINED;
+    auto* stg = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    if (argc < 1) return JS_UNDEFINED;
     size_t klen = 0u;
     const char* key = JS_ToCStringLen(js, &klen, argv[0]);
     if (!key) return JS_EXCEPTION;
-    if (stg->storage_remove_fn) {
-        (void)stg->storage_remove_fn({key, static_cast<uint32_t>(klen), false}, stg->storage_user);
+    auto* owner = ls_owner(stg);
+    if (!ls_prepare_mirror(js, stg, owner) || !ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {})) {
+        JS_FreeCString(js, key);
+        return JS_EXCEPTION;
     }
     for (uint32_t i = 0u; i < stg->ls_count; ++i) {
         if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
@@ -1444,36 +1534,75 @@ static JSValue js_ls_remove_item(JSContext* js, JSValueConst, int argc, JSValueC
 }
 
 static JSValue js_ls_clear(JSContext* js, JSValueConst, int, JSValueConst*) {
-    auto* stg = ls_owner(js);
-    if (!stg) return JS_UNDEFINED;
+    auto* stg = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    auto* owner = ls_owner(stg);
+    if (!ls_prepare_mirror(js, stg, owner)) return JS_EXCEPTION;
+    auto* keep = stg->ls_mutations;
     for (uint32_t i = 0u; i < stg->ls_count; ++i) {
-        if (stg->storage_remove_fn && stg->ls_entries[i].key) {
-            (void)stg->storage_remove_fn({stg->ls_entries[i].key,
-                static_cast<uint32_t>(std::strlen(stg->ls_entries[i].key)), false}, stg->storage_user);
+        const char* key = stg->ls_entries[i].key;
+        if (!ls_mutate(js, stg, owner, {key, uint32_t(std::strlen(key)), false}, {})) {
+            ls_discard_mutations(js, stg, keep);
+            return JS_EXCEPTION;
         }
-        SDL_free(stg->ls_entries[i].key);
-        SDL_free(stg->ls_entries[i].value);
     }
-    stg->ls_count = 0u;
+    ls_clear_mirror(stg);
     return JS_UNDEFINED;
 }
 
 static JSValue js_ls_key(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    auto* stg = ls_owner(js);
-    if (!stg || argc < 1) return JS_NULL;
+    auto* stage = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    if (argc < 1) return JS_NULL;
     uint32_t idx = 0u;
-    if (JS_ToUint32(js, &idx, argv[0]) != 0 || idx >= stg->ls_count) return JS_NULL;
-    return JS_NewString(js, stg->ls_entries[idx].key ? stg->ls_entries[idx].key : "");
+    if (JS_ToUint32(js, &idx, argv[0]) != 0) return JS_EXCEPTION;
+    const auto* mirror = stage->ls_entries ? stage : ls_owner(stage);
+    return idx < mirror->ls_count ? JS_NewString(js, mirror->ls_entries[idx].key) : JS_NULL;
 }
 
 static JSValue js_ls_length(JSContext* js, JSValueConst, int, JSValueConst*) {
-    auto* stg = ls_owner(js);
-    return JS_NewUint32(js, stg ? stg->ls_count : 0u);
+    auto* stage = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
+    const auto* mirror = stage->ls_entries ? stage : ls_owner(stage);
+    return JS_NewUint32(js, mirror->ls_count);
 }
 
 
 
 } // namespace
+
+void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage) {
+    auto* owner = ext(live);
+    auto* candidate = ext(stage);
+    if (!candidate->ls_entries) return;
+    ls_clear_mirror(owner);
+    SDL_free(owner->ls_entries);
+    owner->ls_entries = candidate->ls_entries;
+    owner->ls_count = candidate->ls_count;
+    owner->ls_cap = candidate->ls_cap;
+    candidate->ls_entries = nullptr;
+    candidate->ls_count = 0u;
+
+    LocalStorageMutation* first = nullptr;
+    while (candidate->ls_mutations) {
+        auto* mutation = candidate->ls_mutations;
+        candidate->ls_mutations = mutation->previous;
+        mutation->previous = first;
+        first = mutation;
+    }
+    live->running = true;
+    while (first) {
+        auto* mutation = first;
+        first = mutation->previous;
+        ls_apply_host(owner, mutation->key, mutation->value);
+        js_free(live->js, mutation);
+    }
+    live->running = false;
+}
+
+void inlay_ui_discard_storage_stage(InlaySurface* stage) {
+    auto* candidate = ext(stage);
+    ls_clear_mirror(candidate);
+    SDL_free(candidate->ls_entries);
+    ls_discard_mutations(stage->js, candidate, nullptr);
+}
 
 bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload) {
     return check_action_authorized_impl(s, name, payload);

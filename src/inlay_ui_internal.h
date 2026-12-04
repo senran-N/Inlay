@@ -46,6 +46,10 @@ inline constexpr uint32_t kSlotInitCap = 8u;
 inline constexpr uint32_t kSlotHardCap = 512u;
 inline constexpr uint32_t kTimerInitCap = 16u;
 inline constexpr uint32_t kTimerHardCap = 1024u;
+inline constexpr uint32_t kLocalStorageInitCap = 16u;
+inline constexpr uint32_t kLocalStorageHardCap = 256u;
+inline constexpr size_t kLocalStorageMaxKeyBytes = 256u;
+inline constexpr uint32_t kLocalStorageMaxValueBytes = 65536u;
 inline constexpr uint32_t kMemoCacheInitCap = 32u;
 inline constexpr uint32_t kMemoCacheHardCap = 512u;
 inline constexpr uint32_t kMaxMemoSubtreeNodes = 4096u;
@@ -1949,6 +1953,8 @@ struct FocusWithinFrameEntry {
     bool any_descendant_focused;
 };
 
+struct LocalStorageMutation;
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
     double last_hmr_check_ms;
@@ -2016,6 +2022,7 @@ struct SurfaceStorage {
     LocalStorageEntry* ls_entries;
     uint32_t ls_count;
     uint32_t ls_cap;
+    LocalStorageMutation* ls_mutations;
     uint64_t uuid_seq;
     uint32_t* node_drawn_ids;
     uint32_t  node_drawn_cap;
@@ -2295,6 +2302,8 @@ void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueCons
 void inlay_ui_sync_state_json(InlaySurface* s);
 bool inlay_ui_rebuild(InlaySurface* s, bool eager_state);
 void inlay_ui_clear_context(InlaySurface* s);
+void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
+void inlay_ui_discard_storage_stage(InlaySurface* stage);
 void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
 void inlay_ui_record_container_width(InlaySurface* s, uint32_t path_id, float width_px) noexcept;
 TextSlice inlay_ui_copy_text_slice(InlaySurface* s, JSValueConst value);

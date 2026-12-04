@@ -981,6 +981,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
 
     auto destroy_staged = [&]() noexcept {
         release_borrowed();
+        inlay_ui_discard_storage_stage(st);
         if (staged->async_actions) {
             if (st->js) {
                 for (uint32_t i = 0u; i < staged->async_action_cap; ++i) {
@@ -1171,6 +1172,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     SDL_free(live_ext->reload_error);
     live_ext->reload_error = nullptr;
 
+    inlay_ui_commit_storage_stage(s, st);
     destroy_staged();
     etch_request_redraw(s->etch);
     return true;

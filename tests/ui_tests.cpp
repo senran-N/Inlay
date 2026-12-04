@@ -533,6 +533,106 @@ bool str_eq(EtchStr s, const char *lit) {
     const size_t n = std::strlen(lit);
     return s.chars && s.length == n && !std::memcmp(s.chars, lit, n);
 }
+
+bool test_hmr_storage(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* path) {
+    struct HostStorage {
+        InlaySurface* surface;
+        char theme[16];
+        char operations[16];
+        uint32_t count;
+        bool saw_committed_view;
+    };
+    auto get = [](EtchStr key, char* out, uint32_t cap, uint32_t* length, void* user) {
+        const auto& host = *static_cast<HostStorage*>(user);
+        const auto size = std::strlen(host.theme);
+        if (!str_eq(key, "theme") || size == 0u || size > cap) return false;
+        std::memcpy(out, host.theme, size);
+        *length = static_cast<uint32_t>(size);
+        return true;
+    };
+    auto set = [](EtchStr key, EtchStr value, void* user) {
+        auto& host = *static_cast<HostStorage*>(user);
+        if (host.count < sizeof(host.operations) - 1u) host.operations[host.count++] = key.chars[0];
+        if (str_eq(key, "theme") && value.length < sizeof(host.theme)) {
+            std::memcpy(host.theme, value.chars, value.length);
+            host.theme[value.length] = '\0';
+        }
+        if (str_eq(value, "committed")) {
+            uint32_t count = 0u;
+            const auto* nodes = inlay_surface_nodes(host.surface, &count);
+            host.saw_committed_view = count == 1u && str_eq(nodes[0].text, "committed") &&
+                !inlay_surface_dispatch(host.surface, ETCH_STR_LIT("read"), ETCH_STR_LIT("null"));
+        }
+        return true;
+    };
+    auto remove = [](EtchStr key, void* user) {
+        auto& host = *static_cast<HostStorage*>(user);
+        if (host.count < sizeof(host.operations) - 1u) host.operations[host.count++] = key.chars[0] - 'a' + 'A';
+        if (str_eq(key, "theme")) host.theme[0] = '\0';
+        return true;
+    };
+    static constexpr char rejected[] = R"JS(
+function render() {
+  localStorage.setItem('theme', 'temporary');
+  if (localStorage.getItem('theme') !== 'temporary') throw Error('missing staged write');
+  localStorage.clear();
+  if (localStorage.getItem('theme') !== null || localStorage.length) throw Error('missing staged clear');
+  throw Error('reject after staging');
+}
+)JS";
+    static constexpr char accepted[] = R"JS(
+localStorage.setItem('theme', 'first');
+localStorage.setItem('aux', 'a');
+localStorage.setItem('late', 'b');
+localStorage.removeItem('aux');
+if (localStorage.length !== 2 || localStorage.key(0) !== 'theme' || localStorage.key(1) !== 'late')
+  throw Error('wrong staged key order');
+localStorage.clear();
+localStorage.setItem('theme', 'committed');
+function render() {
+  return ui.text(localStorage.getItem('theme'));
+}
+function onEvent(n,v,s) { s.theme=localStorage.getItem('theme'); s.keys=localStorage.length; }
+)JS";
+    bool ok = true;
+    for (int with_hooks = 0; with_hooks < 2; ++with_hooks) {
+        auto* surface = inlay_surface_create(ctx, &desc);
+        if (!surface) return check(false, "HMR storage surface");
+        HostStorage host = {surface, {}, {}, 0u, false};
+        if (with_hooks) inlay_surface_set_storage_hooks(surface, get, set, remove, &host);
+        ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(
+            "localStorage.setItem('theme','live');"
+            "function render(){return ui.text(localStorage.getItem('theme'));}"
+            "function onEvent(n,v,s){s.theme=localStorage.getItem('theme');s.keys=localStorage.length;}")),
+            "initial HMR storage value");
+        ok &= check(write_file(path, rejected) && !inlay_surface_enable_hmr(surface, path) &&
+                        inlay_surface_error(surface).chars &&
+                        std::strstr(inlay_surface_error(surface).chars, "reject after staging"),
+                    "rejected HMR candidate reads its own storage writes and clears");
+        ok &= check(inlay_surface_dispatch(surface, ETCH_STR_LIT("read"), ETCH_STR_LIT("null")) &&
+                        str_eq(inlay_surface_state_json(surface), "{\"theme\":\"live\",\"keys\":1}"),
+                    "rejected HMR preserves the live storage value and keys");
+        if (with_hooks) {
+            ok &= check(std::strcmp(host.operations, "t") == 0 && std::strcmp(host.theme, "live") == 0,
+                        "rejected HMR never calls host storage mutators");
+        }
+        ok &= check(write_file(path, accepted) && inlay_surface_poll_hmr(surface), "accept HMR with storage mutations");
+        uint32_t count = 0u;
+        const auto* nodes = inlay_surface_nodes(surface, &count);
+        ok &= check(count == 1u && str_eq(nodes[0].text, "committed"), "accepted HMR renders staged storage value");
+        ok &= check(inlay_surface_dispatch(surface, ETCH_STR_LIT("read"), ETCH_STR_LIT("null")) &&
+                        str_eq(inlay_surface_state_json(surface), "{\"theme\":\"committed\",\"keys\":1}"),
+                    "accepted HMR publishes the stored value and keys");
+        if (with_hooks) {
+            ok &= check(std::strcmp(host.operations, "ttalATLt") == 0 &&
+                            std::strcmp(host.theme, "committed") == 0 && host.saw_committed_view,
+                        "accepted HMR replays host storage mutations in order after the view commits");
+        }
+        inlay_surface_destroy(surface);
+    }
+    return ok;
+}
+
 bool test_expressive_surface_and_bridges(EtchContext *ctx, const InlaySurfaceDesc &desc) {
     auto *s = inlay_surface_create(ctx, &desc);
     if (!s)
@@ -6059,6 +6159,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     bool ok = reactive_controls(context, functional_desc);
+    if (argc > 1) ok &= test_hmr_storage(context, functional_desc, argv[1]);
     ok &= async_action_lifecycle(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= styled_surface_controls(context, functional_desc);
     ok &= expanded_surface_primitives(context, functional_desc);
