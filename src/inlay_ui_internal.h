@@ -56,6 +56,7 @@ inline constexpr uint32_t kFormStateHardCap = 256u;
 inline constexpr uint16_t kNf2Container = uint16_t(1u << 13);
 inline constexpr uint32_t kContainerWidthInitCap = 16u;
 inline constexpr uint32_t kContainerWidthHardCap = 512u;
+inline constexpr uint32_t kVListCacheMinRetained = 16u;
 inline constexpr uint32_t kPresenceSnapInitCap = 8u;
 inline constexpr uint32_t kPresenceSnapHardCap = 128u;
 inline constexpr size_t kMaxPresenceSnapTotalBytes = 2u * 1024u * 1024u;
@@ -721,6 +722,7 @@ enum VirtualListMode : uint8_t {
 
 struct VirtualListSpec {
     uint32_t path_id;
+    uint32_t cache_slot;
     uint32_t total_count;
     uint32_t window_start;
     float item_height_px;
@@ -1487,6 +1489,7 @@ struct WidgetEvent {
 struct WidgetEvents {
     WidgetEvent* first;
     WidgetEvent* last;
+    bool vlist_refill;
 };
 
 enum BadgeVariant : uint8_t {
@@ -2374,6 +2377,7 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
 void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint32_t parent_id,
                               const EtchTheme& theme, bool use_layer, WidgetEvents* events);
 void inlay_ui_free_widget_caches(InlaySurface* s) noexcept;
+void inlay_ui_prepare_vlist_cache(InlaySurface* s) noexcept;
 void inlay_ui_trim_document_cache(InlaySurface* s) noexcept;
 
 // F12 Inspector console ring helpers (src/inlay_ui_inspector.cpp)

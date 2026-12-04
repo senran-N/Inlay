@@ -36,11 +36,11 @@ ModelSelectionEntry* find_or_add_model_selection(InlaySurface* s, uint32_t eleme
 }
 
 
-VirtualListWinEntry* find_vlist_cache(InlaySurface* s, uint32_t id) noexcept {
+uint32_t find_vlist_cache_slot(const InlaySurface* s, uint32_t id) noexcept {
     for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
-        if (s->vlist_cache[i].element_id == id) return &s->vlist_cache[i];
+        if (s->vlist_cache[i].element_id == id) return i;
     }
-    return nullptr;
+    return INLAY_UI_NONE;
 }
 
 inline uint32_t vlist_row_hash(uint32_t row_idx) noexcept {
@@ -120,33 +120,37 @@ void vlist_set_measured_height(VirtualListWinEntry* win, uint32_t row_idx, float
     }
 }
 
-VirtualListWinEntry* find_or_add_vlist_cache(InlaySurface* s, uint32_t id,
-                                             uint32_t init_first, uint32_t init_end) noexcept {
-    if (auto* existing = find_vlist_cache(s, id)) {
-        existing->last_used_frame = s->frame_counter;
-        return existing;
+VirtualListWinEntry* find_or_add_vlist_cache(InlaySurface* s, VirtualListSpec& spec,
+                                           uint32_t child_count) noexcept {
+    if (spec.cache_slot >= s->vlist_cache_count ||
+        s->vlist_cache[spec.cache_slot].element_id != spec.path_id) {
+        spec.cache_slot = find_vlist_cache_slot(s, spec.path_id);
     }
-    VirtualListWinEntry* entry = nullptr;
-    if (s->vlist_cache_count < kVListCacheCap) {
-        if (!inlay_grow_pod(s->vlist_cache, s->vlist_cache_cap, s->vlist_cache_count + 1u, 4u, kVListCacheCap))
-            return nullptr;
-        entry = &s->vlist_cache[s->vlist_cache_count++];
-        *entry = {};
+    if (spec.cache_slot != INLAY_UI_NONE) {
+        auto& existing = s->vlist_cache[spec.cache_slot];
+        existing.last_used_frame = s->frame_counter;
+        return &existing;
+    }
+    if (s->vlist_cache_count < s->vlist_cache_cap) {
+        spec.cache_slot = s->vlist_cache_count++;
     } else {
-        uint32_t victim = 0u;
-        for (uint32_t i = 1u; i < s->vlist_cache_count; ++i) {
-            if (s->vlist_cache[i].last_used_frame < s->vlist_cache[victim].last_used_frame)
-                victim = i;
+        uint64_t oldest = s->frame_counter;
+        for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
+            if (s->vlist_cache[i].last_used_frame < oldest) {
+                oldest = s->vlist_cache[i].last_used_frame;
+                spec.cache_slot = i;
+            }
         }
-        entry = &s->vlist_cache[victim];
-        SDL_free(entry->measured_rows);
-        *entry = {};
+        if (spec.cache_slot == INLAY_UI_NONE) return nullptr;
+        SDL_free(s->vlist_cache[spec.cache_slot].measured_rows);
     }
-    entry->element_id = id;
-    entry->first_index = init_first;
-    entry->end_index = init_end;
-    entry->last_used_frame = s->frame_counter;
-    return entry;
+    auto& entry = s->vlist_cache[spec.cache_slot];
+    entry = {};
+    entry.element_id = spec.path_id;
+    entry.first_index = spec.window_start;
+    entry.end_index = spec.window_start + child_count;
+    entry.last_used_frame = s->frame_counter;
+    return &entry;
 }
 
 TableSortCache* find_or_add_table_sort_cache(InlaySurface* s, uint32_t id) noexcept {
@@ -345,6 +349,7 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
 
     VirtualListSpec spec = {};
     spec.path_id = path_id;
+    spec.cache_slot = INLAY_UI_NONE;
     spec.item_height_px = 36.f;
     spec.row_gap_px = (st.flags & NfHasGap) ? std::fmax(0.f, st.gap) : 0.f;
     spec.overscan_rows = 8u;
@@ -361,10 +366,10 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
             if (JS_HasException(s->js)) return false;
         }
 
-        bool has_win_start = inlay_ui_opt_uint_prop(s, props, "windowStart", 10000000u, &spec.window_start);
+        const bool has_win_start = inlay_ui_opt_uint_prop(s, props, "windowStart", 10000000u, &spec.window_start);
         if (JS_HasException(s->js)) return false;
         if (!has_win_start) {
-            has_win_start = inlay_ui_opt_uint_prop(s, props, "firstIndex", 10000000u, &spec.window_start);
+            inlay_ui_opt_uint_prop(s, props, "firstIndex", 10000000u, &spec.window_start);
             if (JS_HasException(s->js)) return false;
         }
 
@@ -420,11 +425,7 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
             const JSValue render_fn = JS_GetPropertyStr(s->js, props, "renderItem");
             if (JS_IsFunction(s->js, render_fn)) {
                 spec.mode = VListRenderItem;
-                if (!has_win_start) {
-                    if (const auto* win = find_vlist_cache(s, path_id)) {
-                        spec.window_start = win->first_index;
-                    }
-                }
+                spec.cache_slot = find_vlist_cache_slot(s, path_id);
             }
             JS_FreeValue(s->js, render_fn);
 
@@ -892,7 +893,7 @@ void draw_vlist_standard_row(uint32_t row_id, float row_h, float font_px, uint16
 void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
                               uint32_t id, const EtchTheme& theme, WidgetEvents* events) {
     if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.vlist_spec_count) return;
-    const VirtualListSpec& spec = s->tree.vlist_specs[st.ext_idx];
+    VirtualListSpec& spec = s->tree.vlist_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
     const bool model_mode = (spec.mode == VListModel) && spec.model_name.len > 0u;
@@ -1047,9 +1048,8 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
 
     // Windowed child / renderItem mode (keyed by root-relative spec.path_id so separate panes never collide).
     const bool has_on_range = has_event(spec.on_range_action, spec.on_range_handler);
-    const uint32_t cache_key = spec.path_id ? spec.path_id : id;
     VirtualListWinEntry* win = (has_render_item || has_on_range || spec.variable_height)
-        ? find_or_add_vlist_cache(s, cache_key, spec.window_start, spec.window_start + child_count)
+        ? find_or_add_vlist_cache(s, spec, child_count)
         : nullptr;
     if (win) {
         if (spec.variable_height) {
@@ -1139,6 +1139,7 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
         if (win->first_index != want_first || win->end_index != want_end) {
             win->first_index = want_first;
             win->end_index = want_end;
+            events->vlist_refill |= has_render_item;
             if (has_on_range) {
                 auto jb = frame_json_begin(s->etch, 128u);
                 frame_json_lit(jb, "{\"first\":");
@@ -1885,6 +1886,15 @@ void free_data_widget_caches(InlaySurface* s) noexcept {
 }
 
 } // namespace
+
+void inlay_ui_prepare_vlist_cache(InlaySurface* s) noexcept {
+    if (s->tree.vlist_spec_count == 0u) return;
+    const uint32_t retained = s->desc.max_nodes < kVListCacheMinRetained
+        ? s->desc.max_nodes : kVListCacheMinRetained;
+    const uint32_t needed = s->tree.vlist_spec_count > retained ? s->tree.vlist_spec_count : retained;
+    // Reserve before drawing so nested lists cannot invalidate an outer list's cache entry.
+    inlay_grow_pod(s->vlist_cache, s->vlist_cache_cap, needed, kVListCacheMinRetained, s->desc.max_nodes);
+}
 
 bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
     switch (kind) {

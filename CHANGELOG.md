@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve Markdown block ordering and source ranges through deeply nested quotes and lists.
+- Resolve Markdown reference links when their definitions arrive across separate appends.
+- Keep visible `VirtualList` windows independent when multiple lists refill in one frame.
+
+### Performance
+
+- Append Markdown AST siblings in constant time and evaluate prefix freezing in one pass over projected blocks.
+- Accumulate Mermaid crossing-reduction scores in one pass over virtual edges per sweep.
+
 ### Documentation
 
 - Streamline `README.md` with an inline TSX example, Mermaid architecture diagram, and documentation map, add the `docs/QUICKSTART.md` 5-minute guide (`inlay-dev` + C/C++ embedding), and remove brittle hardcoded capacity numbers from `AGENTS.md`, `CLAUDE.md`, and `docs/CONSUMER_UI_AUTHORING_SPEC.md` in favor of source constants and automated tests.

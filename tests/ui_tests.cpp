@@ -2177,6 +2177,50 @@ function render() {
     ok &= check(inlay_surface_stats(s).js_ticks == vl_idle_ticks,
                 "P1 scrolling static-children VirtualList triggers 0 spurious JS rebuilds");
 
+    static const char many_lists[] = R"JS(
+function render() {
+  return <Col>{Array.from({ length: 20 }, (_, list) => (
+    <VirtualList id={'crowd_' + list} count={200} width={200} height={36} itemHeight={18} overscan={2}
+      renderItem={row => <Button id={'item_' + list + '_' + row} height={18}>{list + ':' + row}</Button>} />
+  ))}</Col>;
+}
+)JS";
+    ok &= check(inlay_surface_set_script(s, {many_lists, uint32_t(sizeof(many_lists) - 1u), true}),
+                "twenty renderItem VirtualLists mount");
+    step();
+    step();
+    nodes = inlay_surface_nodes(s, &cnt);
+    constexpr uint32_t list_count = 20u;
+    constexpr uint32_t middle_list = 10u;
+    ok &= check(has_text(nodes, cnt, "0:0") && has_text(nodes, cnt, "19:0"),
+                "first and last VirtualLists start at the top");
+    etch_begin_frame(ctx, &frame);
+    for (uint32_t i = 0u; i < list_count; ++i) {
+        if (i == middle_list) continue;
+        char name[24];
+        std::snprintf(name, sizeof(name), "crowd_%u", i);
+        etch_set_virtual_list_scroll_offset(find_surface_eid(nodes, cnt, view.id, name),
+                                            double(100u + i) * 18.0, true);
+    }
+    inlay_surface_view(s, &view);
+    etch_end_frame(ctx);
+    step();
+    step();
+    nodes = inlay_surface_nodes(s, &cnt);
+    bool all_rows_drawn = true;
+    for (uint32_t i = 0u; i < list_count; ++i) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "item_%u_%u", i, i == middle_list ? 0u : 100u + i);
+        const uint32_t row = find_surface_eid(nodes, cnt, view.id, name);
+        all_rows_drawn &= row != 0u && etch_element_bounds(row).h > 0.f;
+    }
+    ok &= check(all_rows_drawn, "twenty VirtualLists draw every refilled range and the untouched middle list");
+    const uint64_t many_lists_ticks = inlay_surface_stats(s).js_ticks;
+    for (int i = 0; i < 6; ++i)
+        step();
+    ok &= check(inlay_surface_stats(s).js_ticks == many_lists_ticks,
+                "twenty VirtualLists run zero idle JavaScript ticks after scrolling");
+
     // 3. P1: Sparse JS array watchdog safety (`const a = []; a[0x7FFFFFFF] = 'x'`).
     auto *wd = inlay_surface_create(ctx, nullptr);
     ok &= check(wd != nullptr, "watchdog surface for sparse array checks");

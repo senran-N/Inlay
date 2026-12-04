@@ -4453,13 +4453,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                 const uint32_t total = s->tree.vlist_specs[ext_idx].total_count;
                 uint32_t first = s->tree.vlist_specs[ext_idx].window_start;
                 uint32_t end = first + 48u;
-                const uint32_t cache_key = s->tree.vlist_specs[ext_idx].path_id;
-                for (uint32_t ci = 0u; ci < s->vlist_cache_count; ++ci) {
-                    if (s->vlist_cache[ci].element_id == cache_key) {
-                        first = s->vlist_cache[ci].first_index;
-                        end = s->vlist_cache[ci].end_index;
-                        break;
-                    }
+                const uint32_t cache_slot = s->tree.vlist_specs[ext_idx].cache_slot;
+                if (cache_slot != INLAY_UI_NONE) {
+                    first = s->vlist_cache[cache_slot].first_index;
+                    end = s->vlist_cache[cache_slot].end_index;
                 }
                 if (first > total) first = total;
                 if (end > total) end = total;
@@ -5578,13 +5575,6 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     box.clip_children = true;
     etch_begin_box(&box);
 
-    // Snapshot VirtualList window bounds before draw to detect renderItem window refills (0 idle JS ticks).
-    struct VListSnap { uint32_t id, first, end; };
-    VListSnap vlist_before[16] = {};
-    const uint32_t vlist_before_n = s->vlist_cache_count < 16u ? s->vlist_cache_count : 16u;
-    for (uint32_t i = 0u; i < vlist_before_n; ++i) {
-        vlist_before[i] = {s->vlist_cache[i].element_id, s->vlist_cache[i].first_index, s->vlist_cache[i].end_index};
-    }
     WidgetEvents events = {};
     {
         auto* stg = ext(s);
@@ -5604,6 +5594,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     } else {
         if (const char* message = ext(s)->reload_error) inlay_ui_draw_error_card(s, theme, message, true);
         if (s->tree.node_count > 0u) {
+            inlay_ui_prepare_vlist_cache(s);
             s->drawing = true;
             s->draw_parent_col = true;
             ext(s)->child_consumed_mask = 0u;
@@ -5618,46 +5609,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     etch_end_box();
 
     inlay_ui_trim_document_cache(s);
-    bool vlist_refill = false;
-    if (s->vlist_cache_count > 0u) {
-        for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
-            const auto& cur = s->vlist_cache[i];
-            bool matched_before = false;
-            for (uint32_t j = 0u; j < vlist_before_n; ++j) {
-                if (vlist_before[j].id == cur.element_id) {
-                    matched_before = true;
-                    if (cur.first_index != vlist_before[j].first || cur.end_index != vlist_before[j].end) {
-                        vlist_refill = true;
-                    }
-                    break;
-                }
-            }
-            if (vlist_refill) break;
-            if (!matched_before) {
-                for (uint32_t ni = 0u; ni < s->tree.node_count; ++ni) {
-                    const auto& nd = s->tree.nodes[ni];
-                    if (nd.kind != INLAY_UI_VIRTUAL_LIST) continue;
-                    const auto& nst = s->tree.styles[ni];
-                    if (nst.ext_idx == INLAY_UI_NONE || nst.ext_idx >= s->tree.vlist_spec_count) continue;
-                    if (s->tree.vlist_specs[nst.ext_idx].mode != VListRenderItem) continue;
-                    if (s->tree.vlist_specs[nst.ext_idx].path_id != cur.element_id) continue;
-                    uint32_t built_count = 0u;
-                    for (uint32_t at = nd.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                        ++built_count;
-                    }
-                    const uint32_t built_start = s->tree.vlist_specs[nst.ext_idx].window_start;
-                    if (cur.first_index != built_start || cur.end_index != built_start + built_count) {
-                        vlist_refill = true;
-                        break;
-                    }
-                }
-            }
-            if (vlist_refill) break;
-        }
-    }
-
     const WidgetEvent* dispatch_first = ext(s)->inspector_pick_mode ? nullptr : events.first;
-    if ((dispatch_first || s->pending_state || vlist_refill || ext(s)->needs_container_rebuild) &&
+    if ((dispatch_first || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
         s->js && s->loaded && !s->running) {
         ext(s)->needs_container_rebuild = false;
         run_batch(s, dispatch_first);

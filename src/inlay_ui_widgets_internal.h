@@ -12,7 +12,6 @@
 
 constexpr uint32_t kRetainedDocs = 16u;
 constexpr uint32_t kTermCacheCap = 8u;
-constexpr uint32_t kVListCacheCap = 16u;
 constexpr uint32_t kTableSortCacheCap = 8u;
 constexpr uint32_t kSkeletonCacheCap = 64u;
 constexpr uint32_t kTableCellHardCap = 262144u;
