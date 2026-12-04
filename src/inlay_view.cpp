@@ -1,5 +1,6 @@
 #include "inlay_internal.h"
 #include <SDL3/SDL_timer.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -3192,11 +3193,13 @@ uint32_t row_end(const InlayMeasure* m, const InlayBlock& b, uint32_t block, uin
  return stop;
 }
 
-uint32_t find_list_item_for_offset(const InlayDoc* doc, uint32_t block_idx, uint32_t off) noexcept {
- const auto& bm = doc->block_meta[block_idx];
- for (uint32_t k = bm.list_item_first; k < bm.list_item_first + bm.list_item_count && k < doc->list_item_count; ++k) {
-  const auto& li = doc->list_items[k];
-  if (off >= li.line_offset && off < li.line_offset + li.line_length) return k;
+uint32_t list_item_for_row(const InlayListItemMeta* items, uint32_t& first, uint32_t end, uint32_t offset,
+                           bool ordered_offsets) noexcept {
+ while (first < end && items[first].line_offset + items[first].line_length <= offset) ++first;
+ for (uint32_t i = first; i < end; ++i) {
+  const auto& item = items[i];
+  if (offset >= item.line_offset && offset - item.line_offset < item.line_length) return i;
+  if (ordered_offsets && offset < item.line_offset) break;
  }
  return UINT32_MAX;
 }
@@ -3286,6 +3289,20 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   const uint32_t header = row;
   uint32_t last = row;
   bool zebra = false, need_separator = b.kind == INLAY_TABLE;
+  uint32_t list_first = 0u, list_end = 0u;
+  bool ordered_offsets = true;
+  if (b.kind == INLAY_LIST || b.kind == INLAY_TASK_LIST) {
+   const auto& meta = doc->block_meta[block];
+   list_first = meta.list_item_first;
+   list_end = std::min(list_first + meta.list_item_count, doc->list_item_count);
+   // A parent item can precede its children in the AST but have text after them in the source.
+   for (uint32_t i = list_first; i + 1u < list_end; ++i) {
+    if (doc->list_items[i].line_offset > doc->list_items[i + 1u].line_offset) {
+     ordered_offsets = false;
+     break;
+    }
+   }
+  }
   const bool is_code = b.kind == INLAY_CODE_BLOCK && !diagram_block(doc, b) && !is_custom;
   const EtchStr lang = is_code ? slice(source, b.language_offset, b.language_length) : EtchStr{};
   const EtchStr code_src = is_code ? block_code_str(doc, block) : EtchStr{};
@@ -3301,7 +3318,7 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
     const uint32_t qskip = (!synth && b.quote_depth) ? strip_quote_prefix(tbl_src.chars + pos, stop - pos, b.quote_depth) : 0u;
     separator = inlay_table_rule(tbl_src.chars + pos + qskip, (stop - pos) - qskip);
    }
-   const uint32_t li_idx = (b.kind == INLAY_LIST || b.kind == INLAY_TASK_LIST) ? find_list_item_for_offset(doc, block, pos) : UINT32_MAX;
+   const uint32_t li_idx = list_item_for_row(doc->list_items, list_first, list_end, pos, ordered_offsets);
    InlayRow next = {block, pos, stop - pos, header, 0, code_line_num, 1, 0, 0, li_idx, 0.f, 0.f, 0.f, lex_st, first, zebra, separator, false, is_custom, b.kind};
    if (is_custom) next.estimate = ch + 2.f * view.block_padding_px;
    if (is_code) {
