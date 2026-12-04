@@ -80,6 +80,8 @@ struct Graph {
     InlayDiagramEdge* edges;
     uint8_t* edge_styles;
     InlayDiagramSubgraph* subgraphs;
+    uint32_t* node_slots;
+    uint32_t node_slot_mask;
     uint32_t node_count, node_capacity, edge_count, subgraph_count;
     int32_t active_subgraph;
     bool valid, lr, reverse_dir;
@@ -235,6 +237,27 @@ uint16_t resolve_bold_font(const InlayDiagramDesc& desc) noexcept {
     return static_cast<uint16_t>(ETCH_FONT_SEMIBOLD);
 }
 
+uint32_t intern_node(Graph* g, EtchStr id, EtchStr label, InlayDiagramShape shape) noexcept {
+    uint32_t slot = SDL_murmur3_32(id.chars, id.length, 0u) & g->node_slot_mask;
+    while (const uint32_t stored = g->node_slots[slot]) {
+        const uint32_t index = stored - 1u;
+        if (equal(g->nodes[index].id, id)) {
+            if (g->node_subgraph[index] < 0 && g->active_subgraph >= 0) g->node_subgraph[index] = g->active_subgraph;
+            return index;
+        }
+        slot = (slot + 1u) & g->node_slot_mask;
+    }
+    const uint32_t index = g->node_count;
+    if (index == g->node_capacity) { g->valid = false; return 0u; }
+    g->nodes[index] = {};
+    g->nodes[index].id = id;
+    g->nodes[index].label = label;
+    g->shapes[index] = shape;
+    g->node_subgraph[index] = g->active_subgraph;
+    g->node_slots[slot] = ++g->node_count;
+    return index;
+}
+
 uint32_t node(Graph* g) noexcept {
     spaces(g);
     const uint32_t start = g->pos;
@@ -246,19 +269,8 @@ uint32_t node(Graph* g) noexcept {
     }
     if (start == g->pos) { g->valid = false; return 0; }
     const EtchStr id = { g->source.chars + start, g->pos - start, false };
-    uint32_t index = 0;
-    while (index < g->node_count && !equal(g->nodes[index].id, id)) ++index;
-    if (index == g->node_count) {
-        if (index == g->node_capacity) { g->valid = false; return 0; }
-        g->nodes[index] = {};
-        g->nodes[index].id = id;
-        g->nodes[index].label = id;
-        g->shapes[index] = InlayShapeRect;
-        g->node_subgraph[index] = g->active_subgraph;
-        ++g->node_count;
-    } else if (g->node_subgraph[index] < 0 && g->active_subgraph >= 0) {
-        g->node_subgraph[index] = g->active_subgraph;
-    }
+    const uint32_t index = intern_node(g, id, id, InlayShapeRect);
+    if (!g->valid) return index;
     spaces(g);
     if (g->pos < g->source.length &&
         (g->source.chars[g->pos] == '[' || g->source.chars[g->pos] == '(' || g->source.chars[g->pos] == '{'))
@@ -1571,7 +1583,12 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     auto* shapes = static_cast<InlayDiagramShape*>(env.alloc(size_t(g.node_capacity) * sizeof(InlayDiagramShape), alignof(InlayDiagramShape)));
     auto* node_sub = static_cast<int32_t*>(env.alloc(size_t(g.node_capacity) * sizeof(int32_t), alignof(int32_t)));
     auto* subgraphs = static_cast<InlayDiagramSubgraph*>(env.alloc(size_t(subgraph_cap) * sizeof(InlayDiagramSubgraph), alignof(InlayDiagramSubgraph)));
-    if (!nodes || !edges || !edge_styles || !shapes || !node_sub || !subgraphs) return {};
+    uint32_t node_slot_count = 2u;
+    while (node_slot_count < 2u * g.node_capacity) node_slot_count *= 2u;
+    g.node_slots = static_cast<uint32_t*>(env.alloc(size_t(node_slot_count) * sizeof(uint32_t), alignof(uint32_t)));
+    if (!nodes || !edges || !edge_styles || !shapes || !node_sub || !subgraphs || !g.node_slots) return {};
+    std::memset(g.node_slots, 0, size_t(node_slot_count) * sizeof(uint32_t));
+    g.node_slot_mask = node_slot_count - 1u;
     g.nodes = nodes;
     g.shapes = shapes;
     g.node_subgraph = node_sub;
@@ -1661,20 +1678,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     uint32_t sub_depth = 0;
     if (state_diag) {
         const auto add_state_node = [&](EtchStr nid, EtchStr lbl, InlayDiagramShape sh) noexcept -> uint32_t {
-            uint32_t index = 0u;
-            while (index < g.node_count && !equal(g.nodes[index].id, nid)) ++index;
-            if (index == g.node_count) {
-                if (index == g.node_capacity) { g.valid = false; return 0u; }
-                g.nodes[index] = {};
-                g.nodes[index].id = nid;
-                g.nodes[index].label = lbl;
-                g.shapes[index] = sh;
-                g.node_subgraph[index] = g.active_subgraph;
-                ++g.node_count;
-            } else {
-                if (g.node_subgraph[index] < 0 && g.active_subgraph >= 0) g.node_subgraph[index] = g.active_subgraph;
-                if (lbl.length > 0u && equal(g.nodes[index].label, g.nodes[index].id)) g.nodes[index].label = lbl;
-            }
+            const uint32_t index = intern_node(&g, nid, lbl, sh);
+            if (g.valid && lbl.length > 0u && equal(g.nodes[index].label, g.nodes[index].id)) g.nodes[index].label = lbl;
             return index;
         };
         const auto read_state_id = [&](bool is_source) noexcept -> uint32_t {
@@ -1808,20 +1813,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         }
     } else if (class_diag || er_diag) {
         const auto add_box_node = [&](EtchStr nid) noexcept -> uint32_t {
-            uint32_t idx = 0u;
-            while (idx < g.node_count && !equal(g.nodes[idx].id, nid)) ++idx;
-            if (idx == g.node_count) {
-                if (idx == g.node_capacity) { g.valid = false; return 0u; }
-                g.nodes[idx] = {};
-                g.nodes[idx].id = nid;
-                g.nodes[idx].label = nid;
-                g.shapes[idx] = InlayShapeClassBox;
-                g.node_subgraph[idx] = g.active_subgraph;
-                ++g.node_count;
-            } else if (g.node_subgraph[idx] < 0 && g.active_subgraph >= 0) {
-                g.node_subgraph[idx] = g.active_subgraph;
-            }
-            return idx;
+            return intern_node(&g, nid, nid, InlayShapeClassBox);
         };
         const auto append_member = [&](uint32_t idx, EtchStr member) noexcept {
             if (!member.chars || member.length == 0u || idx >= g.node_count) return;
@@ -2079,9 +2071,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     auto* topo = static_cast<uint32_t*>(env.alloc(size_t(g.node_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* next_edge = static_cast<uint32_t*>(env.alloc(size_t(g.edge_count ? g.edge_count : 1u) * sizeof(uint32_t), alignof(uint32_t)));
     if (!colors || !stack || !cursor || !topo || !next_edge) return {};
-    const auto index_outgoing = [&]() noexcept {
+    const auto link_outgoing_edges_in_source_order = [&]() noexcept {
         std::memset(cursor, 0xff, size_t(g.node_count) * sizeof(uint32_t));
-        // Prepend in reverse so DFS still visits edges in source order.
         for (uint32_t i = g.edge_count; i > 0u;) {
             const auto& edge = edges[--i];
             if (edge.from == edge.to) continue;
@@ -2090,7 +2081,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             cursor[from] = i;
         }
     };
-    index_outgoing();
+    link_outgoing_edges_in_source_order();
     std::memset(colors, 0, g.node_count);
     uint32_t finished = 0;
     for (uint32_t root = 0; root < g.node_count; ++root) if (!colors[root]) {
@@ -2108,8 +2099,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         }
     }
 
-    // 2. Longest-path rank assignment over the reoriented edges.
-    index_outgoing();
+    // 2. Longest-path rank assignment.
+    link_outgoing_edges_in_source_order();
     uint32_t max_rank = 0;
     for (uint32_t reverse = finished; reverse > 0; --reverse) {
         const uint32_t at = topo[reverse - 1];
