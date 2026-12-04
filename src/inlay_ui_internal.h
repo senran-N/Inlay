@@ -2006,6 +2006,7 @@ struct SurfaceStorage {
     uint8_t* bootstrap_bc;
     size_t bootstrap_bc_len;
     InlaySurface* host_surface;
+    bool validating_candidate;
     HostEffect* host_effects;
     CommandEffect* staged_commands;
     float staged_zoom;

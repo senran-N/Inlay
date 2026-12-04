@@ -232,13 +232,19 @@ bool check_action_authorized_impl(InlaySurface* s, EtchStr name, EtchStr payload
 }
 
 struct ActionEffect {
-    InlayActionFn callback;
-    void* user;
+    EtchStr name;
     EtchStr payload;
 };
 
 void apply_action(InlaySurface* live, const ActionEffect& effect) {
-    effect.callback(live, effect.payload, effect.user);
+    if (!check_action_authorized_impl(live, effect.name, effect.payload)) return;
+    for (uint32_t i = 0u; i < live->action_count; ++i) {
+        const ActionBinding& binding = live->actions[i];
+        if (inlay_ui_equal(effect.name, binding.name)) {
+            binding.callback(live, effect.payload, binding.user);
+            return;
+        }
+    }
 }
 
 JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -266,19 +272,18 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     if (payload && length <= max_payload) {
         const EtchStr name_str = {binding.name, static_cast<uint32_t>(std::strlen(binding.name)), false};
         const EtchStr payload_str = {payload, static_cast<uint32_t>(length), false};
-        const ActionEffect action{binding.callback, binding.user, payload_str};
         if (check_action_authorized_impl(s, name_str, payload_str)) {
             if (ext(s)->host_surface) {
-                auto* effect = stage_effect<ActionEffect, apply_action>(s, length + 1u);
+                auto* effect = stage_effect<ActionEffect, apply_action>(s, name_str.length + length + 2u);
                 if (effect) {
-                    *effect = action;
                     char* text = reinterpret_cast<char*>(effect + 1);
+                    effect->name = copy_effect_text(text, name_str);
                     effect->payload = copy_effect_text(text, payload_str);
                     allowed = true;
                 }
             } else {
                 allowed = true;
-                apply_action(s, action);
+                binding.callback(s, payload_str, binding.user);
             }
         }
     } else if (payload) {
@@ -2024,7 +2029,7 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
 
 extern "C" {
 INLAY_API bool inlay_surface_bind_action(InlaySurface* s, EtchStr name, InlayActionFn fn, void* user) {
-    if (!s || !name.chars || !name.length || name.length >= 64u || !fn ||
+    if (!s || ext(s)->validating_candidate || !name.chars || !name.length || name.length >= 64u || !fn ||
         std::memchr(name.chars, 0, name.length)) {
         return false;
     }
@@ -2116,7 +2121,7 @@ INLAY_API void inlay_surface_close_async_actions(InlaySurface* s) {
 INLAY_API bool inlay_surface_bind_slot_ex(InlaySurface* s, EtchStr name, InlaySlotRenderFn fn,
                                           InlaySlotMeasureFn measure_fn, EtchA11yRole a11y_role,
                                           EtchStr a11y_label, void* user) {
-    if (!s || !name.chars || !name.length || name.length >= 64u || !fn ||
+    if (!s || ext(s)->validating_candidate || !name.chars || !name.length || name.length >= 64u || !fn ||
         std::memchr(name.chars, 0, name.length)) {
         return false;
     }
@@ -2158,7 +2163,7 @@ INLAY_API bool inlay_surface_bind_slot(InlaySurface* s, EtchStr name, InlaySlotR
 }
 
 INLAY_API bool inlay_surface_set_action_policy(InlaySurface* s, EtchStr name, const InlayActionPolicy* policy_in) {
-    if (!s || !name.chars || !name.length || name.length >= sizeof(ActionPolicyEntry::name) ||
+    if (!s || ext(s)->validating_candidate || !name.chars || !name.length || name.length >= sizeof(ActionPolicyEntry::name) ||
         std::memchr(name.chars, 0, name.length)) {
         return false;
     }

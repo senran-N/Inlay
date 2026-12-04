@@ -1050,6 +1050,7 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     }
 
     s->running = true;
+    live_ext->validating_candidate = true;
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(st, 4.0);
     const JSValue global = JS_GetGlobalObject(st->js);
@@ -1073,6 +1074,7 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     }
     if (ok && !JS_HasException(st->js)) ok = inlay_ui_rebuild(st, true);
     const bool completed = inlay_ui_finish_tick(st, start) && ok && !st->stats.has_error && !st->timed_out;
+    live_ext->validating_candidate = false;
     s->running = false;
 
     s->stats.js_ticks += st->stats.js_ticks;

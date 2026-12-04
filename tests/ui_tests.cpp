@@ -731,6 +731,43 @@ function onCommand(n,s){s.command=n;}
     etch_end_frame(ctx);
     ok &= check(str_eq(inlay_surface_state_json(surface), "{\"allowed\":false,\"command\":390121}"),
                 "command dispatched during load reaches the committed script");
+    uint32_t rebind = 0u;
+    auto old_report = [](InlaySurface*, EtchStr, void* user) {
+        *static_cast<uint32_t*>(user) += 5u;
+    };
+    auto setup = [](InlaySurface* live, EtchStr, void* user) {
+        *static_cast<uint32_t*>(user) = 40u;
+        inlay_surface_bind_action(live, ETCH_STR_LIT("report"), [](InlaySurface*, EtchStr payload, void* data) {
+            if (str_eq(payload, "{\"n\":6}")) *static_cast<uint32_t*>(data) += 6u;
+        }, user);
+        auto policy = inlay_action_policy_default();
+        policy.require_approval = true;
+        inlay_surface_set_action_policy(live, ETCH_STR_LIT("restricted"), &policy);
+    };
+    inlay_surface_set_action_audit_hook(surface, nullptr, nullptr);
+    ok &= check(inlay_surface_bind_action(surface, ETCH_STR_LIT("setup"), setup, &rebind) &&
+                    inlay_surface_bind_action(surface, ETCH_STR_LIT("report"), old_report, &rebind) &&
+                    inlay_surface_bind_action(surface, ETCH_STR_LIT("restricted"), old_report, &rebind) &&
+                    inlay_surface_set_script(surface, ETCH_STR_LIT(
+                        "action('setup');action('report',{n:6});action('restricted');"
+                        "function render(){return ui.text('rebound');}")) && rebind == 46u,
+                "staged actions resolve updated bindings and policy in commit order");
+    auto storage_get = [](EtchStr, char* out, uint32_t cap, uint32_t* length, void* user) {
+        auto* live = static_cast<InlaySurface*>(user);
+        const auto action = [](InlaySurface*, EtchStr, void*) {};
+        const auto policy = inlay_action_policy_default();
+        const bool changed = inlay_surface_bind_action(live, ETCH_STR_LIT("during-get"), action, nullptr) |
+            inlay_surface_set_action_policy(live, ETCH_STR_LIT("report"), &policy);
+        if (cap == 0u) return false;
+        out[0] = changed ? '1' : '0';
+        *length = 1u;
+        return true;
+    };
+    inlay_surface_set_storage_hooks(surface, storage_get, nullptr, nullptr, surface);
+    ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "if(localStorage.getItem('lock')!=='0')throw Error('candidate changed host bindings');"
+                    "function render(){return ui.text('ready');}")),
+                "storage query leaves borrowed host bindings and policy stable");
     etch_unregister_command(ctx, 390120u);
     etch_unregister_command(ctx, 390121u);
     etch_unregister_command(ctx, 390122u);

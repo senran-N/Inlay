@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Update container queries inside memoized components when the measured container width changes.
 - Preserve in-memory and host-backed `localStorage` when hot reload rejects a candidate.
 - Stage host writes, command changes, and native dialog requests during initial script loading and replacement, and retain the active view and pending work if the candidate fails.
+- Resolve staged actions against current host bindings and policy in commit order.
 
 ### Performance
 
