@@ -46,6 +46,7 @@ inline constexpr uint32_t kSlotInitCap = 8u;
 inline constexpr uint32_t kSlotHardCap = 512u;
 inline constexpr uint32_t kTimerInitCap = 16u;
 inline constexpr uint32_t kTimerHardCap = 1024u;
+inline constexpr uint32_t kTimerInlineDue = 64u;
 inline constexpr uint32_t kLocalStorageInitCap = 16u;
 inline constexpr uint32_t kLocalStorageHardCap = 256u;
 inline constexpr size_t kLocalStorageMaxKeyBytes = 256u;

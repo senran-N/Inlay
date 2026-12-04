@@ -5474,26 +5474,24 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         }
     }
 
-    bool timer_due = false;
     uint32_t due_total = 0u;
     for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
         const auto& timer = s->timers[ti];
         if (!JS_IsUndefined(timer.function) && (timer.is_raf || timer.due <= current)) {
-            timer_due = true;
             ++due_total;
         }
     }
-    if (timer_due && s->loaded && !s->stats.has_error) {
+    if (due_total && s->loaded && !s->stats.has_error) {
         const uint64_t start = SDL_GetPerformanceCounter();
         begin_tick(s);
-        // Snapshot timer IDs due this frame on the frame arena so rAF/timers scheduled inside callbacks wait for next frame.
-        uint32_t stack_due[64] = {};
-        uint32_t* due_ids = stack_due;
-        uint32_t due_cap = 64u;
-        if (due_total > 64u) {
-            if (auto* arena_due = static_cast<uint32_t*>(
-                    etch_frame_arena_alloc(s->etch, size_t(due_total) * sizeof(uint32_t), alignof(uint32_t)))) {
-                due_ids = arena_due;
+        struct DueTimer { uint32_t slot, id; };
+        DueTimer stack_due[kTimerInlineDue];
+        DueTimer* due = stack_due;
+        uint32_t due_cap = kTimerInlineDue;
+        if (due_total > due_cap) {
+            if (auto* arena_due = static_cast<DueTimer*>(
+                    etch_frame_arena_alloc(s->etch, size_t(due_total) * sizeof(DueTimer), alignof(DueTimer)))) {
+                due = arena_due;
                 due_cap = due_total;
             }
         }
@@ -5501,39 +5499,32 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         for (uint32_t ti = 0u; ti < s->timer_cap && due_count < due_cap; ++ti) {
             const auto& timer = s->timers[ti];
             if (!JS_IsUndefined(timer.function) && (timer.is_raf || timer.due <= current)) {
-                due_ids[due_count++] = timer.id;
+                due[due_count++] = {ti, timer.id};
             }
         }
         for (uint32_t di = 0u; di < due_count && !JS_HasException(s->js); ++di) {
-            for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
-                auto& timer = s->timers[ti];
-                if (timer.id != due_ids[di] || JS_IsUndefined(timer.function)) continue;
-                const bool raf = timer.is_raf;
-                const double iv = timer.interval_ms;
-                JSValue function = JS_UNDEFINED;
-                if (iv > 0.0 && !raf) {
-                    function = JS_DupValue(s->js, timer.function);
-                    timer.due = current + iv;
-                } else {
-                    function = timer.function;
-                    timer.function = JS_UNDEFINED;
-                    timer.due = 0.0;
-                    timer.interval_ms = 0.0;
-                    timer.id = 0u;
-                    timer.is_raf = false;
-                }
-                JSValue result = JS_UNDEFINED;
-                if (raf) {
-                    JSValue ts = JS_NewFloat64(s->js, current);
-                    result = JS_Call(s->js, function, JS_UNDEFINED, 1, &ts);
-                    JS_FreeValue(s->js, ts);
-                } else {
-                    result = JS_Call(s->js, function, JS_UNDEFINED, 0, nullptr);
-                }
-                JS_FreeValue(s->js, result);
-                JS_FreeValue(s->js, function);
-                break;
+            auto& timer = s->timers[due[di].slot];
+            if (timer.id != due[di].id || JS_IsUndefined(timer.function)) continue;
+            const bool raf = timer.is_raf;
+            const double interval = timer.interval_ms;
+            JSValue function = timer.function;
+            if (interval > 0.0 && !raf) {
+                function = JS_DupValue(s->js, function);
+                timer.due = current + interval;
+            } else {
+                timer = {};
+                timer.function = JS_UNDEFINED;
             }
+            JSValue result = JS_UNDEFINED;
+            if (raf) {
+                JSValue ts = JS_NewFloat64(s->js, current);
+                result = JS_Call(s->js, function, JS_UNDEFINED, 1, &ts);
+                JS_FreeValue(s->js, ts);
+            } else {
+                result = JS_Call(s->js, function, JS_UNDEFINED, 0, nullptr);
+            }
+            JS_FreeValue(s->js, result);
+            JS_FreeValue(s->js, function);
         }
         if (!JS_HasException(s->js)) rebuild(s, false);
         finish_tick(s, start);

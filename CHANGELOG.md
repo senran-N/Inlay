@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 
+- Dispatch batches of due timers by slot while preserving cancellation and next-frame scheduling.
 - Append Markdown AST siblings in constant time and evaluate prefix freezing in one pass over projected blocks.
 - Accumulate Mermaid crossing-reduction scores in one pass over virtual edges per sweep.
 - Traverse outgoing Mermaid edges directly during cycle detection and rank assignment, and place rank members in layout order.

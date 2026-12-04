@@ -5691,19 +5691,29 @@ function render(st) {
             ok &= check(sel_cnt == 80u && !inlay_surface_stats(s).has_error,
                         "80 composable <Select> instances render cleanly past old 64 cap");
 
-            // > 64 timers (80 one-shot timers)
             static const char kTimersScript[] = R"JS(
 state.fired = 0;
+state.reused = 0;
+let cancelled;
+setTimeout(() => {
+    clearTimeout(cancelled);
+    setTimeout(() => { state.reused += 1; }, 0);
+    setTimeout(() => { state.reused += 1; }, 0);
+}, 0);
+cancelled = setTimeout(() => { state.reused = -100; }, 0);
 for (let i = 0; i < 80; ++i) setTimeout(() => { state.fired += 1; }, 0);
 function render(st) { return <Text>{String(st.fired || 0)}</Text>; }
 )JS";
             ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{}")), "reset timer state");
             ok &= check(inlay_surface_set_script(s, {kTimersScript, uint32_t(sizeof(kTimersScript) - 1u), true}),
-                        "80 timers script loads");
+                        "timer batch with cancellation script loads");
             step();
             const EtchStr tj = inlay_surface_state_json(s);
-            ok &= check(tj.chars && std::strstr(tj.chars, "\"fired\":80") != nullptr,
-                        "all 80 timers fire past old 64 cap");
+            ok &= check(str_eq(tj, "{\"fired\":80,\"reused\":0}"),
+                        "due timers fire and replacements wait after cancellation");
+            step();
+            ok &= check(str_eq(inlay_surface_state_json(s), "{\"fired\":80,\"reused\":2}"),
+                        "replacement timers fire once on the next frame");
             inlay_surface_destroy(s);
         }
     }
