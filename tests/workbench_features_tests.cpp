@@ -171,6 +171,19 @@ bool test_stream() {
                     "import rejects trailing tokens");
         ok &= check(inlay_stream_cursor(s2) == saved_cursor && inlay_stream_count(s2) == saved_count,
                     "failed import leaves existing stream untouched");
+        const EtchStr escaped = ETCH_STR_LIT(
+            R"({"cursor":9,"items":[{"id":1,"bo\u0064y":"\\\"\/\b\f\n\r\t\u0000\u00E9\u4F60\uD83D\uDE00"}]})"
+        );
+        constexpr char decoded[] = "\\\"/\b\f\n\r\t\0\u00e9\u4f60\U0001f600";
+        InlayStreamItem escaped_item = {};
+        ok &= check(inlay_stream_import_json(s2, escaped) && inlay_stream_at(s2, 0u, &escaped_item) &&
+                    escaped_item.body.length == sizeof(decoded) - 1u &&
+                    std::memcmp(escaped_item.body.chars, decoded, sizeof(decoded) - 1u) == 0,
+                    "stream JSON decodes escaped keys and exact UTF-8 bytes");
+        ok &= check(!inlay_stream_import_json(s2, ETCH_STR_LIT(
+                        R"({"cursor":10,"items":[{"id":1,"body":"\uD83D\u0041"}]})"
+                    )) && inlay_stream_cursor(s2) == 9u,
+                    "stream JSON rejects invalid surrogate pairs and preserves the cursor");
         inlay_stream_destroy(s2);
     }
 
@@ -673,6 +686,12 @@ bool test_genui(EtchContext* ctx) {
     ok &= check(inlay_genui_validate_json(valid_spec, 1u, &v), "valid GenUI spec passes");
     ok &= check(v.valid && v.node_count == 15u && v.error_message[0] == '\0',
                 "valid GenUI node count and empty error");
+    ok &= check(inlay_genui_validate_json(ETCH_STR_LIT(
+                    R"({"ty\u0070e":"text","text":"\uD83D\uDE00"})"
+                ), 1u, &v) && v.valid, "GenUI accepts escaped property names and supplementary characters");
+    ok &= check(!inlay_genui_validate_json(ETCH_STR_LIT(
+                    R"({"type":"text","text":"\uDE00"})"
+                ), 1u, &v) && !v.valid, "GenUI rejects a lone low surrogate");
 
     // Action listing & deduplication
     char actions_buf[256] = {};
@@ -936,7 +955,7 @@ bool test_tokens() {
         "\"color\":{"
         "  \"$type\":\"color\","
         "  \"bg\":{\"canvas\":{\"$value\":\"#123\"},\"surface\":{\"$value\":\"#112233\"}},"
-        "  \"accent\":{\"$value\":\"#4488cc80\"}"
+        "  \"acc\\u0065nt\":{\"$value\":\"#4488cc80\"}"
         "},"
         "\"radius\":{"
         "  \"small\":{\"$type\":\"dimension\",\"$value\":\"5.5px\"},"
@@ -960,6 +979,9 @@ bool test_tokens() {
     ok &= check(!inlay_tokens_import_theme(ETCH_STR_LIT("{broken"), true, &sentinel), "tokens reject malformed JSON");
     ok &= check(!inlay_tokens_import_theme(ETCH_STR_LIT("[]"), true, &sentinel), "tokens reject array root");
     ok &= check(!inlay_tokens_import_theme(ETCH_STR_LIT("{} extra"), true, &sentinel), "tokens reject trailing tokens");
+    ok &= check(!inlay_tokens_import_theme(ETCH_STR_LIT(
+                    R"({"color":{"accent":{"$value":"\u12"}}})"
+                ), true, &sentinel), "tokens reject incomplete Unicode escapes");
     ok &= check(sentinel.id == dark.id && color_eq(sentinel.bg_canvas, dark.bg_canvas),
                 "failed token import leaves out_theme untouched");
 

@@ -67,13 +67,6 @@ struct DtcgWriter {
 // DTCG Color & Dimension Parsers
 // ============================================================================
 
-inline int hex_digit(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
 bool parse_hex_color(const char* s, uint32_t n, EtchColor* out) noexcept {
     while (n > 0u && (*s == ' ' || *s == '\t')) { ++s; --n; }
     while (n > 0u && (s[n - 1u] == ' ' || s[n - 1u] == '\t')) --n;
@@ -81,10 +74,10 @@ bool parse_hex_color(const char* s, uint32_t n, EtchColor* out) noexcept {
     ++s;
     --n;
     if (n == 3u || n == 4u) {
-        const int r = hex_digit(s[0]);
-        const int g = hex_digit(s[1]);
-        const int b = hex_digit(s[2]);
-        const int a = (n == 4u) ? hex_digit(s[3]) : 15;
+        const int r = inlay_hex_digit(s[0]);
+        const int g = inlay_hex_digit(s[1]);
+        const int b = inlay_hex_digit(s[2]);
+        const int a = (n == 4u) ? inlay_hex_digit(s[3]) : 15;
         if (r < 0 || g < 0 || b < 0 || a < 0) return false;
         *out = etch_rgba8(static_cast<uint8_t>(r * 17), static_cast<uint8_t>(g * 17),
                           static_cast<uint8_t>(b * 17), static_cast<uint8_t>(a * 17));
@@ -93,7 +86,7 @@ bool parse_hex_color(const char* s, uint32_t n, EtchColor* out) noexcept {
     if (n == 6u || n == 8u) {
         int d[8] = {0, 0, 0, 0, 0, 0, 15, 15};
         for (uint32_t i = 0u; i < n; ++i) {
-            d[i] = hex_digit(s[i]);
+            d[i] = inlay_hex_digit(s[i]);
             if (d[i] < 0) return false;
         }
         *out = etch_rgba8(static_cast<uint8_t>((d[0] << 4) | d[1]),
@@ -193,29 +186,6 @@ void apply_dimension_token(EtchTheme& theme, const char* path, uint32_t plen, fl
 // Strict Zero-STL JSON Parser for DTCG Documents
 // ============================================================================
 
-uint32_t encode_utf8(uint32_t cp, char out[4]) noexcept {
-    if (cp < 0x80u) {
-        out[0] = static_cast<char>(cp);
-        return 1u;
-    }
-    if (cp < 0x800u) {
-        out[0] = static_cast<char>(0xC0u | (cp >> 6));
-        out[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        return 2u;
-    }
-    if (cp < 0x10000u) {
-        out[0] = static_cast<char>(0xE0u | (cp >> 12));
-        out[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        return 3u;
-    }
-    out[0] = static_cast<char>(0xF0u | (cp >> 18));
-    out[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
-    return 4u;
-}
-
 enum class DtcgTypeHint : uint8_t {
     Unknown = 0,
     Color,
@@ -250,52 +220,6 @@ struct DtcgParser {
         return true;
     }
 
-    bool parse_hex4(uint32_t* out) noexcept {
-        if (pos + 4u > len) return false;
-        uint32_t v = 0u;
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const int d = hex_digit(src[pos + i]);
-            if (d < 0) return false;
-            v = (v << 4) | static_cast<uint32_t>(d);
-        }
-        pos += 4u;
-        *out = v;
-        return true;
-    }
-
-    bool decode_escape(char out[4], uint32_t* out_len) noexcept {
-        if (pos >= len) return false;
-        const char e = src[pos++];
-        switch (e) {
-            case '"':  out[0] = '"';  *out_len = 1u; return true;
-            case '\\': out[0] = '\\'; *out_len = 1u; return true;
-            case '/':  out[0] = '/';  *out_len = 1u; return true;
-            case 'b':  out[0] = '\b'; *out_len = 1u; return true;
-            case 'f':  out[0] = '\f'; *out_len = 1u; return true;
-            case 'n':  out[0] = '\n'; *out_len = 1u; return true;
-            case 'r':  out[0] = '\r'; *out_len = 1u; return true;
-            case 't':  out[0] = '\t'; *out_len = 1u; return true;
-            case 'u': {
-                uint32_t u1 = 0u;
-                if (!parse_hex4(&u1)) return false;
-                uint32_t cp = u1;
-                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
-                    if (pos + 2u > len || src[pos] != '\\' || src[pos + 1u] != 'u') return false;
-                    pos += 2u;
-                    uint32_t u2 = 0u;
-                    if (!parse_hex4(&u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
-                    cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
-                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
-                    return false;
-                }
-                *out_len = encode_utf8(cp, out);
-                return true;
-            }
-            default:
-                return false;
-        }
-    }
-
     bool parse_string_buf(char* out, uint32_t cap, uint32_t* out_len, bool* out_truncated) noexcept {
         if (!consume('"')) return false;
         uint32_t n = 0u;
@@ -313,8 +237,8 @@ struct DtcgParser {
             if (ch == '\\') {
                 ++pos;
                 char esc[4] = {};
-                uint32_t esc_n = 0u;
-                if (!decode_escape(esc, &esc_n)) return false;
+                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
+                if (esc_n == 0u) return false;
                 for (uint32_t i = 0u; i < esc_n; ++i) {
                     if (out && n + 1u < cap) out[n++] = esc[i];
                     else trunc = true;

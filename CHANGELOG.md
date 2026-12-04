@@ -29,6 +29,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Index Mermaid node IDs during parsing to avoid scanning previously parsed nodes.
 - Advance through Markdown list items as document rows are prepared, avoiding repeated prefix scans on reflow.
 
+### Refactored
+
+- Share JSON escape decoding across GenUI, streams, and design tokens, and reuse hexadecimal digit parsing for style colors.
+
 ### Documentation
 
 - Reduce the architecture brief to subsystem boundaries and link to the engineering contract for verification.

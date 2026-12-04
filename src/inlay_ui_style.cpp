@@ -107,13 +107,6 @@ bool parse_uint_slice(const char* chars, size_t len, uint32_t max_val, uint32_t*
     return true;
 }
 
-int hex_digit(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 // Parse optional `/alpha` modifier suffix (e.g. `15`, `8`, `80`, `50%`, `0.5`, `[0.35]`).
 bool parse_alpha_suffix(const char* chars, size_t len, uint8_t* out_mul) noexcept {
     trim_slice(chars, len);
@@ -158,7 +151,7 @@ bool parse_hex_color(const char* chars, size_t len, EtchColor* out) noexcept {
     if (len == 7u || len == 9u) {
         uint32_t rgba = 0u;
         for (size_t i = 1u; i < len; ++i) {
-            const int d = hex_digit(chars[i]);
+            const int d = inlay_hex_digit(chars[i]);
             if (d < 0) return false;
             rgba = (rgba << 4) | uint32_t(d);
         }
@@ -172,7 +165,7 @@ bool parse_hex_color(const char* chars, size_t len, EtchColor* out) noexcept {
     if (len == 4u || len == 5u) {
         uint8_t ch[4] = {0u, 0u, 0u, 255u};
         for (size_t i = 1u; i < len; ++i) {
-            const int d = hex_digit(chars[i]);
+            const int d = inlay_hex_digit(chars[i]);
             if (d < 0) return false;
             ch[i - 1u] = uint8_t(d * 17);
         }

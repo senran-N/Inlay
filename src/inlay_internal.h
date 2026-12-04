@@ -44,6 +44,58 @@ inline uint64_t inlay_fnv1a_64(const void* data, size_t len,
  return h;
 }
 
+inline int inlay_hex_digit(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline bool inlay_json_read_hex4(const char* src, uint32_t len, uint32_t& pos,
+                                 uint32_t& value) noexcept {
+    if (len - pos < 4u) return false;
+    uint32_t result = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const int digit = inlay_hex_digit(src[pos + i]);
+        if (digit < 0) return false;
+        result = (result << 4) | static_cast<uint32_t>(digit);
+    }
+    pos += 4u;
+    value = result;
+    return true;
+}
+
+inline uint32_t inlay_json_decode_escape(const char* src, uint32_t len, uint32_t& pos,
+                                         char out[4]) noexcept {
+    if (pos >= len) return 0u;
+    switch (src[pos++]) {
+        case '"':  out[0] = '"';  return 1u;
+        case '\\': out[0] = '\\'; return 1u;
+        case '/':  out[0] = '/';  return 1u;
+        case 'b':  out[0] = '\b'; return 1u;
+        case 'f':  out[0] = '\f'; return 1u;
+        case 'n':  out[0] = '\n'; return 1u;
+        case 'r':  out[0] = '\r'; return 1u;
+        case 't':  out[0] = '\t'; return 1u;
+        case 'u': {
+            uint32_t codepoint = 0u;
+            if (!inlay_json_read_hex4(src, len, pos, codepoint)) return 0u;
+            if (codepoint >= 0xD800u && codepoint <= 0xDBFFu) {
+                if (len - pos < 2u || src[pos] != '\\' || src[pos + 1u] != 'u') return 0u;
+                pos += 2u;
+                uint32_t low = 0u;
+                if (!inlay_json_read_hex4(src, len, pos, low) || low < 0xDC00u || low > 0xDFFFu) return 0u;
+                codepoint = 0x10000u + (((codepoint - 0xD800u) << 10) | (low - 0xDC00u));
+            } else if (codepoint >= 0xDC00u && codepoint <= 0xDFFFu) {
+                return 0u;
+            }
+            return static_cast<uint32_t>(SDL_UCS4ToUTF8(codepoint, out) - out);
+        }
+        default:
+            return 0u;
+    }
+}
+
 inline uint32_t inlay_utf8_next(const char* s, size_t len, size_t* io_pos) noexcept {
  const size_t pos = *io_pos;
  if (pos >= len) return 0u;

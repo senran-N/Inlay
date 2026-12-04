@@ -242,36 +242,6 @@ struct JsonWriter {
 // Minimal Zero-STL RFC 8259 JSON Scanner
 // ============================================================================
 
-inline int hex_digit(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-uint32_t encode_utf8(uint32_t cp, char out[4]) noexcept {
-    if (cp < 0x80u) {
-        out[0] = static_cast<char>(cp);
-        return 1u;
-    }
-    if (cp < 0x800u) {
-        out[0] = static_cast<char>(0xC0u | (cp >> 6));
-        out[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        return 2u;
-    }
-    if (cp < 0x10000u) {
-        out[0] = static_cast<char>(0xE0u | (cp >> 12));
-        out[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        return 3u;
-    }
-    out[0] = static_cast<char>(0xF0u | (cp >> 18));
-    out[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
-    return 4u;
-}
-
 struct JsonScanner {
     const char* src;
     uint32_t len;
@@ -299,52 +269,6 @@ struct JsonScanner {
         return true;
     }
 
-    bool parse_hex4(uint32_t* out) noexcept {
-        if (pos + 4u > len) return false;
-        uint32_t v = 0u;
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            const int d = hex_digit(src[pos + i]);
-            if (d < 0) return false;
-            v = (v << 4) | static_cast<uint32_t>(d);
-        }
-        pos += 4u;
-        *out = v;
-        return true;
-    }
-
-    bool decode_escape(char out[4], uint32_t* out_len) noexcept {
-        if (pos >= len) return false;
-        const char e = src[pos++];
-        switch (e) {
-            case '"':  out[0] = '"';  *out_len = 1u; return true;
-            case '\\': out[0] = '\\'; *out_len = 1u; return true;
-            case '/':  out[0] = '/';  *out_len = 1u; return true;
-            case 'b':  out[0] = '\b'; *out_len = 1u; return true;
-            case 'f':  out[0] = '\f'; *out_len = 1u; return true;
-            case 'n':  out[0] = '\n'; *out_len = 1u; return true;
-            case 'r':  out[0] = '\r'; *out_len = 1u; return true;
-            case 't':  out[0] = '\t'; *out_len = 1u; return true;
-            case 'u': {
-                uint32_t u1 = 0u;
-                if (!parse_hex4(&u1)) return false;
-                uint32_t cp = u1;
-                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
-                    if (pos + 2u > len || src[pos] != '\\' || src[pos + 1u] != 'u') return false;
-                    pos += 2u;
-                    uint32_t u2 = 0u;
-                    if (!parse_hex4(&u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
-                    cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
-                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
-                    return false;
-                }
-                *out_len = encode_utf8(cp, out);
-                return true;
-            }
-            default:
-                return false;
-        }
-    }
-
     bool parse_string_into(OwnedBuf& dst) noexcept {
         if (!consume('"')) return false;
         dst.len = 0u;
@@ -362,8 +286,8 @@ struct JsonScanner {
                 if (pos > run_start && !buf_push_bytes(dst, src + run_start, pos - run_start)) return false;
                 ++pos;
                 char esc[4] = {};
-                uint32_t esc_n = 0u;
-                if (!decode_escape(esc, &esc_n) || !buf_push_bytes(dst, esc, esc_n)) return false;
+                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
+                if (esc_n == 0u || !buf_push_bytes(dst, esc, esc_n)) return false;
                 run_start = pos;
                 continue;
             }
@@ -388,8 +312,8 @@ struct JsonScanner {
             if (ch == '\\') {
                 ++pos;
                 char esc[4] = {};
-                uint32_t esc_n = 0u;
-                if (!decode_escape(esc, &esc_n)) return false;
+                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
+                if (esc_n == 0u) return false;
                 for (uint32_t i = 0u; i < esc_n; ++i) {
                     if (n + 1u < cap) out[n++] = esc[i];
                     else overflow = true;
@@ -468,8 +392,8 @@ struct JsonScanner {
             if (ch == '\\') {
                 ++pos;
                 char esc[4] = {};
-                uint32_t esc_n = 0u;
-                if (!decode_escape(esc, &esc_n)) return false;
+                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
+                if (esc_n == 0u) return false;
                 continue;
             }
             ++pos;
