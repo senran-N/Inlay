@@ -2126,12 +2126,14 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     auto* vrank = static_cast<uint32_t*>(env.alloc(size_t(vnode_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* order = static_cast<uint32_t*>(env.alloc(size_t(vnode_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* pos_in_rank = static_cast<uint32_t*>(env.alloc(size_t(vnode_count) * sizeof(uint32_t), alignof(uint32_t)));
+    auto* neighbor_count = static_cast<uint32_t*>(env.alloc(size_t(vnode_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* bary = static_cast<float*>(env.alloc(size_t(vnode_count) * sizeof(float), alignof(float)));
     auto* vedges = static_cast<VEdge*>(env.alloc(size_t(vedge_cap ? vedge_cap : 1u) * sizeof(VEdge), alignof(VEdge)));
     auto* edge_paths = static_cast<InlayDiagramEdgePath*>(env.alloc(size_t(g.edge_count ? g.edge_count : 1u) * sizeof(InlayDiagramEdgePath), alignof(InlayDiagramEdgePath)));
     auto* waypoints = static_cast<EtchVec2*>(env.alloc(size_t(dummy_count ? dummy_count : 1u) * sizeof(EtchVec2), alignof(EtchVec2)));
     auto* dummy_to_wp = static_cast<uint32_t*>(env.alloc(size_t(dummy_count ? dummy_count : 1u) * sizeof(uint32_t), alignof(uint32_t)));
-    if (!vrank || !order || !pos_in_rank || !bary || !vedges || !edge_paths || !waypoints || !dummy_to_wp) return {};
+    if (!vrank || !order || !pos_in_rank || !neighbor_count || !bary ||
+        !vedges || !edge_paths || !waypoints || !dummy_to_wp) return {};
 
     for (uint32_t i = 0; i < g.node_count; ++i) vrank[i] = nodes[i].rank;
     uint32_t next_dummy = g.node_count;
@@ -2186,18 +2188,18 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     for (uint32_t pass = 0; pass < 6; ++pass) {
         const bool downward = (pass & 1u) == 0u;
         for (uint32_t i = 0; i < vnode_count; ++i) pos_in_rank[order[i]] = i;
-        for (uint32_t i = 0; i < vnode_count; ++i) {
-            const uint32_t v = order[i];
-            float sum = 0.0f;
-            uint32_t cnt = 0;
-            for (uint32_t ei = 0; ei < vedge_count; ++ei) {
-                if (downward) {
-                    if (vedges[ei].v == v) { sum += float(pos_in_rank[vedges[ei].u]); ++cnt; }
-                } else {
-                    if (vedges[ei].u == v) { sum += float(pos_in_rank[vedges[ei].v]); ++cnt; }
-                }
-            }
-            bary[v] = cnt ? (sum / float(cnt)) : float(pos_in_rank[v]);
+        std::memset(bary, 0, size_t(vnode_count) * sizeof(float));
+        std::memset(neighbor_count, 0, size_t(vnode_count) * sizeof(uint32_t));
+        for (uint32_t ei = 0; ei < vedge_count; ++ei) {
+            const auto& edge = vedges[ei];
+            const uint32_t vertex = downward ? edge.v : edge.u;
+            const uint32_t neighbor = downward ? edge.u : edge.v;
+            bary[vertex] += float(pos_in_rank[neighbor]);
+            ++neighbor_count[vertex];
+        }
+        for (uint32_t v = 0; v < vnode_count; ++v) {
+            const uint32_t count = neighbor_count[v];
+            bary[v] = count ? bary[v] / float(count) : float(pos_in_rank[v]);
         }
         sort_by_rank_bary();
     }
