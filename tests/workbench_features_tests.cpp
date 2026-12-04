@@ -1233,19 +1233,22 @@ static bool test_orca_round2_bridge(EtchContext* ctx) {
     ok &= check(inlay_surface_bind_terminal(s, ETCH_STR_LIT("term0"), read_live_term, &tctx), "bind terminal");
 
     static const char kScript[] =
-        "function render(st) {\n"
-        "  const fm = fuzzyMatch('op', 'open_panel');\n"
+        "function onEvent(name, value, st) {\n"
+        "  if (name !== 'probe_globals') return;\n"
         "  clipboardWrite('orca_clip_ok');\n"
-        "  const clip = clipboardRead();\n"
+        "  st.clip = clipboardRead();\n"
         "  pushFocusRestorePoint();\n"
         "  popFocusRestorePoint();\n"
+        "}\n"
+        "function render(st) {\n"
+        "  const fm = fuzzyMatch('op', 'open_panel');\n"
         "  setUiZoom(1.25);\n"
         "  const zm = getUiZoom();\n"
         "  setUiZoom(1.0);\n"
         "  return <Col id='r2_root' width={680} height={540} gap={6} globalKeys\n"
         "    onKeyDown={(ev, s) => { s.lastKey = ev.key; }}\n"
         "    onFileDrop={(ev, s) => { s.droppedCount = ev.files.length; }}>\n"
-        "    <Text>{'fm=' + (fm.matched ? fm.score : -1) + ',clip=' + clip + ',zm=' + zm.toFixed(2)}</Text>\n"
+        "    <Text>{'fm=' + (fm.matched ? fm.score : -1) + ',clip=' + (st.clip || '') + ',zm=' + zm.toFixed(2)}</Text>\n"
         "    <Row gap={8}>\n"
         "      <Box id='drag_src' width={80} height={28} draggable dragKind='tab' dragLabel='T1' dragData={{id:1}}><Text>Drag</Text></Box>\n"
         "      <Box id='drop_dst' width={80} height={28} dropAccept='tab' onDrop={(ev, s) => { s.dropped = ev.label; }}><Text>Drop</Text></Box>\n"
@@ -1296,6 +1299,8 @@ static bool test_orca_round2_bridge(EtchContext* ctx) {
         std::fprintf(stderr, "round 2 surface error: %.*s\n", int(err.length), err.chars ? err.chars : "");
     }
     ok &= check(!inlay_surface_stats(s).has_error, "round 2 script has zero errors");
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("probe_globals"), ETCH_STR_LIT("null")),
+                "round 2 dispatch native globals on committed surface");
 
     // Verify JS host globals output landed in rendered text node
     bool saw_globals = false;
@@ -1536,8 +1541,6 @@ function render(s) {
     }, 1);
     registerCommand({ id: 'cmd.r3.ping', title: 'R3 Ping', shortcut: 'Ctrl+Shift+P' });
     dispatchCommand('cmd.r3.ping');
-    s.urlBlocked = (openUrl('javascript:alert(1)') === false);
-    s.notified = notifyDesktop('Orca R3', 'Ready', { silent: true });
     s.vtEnter = encodeTerminalKey(13, 0, false);
     s.sgrClick = encodeTerminalMouseSgr(1, 3, 2, 0, true, false);
   }
@@ -1655,6 +1658,8 @@ function render(s) {
 
 function onEvent(name, payload, s) {
   if (name === 'probe_imperative') {
+    s.urlBlocked = (openUrl('javascript:alert(1)') === false);
+    s.notified = notifyDesktop('Orca R3', 'Ready', { silent: true });
     const m = measureElement('r3_root');
     s.measuredW = m ? m.w : 0;
     s.dockSavedBefore = saveDockLayout('r3_dock');

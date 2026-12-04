@@ -141,7 +141,7 @@ void record_error(InlaySurface* s, const char* message) {
     inlay_ui_retire_async_actions(s);
     std::snprintf(s->error, sizeof(s->error), "%s", message);
     s->stats.has_error = true;
-    etch_request_redraw(s->etch);
+    if (!ext(s)->host_surface) etch_request_redraw(s->etch);
 }
 
 void record_reload_error(InlaySurface* s, const char* message) {
@@ -149,15 +149,10 @@ void record_reload_error(InlaySurface* s, const char* message) {
         record_error(s, message);
         return;
     }
-    auto& previous = ext(s)->reload_error;
-    if (previous && std::strcmp(previous, message) == 0) return;
-    char* copy = SDL_strdup(message);
-    if (!copy) {
-        record_error(s, message);
-        return;
-    }
-    SDL_free(previous);
-    previous = copy;
+    auto* storage = ext(s);
+    if (storage->reload_error && std::strcmp(s->error, message) == 0) return;
+    std::snprintf(s->error, sizeof(s->error), "%s", message);
+    storage->reload_error = true;
     etch_request_redraw(s->etch);
 }
 
@@ -5194,8 +5189,6 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     s->color_tweens = nullptr;
     s->color_tween_count = 0u;
     s->color_tween_cap = 0u;
-    SDL_free(storage->reload_error);
-    storage->reload_error = nullptr;
     SDL_free(s->source);
     s->source = nullptr;
     s->source_capacity = 0u;
@@ -5391,13 +5384,25 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     // Async native file/folder/save dialog completion bridge.
     if (s->loaded && !s->stats.has_error) {
         bool any_dialog_pending = false;
+        uint32_t failed_tag = 0u;
         for (const auto& pd : ext(s)->pending_dialogs) {
-            if (pd.active) { any_dialog_pending = true; break; }
+            if (!pd.active) continue;
+            any_dialog_pending = true;
+            if (pd.start_failed) {
+                failed_tag = pd.tag;
+                break;
+            }
         }
         if (any_dialog_pending) {
             char dscratch[8192];
             EtchArena darena = etch_arena_from_buffer(dscratch, sizeof(dscratch));
-            const EtchFileDialogResult dres = etch_poll_file_dialog(s->etch, &darena);
+            EtchFileDialogResult dres{};
+            if (failed_tag) {
+                dres.ready = dres.cancelled = dres.error = true;
+                dres.request_tag = failed_tag;
+            } else {
+                dres = etch_poll_file_dialog(s->etch, &darena);
+            }
             if (dres.ready) {
                 for (auto& pd : ext(s)->pending_dialogs) {
                     if (!pd.active || pd.tag != dres.request_tag) continue;
@@ -5409,7 +5414,9 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                     JSValue obj = JS_NewObject(s->js);
                     JS_SetPropertyStr(s->js, obj, "cancelled", JS_NewBool(s->js, dres.cancelled));
                     JS_SetPropertyStr(s->js, obj, "error", JS_NewBool(s->js, dres.error));
-                    JS_SetPropertyStr(s->js, obj, "selectedFilter", JS_NewInt32(s->js, dres.selected_filter));
+                    if (!failed_tag) {
+                        JS_SetPropertyStr(s->js, obj, "selectedFilter", JS_NewInt32(s->js, dres.selected_filter));
+                    }
                     const JSValue parr = JS_NewArray(s->js);
                     for (uint32_t pi = 0u; pi < dres.path_count; ++pi) {
                         JS_SetPropertyUint32(s->js, parr, pi,
@@ -5582,7 +5589,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (s->stats.has_error) {
         inlay_ui_draw_error_card(s, theme, s->error, false);
     } else {
-        if (const char* message = ext(s)->reload_error) inlay_ui_draw_error_card(s, theme, message, true);
+        if (ext(s)->reload_error) inlay_ui_draw_error_card(s, theme, s->error, true);
         if (s->tree.node_count > 0u) {
             inlay_ui_prepare_vlist_cache(s);
             s->drawing = true;
@@ -5631,14 +5638,14 @@ INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface* s) {
     if (!s) return {};
     InlaySurfaceStats result = s->stats;
     result.cached_documents = s->doc_cache_count;
-    result.has_error |= ext(s)->reload_error != nullptr;
+    result.has_error |= ext(s)->reload_error;
     return result;
 }
 
 INLAY_API EtchStr inlay_surface_error(const InlaySurface* s) {
     if (!s) return {};
-    const char* message = s->stats.has_error ? s->error : ext(s)->reload_error;
-    return message ? EtchStr{message, static_cast<uint32_t>(std::strlen(message)), true} : EtchStr{};
+    return s->stats.has_error || ext(s)->reload_error
+        ? EtchStr{s->error, static_cast<uint32_t>(std::strlen(s->error)), true} : EtchStr{};
 }
 
 INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface* s, uint32_t* count) {

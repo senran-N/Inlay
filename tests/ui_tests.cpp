@@ -633,6 +633,132 @@ function onEvent(n,v,s) { s.theme=localStorage.getItem('theme'); s.keys=localSto
     return ok;
 }
 
+bool test_candidate_host_effects(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* path) {
+    auto* surface = inlay_surface_create(ctx, &desc);
+    if (!surface) return check(false, "candidate host effects surface");
+    struct Probe {
+        uint32_t events;
+        uint32_t actions;
+        uint32_t audits;
+        bool action_saw_view;
+    } probe{};
+    auto action = [](InlaySurface* live, EtchStr payload, void* user) {
+        auto& p = *static_cast<Probe*>(user);
+        p.events = p.events * 10u + 2u;
+        ++p.actions;
+        uint32_t count = 0u;
+        const auto* nodes = inlay_surface_nodes(live, &count);
+        p.action_saw_view = count == 1u && str_eq(nodes[0].text, "accepted") && str_eq(payload, "{\"n\":1}");
+    };
+    auto console = [](InlaySurface*, InlayConsoleLevel, EtchStr, void* user) {
+        auto& p = *static_cast<Probe*>(user);
+        p.events = p.events * 10u + 1u;
+    };
+    auto storage = [](EtchStr, EtchStr, void* user) {
+        auto& p = *static_cast<Probe*>(user);
+        p.events = p.events * 10u + 3u;
+        return true;
+    };
+    auto audit = [](InlaySurface*, EtchStr, InlayActionPermission, bool, EtchStr, void* user) {
+        ++static_cast<Probe*>(user)->audits;
+        return false;
+    };
+    bool ok = check(inlay_surface_bind_action(surface, ETCH_STR_LIT("probe"), action, &probe), "bind candidate host action");
+    inlay_surface_set_console_callback(surface, console, &probe);
+    inlay_surface_set_storage_hooks(surface, nullptr, storage, nullptr, &probe);
+    const float prior_zoom = etch_ui_zoom(ctx);
+    const uint32_t prior_commands = etch_command_count(ctx);
+    const uint32_t prior_recent = etch_recent_command_count(ctx);
+    static constexpr char rejected[] = R"JS(
+function render() {
+  console.log('rejected');
+  action('probe', {n: 0});
+  localStorage.setItem('test', 'rejected');
+  setUiZoom(2);
+  registerCommand({id: 390120, title: 'Rejected'});
+  dispatchCommand(390120);
+  state.rejected = true;
+  throw Error('rejected candidate');
+}
+)JS";
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(rejected)) &&
+                    probe.events == 0u && etch_ui_zoom(ctx) == prior_zoom &&
+                    etch_command_count(ctx) == prior_commands && !etch_is_command_enabled(ctx, 390120u) &&
+                    etch_recent_command_count(ctx) == prior_recent,
+                "failed first load publishes no host operations");
+    ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(R"JS(
+if (localStorage.getItem('test') !== null || state.rejected) throw Error('failed load changed state');
+console.log('accepted');
+if (!action('probe', {n: 1})) throw Error('staged action authorization');
+localStorage.setItem('test', 'accepted');
+if (setUiZoom(1.25) !== 1.25 || getUiZoom() !== 1.25) throw Error('staged zoom');
+if (!registerCommand({id: 390121, title: 'Accepted'}) || !dispatchCommand(390121)) throw Error('staged command');
+if (!registerCommand({id: 390122, title: 'Temporary'}) || !unregisterCommand(390122) || dispatchCommand(390122))
+  throw Error('staged removal');
+function render(){return ui.text('accepted');}
+function onEvent(n,v,s){s.allowed=action('probe', {n: 2});}
+function onCommand(n,s){s.command=n;}
+)JS")) && probe.events == 123u && probe.actions == 1u && probe.action_saw_view &&
+                    etch_ui_zoom(ctx) == 1.25f && etch_is_command_enabled(ctx, 390121u) &&
+                    !etch_is_command_enabled(ctx, 390122u) && etch_recent_command_at(ctx, 0u) == 390121u,
+                "successful candidate commits host effects once in script order");
+    if (path) {
+        ok &= check(write_file(path, rejected) && !inlay_surface_enable_hmr(surface, path) &&
+                        probe.events == 123u && etch_ui_zoom(ctx) == 1.25f && !etch_is_command_enabled(ctx, 390120u) &&
+                        etch_recent_command_at(ctx, 0u) == 390121u,
+                    "failed HMR preserves committed host effects");
+    }
+    inlay_surface_set_action_audit_hook(surface, audit, &probe);
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "action('probe',null);function render(){return ui.text('new');}")) && probe.audits == 0u &&
+                    inlay_surface_error(surface).chars &&
+                    std::strstr(inlay_surface_error(surface).chars, "synchronous action audit"),
+                "candidate cannot invoke a synchronous host audit");
+    uint32_t count = 0u;
+    const auto* nodes = inlay_surface_nodes(surface, &count);
+    ok &= check(count == 1u && str_eq(nodes[0].text, "accepted") &&
+                    inlay_surface_dispatch(surface, ETCH_STR_LIT("probe"), ETCH_STR_LIT("null")) &&
+                    probe.audits == 1u && probe.actions == 1u &&
+                    str_eq(inlay_surface_state_json(surface), "{\"allowed\":false}"),
+                "committed dispatch preserves synchronous host audit result after rejected replacement");
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 320;
+    frame.viewport_h = 240;
+    auto view = inlay_surface_view_desc_default();
+    view.id = 390123u;
+    etch_begin_frame(ctx, &frame);
+    inlay_surface_view(surface, &view);
+    etch_end_frame(ctx);
+    ok &= check(str_eq(inlay_surface_state_json(surface), "{\"allowed\":false,\"command\":390121}"),
+                "command dispatched during load reaches the committed script");
+    etch_unregister_command(ctx, 390120u);
+    etch_unregister_command(ctx, 390121u);
+    etch_unregister_command(ctx, 390122u);
+    etch_set_ui_zoom(ctx, prior_zoom);
+    inlay_surface_destroy(surface);
+
+    auto* dialog = inlay_surface_create(ctx, &desc);
+    if (!dialog) return check(false, "candidate dialog surface");
+    ok &= check(!inlay_surface_set_script(dialog, ETCH_STR_LIT(
+                    "openFileDialog();function render(){throw Error('rejected dialog');}")),
+                "candidate with staged dialog can fail");
+    ok &= check(inlay_surface_set_script(dialog, ETCH_STR_LIT(R"JS(
+openFileDialog({defaultLocation: 'ignored', filters: [{name:'Text', pattern:'txt'}]}).then(r => {
+  state.dialog = r.cancelled && r.error && r.paths.length === 0 && !('selectedFilter' in r);
+});
+function render(){return ui.text(state.dialog ? 'closed' : 'queued');}
+)JS")), "headless candidate can queue a native dialog");
+    nodes = inlay_surface_nodes(dialog, &count);
+    ok &= check(count == 1u && str_eq(nodes[0].text, "queued"), "dialog result is pending during load");
+    etch_begin_frame(ctx, &frame);
+    inlay_surface_view(dialog, &view);
+    etch_end_frame(ctx);
+    nodes = inlay_surface_nodes(dialog, &count);
+    ok &= check(count == 1u && str_eq(nodes[0].text, "closed"), "staged headless dialog settles on the committed view");
+    inlay_surface_destroy(dialog);
+    return ok;
+}
+
 bool test_expressive_surface_and_bridges(EtchContext *ctx, const InlaySurfaceDesc &desc) {
     auto *s = inlay_surface_create(ctx, &desc);
     if (!s)
@@ -1122,8 +1248,11 @@ bool async_action_lifecycle(EtchContext* ctx, const InlaySurfaceDesc& desc, cons
                 !inlay_surface_set_script(surface, ETCH_STR_LIT("function render(){return <Text></Box>;}")),
                 "direct invalid script replacement reports error");
     const auto after_failure = inlay_surface_poll_async_action(surface);
-    ok &= check(after_failure.kind == INLAY_ASYNC_ACTION_CANCEL && after_failure.request_id == before_failure.request_id &&
-                inlay_surface_set_script(surface, script), "failed replacement retires work and valid script recovers");
+    ok &= check(after_failure.kind == INLAY_ASYNC_ACTION_NONE &&
+                inlay_surface_complete_async_action(surface, before_failure.request_id, true, ETCH_STR_LIT("\"Still active\"")),
+                "failed replacement retains work on the committed surface");
+    ok &= check(inlay_surface_set_script(surface, script) && !inlay_surface_stats(surface).has_error,
+                "successful replacement clears the candidate error");
 
     ok &= check(inlay_surface_dispatch(surface, start, null_json), "start before closing");
     const auto before_close = inlay_surface_poll_async_action(surface);
@@ -6170,6 +6299,7 @@ int main(int argc, char **argv) {
     }
     bool ok = reactive_controls(context, functional_desc);
     if (argc > 1) ok &= test_hmr_storage(context, functional_desc, argv[1]);
+    ok &= test_candidate_host_effects(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= async_action_lifecycle(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= styled_surface_controls(context, functional_desc);
     ok &= expanded_surface_primitives(context, functional_desc);

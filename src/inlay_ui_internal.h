@@ -41,6 +41,8 @@ inline constexpr uint32_t kInputBufHardCap = 1024u * 1024u;
 inline constexpr double kHmrViewPollIntervalMs = 80.0;
 inline constexpr uint32_t kAsyncActionInitCap = 16u;
 inline constexpr uint32_t kAsyncActionHardCap = 1024u;
+inline constexpr uint32_t kCommandNameInitCap = 16u;
+inline constexpr uint32_t kCommandNameHardCap = 512u;
 inline constexpr size_t kAsyncPayloadLimit = 16u * 1024u * 1024u;
 inline constexpr uint32_t kSlotInitCap = 8u;
 inline constexpr uint32_t kSlotHardCap = 512u;
@@ -1863,6 +1865,7 @@ struct PendingDialogSlot {
     uint32_t tag;
     JSValue settle[2];
     bool active;
+    bool start_failed;
 };
 
 struct CommandNameEntry {
@@ -1955,6 +1958,8 @@ struct FocusWithinFrameEntry {
 };
 
 struct LocalStorageMutation;
+struct HostEffect;
+struct CommandEffect;
 
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
@@ -1971,7 +1976,7 @@ struct SurfaceStorage {
     uint32_t async_action_cap;
     uint32_t next_async_action;
     bool async_actions_closed;
-    char* reload_error;
+    bool reload_error;
     ActionPolicyEntry* action_policies;
     uint32_t action_policy_count;
     uint32_t action_policy_cap;
@@ -2001,6 +2006,10 @@ struct SurfaceStorage {
     uint8_t* bootstrap_bc;
     size_t bootstrap_bc_len;
     InlaySurface* host_surface;
+    HostEffect* host_effects;
+    CommandEffect* staged_commands;
+    float staged_zoom;
+    bool has_staged_zoom;
     RegisteredModule* modules;
     uint32_t module_count;
     uint32_t module_cap;
@@ -2332,6 +2341,8 @@ void inlay_ui_retire_async_actions(InlaySurface* s) noexcept;
 AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexcept;
 bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload);
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global);
+void inlay_ui_commit_host_effects(InlaySurface* live, InlaySurface* stage);
+void inlay_ui_discard_host_effects(InlaySurface* stage);
 
 // VM bootstrap, ESM loader & transactional HMR reload (src/inlay_ui_hmr.cpp)
 char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const char* name, void* opaque);

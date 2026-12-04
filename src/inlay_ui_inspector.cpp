@@ -1534,7 +1534,7 @@ void render_state_tab(InlaySurface* s, const EtchTheme& theme, uint32_t ins_base
 
 void render_console_tab(InlaySurface* s, const EtchTheme& theme, bool dark, uint32_t ins_base) {
     auto* stg = ext(s);
-    const char* err_msg = s->stats.has_error ? s->error : stg->reload_error;
+    const char* err_msg = s->stats.has_error || stg->reload_error ? s->error : nullptr;
     if (err_msg && err_msg[0] != '\0') {
         auto banner = etch_box_desc_default();
         banner.axis = ETCH_AXIS_COL;
@@ -2221,7 +2221,7 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
         etch_begin_box(&tab_bar);
 
         static constexpr const char* kTabs[4] = {"Elements", "State", "Console", "Perf"};
-        const bool has_console_err = s->stats.has_error || stg->reload_error != nullptr;
+        const bool has_console_err = s->stats.has_error || stg->reload_error;
         for (uint8_t t = 0u; t < 4u; ++t) {
             const uint32_t tid = etch_id_index(ins_base, 0x1200u + t);
             const bool active = (stg->inspector_tab == t);

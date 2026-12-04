@@ -108,6 +108,10 @@ export function render() {
 
 ## Path B: Embed `InlaySurface` & `InlayDoc` in C++20 / C99
 
+Script loading and hot reload evaluate the candidate before publishing host writes. On success, storage mutations, commands, console messages, and bound actions without an audit hook run in script order against the committed surface. File dialog requests start after commit and settle through the usual frame loop.
+
+Run `openUrl`, `notifyDesktop`, `clipboardWrite`, `loadDockLayout`, `detachDockPane`, `pushFocusRestorePoint`, `popFocusRestorePoint`, and calls to `action` or `request` that invoke a host audit hook from callbacks on the committed surface. Their synchronous results depend on live host effects, so calling them during candidate evaluation raises a script error. Storage getters can supply values during candidate evaluation.
+
 When writing a native host in C, C++, Rust, or Zig, bind C callbacks to `action(name, payload)` and stream UTF-8 chunks directly into `InlayDoc`:
 
 ```cpp

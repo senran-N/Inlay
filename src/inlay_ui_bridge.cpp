@@ -5,6 +5,17 @@
 #include <cstdio>
 #include <cstring>
 
+struct HostEffect {
+    HostEffect* previous;
+    void (*apply)(InlaySurface*, const HostEffect*);
+};
+
+struct CommandEffect {
+    CommandEffect* previous;
+    EtchCommandDesc desc;
+    bool remove;
+};
+
 struct LocalStorageMutation {
     LocalStorageMutation* previous;
     EtchStr key;
@@ -15,6 +26,32 @@ namespace {
 
 inline SurfaceStorage* ext(InlaySurface* s) noexcept { return inlay_ui_ext(s); }
 inline const SurfaceStorage* ext(const InlaySurface* s) noexcept { return inlay_ui_ext(s); }
+
+template <typename T, void (*Apply)(InlaySurface*, const T&)>
+T* stage_effect(InlaySurface* s, size_t extra = 0u) {
+    struct Entry { HostEffect effect; T value; };
+    auto* entry = static_cast<Entry*>(js_mallocz(s->js, sizeof(Entry) + extra));
+    if (!entry) return nullptr;
+    auto* storage = ext(s);
+    entry->effect = {storage->host_effects, [](InlaySurface* live, const HostEffect* effect) {
+        Apply(live, reinterpret_cast<const Entry*>(effect)->value);
+    }};
+    storage->host_effects = &entry->effect;
+    return &entry->value;
+}
+
+EtchStr copy_effect_text(char*& dest, EtchStr text) {
+    if (!text.chars) return {};
+    char* start = dest;
+    std::memcpy(dest, text.chars, text.length);
+    dest += text.length;
+    *dest++ = '\0';
+    return {start, text.length, false};
+}
+
+JSValue unavailable_during_load(JSContext* js, const char* operation) {
+    return JS_ThrowTypeError(js, "%s requires committed UI execution", operation);
+}
 
 template <typename Fn>
 bool peek_str_prop(InlaySurface* s, JSValueConst object, const char* name, Fn&& fn) {
@@ -184,11 +221,24 @@ bool check_action_authorized_impl(InlaySurface* s, EtchStr name, EtchStr payload
     }
     auto* storage = ext(s);
     if (storage->audit_fn) {
-        InlaySurface* target = storage->host_surface ? storage->host_surface : s;
-        return storage->audit_fn(target, name, perm, req_approval, payload, storage->audit_user);
+        if (storage->host_surface) {
+            unavailable_during_load(s->js, "A synchronous action audit");
+            return false;
+        }
+        return storage->audit_fn(s, name, perm, req_approval, payload, storage->audit_user);
     }
     if (req_approval) return false;
     return true;
+}
+
+struct ActionEffect {
+    InlayActionFn callback;
+    void* user;
+    EtchStr payload;
+};
+
+void apply_action(InlaySurface* live, const ActionEffect& effect) {
+    effect.callback(live, effect.payload, effect.user);
 }
 
 JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -196,15 +246,15 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_ThrowTypeError(js, "action requires a name");
     const char* name = JS_ToCString(js, argv[0]);
     if (!name) return JS_EXCEPTION;
-    ActionBinding* binding = nullptr;
+    ActionBinding binding{};
     for (uint32_t i = 0u; i < s->action_count; ++i) {
         if (!std::strcmp(name, s->actions[i].name)) {
-            binding = &s->actions[i];
+            binding = s->actions[i];
             break;
         }
     }
     JS_FreeCString(js, name);
-    if (!binding) return JS_ThrowTypeError(js, "Action is not bound");
+    if (!binding.callback) return JS_ThrowTypeError(js, "Action is not bound");
     const JSValue json =
         JS_JSONStringify(js, argc > 1 ? argv[1] : JS_NULL, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json)) return json;
@@ -214,12 +264,22 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     bool allowed = false;
     const uint32_t max_payload = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
     if (payload && length <= max_payload) {
-        const EtchStr name_str = {binding->name, static_cast<uint32_t>(std::strlen(binding->name)), true};
+        const EtchStr name_str = {binding.name, static_cast<uint32_t>(std::strlen(binding.name)), false};
         const EtchStr payload_str = {payload, static_cast<uint32_t>(length), false};
+        const ActionEffect action{binding.callback, binding.user, payload_str};
         if (check_action_authorized_impl(s, name_str, payload_str)) {
-            allowed = true;
-            InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
-            binding->callback(target, payload_str, binding->user);
+            if (ext(s)->host_surface) {
+                auto* effect = stage_effect<ActionEffect, apply_action>(s, length + 1u);
+                if (effect) {
+                    *effect = action;
+                    char* text = reinterpret_cast<char*>(effect + 1);
+                    effect->payload = copy_effect_text(text, payload_str);
+                    allowed = true;
+                }
+            } else {
+                allowed = true;
+                apply_action(s, action);
+            }
         }
     } else if (payload) {
         JS_ThrowTypeError(js, "Action payload exceeds max_state_bytes");
@@ -294,7 +354,7 @@ JSValue js_request_async_action(JSContext* js, JSValueConst, int argc, JSValueCo
         const EtchStr payload_str = {payload, static_cast<uint32_t>(payload_length), false};
         if (!check_action_authorized_impl(s, name_str, payload_str)) {
             JS_FreeCString(js, payload);
-            return JS_ThrowTypeError(js, "Async action blocked by policy");
+            return JS_HasException(js) ? JS_EXCEPTION : JS_ThrowTypeError(js, "Async action blocked by policy");
         }
     }
     // JSON serialization can run toJSON and enqueue another action.
@@ -372,7 +432,7 @@ JSValue schedule_js_timer(JSContext* js, int argc, JSValueConst* argv, bool is_i
         slot->interval_ms = is_interval ? delay : 0.0;
         slot->id = ++s->next_timer;
         slot->is_raf = is_raf;
-        if (is_raf && s->etch) etch_request_redraw(s->etch);
+        if (is_raf && s->etch && !ext(s)->host_surface) etch_request_redraw(s->etch);
         return JS_NewUint32(js, slot->id);
     }
     return JS_ThrowInternalError(js, "Timer capacity exceeded");
@@ -406,6 +466,16 @@ JSValue js_clear_timeout(JSContext* js, JSValueConst, int argc, JSValueConst* ar
         }
     }
     return JS_UNDEFINED;
+}
+
+struct ConsoleEffect {
+    InlayConsoleLevel level;
+    EtchStr message;
+};
+
+void apply_console(InlaySurface* live, const ConsoleEffect& effect) {
+    inlay_ui_inspector_push_console(live, effect.level, effect.message.chars, effect.message.length);
+    if (live->console_fn) live->console_fn(live, effect.level, effect.message, live->console_user_data);
 }
 
 JSValue js_console_emit(JSContext* js, JSValueConst, int argc, JSValueConst* argv, int magic) {
@@ -462,14 +532,19 @@ JSValue js_console_emit(JSContext* js, JSValueConst, int argc, JSValueConst* arg
         if (use_json) JS_FreeValue(js, str_v);
     }
     dst[len] = '\0';
-    InlaySurface* target = ext(s)->host_surface ? ext(s)->host_surface : s;
     const auto level = static_cast<InlayConsoleLevel>(magic);
-    inlay_ui_inspector_push_console(target, level, dst, static_cast<uint32_t>(len));
-    if (s->console_fn) {
-        s->console_fn(target, level, EtchStr{dst, static_cast<uint32_t>(len), false}, s->console_user_data);
+    const EtchStr message{dst, static_cast<uint32_t>(len), false};
+    if (ext(s)->host_surface) {
+        auto* effect = stage_effect<ConsoleEffect, apply_console>(s, len + 1u);
+        if (effect) {
+            char* text = reinterpret_cast<char*>(effect + 1);
+            *effect = {level, copy_effect_text(text, message)};
+        }
+    } else {
+        apply_console(s, {level, message});
     }
     SDL_free(heap_buf);
-    return JS_UNDEFINED;
+    return JS_HasException(js) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
 uint32_t find_rendered_node_rec(const InlaySurface* s, uint32_t idx, uint32_t parent_id,
@@ -489,8 +564,8 @@ uint32_t find_rendered_node_rec(const InlaySurface* s, uint32_t idx, uint32_t pa
 }
 
 uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueConst val,
-                               uint32_t* out_node_idx = nullptr) noexcept {
-    if (out_node_idx) *out_node_idx = INLAY_UI_NONE;
+                               InlayUiKind* kind = nullptr) noexcept {
+    if (kind) *kind = INLAY_UI_BOX;
     if (!s || JS_IsUndefined(val) || JS_IsNull(val)) return 0u;
     if (JS_IsNumber(val)) {
         uint32_t u = 0u;
@@ -505,86 +580,120 @@ uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueCons
     const uint32_t h = inlay_fnv1a_32(chars, n, 2166136261u);
     const uint32_t raw_id = h ? h : 1u;
     JS_FreeCString(js, chars);
-    if (s->tree.node_count > 0u && ext(s)->last_view_id != 0u) {
-        const uint32_t found = find_rendered_node_rec(s, 0u, ext(s)->last_view_id, raw_id, 0u, out_node_idx);
-        if (found != 0u) return found;
+    const InlaySurface* target = s;
+    if (!s->tree.node_count && ext(s)->host_surface) target = ext(s)->host_surface;
+    if (target->tree.node_count > 0u && ext(target)->last_view_id != 0u) {
+        uint32_t index = INLAY_UI_NONE;
+        const uint32_t found = find_rendered_node_rec(target, 0u, ext(target)->last_view_id, raw_id, 0u, &index);
+        if (found != 0u) {
+            if (kind) *kind = target->tree.nodes[index].kind;
+            return found;
+        }
     }
     return raw_id;
+}
+
+enum class ViewOperation { Focus, Scroll, Bottom, IntoView };
+
+struct ViewEffect {
+    ViewOperation operation;
+    uint32_t id;
+    InlayUiKind kind;
+    uint32_t item;
+    double x;
+    double y;
+};
+
+void apply_view_effect(InlaySurface* live, const ViewEffect& effect) {
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(live->etch);
+    const uint32_t id = effect.id;
+    switch (effect.operation) {
+        case ViewOperation::Focus:
+            etch_request_focus(id);
+            break;
+        case ViewOperation::Scroll:
+            if (effect.kind == INLAY_UI_VIRTUAL_LIST) {
+                etch_set_virtual_list_scroll_offset(id, effect.y < 0.0 ? 0.0 : effect.y, true);
+            } else if (effect.kind == INLAY_UI_CODE_EDITOR) {
+                etch_code_editor_set_scroll_offset(id, {float(effect.x), float(effect.y)}, true);
+            } else {
+                etch_set_scroll_offset(id, {float(effect.x), float(effect.y)}, true);
+            }
+            break;
+        case ViewOperation::Bottom:
+            if (effect.kind == INLAY_UI_VIRTUAL_LIST) {
+                etch_virtual_list_scroll_to_bottom(id, true);
+            } else if (effect.kind == INLAY_UI_DOC) {
+                inlay_doc_view_scroll_to_bottom(etch_id_index(id, 0xD0C0u), true);
+            } else {
+                const EtchVec2 max = etch_scroll_max(id);
+                const EtchVec2 offset = etch_scroll_offset(id);
+                etch_set_scroll_offset(id, {offset.x, max.y}, true);
+                etch_set_scroll_stuck_to_bottom(id, true);
+            }
+            break;
+        case ViewOperation::IntoView:
+            etch_scroll_into_view(id, effect.item, float(effect.x));
+            break;
+    }
+    etch_set_current_context(prev);
+    etch_request_redraw(live->etch);
+}
+
+bool submit_view_effect(InlaySurface* s, const ViewEffect& effect) {
+    if (!ext(s)->host_surface) {
+        apply_view_effect(s, effect);
+        return true;
+    }
+    auto* entry = stage_effect<ViewEffect, apply_view_effect>(s);
+    if (!entry) return false;
+    *entry = effect;
+    return true;
 }
 
 JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
-    uint32_t nidx = INLAY_UI_NONE;
-    uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    InlayUiKind kind{};
+    uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
     if (!eid) return JS_NewBool(js, false);
-    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_TERMINAL) {
+    if (kind == INLAY_UI_TERMINAL) {
         eid = etch_id_index(eid, 0x7E4Au);
     }
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    etch_request_focus(eid);
-    etch_set_current_context(prev);
-    etch_request_redraw(s->etch);
-    return JS_NewBool(js, true);
+    return submit_view_effect(s, {ViewOperation::Focus, eid, {}, 0u, 0.0, 0.0})
+        ? JS_NewBool(js, true) : JS_EXCEPTION;
 }
 
 JSValue js_blur_element(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch) return JS_UNDEFINED;
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    etch_request_focus(0u);
-    etch_set_current_context(prev);
-    etch_request_redraw(s->etch);
-    return JS_UNDEFINED;
+    return submit_view_effect(s, {ViewOperation::Focus, 0u, {}, 0u, 0.0, 0.0})
+        ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
 JSValue js_scroll_to(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 3) return JS_NewBool(js, false);
-    uint32_t nidx = INLAY_UI_NONE;
-    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    InlayUiKind kind{};
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
     double x = 0.0, y = 0.0;
     if (!eid || JS_ToFloat64(js, &x, argv[1]) < 0 || JS_ToFloat64(js, &y, argv[2]) < 0 ||
         !std::isfinite(x) || !std::isfinite(y)) {
         return JS_NewBool(js, false);
     }
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_VIRTUAL_LIST) {
-        etch_set_virtual_list_scroll_offset(eid, y < 0.0 ? 0.0 : y, true);
-    } else if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_CODE_EDITOR) {
-        etch_code_editor_set_scroll_offset(eid, {static_cast<float>(x), static_cast<float>(y)}, true);
-    } else {
-        etch_set_scroll_offset(eid, {static_cast<float>(x), static_cast<float>(y)}, true);
-    }
-    etch_set_current_context(prev);
-    etch_request_redraw(s->etch);
-    return JS_NewBool(js, true);
+    return submit_view_effect(s, {ViewOperation::Scroll, eid, kind, 0u, x, y})
+        ? JS_NewBool(js, true) : JS_EXCEPTION;
 }
 
 JSValue js_scroll_to_bottom(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
-    uint32_t nidx = INLAY_UI_NONE;
-    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &nidx);
+    InlayUiKind kind{};
+    const uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
     if (!eid) return JS_NewBool(js, false);
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_VIRTUAL_LIST) {
-        etch_virtual_list_scroll_to_bottom(eid, true);
-    } else if (nidx != INLAY_UI_NONE && nidx < s->tree.node_count && s->tree.nodes[nidx].kind == INLAY_UI_DOC) {
-        inlay_doc_view_scroll_to_bottom(etch_id_index(eid, 0xD0C0u), true);
-    } else {
-        const EtchVec2 mx = etch_scroll_max(eid);
-        const EtchVec2 cur = etch_scroll_offset(eid);
-        etch_set_scroll_offset(eid, {cur.x, mx.y}, true);
-        etch_set_scroll_stuck_to_bottom(eid, true);
-    }
-    etch_set_current_context(prev);
-    etch_request_redraw(s->etch);
-    return JS_NewBool(js, true);
+    return submit_view_effect(s, {ViewOperation::Bottom, eid, kind, 0u, 0.0, 0.0})
+        ? JS_NewBool(js, true) : JS_EXCEPTION;
 }
 
 JSValue js_scroll_into_view(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -595,12 +704,8 @@ JSValue js_scroll_into_view(JSContext* js, JSValueConst, int argc, JSValueConst*
     double margin = 8.0;
     if (argc > 2 && JS_ToFloat64(js, &margin, argv[2]) < 0) margin = 8.0;
     if (!sc_id || !item_id || !std::isfinite(margin)) return JS_NewBool(js, false);
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    etch_scroll_into_view(sc_id, item_id, static_cast<float>(margin));
-    etch_set_current_context(prev);
-    etch_request_redraw(s->etch);
-    return JS_NewBool(js, true);
+    return submit_view_effect(s, {ViewOperation::IntoView, sc_id, {}, item_id, margin, 0.0})
+        ? JS_NewBool(js, true) : JS_EXCEPTION;
 }
 
 JSValue js_measure_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -635,6 +740,11 @@ JSValue js_open_url(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     size_t n = 0u;
     const char* u = JS_ToCStringLen(js, &n, argv[0]);
     if (!u) return JS_EXCEPTION;
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (ext(s)->host_surface) {
+        JS_FreeCString(js, u);
+        return unavailable_during_load(js, "openUrl");
+    }
     const bool ok = etch_open_url({u, static_cast<uint32_t>(n), false});
     JS_FreeCString(js, u);
     return JS_NewBool(js, ok);
@@ -655,10 +765,59 @@ JSValue js_notify_desktop(JSContext* js, JSValueConst, int argc, JSValueConst* a
         uint32_t tag = 0u;
         if (inlay_ui_opt_uint_prop(s, argv[2], "tag", UINT32_MAX, &tag)) d.tag = tag;
     }
-    const bool ok = etch_notify_desktop(s->etch, &d);
+    const bool staged = ext(s)->host_surface != nullptr;
+    const bool ok = !staged && etch_notify_desktop(s->etch, &d);
     if (title) JS_FreeCString(js, title);
     if (body) JS_FreeCString(js, body);
-    return JS_NewBool(js, ok);
+    return staged ? unavailable_during_load(js, "notifyDesktop") : JS_NewBool(js, ok);
+}
+
+struct DialogEffect {
+    const char* location;
+    EtchFileDialogFilter* filters;
+    uint32_t filter_count;
+    uint32_t slot;
+    uint32_t tag;
+    uint8_t kind;
+    bool allow_many;
+};
+
+bool start_dialog(InlaySurface* live, const DialogEffect& dialog) {
+    if (dialog.kind == 0u) {
+        return etch_open_file_dialog(live->etch, nullptr, dialog.filters, dialog.filter_count,
+                                     dialog.location, dialog.tag, dialog.allow_many);
+    }
+    if (dialog.kind == 1u) {
+        return etch_open_folder_dialog(live->etch, nullptr, dialog.location, dialog.tag, dialog.allow_many);
+    }
+    return etch_open_save_file_dialog(live->etch, nullptr, dialog.filters, dialog.filter_count,
+                                      dialog.location, dialog.tag);
+}
+
+void apply_dialog(InlaySurface* live, const DialogEffect& dialog) {
+    ext(live)->pending_dialogs[dialog.slot].start_failed = !start_dialog(live, dialog);
+}
+
+bool stage_dialog(InlaySurface* s, const DialogEffect& request, const char* const* filter_strs) {
+    const uint32_t location_length = request.location ? static_cast<uint32_t>(std::strlen(request.location)) : 0u;
+    size_t bytes = request.location ? size_t(location_length) + 1u : 0u;
+    for (uint32_t i = 0u; i < request.filter_count * 2u; ++i) bytes += std::strlen(filter_strs[i]) + 1u;
+    auto* effect = stage_effect<DialogEffect, apply_dialog>(s, sizeof(EtchFileDialogFilter) * request.filter_count + bytes);
+    if (!effect) return false;
+    *effect = request;
+    auto* stored_filters = reinterpret_cast<EtchFileDialogFilter*>(effect + 1);
+    effect->filters = request.filter_count ? stored_filters : nullptr;
+    char* text = reinterpret_cast<char*>(stored_filters + request.filter_count);
+    effect->location = copy_effect_text(text, {request.location, location_length, false}).chars;
+    for (uint32_t i = 0u; i < request.filter_count; ++i) {
+        const char* name = request.filters[i].name;
+        const char* pattern = request.filters[i].pattern;
+        stored_filters[i] = {
+            copy_effect_text(text, {name, static_cast<uint32_t>(std::strlen(name)), false}).chars,
+            copy_effect_text(text, {pattern, static_cast<uint32_t>(std::strlen(pattern)), false}).chars,
+        };
+    }
+    return true;
 }
 
 JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_t kind) {
@@ -681,11 +840,7 @@ JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_
         return promise;
     };
 
-    PendingDialogSlot* slot = nullptr;
-    for (auto& d : stg->pending_dialogs) {
-        if (!d.active) { slot = &d; break; }
-    }
-    if (!slot || !s || !s->etch) return resolve_failed();
+    if (!s->etch) return resolve_failed();
 
     const char* def_loc = nullptr;
     bool allow_many = false;
@@ -728,24 +883,31 @@ JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_
         JS_FreeValue(js, fv);
     }
 
-    const uint32_t tag = ++stg->next_dialog_tag;
+    PendingDialogSlot* slot = nullptr;
+    for (auto& dialog : stg->pending_dialogs) {
+        if (!dialog.active) { slot = &dialog; break; }
+    }
+    uint32_t tag = 0u;
     bool started = false;
-    if (kind == 0u) {
-        started = etch_open_file_dialog(s->etch, nullptr, filter_count ? filters : nullptr, filter_count, def_loc, tag, allow_many);
-    } else if (kind == 1u) {
-        started = etch_open_folder_dialog(s->etch, nullptr, def_loc, tag, allow_many);
-    } else {
-        started = etch_open_save_file_dialog(s->etch, nullptr, filter_count ? filters : nullptr, filter_count, def_loc, tag);
+    if (slot && !JS_HasException(js)) {
+        tag = ++stg->next_dialog_tag;
+        if (tag == 0u) tag = ++stg->next_dialog_tag;
+        const DialogEffect request{def_loc, filter_count ? filters : nullptr, filter_count,
+                                   static_cast<uint32_t>(slot - stg->pending_dialogs), tag, kind, allow_many};
+        started = stg->host_surface ? stage_dialog(s, request, filter_strs) : start_dialog(s, request);
     }
     if (def_loc) JS_FreeCString(js, def_loc);
     for (uint32_t i = 0u; i < filter_count * 2u; ++i) {
         if (filter_strs[i]) JS_FreeCString(js, filter_strs[i]);
     }
-    if (!started) return resolve_failed();
-    slot->tag = tag;
-    slot->settle[0] = settle[0];
-    slot->settle[1] = settle[1];
-    slot->active = true;
+    if (!started) {
+        if (!JS_HasException(js)) return resolve_failed();
+        JS_FreeValue(js, settle[0]);
+        JS_FreeValue(js, settle[1]);
+        JS_FreeValue(js, promise);
+        return JS_EXCEPTION;
+    }
+    *slot = {tag, {settle[0], settle[1]}, true, false};
     return promise;
 }
 
@@ -876,7 +1038,8 @@ uint32_t resolve_command_id(SurfaceStorage* stg, JSContext* js, JSValueConst val
                 break;
             }
         }
-        if (!found && inlay_grow_pod(stg->command_names, stg->command_name_cap, stg->command_name_count + 1u, 16u, 512u)) {
+        if (!found && inlay_grow_pod(stg->command_names, stg->command_name_cap, stg->command_name_count + 1u,
+                                    kCommandNameInitCap, kCommandNameHardCap)) {
             auto& ent = stg->command_names[stg->command_name_count++];
             ent.id = cid;
             std::memcpy(ent.name, str, n);
@@ -885,6 +1048,38 @@ uint32_t resolve_command_id(SurfaceStorage* stg, JSContext* js, JSValueConst val
     }
     JS_FreeCString(js, str);
     return cid;
+}
+
+void apply_command(InlaySurface* live, const CommandEffect& effect) {
+    if (effect.remove) etch_unregister_command(live->etch, effect.desc.id);
+    else etch_register_command(live->etch, &effect.desc);
+}
+
+bool stage_command(InlaySurface* s, const EtchCommandDesc& desc, bool remove) {
+    auto* effect = stage_effect<CommandEffect, apply_command>(s,
+        size_t(desc.name.length) + desc.title.length + desc.category.length + 3u);
+    if (!effect) return false;
+    auto* storage = ext(s);
+    *effect = {storage->staged_commands, desc, remove};
+    storage->staged_commands = effect;
+    char* text = reinterpret_cast<char*>(effect + 1);
+    effect->desc.name = copy_effect_text(text, desc.name);
+    effect->desc.title = copy_effect_text(text, desc.title);
+    effect->desc.category = copy_effect_text(text, desc.category);
+    return true;
+}
+
+bool command_matches(InlaySurface* s, uint32_t id, bool require_enabled) {
+    for (auto* change = ext(s)->staged_commands; change; change = change->previous) {
+        if (change->desc.id == id) return !change->remove && (!require_enabled || change->desc.enabled);
+    }
+    if (require_enabled) return etch_is_command_enabled(s->etch, id);
+    const uint32_t count = etch_command_count(s->etch);
+    for (uint32_t i = 0u; i < count; ++i) {
+        EtchCommandDesc desc{};
+        if (etch_get_command(s->etch, i, &desc) && desc.id == id) return true;
+    }
+    return false;
 }
 
 JSValue js_register_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -921,56 +1116,95 @@ JSValue js_register_command(JSContext* js, JSValueConst, int argc, JSValueConst*
     peek_str_prop(s, argv[0], "chord", [&](const char* str, size_t len) noexcept {
         return parse_shortcut_token(str, len, &desc.chord_mods, &desc.chord_keycode);
     });
-    const bool ok = etch_register_command(s->etch, &desc);
+    const bool ok = !JS_HasException(js) && (ext(s)->host_surface
+        ? stage_command(s, desc, false) : etch_register_command(s->etch, &desc));
     if (ns) JS_FreeCString(js, ns);
     if (ts) JS_FreeCString(js, ts);
     if (cs) JS_FreeCString(js, cs);
     JS_FreeValue(js, nv);
     JS_FreeValue(js, tv);
     JS_FreeValue(js, cv);
-    return JS_NewBool(js, ok);
+    return JS_HasException(js) ? JS_EXCEPTION : JS_NewBool(js, ok);
 }
 
 JSValue js_unregister_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
     const uint32_t cid = resolve_command_id(nullptr, js, argv[0], false);
-    return JS_NewBool(js, cid ? etch_unregister_command(s->etch, cid) : false);
+    if (!cid) return JS_NewBool(js, false);
+    if (!ext(s)->host_surface) return JS_NewBool(js, etch_unregister_command(s->etch, cid));
+    if (!command_matches(s, cid, false)) return JS_NewBool(js, false);
+    auto desc = etch_command_desc_default();
+    desc.id = cid;
+    return stage_command(s, desc, true) ? JS_NewBool(js, true) : JS_EXCEPTION;
+}
+
+bool dispatch_command(InlaySurface* s, uint32_t cid) {
+    if (!etch_dispatch_command(s->etch, cid)) return false;
+    auto* storage = ext(s);
+    if (storage->pending_cmd_count < 8u) storage->pending_cmds[storage->pending_cmd_count++] = cid;
+    etch_request_redraw(s->etch);
+    return true;
+}
+
+void apply_dispatch(InlaySurface* live, const uint32_t& id) {
+    dispatch_command(live, id);
 }
 
 JSValue js_dispatch_command(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
     const uint32_t cid = resolve_command_id(nullptr, js, argv[0], false);
-    const bool ok = cid ? etch_dispatch_command(s->etch, cid) : false;
-    if (ok) {
-        auto* stg = ext(s);
-        if (stg->pending_cmd_count < 8u) stg->pending_cmds[stg->pending_cmd_count++] = cid;
-        etch_request_redraw(s->etch);
+    if (!cid) return JS_NewBool(js, false);
+    if (!ext(s)->host_surface) return JS_NewBool(js, dispatch_command(s, cid));
+    if (!command_matches(s, cid, true)) return JS_NewBool(js, false);
+    auto* effect = stage_effect<uint32_t, apply_dispatch>(s);
+    if (!effect) return JS_EXCEPTION;
+    *effect = cid;
+    return JS_NewBool(js, true);
+}
+
+void apply_command_scope(InlaySurface* s, const uint32_t& id) {
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    if (id) etch_push_command_scope(id);
+    else etch_pop_command_scope();
+    etch_set_current_context(prev);
+}
+
+JSValue change_command_scope(InlaySurface* s, uint32_t id) {
+    if (ext(s)->host_surface) {
+        auto* effect = stage_effect<uint32_t, apply_command_scope>(s);
+        if (!effect) return JS_EXCEPTION;
+        *effect = id;
+    } else {
+        apply_command_scope(s, id);
     }
-    return JS_NewBool(js, ok);
+    return JS_UNDEFINED;
 }
 
 JSValue js_push_command_scope(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_UNDEFINED;
     const uint32_t sid = resolve_command_id(nullptr, js, argv[0], false);
-    if (!sid) return JS_UNDEFINED;
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    etch_push_command_scope(sid);
-    etch_set_current_context(prev);
-    return JS_UNDEFINED;
+    return sid ? change_command_scope(s, sid) : JS_UNDEFINED;
 }
 
 JSValue js_pop_command_scope(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch) return JS_UNDEFINED;
-    EtchContext* prev = etch_current_context();
-    etch_set_current_context(s->etch);
-    etch_pop_command_scope();
-    etch_set_current_context(prev);
-    return JS_UNDEFINED;
+    return change_command_scope(s, 0u);
+}
+
+struct StreamCursorEffect {
+    InlayStream* stream;
+    uint32_t index;
+    uint64_t cursor;
+};
+
+void apply_stream_cursor(InlaySurface* live, const StreamCursorEffect& effect) {
+    auto& binding = live->streams[effect.index];
+    if (binding.stream == effect.stream) binding.last_seen_cursor = effect.cursor;
 }
 
 JSValue js_read_stream(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -1005,7 +1239,17 @@ JSValue js_read_stream(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     if (has_since) inlay_stream_export_since_json(found->stream, since, buf, need + 1u);
     else inlay_stream_export_json(found->stream, buf, need + 1u);
     buf[need] = '\0';
-    found->last_seen_cursor = inlay_stream_cursor(found->stream);
+    const uint64_t cursor = inlay_stream_cursor(found->stream);
+    if (ext(s)->host_surface) {
+        auto* effect = stage_effect<StreamCursorEffect, apply_stream_cursor>(s);
+        if (!effect) {
+            SDL_free(buf);
+            return JS_EXCEPTION;
+        }
+        *effect = {found->stream, static_cast<uint32_t>(found - s->streams), cursor};
+    } else {
+        found->last_seen_cursor = cursor;
+    }
     const JSValue parsed = JS_ParseJSON(js, buf, need, "<stream>");
     SDL_free(buf);
     return parsed;
@@ -1047,6 +1291,10 @@ JSValue js_load_dock_layout(JSContext* js, JSValueConst, int argc, JSValueConst*
         if (json) JS_FreeCString(js, json);
         return JS_NewBool(js, false);
     }
+    if (ext(s)->host_surface) {
+        JS_FreeCString(js, json);
+        return unavailable_during_load(js, "loadDockLayout");
+    }
     EtchContext* prev = etch_current_context();
     etch_set_current_context(s->etch);
     const bool ok = etch_dock_load_layout_json(eid, {json, static_cast<uint32_t>(len), false});
@@ -1073,6 +1321,7 @@ JSValue js_detach_dock_pane(JSContext* js, JSValueConst, int argc, JSValueConst*
         if (ps) JS_FreeCString(js, ps);
     }
     if (!dock_id || !pane_id) return JS_NewBool(js, false);
+    if (ext(s)->host_surface) return unavailable_during_load(js, "detachDockPane");
     EtchContext* prev = etch_current_context();
     etch_set_current_context(s->etch);
     const bool ok = etch_dock_detach_pane(dock_id, pane_id);
@@ -1143,6 +1392,11 @@ JSValue js_clipboard_write(JSContext* js, JSValueConst, int argc, JSValueConst* 
     if (argc < 1) return JS_NewBool(js, false);
     const char* txt = JS_ToCString(js, argv[0]);
     if (!txt) return JS_EXCEPTION;
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (ext(s)->host_surface) {
+        JS_FreeCString(js, txt);
+        return unavailable_during_load(js, "clipboardWrite");
+    }
     const bool ok = etch_set_clipboard_text(txt);
     JS_FreeCString(js, txt);
     return JS_NewBool(js, ok);
@@ -1157,12 +1411,24 @@ JSValue js_clipboard_read(JSContext* js, JSValueConst, int, JSValueConst*) {
 
 JSValue js_push_focus_restore(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (s && ext(s)->host_surface) return unavailable_during_load(js, "pushFocusRestorePoint");
     return JS_NewBool(js, s && s->etch ? etch_push_focus_restore_point(s->etch) : false);
 }
 
 JSValue js_pop_focus_restore(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (s && ext(s)->host_surface) return unavailable_during_load(js, "popFocusRestorePoint");
     return JS_NewUint32(js, s && s->etch ? etch_pop_focus_restore_point(s->etch) : 0u);
+}
+
+void apply_zoom(InlaySurface* live, const float& zoom) {
+    etch_set_ui_zoom(live->etch, zoom);
+}
+
+float ui_zoom(InlaySurface* s) {
+    if (!s || !s->etch) return 1.0f;
+    const auto* storage = ext(s);
+    return storage->has_staged_zoom ? storage->staged_zoom : etch_ui_zoom(s->etch);
 }
 
 JSValue js_set_ui_zoom(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -1171,13 +1437,28 @@ JSValue js_set_ui_zoom(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     if (argc < 1 || JS_ToFloat64(js, &z, argv[0]) < 0 || !std::isfinite(z)) {
         return JS_ThrowTypeError(js, "setUiZoom expects a finite number");
     }
-    if (s && s->etch) etch_set_ui_zoom(s->etch, static_cast<float>(z));
-    return JS_NewFloat64(js, s && s->etch ? double(etch_ui_zoom(s->etch)) : 1.0);
+    const float zoom = static_cast<float>(z);
+    if (s && s->etch && std::isfinite(zoom)) {
+        auto* storage = ext(s);
+        if (storage->host_surface) {
+            const float next = zoom < 0.5f ? 0.5f : zoom > 3.0f ? 3.0f : zoom;
+            if (std::fabs(ui_zoom(s) - next) > 1e-4f) {
+                auto* effect = stage_effect<float, apply_zoom>(s);
+                if (!effect) return JS_EXCEPTION;
+                *effect = next;
+                storage->staged_zoom = next;
+                storage->has_staged_zoom = true;
+            }
+        } else {
+            apply_zoom(s, zoom);
+        }
+    }
+    return JS_NewFloat64(js, ui_zoom(s));
 }
 
 JSValue js_get_ui_zoom(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    return JS_NewFloat64(js, s && s->etch ? double(etch_ui_zoom(s->etch)) : 1.0);
+    return JS_NewFloat64(js, ui_zoom(s));
 }
 
 
@@ -1200,7 +1481,7 @@ static uint64_t splitmix64_next(uint64_t& x) noexcept {
 
 static JSValue js_crypto_random_uuid(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    auto* owner = s ? ext(ext(s)->host_surface ? ext(s)->host_surface : s) : nullptr;
+    auto* owner = s ? ext(s) : nullptr;
     uint64_t seed = SDL_GetPerformanceCounter() ^ (uint64_t(uintptr_t(s)) * 0x517CC1B727220A95ULL);
     if (owner) seed ^= (++owner->uuid_seq) * 0x9E3779B97F4A7C15ULL;
     uint8_t b[16];
@@ -1392,6 +1673,10 @@ static void ls_apply_host(SurfaceStorage* owner, EtchStr key, EtchStr value) {
     }
 }
 
+static void apply_storage_mutation(InlaySurface* live, const LocalStorageMutation& mutation) {
+    ls_apply_host(ext(live), mutation.key, mutation.value);
+}
+
 static bool ls_mutate(JSContext* js, SurfaceStorage* stage, SurfaceStorage* owner, EtchStr key, EtchStr value) {
     if (stage == owner) {
         ls_apply_host(owner, key, value);
@@ -1400,25 +1685,24 @@ static bool ls_mutate(JSContext* js, SurfaceStorage* stage, SurfaceStorage* owne
     if (!owner->storage_set_fn && !owner->storage_remove_fn) return true;
     const size_t key_bytes = size_t(key.length) + 1u;
     const size_t value_bytes = value.chars ? size_t(value.length) + 1u : 0u;
-    auto* mutation = static_cast<LocalStorageMutation*>(js_malloc(js, sizeof(LocalStorageMutation) + key_bytes + value_bytes));
+    auto* surface = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    auto* mutation = stage_effect<LocalStorageMutation, apply_storage_mutation>(surface, key_bytes + value_bytes);
     if (!mutation) return false;
     auto* bytes = reinterpret_cast<char*>(mutation + 1);
-    std::memcpy(bytes, key.chars, key_bytes);
-    if (value_bytes) std::memcpy(bytes + key_bytes, value.chars, value_bytes);
     *mutation = {
         stage->ls_mutations,
-        {bytes, key.length, false},
-        {value_bytes ? bytes + key_bytes : nullptr, value.length, false},
+        copy_effect_text(bytes, key),
+        copy_effect_text(bytes, value),
     };
     stage->ls_mutations = mutation;
     return true;
 }
 
-static void ls_discard_mutations(JSContext* js, SurfaceStorage* stage, LocalStorageMutation* keep) {
-    while (stage->ls_mutations != keep) {
-        auto* mutation = stage->ls_mutations;
-        stage->ls_mutations = mutation->previous;
-        js_free(js, mutation);
+static void discard_effects(JSContext* js, SurfaceStorage* stage, HostEffect* keep) {
+    while (stage->host_effects != keep) {
+        auto* effect = stage->host_effects;
+        stage->host_effects = effect->previous;
+        js_free(js, effect);
     }
 }
 
@@ -1538,10 +1822,12 @@ static JSValue js_ls_clear(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* owner = ls_owner(stg);
     if (!ls_prepare_mirror(js, stg, owner)) return JS_EXCEPTION;
     auto* keep = stg->ls_mutations;
+    auto* effects = stg->host_effects;
     for (uint32_t i = 0u; i < stg->ls_count; ++i) {
         const char* key = stg->ls_entries[i].key;
         if (!ls_mutate(js, stg, owner, {key, uint32_t(std::strlen(key)), false}, {})) {
-            ls_discard_mutations(js, stg, keep);
+            discard_effects(js, stg, effects);
+            stg->ls_mutations = keep;
             return JS_EXCEPTION;
         }
     }
@@ -1579,29 +1865,35 @@ void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage) {
     owner->ls_cap = candidate->ls_cap;
     candidate->ls_entries = nullptr;
     candidate->ls_count = 0u;
-
-    LocalStorageMutation* first = nullptr;
-    while (candidate->ls_mutations) {
-        auto* mutation = candidate->ls_mutations;
-        candidate->ls_mutations = mutation->previous;
-        mutation->previous = first;
-        first = mutation;
-    }
-    live->running = true;
-    while (first) {
-        auto* mutation = first;
-        first = mutation->previous;
-        ls_apply_host(owner, mutation->key, mutation->value);
-        js_free(live->js, mutation);
-    }
-    live->running = false;
 }
 
 void inlay_ui_discard_storage_stage(InlaySurface* stage) {
     auto* candidate = ext(stage);
     ls_clear_mirror(candidate);
     SDL_free(candidate->ls_entries);
-    ls_discard_mutations(stage->js, candidate, nullptr);
+}
+
+void inlay_ui_commit_host_effects(InlaySurface* live, InlaySurface* stage) {
+    auto* candidate = ext(stage);
+    HostEffect* first = nullptr;
+    while (candidate->host_effects) {
+        auto* effect = candidate->host_effects;
+        candidate->host_effects = effect->previous;
+        effect->previous = first;
+        first = effect;
+    }
+    live->running = true;
+    while (first) {
+        auto* effect = first;
+        first = effect->previous;
+        effect->apply(live, effect);
+        js_free(live->js, effect);
+    }
+    live->running = false;
+}
+
+void inlay_ui_discard_host_effects(InlaySurface* stage) {
+    discard_effects(stage->js, ext(stage), nullptr);
 }
 
 bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload) {

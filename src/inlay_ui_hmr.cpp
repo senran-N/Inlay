@@ -834,7 +834,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     return true;
 }
 
-bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
+static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr) {
     static constexpr char prefix[] = "(function(){";
     static constexpr char suffix[] =
         "\n;return {render:typeof render==='function'?render:undefined,onEvent:typeof "
@@ -842,7 +842,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
 
     auto* staged = static_cast<SurfaceStorage*>(SDL_calloc(1u, sizeof(SurfaceStorage)));
     if (!staged) {
-        inlay_ui_record_reload_error(s, "HMR staging allocation failed");
+        inlay_ui_record_reload_error(s, "Script staging allocation failed");
         return false;
     }
     InlaySurface* st = &staged->pub;
@@ -857,8 +857,6 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     st->next_timer = s->next_timer;
     st->image_resolver_fn = s->image_resolver_fn;
     st->image_resolver_user_data = s->image_resolver_user_data;
-    st->console_fn = s->console_fn;
-    st->console_user_data = s->console_user_data;
     st->code_tok_fn = s->code_tok_fn;
     st->code_tok_user_data = s->code_tok_user_data;
     st->doc_hl_fn = s->doc_hl_fn;
@@ -867,9 +865,6 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     st->doc_fence_ren = s->doc_fence_ren;
     st->doc_fence_user_data = s->doc_fence_user_data;
     staged->last_view_id = live_ext->last_view_id;
-    staged->command_names = live_ext->command_names;
-    staged->command_name_count = live_ext->command_name_count;
-    staged->command_name_cap = live_ext->command_name_cap;
     std::memcpy(st->path, s->path, sizeof(st->path));
     st->actions = s->actions;
     st->action_count = s->action_count;
@@ -884,7 +879,9 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     staged->audit_user = live_ext->audit_user;
     staged->async_actions_closed = live_ext->async_actions_closed;
     staged->next_async_action = live_ext->next_async_action;
-    if (live_ext->container_width_count > 0u && live_ext->container_widths) {
+    staged->uuid_seq = live_ext->uuid_seq;
+    staged->next_dialog_tag = live_ext->next_dialog_tag;
+    if (is_hmr && live_ext->container_width_count > 0u) {
         if (inlay_grow_pod(staged->container_widths, staged->container_width_cap,
                            live_ext->container_width_count, kContainerWidthInitCap, kContainerWidthHardCap)) {
             std::memcpy(staged->container_widths, live_ext->container_widths,
@@ -894,8 +891,6 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     }
 
     // Borrow shared/read-only buffers from live surface (always restored & nulled before teardown).
-    st->json_scratch = s->json_scratch;
-    st->json_scratch_cap = s->json_scratch_cap;
     st->content = s->content;
     st->content_count = s->content_count;
     st->content_cap = s->content_cap;
@@ -936,22 +931,12 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
             live_ext->bootstrap_bc = staged->bootstrap_bc;
             live_ext->bootstrap_bc_len = staged->bootstrap_bc_len;
         }
-        live_ext->command_names = staged->command_names;
-        live_ext->command_name_count = staged->command_name_count;
-        live_ext->command_name_cap = staged->command_name_cap;
-        staged->command_names = nullptr;
-        staged->command_name_count = 0u;
-        staged->command_name_cap = 0u;
         st->actions = nullptr;
         st->action_count = 0u;
         st->action_cap = 0u;
         st->slots = nullptr;
         st->slot_count = 0u;
         st->slot_cap = 0u;
-        s->json_scratch = st->json_scratch;
-        s->json_scratch_cap = st->json_scratch_cap;
-        st->json_scratch = nullptr;
-        st->json_scratch_cap = 0u;
         st->content = nullptr;
         st->content_count = 0u;
         st->content_cap = 0u;
@@ -982,6 +967,8 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     auto destroy_staged = [&]() noexcept {
         release_borrowed();
         inlay_ui_discard_storage_stage(st);
+        inlay_ui_discard_host_effects(st);
+        SDL_free(staged->command_names);
         if (staged->async_actions) {
             if (st->js) {
                 for (uint32_t i = 0u; i < staged->async_action_cap; ++i) {
@@ -1001,6 +988,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
             st->runtime = nullptr;
         }
         inlay_ui_destroy_transient_state(st);
+        SDL_free(st->json_scratch);
         SDL_free(staged);
     };
 
@@ -1025,9 +1013,19 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     st->source_capacity = st->source ? src_cap : 0u;
 
     const bool state_ok = inlay_ui_save_state(st, s->state ? s->state : "{}", s->state ? s->state_size : 2u);
-    if (!st->tree.nodes || !st->tree.styles || !st->tree.node_extra_idx || !text_ok || !st->tree.text || !st->source || !state_ok) {
+    bool commands_ok = true;
+    if (live_ext->command_name_count > 0u) {
+        commands_ok = inlay_grow_pod(staged->command_names, staged->command_name_cap,
+                                     live_ext->command_name_count, kCommandNameInitCap, kCommandNameHardCap);
+        if (commands_ok) {
+            staged->command_name_count = live_ext->command_name_count;
+            std::memcpy(staged->command_names, live_ext->command_names,
+                        size_t(staged->command_name_count) * sizeof(CommandNameEntry));
+        }
+    }
+    if (!st->tree.nodes || !st->tree.styles || !st->tree.node_extra_idx || !text_ok || !st->tree.text || !st->source || !state_ok || !commands_ok) {
         destroy_staged();
-        inlay_ui_record_reload_error(s, "HMR staging storage allocation failed");
+        inlay_ui_record_reload_error(s, "Script staging storage allocation failed");
         return false;
     }
     size_t length = 0u;
@@ -1047,10 +1045,11 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     const char* vm_err = nullptr;
     if (!inlay_ui_init_vm_context(st, &vm_err)) {
         destroy_staged();
-        inlay_ui_record_reload_error(s, vm_err ? vm_err : "HMR staging VM initialization failed");
+        inlay_ui_record_reload_error(s, vm_err ? vm_err : "Script staging VM initialization failed");
         return false;
     }
 
+    s->running = true;
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(st, 4.0);
     const JSValue global = JS_GetGlobalObject(st->js);
@@ -1074,6 +1073,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     }
     if (ok && !JS_HasException(st->js)) ok = inlay_ui_rebuild(st, true);
     const bool completed = inlay_ui_finish_tick(st, start) && ok && !st->stats.has_error && !st->timed_out;
+    s->running = false;
 
     s->stats.js_ticks += st->stats.js_ticks;
     s->stats.slow_ticks += st->stats.slow_ticks;
@@ -1081,10 +1081,27 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
 
     if (!completed) {
         char err_copy[1024] = {};
-        std::snprintf(err_copy, sizeof(err_copy), "%s", st->error[0] ? st->error : "HMR candidate reload failed");
+        std::snprintf(err_copy, sizeof(err_copy), "%s", st->error[0] ? st->error : "Script candidate failed");
         destroy_staged();
         inlay_ui_record_reload_error(s, err_copy);
         return false;
+    }
+
+    uint32_t queued = 0u;
+    for (uint32_t i = 0u; i < staged->async_action_cap; ++i) {
+        queued += staged->async_actions[i].phase == AsyncActionPhase::Queued;
+    }
+    if (queued) {
+        uint32_t required = queued;
+        for (uint32_t i = 0u; i < live_ext->async_action_cap; ++i) {
+            const auto phase = live_ext->async_actions[i].phase;
+            required += phase == AsyncActionPhase::Started || phase == AsyncActionPhase::Cancelled;
+        }
+        if (!inlay_ui_ensure_async_actions_cap(s, required)) {
+            destroy_staged();
+            inlay_ui_record_reload_error(s, "Unable to commit staged async actions");
+            return false;
+        }
     }
 
     // Candidate fully succeeded: commit transaction atomically into live surface.
@@ -1098,34 +1115,25 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     }
 
     // Merge newly queued async actions from staged into live surface slots.
-    if (staged->async_actions) {
+    if (queued) {
+        uint32_t dest = 0u;
         for (uint32_t i = 0u; i < staged->async_action_cap; ++i) {
             auto& src_slot = staged->async_actions[i];
             if (src_slot.phase != AsyncActionPhase::Queued) continue;
-            bool placed = false;
-            for (uint32_t j = 0u; j < live_ext->async_action_cap; ++j) {
-                if (live_ext->async_actions[j].phase == AsyncActionPhase::Empty) {
-                    live_ext->async_actions[j] = src_slot;
-                    src_slot = {};
-                    placed = true;
-                    break;
-                }
-            }
-            if (!placed && live_ext->async_action_cap < kAsyncActionHardCap) {
-                const uint32_t old_cap = live_ext->async_action_cap;
-                if (inlay_ui_ensure_async_actions_cap(s, old_cap + 1u)) {
-                    live_ext->async_actions[old_cap] = src_slot;
-                    src_slot = {};
-                    placed = true;
-                }
-            }
-            if (!placed) inlay_ui_release_async_action(st, src_slot, false);
+            while (live_ext->async_actions[dest].phase != AsyncActionPhase::Empty) ++dest;
+            live_ext->async_actions[dest++] = src_slot;
+            src_slot = {};
         }
-        SDL_free(staged->async_actions);
-        staged->async_actions = nullptr;
-        staged->async_action_cap = 0u;
     }
     live_ext->next_async_action = staged->next_async_action;
+    live_ext->uuid_seq = staged->uuid_seq;
+    live_ext->next_dialog_tag = staged->next_dialog_tag;
+    std::memcpy(live_ext->pending_dialogs, staged->pending_dialogs, sizeof(live_ext->pending_dialogs));
+    SDL_free(live_ext->command_names);
+    live_ext->command_names = staged->command_names;
+    live_ext->command_name_count = staged->command_name_count;
+    live_ext->command_name_cap = staged->command_name_cap;
+    staged->command_names = nullptr;
 
     // Move validated VM, atoms, and atomically commit RebuildTreePools + timers/memo/source/state.
     s->runtime = st->runtime;           st->runtime = nullptr;
@@ -1142,6 +1150,7 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     s->tree.cur_eb_key = {};
 
     // Preserve measured @container widths on live surface; merge built_bucket updates & new entries from staged.
+    if (!is_hmr) live_ext->container_width_count = 0u;
     for (uint32_t i = 0u; i < staged->container_width_count; ++i) {
         const auto& src_cw = staged->container_widths[i];
         bool merged = false;
@@ -1169,22 +1178,16 @@ bool load_hmr_staged(InlaySurface* s, EtchStr effective, const char* filename) {
     s->stats.node_count = s->tree.node_count;
     s->pending_state = false;
     s->state_dirty = false;
-    SDL_free(live_ext->reload_error);
-    live_ext->reload_error = nullptr;
+    live_ext->reload_error = false;
 
     inlay_ui_commit_storage_stage(s, st);
+    inlay_ui_commit_host_effects(s, st);
     destroy_staged();
     etch_request_redraw(s->etch);
     return true;
 }
 
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
-    // No newline in prefix so QuickJS line 1 == user script line 1!
-    static constexpr char prefix[] = "(function(){";
-    static constexpr char suffix[] =
-        "\n;return {render:typeof render==='function'?render:undefined,onEvent:typeof "
-        "onEvent==='function'?onEvent:undefined,onCommand:typeof onCommand==='function'?onCommand:undefined};})()";
-
     const char* filename = s->path[0] ? s->path : "<surface>";
     EtchStr effective = script;
 
@@ -1201,8 +1204,7 @@ bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
                                  jsx_err, sizeof(jsx_err))) {
             // Fail fast; keep last-good tree/state intact on HMR.
             const char* message = jsx_err[0] ? jsx_err : "JSXSyntaxError: Failed to transpile JSX";
-            if (is_hmr) inlay_ui_record_reload_error(s, message);
-            else inlay_ui_record_error(s, message);
+            inlay_ui_record_reload_error(s, message);
             return false;
         }
         if (jsx_len > 0u) {
@@ -1210,87 +1212,7 @@ bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
         }
     }
 
-    // Transactional HMR staging on live surfaces: candidate compiles, inits & renders in isolation.
-    if (is_hmr && s->loaded && !s->stats.has_error && s->js) {
-        return load_hmr_staged(s, effective, filename);
-    }
-
-    const bool is_module = effective.length > 0u && script_uses_esm(effective.chars, effective.length);
-    const uint32_t needed = is_module
-        ? (effective.length + 1u)
-        : (effective.length + uint32_t(sizeof(prefix) + sizeof(suffix)));
-    if (needed > s->source_capacity) {
-        uint32_t cap = s->source_capacity ? s->source_capacity : 4096u;
-        while (cap < needed) cap *= 2u;
-        auto* memory = static_cast<char*>(SDL_realloc(s->source, cap));
-        if (!memory) {
-            if (is_hmr) inlay_ui_record_reload_error(s, "Source storage allocation failed");
-            else inlay_ui_record_error(s, "Source storage allocation failed");
-            return false;
-        }
-        s->source = memory;
-        s->source_capacity = cap;
-    }
-    size_t length = 0u;
-    if (is_module) {
-        std::memcpy(s->source, effective.chars, effective.length);
-        s->source[effective.length] = '\0';
-        length = effective.length;
-    } else {
-        std::memcpy(s->source, prefix, sizeof(prefix) - 1u);
-        if (effective.length) {
-            std::memcpy(s->source + sizeof(prefix) - 1u, effective.chars, effective.length);
-        }
-        std::memcpy(s->source + sizeof(prefix) - 1u + effective.length, suffix, sizeof(suffix));
-        length = sizeof(prefix) - 1u + effective.length + sizeof(suffix) - 1u;
-    }
-
-    if (!is_hmr) {
-        ext(s)->container_width_count = 0u;
-    }
-    ext(s)->needs_container_rebuild = false;
-    const char* vm_err = nullptr;
-    if (!inlay_ui_init_vm_context(s, &vm_err)) {
-        inlay_ui_record_error(s, vm_err ? vm_err : "Unable to allocate script context");
-        return false;
-    }
-
-    s->stats.has_error = false;
-    s->error[0] = '\0';
-    s->pending_state = false;
-    s->state_dirty = false;
-    // The fixed framework bootstrap runs in a new, empty VM. Start the
-    // caller's execution budget before installing state or running user JS.
-    const uint64_t start = SDL_GetPerformanceCounter();
-    inlay_ui_begin_tick(s, 4.0);
-    const JSValue global = JS_GetGlobalObject(s->js);
-    bool ok = !JS_HasException(s->js) && inlay_ui_install_state(s, global);
-    JS_FreeValue(s->js, global);
-    if (ok) {
-        if (is_module) {
-            ok = eval_entry_module(s, s->source, length, filename);
-        } else {
-            const JSValue result = JS_Eval(s->js, s->source, length, filename, JS_EVAL_TYPE_GLOBAL);
-            ok = !JS_IsException(result);
-            if (ok) {
-                const JSValue target = JS_GetGlobalObject(s->js);
-                JS_SetPropertyStr(s->js, target, "render", JS_GetPropertyStr(s->js, result, "render"));
-                JS_SetPropertyStr(s->js, target, "onEvent", JS_GetPropertyStr(s->js, result, "onEvent"));
-                JS_SetPropertyStr(s->js, target, "onCommand", JS_GetPropertyStr(s->js, result, "onCommand"));
-                JS_FreeValue(s->js, target);
-            }
-            JS_FreeValue(s->js, result);
-        }
-    }
-    if (ok && !JS_HasException(s->js)) ok = inlay_ui_rebuild(s, true);
-    const bool completed = inlay_ui_finish_tick(s, start) && ok;
-    s->loaded = completed;
-    if (completed) {
-        SDL_free(ext(s)->reload_error);
-        ext(s)->reload_error = nullptr;
-    }
-    etch_request_redraw(s->etch);
-    return completed;
+    return load_staged(s, effective, filename, is_hmr);
 }
 
 
