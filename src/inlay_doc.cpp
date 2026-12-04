@@ -159,25 +159,26 @@ bool is_footnote_def_line(const char* line, uint32_t len, uint32_t* out_indent,
  return true;
 }
 
-uint32_t normalize_ref_label(const char* src, uint32_t len, char* dst, uint32_t cap) noexcept {
- uint32_t i = 0, out = 0;
- while (i < len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n')) ++i;
- bool prev_space = false;
- while (i < len && out < cap) {
-  char c = src[i++];
-  if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-   prev_space = true;
-   continue;
-  }
-  if (prev_space && out > 0u) {
-   if (out >= cap) break;
-   dst[out++] = ' ';
-  }
-  prev_space = false;
-  if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
-  dst[out++] = c;
+struct RefLabelBytes {
+ const char* src;
+ uint32_t len, pos = 0u;
+
+ int next() noexcept {
+  const uint32_t before = pos;
+  while (pos < len && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+  if (pos == len) return -1;
+  if (before && pos != before) return ' ';
+  const unsigned char c = static_cast<unsigned char>(src[pos++]);
+  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
  }
- return out;
+};
+
+uint64_t ref_label_hash(RefLabelBytes label) noexcept {
+ uint64_t hash = 14695981039346656037ull;
+ for (int byte = label.next(); byte >= 0; byte = label.next()) {
+  hash = (hash ^ static_cast<uint32_t>(byte)) * 1099511628211ull;
+ }
+ return hash;
 }
 
 bool line_looks_like_ref_def(const char* line, uint32_t len) noexcept {
@@ -260,9 +261,10 @@ void scan_ref_defs(InlayDoc* d) noexcept {
     ++close;
    }
    if (valid && close > ind + 1u) {
-    char norm[256];
-    const uint32_t nlen = normalize_ref_label(line + ind + 1u, close - (ind + 1u), norm, sizeof(norm));
-    if (nlen > 0u) {
+    const uint32_t label_len = close - (ind + 1u);
+    auto label = RefLabelBytes{line + ind + 1u, label_len};
+    int byte = label.next();
+    if (byte >= 0) {
      uint32_t p = pos + close + 2u;
      while (p < d->source_size && (d->source[p] == ' ' || d->source[p] == '\t')) ++p;
      if (p < d->source_size && d->source[p] == '\r') ++p;
@@ -288,11 +290,15 @@ void scan_ref_defs(InlayDoc* d) noexcept {
       }
       url_len = p - url_off;
      }
-     if (url_len > 0u && !inlay_doc_find_ref_def(d, line + ind + 1u, close - (ind + 1u))) {
-      const uint32_t loff = append_ast_text(d, norm, nlen);
-      if (loff != UINT32_MAX && reserve_ref_defs(d, d->ref_def_count + 1u)) {
-       d->ref_defs[d->ref_def_count++] = {loff, nlen, url_off, url_len, false};
-      }
+     if (url_len > 0u && !inlay_doc_find_ref_def(d, label.src, label_len) &&
+         reserve_ref_defs(d, d->ref_def_count + 1u) && reserve_ast_text(d, d->ast_text_size + label_len)) {
+      const uint32_t offset = d->ast_text_size;
+      do {
+       d->ast_text[d->ast_text_size++] = static_cast<char>(byte);
+       byte = label.next();
+      } while (byte >= 0);
+      d->ref_defs[d->ref_def_count++] = {offset, d->ast_text_size - offset, url_off, url_len, false,
+                                      ref_label_hash({label.src, label_len})};
      }
     }
    }
@@ -1892,14 +1898,15 @@ void parse_tail(InlayDoc* d) noexcept {
 
 const InlayRefDef* inlay_doc_find_ref_def(const InlayDoc* doc, const char* label, uint32_t len) noexcept {
  if (!doc || !doc->ref_def_count || !label || !len) return nullptr;
- char norm[256];
- const uint32_t nlen = normalize_ref_label(label, len, norm, sizeof(norm));
- if (!nlen) return nullptr;
+ const uint64_t hash = ref_label_hash({label, len});
  for (uint32_t i = 0; i < doc->ref_def_count; ++i) {
   const auto& r = doc->ref_defs[i];
-  if (r.norm_label_len == nlen && std::memcmp(doc->ast_text + r.norm_label_off, norm, nlen) == 0) {
-   return &r;
-  }
+  if (r.norm_hash != hash) continue;
+  auto probe = RefLabelBytes{label, len};
+  const auto* key = reinterpret_cast<const unsigned char*>(doc->ast_text + r.norm_label_off);
+  uint32_t j = 0;
+  while (j < r.norm_label_len && probe.next() == key[j]) ++j;
+  if (j == r.norm_label_len && probe.next() < 0) return &r;
  }
  return nullptr;
 }

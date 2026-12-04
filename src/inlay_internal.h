@@ -148,6 +148,7 @@ struct InlayRefDef {
  uint32_t norm_label_off,norm_label_len; /* in doc->ast_text */
  uint32_t url_off,url_len;               /* in doc->source unless url_in_pool */
  bool url_in_pool;
+ uint64_t norm_hash;
 };
 
 struct InlayBlockMeta {

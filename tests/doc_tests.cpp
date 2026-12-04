@@ -10,6 +10,31 @@
 #include <cmath>
 #include <cstring>
 namespace {
+bool long_reference_labels(EtchContext* ctx) {
+ char first[321], second[321];
+ std::memset(first, 'a', 319u);
+ std::memcpy(second, first, 319u);
+ first[319] = 'x'; first[320] = 0;
+ second[319] = 'y'; second[320] = 0;
+ char markdown[4u * sizeof(first) + 128u];
+ const int length = std::snprintf(markdown, sizeof(markdown),
+     "[first][%s] and [second][%s]\n\n[%s]: /one\n[%s]: /two\n", first, second, first, second);
+ if (length <= 0 || size_t(length) >= sizeof(markdown)) return false;
+ auto* doc = inlay_doc_create(ctx, nullptr);
+ if (!doc) return false;
+ const bool loaded = inlay_doc_set_utf8(doc, {markdown, static_cast<uint32_t>(length), false}) &&
+                     inlay_doc_block_count(doc) > 0u;
+ first[0] = 'A';
+ const auto* a = inlay_doc_find_ref_def(doc, first, 320u);
+ const auto* b = inlay_doc_find_ref_def(doc, second, 320u);
+ const bool ok = loaded && a && b && a != b && a->url_len == 4u && b->url_len == 4u &&
+                 std::memcmp(doc->source + a->url_off, "/one", 4u) == 0 &&
+                 std::memcmp(doc->source + b->url_off, "/two", 4u) == 0;
+ if (!ok) std::fprintf(stderr, "Distinct long reference labels did not resolve independently\n");
+ inlay_doc_destroy(doc);
+ return ok;
+}
+
 bool inbox_regression() {
  if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) return false;
  const uint32_t wake_type = SDL_RegisterEvents(1);
@@ -1938,6 +1963,7 @@ int main(int argc,char** argv) {
  ok &= feedback && !inlay_diagram_layout(ETCH_STR_LIT("flowchart TD\nA -->"),&diagram_desc).valid;
  etch_end_frame(ctx);
  ok &= markdown_and_scroll(ctx,streamed);
+ ok &= long_reference_labels(ctx);
  ok &= inline_decorator_row_boundaries(ctx,streamed);
  ok &= inline_decorator_wrapped_code(ctx,streamed);
  ok &= inline_decorator_replacement_height(ctx,streamed);
