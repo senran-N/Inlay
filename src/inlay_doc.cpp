@@ -312,11 +312,6 @@ int32_t alloc_ast_node(InlayDoc* d, InlayAstKind kind, int32_t parent) noexcept 
  n.next_sibling = -1;
  n.block_index = UINT32_MAX;
  n.task_mark_offset = UINT32_MAX;
- if (parent >= 0 && uint32_t(parent) < d->ast_node_count) {
-  int32_t* link = &d->ast_nodes[parent].first_child;
-  while (*link >= 0) link = &d->ast_nodes[*link].next_sibling;
-  *link = idx;
- }
  return idx;
 }
 
@@ -346,11 +341,12 @@ struct AstExtra {
  uint32_t pool_off, pool_len;
  uint32_t img_src_off, img_src_len;
  uint32_t fence_len;
- bool synthetic, closed_nl;
+ bool synthetic, closed_nl, pure_list, list_marker_emitted;
 };
 
 struct MdFrame {
  int32_t ast_idx;
+ int32_t last_child;
  MD_BLOCKTYPE type;
  uint32_t next_ordinal;
  uint32_t first_text_off, last_text_end;
@@ -373,11 +369,9 @@ struct MdBuilder {
  uint32_t scan_cursor;
  AstExtra* extras;
  uint32_t extra_cap;
- MdFrame stack[64];
- uint32_t sp;
+ MdFrame* stack;
+ uint32_t sp, stack_cap;
  uint16_t quote_depth, list_depth;
- uint8_t alert_stack[32];
- uint32_t alert_sp;
  bool failed;
 
  bool ensure_extra(uint32_t rel_idx) noexcept {
@@ -393,7 +387,7 @@ struct MdBuilder {
  }
 
  uint8_t current_alert() const noexcept {
-  return alert_sp ? alert_stack[alert_sp - 1u] : uint8_t(INLAY_ALERT_NONE);
+  return sp ? doc->ast_nodes[stack[sp - 1u].ast_idx].alert_kind : uint8_t(INLAY_ALERT_NONE);
  }
 };
 
@@ -413,7 +407,13 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
      type == MD_BLOCK_TH || type == MD_BLOCK_TD) {
   return 0;
  }
- if (b->sp >= 64u) return 0;
+ // The public block metadata stores depth in uint16_t. Include the document frame and depth-zero blocks.
+ constexpr uint32_t max_frames = uint32_t(UINT16_MAX) + 2u;
+ if (((type == MD_BLOCK_QUOTE || type == MD_BLOCK_ADMONITION) && b->quote_depth == UINT16_MAX) ||
+     !inlay_grow_pod(b->stack, b->stack_cap, b->sp + 1u, 16u, max_frames)) {
+  b->failed = true;
+  return -1;
+ }
  InlayAstKind ak = InlayAstParagraph;
  uint8_t alert_k = b->current_alert();
  uint8_t flags = 0;
@@ -436,7 +436,6 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
    ++b->quote_depth;
    const auto* det = static_cast<const MD_BLOCK_ADMONITION_DETAIL*>(detail);
    alert_k = (det && det->type.text) ? map_alert_kind(det->type.text, det->type.size) : uint8_t(INLAY_ALERT_NOTE);
-   if (b->alert_sp < 32u) b->alert_stack[b->alert_sp++] = alert_k;
    flags |= INLAY_BLOCK_FLAG_IN_ALERT;
    break;
   }
@@ -487,6 +486,12 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
   b->failed = true;
   return -1;
  }
+ if (b->sp > 0u) {
+  MdFrame& parent_frame = b->stack[b->sp - 1u];
+  if (parent_frame.last_child < 0) b->doc->ast_nodes[parent].first_child = idx;
+  else b->doc->ast_nodes[parent_frame.last_child].next_sibling = idx;
+  parent_frame.last_child = idx;
+ }
  auto& node = b->doc->ast_nodes[idx];
  node.alert_kind = alert_k;
  node.flags = flags;
@@ -499,6 +504,7 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
 
  MdFrame f = {};
  f.ast_idx = idx;
+ f.last_child = -1;
  f.type = type;
  f.next_ordinal = next_ord;
  f.first_text_off = UINT32_MAX;
@@ -628,6 +634,20 @@ uint32_t strip_quote_prefix_on_line(const char* src, uint32_t line_start, uint32
  return p;
 }
 
+bool list_children_are_simple(MdBuilder* b, const InlayAstNode& list) noexcept {
+ const auto* nodes = b->doc->ast_nodes;
+ for (int32_t item = list.first_child; item >= 0; item = nodes[item].next_sibling) {
+  if (nodes[item].kind != InlayAstLi) return false;
+  bool has_paragraph = false;
+  for (int32_t child = nodes[item].first_child; child >= 0; child = nodes[child].next_sibling) {
+   const auto kind = nodes[child].kind;
+   if (kind == InlayAstParagraph && !has_paragraph) has_paragraph = true;
+   else if ((kind != InlayAstUl && kind != InlayAstOl) || !b->extra_for(child).pure_list) return false;
+  }
+ }
+ return true;
+}
+
 int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
  auto* b = static_cast<MdBuilder*>(userdata);
  if (b->failed) return -1;
@@ -641,13 +661,11 @@ int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
  auto& ex = b->extra_for(f.ast_idx);
  const char* src = b->doc->source;
 
- if (type == MD_BLOCK_QUOTE) {
-  if (b->quote_depth) --b->quote_depth;
- } else if (type == MD_BLOCK_ADMONITION) {
-  if (b->quote_depth) --b->quote_depth;
-  if (b->alert_sp) --b->alert_sp;
+ if (type == MD_BLOCK_QUOTE || type == MD_BLOCK_ADMONITION) {
+  --b->quote_depth;
  } else if (type == MD_BLOCK_UL || type == MD_BLOCK_OL) {
   if (b->list_depth) --b->list_depth;
+  ex.pure_list = list_children_are_simple(b, node);
  }
 
  if (type == MD_BLOCK_HR) {
@@ -1143,35 +1161,20 @@ bool emit_block(InlayDoc* d, const InlayBlock& blk, const InlayBlockMeta& meta) 
  return true;
 }
 
-bool subtree_is_pure_list(const InlayDoc* d, int32_t idx) noexcept {
- const auto& n = d->ast_nodes[idx];
- if (n.kind != InlayAstUl && n.kind != InlayAstOl) return false;
- for (int32_t c = n.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-  const auto& li = d->ast_nodes[c];
-  if (li.kind != InlayAstLi) return false;
-  uint32_t para_count = 0;
-  for (int32_t gc = li.first_child; gc >= 0; gc = d->ast_nodes[gc].next_sibling) {
-   const auto& g = d->ast_nodes[gc];
-   if (g.kind == InlayAstParagraph) {
-    ++para_count;
-    if (para_count > 1u) return false;
-    // Multi-line single paragraph inside a tight list is still fine only if it's 1 line;
-    // if multi-line continuation exists we still render cleanly, so check newlines.
-   } else if (g.kind == InlayAstUl || g.kind == InlayAstOl) {
-    if (!subtree_is_pure_list(d, gc)) return false;
-   } else {
-    return false;
-   }
-  }
+int32_t next_ast_node(const InlayAstNode* nodes, int32_t root, int32_t idx, bool descend) noexcept {
+ if (descend && nodes[idx].first_child >= 0) return nodes[idx].first_child;
+ while (idx != root) {
+  if (nodes[idx].next_sibling >= 0) return nodes[idx].next_sibling;
+  idx = nodes[idx].parent;
  }
- return true;
+ return -1;
 }
 
-void collect_list_items_recursive(MdBuilder* b, int32_t list_idx) noexcept {
+void collect_list_items(MdBuilder* b, int32_t list_idx) noexcept {
  InlayDoc* d = b->doc;
- const auto& list = d->ast_nodes[list_idx];
- for (int32_t c = list.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-  const auto& li = d->ast_nodes[c];
+ const auto* nodes = d->ast_nodes;
+ for (int32_t c = nodes[list_idx].first_child; c >= 0; c = next_ast_node(nodes, list_idx, c, true)) {
+  const auto& li = nodes[c];
   if (li.kind != InlayAstLi) continue;
   // Find direct paragraph child (if any) for this item's own text line(s).
   int32_t p_idx = -1;
@@ -1198,12 +1201,6 @@ void collect_list_items_recursive(MdBuilder* b, int32_t list_idx) noexcept {
    m.checked = (li.flags & INLAY_BLOCK_FLAG_CHECKED) ? 1u : 0u;
    d->list_items[d->list_item_count++] = m;
   }
-  for (int32_t gc = li.first_child; gc >= 0; gc = d->ast_nodes[gc].next_sibling) {
-   const auto& g = d->ast_nodes[gc];
-   if (g.kind == InlayAstUl || g.kind == InlayAstOl) {
-    collect_list_items_recursive(b, gc);
-   }
-  }
  }
 }
 
@@ -1224,7 +1221,7 @@ bool simple_quote_or_alert(const InlayDoc* d, int32_t q_idx) noexcept {
  return child.next_sibling < 0 && child.kind == InlayAstParagraph;
 }
 
-void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_ast_idx, bool* li_marker_emitted) noexcept {
+bool project_ast_node(MdBuilder* b, int32_t idx) noexcept {
  InlayDoc* d = b->doc;
  const auto& n = d->ast_nodes[idx];
  const auto& ex = b->extra_for(idx);
@@ -1249,10 +1246,7 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
 
  switch (n.kind) {
   case InlayAstDoc:
-   for (int32_t c = n.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-    project_ast_node(b, c, false, -1, nullptr);
-   }
-   break;
+   return true;
 
   case InlayAstQuote:
   case InlayAstAlert: {
@@ -1288,17 +1282,14 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
      }
     }
    }
-   for (int32_t c = n.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-    project_ast_node(b, c, false, -1, nullptr);
-   }
-   break;
+   return true;
   }
 
   case InlayAstUl:
   case InlayAstOl: {
-   if (subtree_is_pure_list(d, idx)) {
+   if (ex.pure_list) {
     const uint32_t first_item = d->list_item_count;
-    collect_list_items_recursive(b, idx);
+    collect_list_items(b, idx);
     const uint32_t item_cnt = d->list_item_count - first_item;
     const bool is_task = list_has_task_item(d, idx);
     InlayBlock blk = make_base(is_task ? INLAY_TASK_LIST : INLAY_LIST);
@@ -1307,20 +1298,15 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
     if (is_task) blk.flags |= INLAY_BLOCK_FLAG_TASK;
     InlayBlockMeta meta = {idx, first_item, item_cnt, 0, 0};
     emit_block(d, blk, meta);
-   } else {
-    for (int32_t c = n.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-     bool emitted = false;
-     project_ast_node(b, c, true, c, &emitted);
-    }
+    break;
    }
-   break;
+   return true;
   }
 
   case InlayAstLi: {
-   bool emitted = false;
    if (ex.own_len > 0u) {
     // Tight list item with direct text before nested code/table/list children.
-    emitted = true;
+    b->extra_for(idx).list_marker_emitted = true;
     const bool is_task = (n.flags & INLAY_BLOCK_FLAG_TASK) != 0;
     const uint32_t first_item = d->list_item_count;
     if (reserve_list_items(d, d->list_item_count + 1u)) {
@@ -1346,10 +1332,7 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
     InlayBlockMeta meta = {idx, first_item, d->list_item_count - first_item, 0, 0};
     emit_block(d, blk, meta);
    }
-   for (int32_t c = n.first_child; c >= 0; c = d->ast_nodes[c].next_sibling) {
-    project_ast_node(b, c, true, idx, &emitted);
-   }
-   break;
+   return true;
   }
 
   case InlayAstHeading: {
@@ -1423,9 +1406,9 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
   }
 
   case InlayAstParagraph: {
-   if (in_complex_li && li_ast_idx >= 0 && li_marker_emitted && !*li_marker_emitted) {
-    *li_marker_emitted = true;
-    const auto& li = d->ast_nodes[li_ast_idx];
+   if (n.parent >= 0 && d->ast_nodes[n.parent].kind == InlayAstLi && !b->extra_for(n.parent).list_marker_emitted) {
+    b->extra_for(n.parent).list_marker_emitted = true;
+    const auto& li = d->ast_nodes[n.parent];
     const bool is_task = (li.flags & INLAY_BLOCK_FLAG_TASK) != 0;
     const uint32_t first_item = d->list_item_count;
     if (reserve_list_items(d, d->list_item_count + 1u)) {
@@ -1436,7 +1419,7 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
      m.content_length = n.src_length;
      m.ordinal = li.ordinal;
      m.task_mark_offset = li.task_mark_offset;
-     m.ast_index = li_ast_idx;
+     m.ast_index = n.parent;
      m.list_depth = li.list_depth;
      m.ordered = (li.flags & INLAY_BLOCK_FLAG_ORDERED) ? 1u : 0u;
      m.is_task = is_task ? 1u : 0u;
@@ -1465,6 +1448,7 @@ void project_ast_node(MdBuilder* b, int32_t idx, bool in_complex_li, int32_t li_
 
   default: break;
  }
+ return false;
 }
 
 void run_md4c_segment(InlayDoc* d, uint32_t seg_start, uint32_t seg_end, bool at_eof) noexcept {
@@ -1490,8 +1474,13 @@ void run_md4c_segment(InlayDoc* d, uint32_t seg_start, uint32_t seg_end, bool at
 
  const int rc = md_parse(d->source + seg_start, seg_end - seg_start, &parser, &builder);
  if (rc == 0 && !builder.failed && d->ast_node_count > builder.ast_base) {
-  project_ast_node(&builder, int32_t(builder.ast_base), false, -1, nullptr);
+  const int32_t root = int32_t(builder.ast_base);
+  for (int32_t idx = root; idx >= 0;) {
+   const bool descend = project_ast_node(&builder, idx);
+   idx = next_ast_node(d->ast_nodes, root, idx, descend);
+  }
  }
+ SDL_free(builder.stack);
  SDL_free(builder.extras);
 }
 
@@ -1520,6 +1509,24 @@ bool has_blank_line_between(const char* src, uint32_t from, uint32_t to, uint32_
   return false;
  }
  return false;
+}
+
+struct PoolOffsets {
+ uint32_t list_items;
+ uint32_t text;
+};
+
+PoolOffsets* collect_suffix_pool_offsets(const InlayDoc* d, uint32_t first) noexcept {
+ auto* offsets = static_cast<PoolOffsets*>(SDL_malloc(size_t(d->block_count - first) * sizeof(PoolOffsets)));
+ if (!offsets) return nullptr;
+ PoolOffsets earliest = {UINT32_MAX, UINT32_MAX};
+ for (uint32_t i = d->block_count; i > first;) {
+  const auto& meta = d->block_meta[--i];
+  if (meta.list_item_count && meta.list_item_first < earliest.list_items) earliest.list_items = meta.list_item_first;
+  if ((d->blocks[i].flags & INLAY_BLOCK_FLAG_SYNTHETIC) && meta.pool_offset < earliest.text) earliest.text = meta.pool_offset;
+  offsets[i - first] = earliest;
+ }
+ return offsets;
 }
 
 void parse_tail(InlayDoc* d) noexcept {
@@ -1737,6 +1744,12 @@ void parse_tail(InlayDoc* d) noexcept {
 
  // Advance frozen boundary across safe, parse-independent top-level commits!
  // Group consecutive blocks sharing the same top-level AST ancestor (e.g. a complex blockquote or list).
+ // Synthetic content may be allocated in parser callbacks or when projecting blocks.
+ // Cache the earliest pool reference in each suffix to check all cut points in linear time.
+ const bool pools_grew = d->list_item_count != d->frozen_list_item_count ||
+                        d->ast_text_size != d->frozen_ast_text_size;
+ auto* const suffix_offsets = pools_grew && d->block_count - start_blocks > 1u
+  ? collect_suffix_pool_offsets(d, start_blocks) : nullptr;
  uint32_t i = start_blocks;
  while (i < d->block_count) {
   // Find the top-level span starting at block i.
@@ -1844,9 +1857,19 @@ void parse_tail(InlayDoc* d) noexcept {
      }
     }
     bool pool_ok = true;
-    for (uint32_t k = j; k < d->block_count; ++k) {
-     if (d->block_meta[k].list_item_count && d->block_meta[k].list_item_first < max_li) pool_ok = false;
-     if ((d->blocks[k].flags & INLAY_BLOCK_FLAG_SYNTHETIC) && d->block_meta[k].pool_offset < max_pool) pool_ok = false;
+    if (suffix_offsets) {
+     const auto earliest = suffix_offsets[j - start_blocks];
+     pool_ok = max_li <= earliest.list_items && max_pool <= earliest.text;
+    } else if (pools_grew) {
+     // Keep the same freeze decisions if the scratch allocation fails.
+     for (uint32_t k = j; k < d->block_count; ++k) {
+      const auto& meta = d->block_meta[k];
+      if ((meta.list_item_count && meta.list_item_first < max_li) ||
+          ((d->blocks[k].flags & INLAY_BLOCK_FLAG_SYNTHETIC) && meta.pool_offset < max_pool)) {
+       pool_ok = false;
+       break;
+      }
+     }
     }
     if (pool_ok) {
      d->frozen_count = j;
@@ -1863,6 +1886,7 @@ void parse_tail(InlayDoc* d) noexcept {
   }
   i = j;
  }
+ SDL_free(suffix_offsets);
 }
 } // namespace
 
@@ -2162,6 +2186,8 @@ void inlay_doc_parse_pending(InlayDoc* d) noexcept {
  }
  // A new definition can resolve links in the frozen prefix.
  uint32_t scan = line_start_of(d->source, d->parse_from, 0u);
+ // A reference destination can stream in on the line after its label.
+ if (d->has_ref_defs && scan > 0u) scan = line_start_of(d->source, scan - 1u, 0u);
  while (scan < d->source_size) {
   const uint32_t le = line_end_of(d->source, scan, d->source_size);
   uint32_t ll = le - scan;

@@ -1527,6 +1527,70 @@ bool doc_mermaid_autofit_and_styling_regression(EtchContext* ctx,const char* aut
                      mermaid_ok,inline_code_ok,heading_alert_ok,code_seamless_ok,misc_ok);
  return ok;
 }
+bool doc_freeze_payload_equivalence(InlayDoc* reference, InlayDoc* streamed) {
+ const EtchStr prefix = ETCH_STR_LIT(
+  "Introduction.\n\n"
+  "- [x] first\n- [ ] second\n\n"
+  "List boundary.\n\n"
+  "> [!NOTE]\n> Example:\n>\n> ```cpp\n> int value = 42;\n> ```\n\n"
+  "After quote.\n\n"
+  "<table>\n<tr><th>Column</th></tr>\n<tr><td>Cell</td></tr>\n</table>\n\n"
+  "# Closing\n\n");
+ const EtchStr tail = ETCH_STR_LIT("The final paragraph.\n");
+ inlay_doc_clear(streamed);
+ if (!inlay_doc_append_utf8(streamed, prefix)) return false;
+ const uint32_t before = inlay_doc_block_count(streamed);
+ if (!before || !inlay_doc_append_utf8(streamed, tail)) return false;
+ const uint32_t after = inlay_doc_block_count(streamed);
+ if (after != before + 1u || !inlay_doc_set_utf8(reference, inlay_doc_source(streamed)) ||
+     inlay_doc_block_count(reference) != after) return false;
+ for (uint32_t i = 0; i < after; ++i) {
+  const auto& a = *inlay_doc_block(reference, i);
+  const auto& b = *inlay_doc_block(streamed, i);
+  if (a.kind != b.kind || a.offset != b.offset || a.length != b.length ||
+      a.content_length != b.content_length || a.complete != b.complete) return false;
+ }
+ char expected[4096] = {};
+ char actual[4096] = {};
+ const uint32_t expected_len = inlay_doc_export_html(reference, expected, sizeof(expected));
+ const uint32_t actual_len = inlay_doc_export_html(streamed, actual, sizeof(actual));
+ return actual_len == expected_len && actual_len < sizeof(actual) &&
+        std::memcmp(actual, expected, actual_len) == 0 &&
+        std::strstr(actual, "int value = 42;") && std::strstr(actual, "<td>Cell</td>") &&
+        std::strstr(actual, "The final paragraph.");
+}
+
+bool doc_deeply_nested_quote(InlayDoc* doc) {
+ constexpr uint32_t depth = 96u;
+ constexpr char text[] = "Deep quote.\n\nAfter quote.\n";
+ char source[depth * 2u + sizeof(text) - 1u];
+ for (uint32_t i = 0; i < depth; ++i) {
+  source[i * 2u] = '>';
+  source[i * 2u + 1u] = ' ';
+ }
+ std::memcpy(source + depth * 2u, text, sizeof(text) - 1u);
+ if (!inlay_doc_set_utf8(doc, {source, sizeof(source), false}) || inlay_doc_block_count(doc) != 2u) return false;
+ const auto& quote = *inlay_doc_block(doc, 0u);
+ const auto& paragraph = *inlay_doc_block(doc, 1u);
+ return quote.kind == INLAY_BLOCKQUOTE && quote.quote_depth == depth &&
+        paragraph.kind == INLAY_PARAGRAPH && paragraph.quote_depth == 0u &&
+        paragraph.content_offset == depth * 2u + sizeof("Deep quote.\n\n") - 1u;
+}
+
+bool doc_streamed_reference_destination(InlayDoc* doc) {
+ const EtchStr prefixes[] = {ETCH_STR_LIT("[see][id]\n\n[id]:\n"),
+                             ETCH_STR_LIT("[see][id]\r\n\r\n[id]:\r\n")};
+ for (const auto prefix : prefixes) {
+  if (!inlay_doc_set_utf8(doc, prefix) || inlay_doc_block_count(doc) == 0u) return false;
+  if (!inlay_doc_append_utf8(doc, ETCH_STR_LIT("  https://"))) return false;
+  (void)inlay_doc_block_count(doc);
+  if (!inlay_doc_append_utf8(doc, ETCH_STR_LIT("example.test/\n"))) return false;
+  char html[256] = {};
+  const uint32_t length = inlay_doc_export_html(doc, html, sizeof(html));
+  if (length >= sizeof(html) || !std::strstr(html, "<a href=\"https://example.test/\">see</a>")) return false;
+ }
+ return true;
+}
 }
 int main(int argc,char** argv) {
  if(argc==4) {
@@ -1576,6 +1640,9 @@ int main(int argc,char** argv) {
    }
   }
  }
+ ok &= doc_freeze_payload_equivalence(reference, streamed);
+ ok &= doc_deeply_nested_quote(streamed);
+ ok &= doc_streamed_reference_destination(streamed);
  inlay_doc_clear(streamed);
  ok &= inlay_doc_set_utf8(streamed,ETCH_STR_LIT("  ```cpp\nint x;\n  ```\n\nnext\n\n"));
  ok &= inlay_doc_block_count(streamed)==2 && inlay_doc_block(streamed,0)->complete && inlay_doc_block(streamed,1)->kind==INLAY_PARAGRAPH;
