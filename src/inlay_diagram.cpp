@@ -2077,9 +2077,21 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     auto* stack = static_cast<uint32_t*>(env.alloc(size_t(g.node_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* cursor = static_cast<uint32_t*>(env.alloc(size_t(g.node_count) * sizeof(uint32_t), alignof(uint32_t)));
     auto* topo = static_cast<uint32_t*>(env.alloc(size_t(g.node_count) * sizeof(uint32_t), alignof(uint32_t)));
-    if (!colors || !stack || !cursor || !topo) return {};
+    auto* next_edge = static_cast<uint32_t*>(env.alloc(size_t(g.edge_count ? g.edge_count : 1u) * sizeof(uint32_t), alignof(uint32_t)));
+    if (!colors || !stack || !cursor || !topo || !next_edge) return {};
+    const auto index_outgoing = [&]() noexcept {
+        std::memset(cursor, 0xff, size_t(g.node_count) * sizeof(uint32_t));
+        // Prepend in reverse so DFS still visits edges in source order.
+        for (uint32_t i = g.edge_count; i > 0u;) {
+            const auto& edge = edges[--i];
+            if (edge.from == edge.to) continue;
+            const uint32_t from = edge.reversed ? edge.to : edge.from;
+            next_edge[i] = cursor[from];
+            cursor[from] = i;
+        }
+    };
+    index_outgoing();
     std::memset(colors, 0, g.node_count);
-    std::memset(cursor, 0, size_t(g.node_count) * sizeof(uint32_t));
     uint32_t finished = 0;
     for (uint32_t root = 0; root < g.node_count; ++root) if (!colors[root]) {
         uint32_t depth = 1;
@@ -2088,23 +2100,24 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         while (depth) {
             const uint32_t at = stack[depth - 1];
             uint32_t& edge = cursor[at];
-            while (edge < g.edge_count && (edges[edge].from != at || edges[edge].from == edges[edge].to)) ++edge;
-            if (edge == g.edge_count) { colors[at] = 2; topo[finished++] = at; --depth; continue; }
-            auto& e = edges[edge++];
+            if (edge == UINT32_MAX) { colors[at] = 2; topo[finished++] = at; --depth; continue; }
+            auto& e = edges[edge];
+            edge = next_edge[edge];
             if (colors[e.to] == 1) { e.reversed = true; continue; }
             if (!colors[e.to]) { colors[e.to] = 1; stack[depth++] = e.to; }
         }
     }
 
-    // 2. Longest-path rank assignment.
+    // 2. Longest-path rank assignment over the reoriented edges.
+    index_outgoing();
     uint32_t max_rank = 0;
     for (uint32_t reverse = finished; reverse > 0; --reverse) {
         const uint32_t at = topo[reverse - 1];
-        for (uint32_t edge = 0; edge < g.edge_count; ++edge) {
+        const uint32_t next_rank = nodes[at].rank + 1u;
+        for (uint32_t edge = cursor[at]; edge != UINT32_MAX; edge = next_edge[edge]) {
             const auto& e = edges[edge];
-            if (e.from == e.to) continue;
-            const uint32_t from = e.reversed ? e.to : e.from, to = e.reversed ? e.from : e.to;
-            if (from == at && nodes[to].rank <= nodes[from].rank) nodes[to].rank = nodes[from].rank + 1;
+            const uint32_t to = e.reversed ? e.from : e.to;
+            if (nodes[to].rank < next_rank) nodes[to].rank = next_rank;
         }
     }
     for (uint32_t i = 0; i < g.node_count; ++i) if (nodes[i].rank > max_rank) max_rank = nodes[i].rank;
@@ -2274,12 +2287,11 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         float rank_position = 0.0f, total_cross = 0.0f;
         const float dummy_span = 14.0f * s;
         const float dummy_depth = 16.0f * s;
+        uint32_t rank_cursor = 0;
         for (uint32_t r = 0; r <= max_rank; ++r) {
             float cross = 0.0f, rsize = 0.0f;
-            uint32_t in_r = 0;
-            for (uint32_t i = 0; i < vnode_count; ++i) {
-                const uint32_t vid = order[i];
-                if (vrank[vid] != r) continue;
+            while (rank_cursor < vnode_count && vrank[order[rank_cursor]] == r) {
+                const uint32_t vid = order[rank_cursor++];
                 if (vid < g.node_count) {
                     auto& n = nodes[vid];
                     n.bounds.x = input->pos.x + (g.lr ? rank_position : cross);
@@ -2295,9 +2307,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
                     cross += dummy_span + eff_node_gap;
                     rsize = std::fmax(rsize, dummy_depth);
                 }
-                ++in_r;
             }
-            const float used_cross = (in_r > 0u && cross > eff_node_gap) ? (cross - eff_node_gap) : 0.0f;
+            const float used_cross = (cross > eff_node_gap) ? (cross - eff_node_gap) : 0.0f;
             rank_cross[r] = used_cross;
             rank_start_pos[r] = rank_position;
             rank_depth[r] = rsize;
