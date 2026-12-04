@@ -398,7 +398,8 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
             uint32_t next_tab = (col + 8u) & ~7u;
             if (next_tab > cols) next_tab = cols;
             while (col < next_tab) {
-                entry->cells[row * cols + col] = {' ', fg, bg, 1u, bold, underline, inverse};
+                entry->cells[row * cols + col] = {' ', fg, bg, 1u, bold, underline, inverse,
+                    false, false, false, {}, {}, 0u, nullptr, 0u};
                 ++col;
             }
             ++pos;
@@ -429,9 +430,12 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
         }
 
         const uint32_t idx = row * cols + col;
-        entry->cells[idx] = {cp, fg, bg, w, bold, underline, inverse};
+        entry->cells[idx] = {cp, fg, bg, w, bold, underline, inverse,
+            false, false, false, {}, {}, 0u, nullptr, 0u};
         if (w == 2u && col + 1u < cols) {
-            entry->cells[idx + 1u] = {' ', fg, bg, 0u, bold, underline, inverse};
+            entry->cells[idx + 1u] = entry->cells[idx];
+            entry->cells[idx + 1u].codepoint = ' ';
+            entry->cells[idx + 1u].width = 0u;
             col += 2u;
         } else {
             col += 1u;
@@ -1968,7 +1972,7 @@ void inlay_ui_draw_terminal_widget(InlaySurface* s, const InlayUiNode& node, con
                 res.mouse_released ? "true" : "false",
                 res.mouse_moved ? "true" : "false");
             if (hn > 0) frame_json_raw(jb, head, uint32_t(hn));
-            frame_json_quoted(jb, {sgr, slen < sizeof(sgr) ? slen : (sizeof(sgr) - 1u), false});
+            frame_json_quoted(jb, {sgr, slen < sizeof(sgr) ? slen : uint32_t(sizeof(sgr) - 1u), false});
             frame_json_lit(jb, "}");
             const EtchStr payload = frame_json_finish(jb);
             if (payload.length > 0u) {
