@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Documentation
 
+- Reduce the architecture brief to subsystem boundaries and link to the engineering contract for verification.
 - Streamline `README.md` with an inline TSX example, Mermaid architecture diagram, and documentation map, add the `docs/QUICKSTART.md` 5-minute guide (`inlay-dev` + C/C++ embedding), and remove brittle hardcoded capacity numbers from `AGENTS.md`, `CLAUDE.md`, and `docs/CONSUMER_UI_AUTHORING_SPEC.md` in favor of source constants and automated tests.
 
 ## [0.1.0] - 2026-12-03
