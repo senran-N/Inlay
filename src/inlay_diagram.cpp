@@ -2554,7 +2554,7 @@ InlayDiagramResult inlay_diagram_layout_ex(EtchStr source, const InlayDiagramDes
     return diagram_layout_core(source, input, out_meta, env);
 }
 
-void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramDesc& input, const InlayDiagramMeta* meta) noexcept {
+void inlay_diagram_draw(const InlayDiagramResult& result, const InlayDiagramDesc& input, const InlayDiagramMeta& meta) noexcept {
     const auto theme = etch_get_theme(etch_current_context());
     const bool dark = inlay_is_dark_theme(theme);
     const float scale = (result.scale > 0.0f && std::isfinite(result.scale)) ? std::fmin(1.0f, result.scale) : 1.0f;
@@ -2576,19 +2576,19 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
     }
 
     // Specialized Pie & Gantt rendering paths
-    if (meta && meta->diagram_kind == InlayDiagramPie && meta->pie_slices && meta->pie_slice_count > 0u) {
+    if (meta.diagram_kind == InlayDiagramPie && meta.pie_slices && meta.pie_slice_count > 0u) {
         static constexpr EtchColor kPieColors[8] = {
             {59, 130, 246, 255}, {16, 185, 129, 255}, {245, 158, 11, 255}, {239, 68, 68, 255},
             {139, 92, 246, 255}, {6, 182, 212, 255}, {249, 115, 22, 255}, {236, 72, 153, 255}
         };
-        if (meta->title.length > 0u) {
-            draw_label(meta->title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
+        if (meta.title.length > 0u) {
+            draw_label(meta.title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
                        bold_font, eff_font * 1.08f, theme.text_primary, ETCH_ALIGN_X_CENTER);
         }
-        const EtchVec2 c = meta->pie_center;
-        const float r = meta->pie_radius;
-        for (uint32_t i = 0u; i < meta->pie_slice_count; ++i) {
-            const auto& sl = meta->pie_slices[i];
+        const EtchVec2 c = meta.pie_center;
+        const float r = meta.pie_radius;
+        for (uint32_t i = 0u; i < meta.pie_slice_count; ++i) {
+            const auto& sl = meta.pie_slices[i];
             const EtchColor col = kPieColors[sl.color_index % 8u];
             uint32_t segs = static_cast<uint32_t>(std::ceil(std::fabs(sl.sweep_rad) / 0.16f));
             if (segs < 4u) segs = 4u;
@@ -2621,14 +2621,14 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         if (input.canvas_id) etch_end_canvas();
         return;
     }
-    if (meta && meta->diagram_kind == InlayDiagramGantt && meta->gantt_bars && meta->gantt_bar_count > 0u) {
+    if (meta.diagram_kind == InlayDiagramGantt && meta.gantt_bars && meta.gantt_bar_count > 0u) {
         const float pad = 14.0f * scale;
-        const float chart_x = input.pos.x + pad + meta->gantt_label_width;
-        const float chart_w = std::fmax(40.0f, result.width - 2.0f * pad - meta->gantt_label_width);
-        const float top_y = input.pos.y + pad + (meta->title.length ? (eff_font * 1.8f + 6.0f * scale) : 0.0f);
+        const float chart_x = input.pos.x + pad + meta.gantt_label_width;
+        const float chart_w = std::fmax(40.0f, result.width - 2.0f * pad - meta.gantt_label_width);
+        const float top_y = input.pos.y + pad + (meta.title.length ? (eff_font * 1.8f + 6.0f * scale) : 0.0f);
         const float bot_y = input.pos.y + result.height - pad;
-        if (meta->title.length > 0u) {
-            draw_label(meta->title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
+        if (meta.title.length > 0u) {
+            draw_label(meta.title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
                        bold_font, eff_font * 1.08f, theme.text_primary, ETCH_ALIGN_X_CENTER);
         }
         // Subtle vertical timeline grid guides
@@ -2642,9 +2642,9 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
             etch_draw_line(&gl);
         }
         const float sec_h = eff_font * 1.45f + 6.0f * scale;
-        for (uint32_t i = 0u; i < meta->gantt_bar_count && i < result.node_count; ++i) {
+        for (uint32_t i = 0u; i < meta.gantt_bar_count && i < result.node_count; ++i) {
             const auto& nr = result.nodes[i];
-            const auto& bar = meta->gantt_bars[i];
+            const auto& bar = meta.gantt_bars[i];
             if (bar.section_first && bar.section.length > 0u) {
                 auto sb = etch_rect_draw_desc_default();
                 sb.rect = { nr.bounds.x, nr.bounds.y - sec_h + 2.0f * scale, nr.bounds.w, sec_h - 4.0f * scale };
@@ -2671,14 +2671,14 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         if (input.canvas_id) etch_end_canvas();
         return;
     }
-    if (meta && meta->diagram_kind == InlayDiagramGitGraph && result.node_count > 0u) {
+    if (meta.diagram_kind == InlayDiagramGitGraph && result.node_count > 0u) {
         static constexpr EtchColor kLaneCols[8] = {
             {59, 130, 246, 255}, {16, 185, 129, 255}, {245, 158, 11, 255}, {139, 92, 246, 255},
             {239, 68, 68, 255}, {6, 182, 212, 255}, {236, 72, 153, 255}, {249, 115, 22, 255}
         };
         // 1. Branch lane guide lines & badges
-        for (uint32_t bi = 0u; bi < meta->subgraph_count && meta->subgraphs; ++bi) {
-            const auto& sg = meta->subgraphs[bi];
+        for (uint32_t bi = 0u; bi < meta.subgraph_count && meta.subgraphs; ++bi) {
+            const auto& sg = meta.subgraphs[bi];
             const EtchColor lcol = kLaneCols[bi % 8u];
             const float cy = sg.bounds.y + sg.bounds.h * 0.5f;
             EtchLineDesc gl = {};
@@ -2732,7 +2732,7 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         if (input.canvas_id) etch_end_canvas();
         return;
     }
-    if (meta && meta->diagram_kind == InlayDiagramMindmap && result.node_count > 0u) {
+    if (meta.diagram_kind == InlayDiagramMindmap && result.node_count > 0u) {
         static constexpr EtchColor kDepthCols[6] = {
             {59, 130, 246, 255}, {16, 185, 129, 255}, {139, 92, 246, 255},
             {245, 158, 11, 255}, {6, 182, 212, 255}, {236, 72, 153, 255}
@@ -2775,17 +2775,17 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         if (input.canvas_id) etch_end_canvas();
         return;
     }
-    if (meta && meta->diagram_kind == InlayDiagramTimeline && result.node_count > 0u) {
+    if (meta.diagram_kind == InlayDiagramTimeline && result.node_count > 0u) {
         static constexpr EtchColor kColCols[6] = {
             {59, 130, 246, 255}, {16, 185, 129, 255}, {139, 92, 246, 255},
             {245, 158, 11, 255}, {6, 182, 212, 255}, {236, 72, 153, 255}
         };
-        if (meta->title.length > 0u) {
-            draw_label(meta->title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
+        if (meta.title.length > 0u) {
+            draw_label(meta.title, { input.pos.x + result.width * 0.5f, input.pos.y + 8.0f * scale },
                        bold_font, eff_font * 1.08f, theme.text_primary, ETCH_ALIGN_X_CENTER);
         }
-        for (uint32_t si = 0u; si < meta->subgraph_count && meta->subgraphs; ++si) {
-            const auto& sg = meta->subgraphs[si];
+        for (uint32_t si = 0u; si < meta.subgraph_count && meta.subgraphs; ++si) {
+            const auto& sg = meta.subgraphs[si];
             if (!sg.has_nodes) continue;
             auto sb = etch_rect_draw_desc_default();
             sb.rect = sg.bounds;
@@ -2798,7 +2798,7 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         // Horizontal timeline axis connecting period headers
         float axis_y = 0.0f, axis_x0 = 1e9f, axis_x1 = -1e9f;
         for (uint32_t i = 0u; i < result.node_count; ++i) {
-            if (meta->shapes && meta->shapes[i] == InlayShapeRound) {
+            if (meta.shapes && meta.shapes[i] == InlayShapeRound) {
                 const auto& b = result.nodes[i].bounds;
                 axis_y = b.y + b.h * 0.5f;
                 if (b.x < axis_x0) axis_x0 = b.x;
@@ -2816,7 +2816,7 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         for (uint32_t i = 0u; i < result.node_count; ++i) {
             const auto& n = result.nodes[i];
             const EtchColor ccol = kColCols[n.rank % 6u];
-            const bool is_hdr = meta->shapes && meta->shapes[i] == InlayShapeRound;
+            const bool is_hdr = meta.shapes && meta.shapes[i] == InlayShapeRound;
             auto r = etch_rect_draw_desc_default();
             r.rect = n.bounds;
             r.fill = is_hdr ? ccol : theme.bg_elevated;
@@ -2836,11 +2836,11 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
     }
 
     // 1. Subgraph cluster frames (outer before inner).
-    if (meta && meta->subgraphs && meta->subgraph_count > 0) {
+    if (meta.subgraphs && meta.subgraph_count > 0) {
         const float title_font = std::fmax(7.5f, std::fmax(11.0f * scale, eff_font * 0.84f));
         const uint8_t sg_alpha = uint8_t(dark ? 96u : 138u);
-        for (uint32_t si = 0; si < meta->subgraph_count; ++si) {
-            const auto& sg = meta->subgraphs[si];
+        for (uint32_t si = 0; si < meta.subgraph_count; ++si) {
+            const auto& sg = meta.subgraphs[si];
             if (!sg.has_nodes) continue;
             auto frame = etch_rect_draw_desc_default();
             frame.rect = sg.bounds;
@@ -2900,17 +2900,17 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
         const auto& edge = result.edges[i];
         const auto a = result.nodes[edge.from].bounds, b = result.nodes[edge.to].bounds;
         const EtchColor col = edge.reversed ? theme.accent_secondary : theme.accent;
-        const InlayDiagramEdgePath path = (meta && meta->edge_paths) ? meta->edge_paths[i] : InlayDiagramEdgePath{ 0, 0, edge.reversed ? 0 : -1 };
-        const uint8_t estyle = (meta && meta->edge_styles) ? meta->edge_styles[i] : uint8_t(InlayEdgeStyleNone);
+        const InlayDiagramEdgePath path = meta.edge_paths ? meta.edge_paths[i] : InlayDiagramEdgePath{ 0, 0, edge.reversed ? 0 : -1 };
+        const uint8_t estyle = meta.edge_styles ? meta.edge_styles[i] : uint8_t(InlayEdgeStyleNone);
         const bool no_arrow = (estyle & InlayEdgeStyleNoArrow) != 0;
         const bool bidir = (estyle & InlayEdgeStyleBidir) != 0;
         const float thickness = (estyle & InlayEdgeStyleThick) ? stroke_thick : stroke_normal;
-        const bool rev_dir = (meta && meta->reversed_dir) ||
+        const bool rev_dir = meta.reversed_dir ||
             (!result.sequence && !edge.reversed && edge.from != edge.to &&
              (result.horizontal ? (a.x > b.x + b.w * 0.5f) : (a.y > b.y + b.h * 0.5f)));
 
         EtchVec2 label_mid = {};
-        if (!result.sequence && !edge.reversed && edge.from != edge.to && path.point_count > 0 && meta && meta->waypoints) {
+        if (!result.sequence && !edge.reversed && edge.from != edge.to && path.point_count > 0 && meta.waypoints) {
             // Multi-rank routed spline through Sugiyama virtual waypoints.
             const uint32_t segs = path.point_count + 1;
             const EtchVec2 start_pt = result.horizontal
@@ -2922,8 +2922,8 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
             EtchVec2 first_tan = { 0.0f, -1.0f };
             EtchVec2 last_tan = { 0.0f, 1.0f };
             for (uint32_t s = 0; s < segs; ++s) {
-                const EtchVec2 p0 = (s == 0) ? start_pt : meta->waypoints[path.point_offset + s - 1];
-                const EtchVec2 p3 = (s + 1 == segs) ? end_pt : meta->waypoints[path.point_offset + s];
+                const EtchVec2 p0 = (s == 0) ? start_pt : meta.waypoints[path.point_offset + s - 1];
+                const EtchVec2 p3 = (s + 1 == segs) ? end_pt : meta.waypoints[path.point_offset + s];
                 auto bz = etch_bezier_desc_default();
                 bz.p0 = p0;
                 bz.p3 = p3;
@@ -3049,7 +3049,7 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
     const EtchColor sh_contact = dark ? etch_rgba8(0, 0, 0, 38) : etch_rgba8(20, 20, 22, 14);
     for (uint32_t i = 0; i < result.node_count; ++i) {
         const auto& n = result.nodes[i];
-        const InlayDiagramShape shape = (meta && meta->shapes) ? meta->shapes[i] : InlayShapeRect;
+        const InlayDiagramShape shape = meta.shapes ? meta.shapes[i] : InlayShapeRect;
         const auto tsz = measure_label(n.label, body_font, eff_font);
         if (shape == InlayShapeStateStart || shape == InlayShapeStateEnd) {
             const float r = n.bounds.w * 0.5f;
@@ -3191,10 +3191,6 @@ void inlay_diagram_draw_ex(const InlayDiagramResult& result, const InlayDiagramD
     if (input.canvas_id) etch_end_canvas();
 }
 
-void inlay_diagram_draw(const InlayDiagramResult& result, const InlayDiagramDesc& input) {
-    inlay_diagram_draw_ex(result, input, nullptr);
-}
-
 extern "C" {
 INLAY_API InlayDiagramResult inlay_diagram_layout(EtchStr source, const InlayDiagramDesc* desc_in) {
     InlayDiagramDesc desc = inlay_diagram_desc_default();
@@ -3207,7 +3203,7 @@ INLAY_API InlayDiagramResult inlay_diagram_view(EtchStr source, const InlayDiagr
     InlayDiagramMeta meta = {};
     auto result = inlay_diagram_layout_ex(source, &input, &meta);
     if (!result.valid) return result;
-    inlay_diagram_draw_ex(result, input, &meta);
+    inlay_diagram_draw(result, input, meta);
     return result;
 }
 

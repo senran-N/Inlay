@@ -411,7 +411,7 @@ void draw_native(EtchRect, void* user) {
  const auto& draw = *static_cast<NativeDraw*>(user);
  etch_push_theme(&draw.theme);
  if (draw.diagram) {
-  inlay_diagram_draw_ex(draw.diagram_result, draw.diagram_desc, &draw.diagram_meta);
+  inlay_diagram_draw(draw.diagram_result, draw.diagram_desc, draw.diagram_meta);
  } else {
   const EtchColor col = draw.text_color.a != 0 ? draw.text_color : etch_get_theme(etch_current_context()).text_primary;
   inlay_math_draw_prepared(draw.math_prep, {0, 0}, col);

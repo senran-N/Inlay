@@ -346,8 +346,7 @@ struct InlayMathPrepared {
 bool inlay_math_prepare(EtchStr tex,float font_size_px,bool display_style,InlayMathPrepared* out) noexcept;
 void inlay_math_draw_prepared(const InlayMathPrepared& prep,EtchVec2 pos,EtchColor color) noexcept;
 InlayDiagramResult inlay_diagram_layout_ex(EtchStr source,const InlayDiagramDesc* desc,InlayDiagramMeta* out_meta) noexcept;
-void inlay_diagram_draw_ex(const InlayDiagramResult& result,const InlayDiagramDesc& input,const InlayDiagramMeta* meta) noexcept;
-void inlay_diagram_draw(const InlayDiagramResult& result,const InlayDiagramDesc& input);
+void inlay_diagram_draw(const InlayDiagramResult& result,const InlayDiagramDesc& input,const InlayDiagramMeta& meta) noexcept;
 
 struct InlayDCompClipGeom {
  float offset_x,offset_y;

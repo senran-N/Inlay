@@ -5474,34 +5474,32 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         }
     }
 
-    uint32_t due_total = 0u;
-    for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
-        const auto& timer = s->timers[ti];
-        if (!JS_IsUndefined(timer.function) && (timer.is_raf || timer.due <= current)) {
-            ++due_total;
+    struct DueTimer { uint32_t slot, id; };
+    DueTimer stack_due[kTimerInlineDue];
+    DueTimer* due = stack_due;
+    uint32_t due_count = 0u;
+    if (s->loaded && !s->stats.has_error) {
+        const auto is_due = [current](const TimerEntry& timer) noexcept {
+            return !JS_IsUndefined(timer.function) && (timer.is_raf || timer.due <= current);
+        };
+        for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
+            const auto& timer = s->timers[ti];
+            if (!is_due(timer)) continue;
+            if (due_count == kTimerInlineDue) {
+                uint32_t needed = due_count + 1u;
+                for (uint32_t j = ti + 1u; j < s->timer_cap; ++j) needed += is_due(s->timers[j]);
+                auto* expanded = static_cast<DueTimer*>(
+                    etch_frame_arena_alloc(s->etch, size_t(needed) * sizeof(DueTimer), alignof(DueTimer)));
+                if (!expanded) break;
+                due = expanded;
+                std::memcpy(due, stack_due, sizeof(stack_due));
+            }
+            due[due_count++] = {ti, timer.id};
         }
     }
-    if (due_total && s->loaded && !s->stats.has_error) {
+    if (due_count) {
         const uint64_t start = SDL_GetPerformanceCounter();
         begin_tick(s);
-        struct DueTimer { uint32_t slot, id; };
-        DueTimer stack_due[kTimerInlineDue];
-        DueTimer* due = stack_due;
-        uint32_t due_cap = kTimerInlineDue;
-        if (due_total > due_cap) {
-            if (auto* arena_due = static_cast<DueTimer*>(
-                    etch_frame_arena_alloc(s->etch, size_t(due_total) * sizeof(DueTimer), alignof(DueTimer)))) {
-                due = arena_due;
-                due_cap = due_total;
-            }
-        }
-        uint32_t due_count = 0u;
-        for (uint32_t ti = 0u; ti < s->timer_cap && due_count < due_cap; ++ti) {
-            const auto& timer = s->timers[ti];
-            if (!JS_IsUndefined(timer.function) && (timer.is_raf || timer.due <= current)) {
-                due[due_count++] = {ti, timer.id};
-            }
-        }
         for (uint32_t di = 0u; di < due_count && !JS_HasException(s->js); ++di) {
             auto& timer = s->timers[due[di].slot];
             if (timer.id != due[di].id || JS_IsUndefined(timer.function)) continue;

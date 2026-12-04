@@ -109,7 +109,7 @@ struct UiDiagramDraw {
 
 void draw_ui_diagram(EtchRect, void* user) {
     const auto& d = *static_cast<const UiDiagramDraw*>(user);
-    inlay_diagram_draw_ex(d.result, d.desc, &d.meta);
+    inlay_diagram_draw(d.result, d.desc, d.meta);
 }
 
 struct UiIndetBarDraw {
