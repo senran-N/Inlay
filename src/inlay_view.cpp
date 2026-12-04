@@ -3290,15 +3290,14 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   uint32_t last = row;
   bool zebra = false, need_separator = b.kind == INLAY_TABLE;
   uint32_t list_first = 0u, list_end = 0u;
-  bool ordered_offsets = true;
+  bool source_ordered = true;
   if (b.kind == INLAY_LIST || b.kind == INLAY_TASK_LIST) {
    const auto& meta = doc->block_meta[block];
    list_first = meta.list_item_first;
    list_end = std::min(list_first + meta.list_item_count, doc->list_item_count);
-   // A parent item can precede its children in the AST but have text after them in the source.
    for (uint32_t i = list_first; i + 1u < list_end; ++i) {
     if (doc->list_items[i].line_offset > doc->list_items[i + 1u].line_offset) {
-     ordered_offsets = false;
+     source_ordered = false;
      break;
     }
    }
@@ -3318,7 +3317,7 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
     const uint32_t qskip = (!synth && b.quote_depth) ? strip_quote_prefix(tbl_src.chars + pos, stop - pos, b.quote_depth) : 0u;
     separator = inlay_table_rule(tbl_src.chars + pos + qskip, (stop - pos) - qskip);
    }
-   const uint32_t li_idx = list_item_for_row(doc->list_items, list_first, list_end, pos, ordered_offsets);
+   const uint32_t li_idx = list_item_for_row(doc->list_items, list_first, list_end, pos, source_ordered);
    InlayRow next = {block, pos, stop - pos, header, 0, code_line_num, 1, 0, 0, li_idx, 0.f, 0.f, 0.f, lex_st, first, zebra, separator, false, is_custom, b.kind};
    if (is_custom) next.estimate = ch + 2.f * view.block_padding_px;
    if (is_code) {
