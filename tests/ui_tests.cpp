@@ -3752,22 +3752,28 @@ function onEvent(name) {
         ok &= check(s != nullptr, "I03 surface create");
         if (s) {
             static const char ct_script[] = R"JS(
-function render() {
+let sidebarWidth = 160;
+const Pane = memo(function Pane() {
+  state.paneRenders = (state.paneRenders || 0) + 1;
   return (
-    <Row id="c_row" cls="w-full">
-      <Box id="c_side" cls="w-[300px] h-20" />
+    <Row cls="grow">
       <Box id="c_pane" cls="@container grow">
         <Box id="c_target" cls="w-20 h-10 bg-[#112233] @sm:w-40 @md:w-80 @md:bg-[#2266aa]" />
       </Box>
     </Row>
   );
+});
+function render() {
+  return <Row id="c_row" cls="w-full"><Box width={sidebarWidth} cls="h-20" /><Pane /></Row>;
+}
+function onEvent(name, width) {
+  if (name === 'resizeSidebar') sidebarWidth = width;
 }
 )JS";
             ok &= check(inlay_surface_set_script(s, {ct_script, uint32_t(sizeof(ct_script) - 1u), true}),
                         "I03 @container grow script mounts");
             InlaySurfaceViewDesc view = inlay_surface_view_desc_default();
             view.id = etch_id("w2-i03-view");
-            view.width_px = 700.f;
             view.height_px = 160.f;
             auto step_w = [&](float w) {
                 view.width_px = w;
@@ -3775,31 +3781,42 @@ function render() {
                 inlay_surface_view(s, &view);
                 etch_end_frame(ctx);
             };
+            const auto target_has_style = [&](float width, uint32_t color) {
+                uint32_t count = 0u;
+                const auto* nodes = inlay_surface_nodes(s, &count);
+                const EtchRect bounds = etch_element_bounds(find_surface_eid(nodes, count, view.id, "c_target"));
+                return std::fabs(bounds.w - width) <= 1.f && has_rect_prim(ctx, bounds, color, 0u, false);
+            };
+            const uint32_t narrow_color = etch_color_pack_rgba8(etch_rgba8(0x11, 0x22, 0x33, 255));
+            const uint32_t wide_color = etch_color_pack_rgba8(etch_rgba8(0x22, 0x66, 0xaa, 255));
 
-            // At 700px viewport with 300px sidebar, grow @container is 400px -> @sm (160px), NOT @md (320px)!
-            for (int i = 0; i < 3; ++i) step_w(700.f);
-            uint32_t ncnt = 0u;
-            const auto *nodes = inlay_surface_nodes(s, &ncnt);
-            const EtchRect tb_narrow = etch_element_bounds(find_surface_eid(nodes, ncnt, view.id, "c_target"));
-            ok &= check(std::fabs(tb_narrow.w - 160.f) <= 1.f &&
-                            has_rect_prim(ctx, tb_narrow, etch_color_pack_rgba8(etch_rgba8(0x11, 0x22, 0x33, 255)), 0u, false),
-                        "I03 grow @container at 400px resolves @sm:w-40 despite 700px viewport");
-            const uint64_t ticks_narrow = inlay_surface_stats(s).js_ticks;
-            for (int i = 0; i < 4; ++i) step_w(700.f);
-            ok &= check(inlay_surface_stats(s).js_ticks == ticks_narrow,
+            for (int i = 0; i < 3; ++i) step_w(820.f);
+            ok &= check(target_has_style(320.f, wide_color),
+                        "I03 memoized @container at 660px resolves @md:w-80 and its background");
+            const uint64_t ticks_initial = inlay_surface_stats(s).js_ticks;
+            for (int i = 0; i < 4; ++i) step_w(820.f);
+            ok &= check(inlay_surface_stats(s).js_ticks == ticks_initial,
                         "I03 steady @container settles with 0 idle JS ticks");
 
-            // Widen viewport to 960px -> grow @container becomes 660px -> @md:w-80 (320px) & #2266aa!
-            for (int i = 0; i < 3; ++i) step_w(960.f);
-            nodes = inlay_surface_nodes(s, &ncnt);
-            const EtchRect tb_wide = etch_element_bounds(find_surface_eid(nodes, ncnt, view.id, "c_target"));
-            ok &= check(std::fabs(tb_wide.w - 320.f) <= 1.f &&
-                            has_rect_prim(ctx, tb_wide, etch_color_pack_rgba8(etch_rgba8(0x22, 0x66, 0xaa, 255)), 0u, false),
-                        "I03 grow @container resized to 660px automatically switches to @md:w-80 & bg");
+            ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("resizeSidebar"), ETCH_STR_LIT("360")),
+                        "I03 widen sidebar without resizing viewport");
+            for (int i = 0; i < 3; ++i) step_w(820.f);
+            ok &= check(target_has_style(160.f, narrow_color),
+                        "I03 memoized @container at 460px switches to @sm:w-40 at the same viewport width");
+            const uint64_t ticks_sidebar = inlay_surface_stats(s).js_ticks;
+            for (int i = 0; i < 4; ++i) step_w(820.f);
+            ok &= check(inlay_surface_stats(s).js_ticks == ticks_sidebar,
+                        "I03 sidebar resize settles with 0 idle JS ticks");
+
+            for (int i = 0; i < 3; ++i) step_w(1020.f);
+            ok &= check(target_has_style(320.f, wide_color),
+                        "I03 memoized @container switches back to @md:w-80 and its background after viewport resize");
             const uint64_t ticks_wide = inlay_surface_stats(s).js_ticks;
-            for (int i = 0; i < 4; ++i) step_w(960.f);
+            for (int i = 0; i < 4; ++i) step_w(1020.f);
             ok &= check(inlay_surface_stats(s).js_ticks == ticks_wide,
-                        "I03 resized @container settles with 0 idle JS ticks");
+                        "I03 viewport resize settles with 0 idle JS ticks");
+            ok &= check(str_eq(inlay_surface_state_json(s), "{\"paneRenders\":1}"),
+                        "I03 memoized component renders once across all width changes");
             inlay_surface_destroy(s);
         }
     }

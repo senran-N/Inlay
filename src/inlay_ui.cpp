@@ -3929,6 +3929,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         const auto& nd = s->tree.nodes[ni];
         const auto& st = s->tree.styles[ni];
         if (inlay_ui_is_ext_widget(nd.kind) || nd.kind == INLAY_UI_FORM) return;
+        if ((st.flags2 & kNf2Container) != 0u) return;
         if (st.ext_idx != INLAY_UI_NONE || st.handler != INLAY_UI_NONE) return;
         if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
             const auto& c = s->tree.cold_visuals[st.cold_idx];
