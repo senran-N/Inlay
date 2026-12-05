@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Refresh declarative document search results as Markdown streams in or is edited.
 - Clear a document search selection when its query is removed or has no matches.
 - Resolve long Markdown reference labels without truncating their normalized keys.
 - Preserve Markdown block ordering and source ranges through deeply nested quotes and lists.
@@ -23,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 
+- Reuse search results from the unchanged prefix of a streaming document.
 - Reveal declarative document search results in the same frame and reuse the native view's selection state.
 - Scan Markdown view searches in word-sized groups and avoid rechecking long repeated prefixes.
 - Collect small timer batches in one scan and dispatch by slot while preserving cancellation and next-frame scheduling.

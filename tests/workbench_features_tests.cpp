@@ -2493,7 +2493,7 @@ bool test_doc_search_reveals_on_query_frame(EtchContext* ctx) {
     constexpr EtchStr row = ETCH_STR_LIT("Earlier document paragraph.\n\n");
     for (uint32_t i = 0u; ok && i < 160u; ++i) ok = inlay_doc_append_utf8(doc, row);
     struct Probe {
-        uint32_t finds, selections;
+        uint32_t finds, selections, matches;
         bool matched, selection_positioned;
     } result = {};
     if (ok) {
@@ -2504,6 +2504,8 @@ bool test_doc_search_reveals_on_query_frame(EtchContext* ctx) {
                     auto& probe = *static_cast<Probe*>(user);
                     ++probe.finds;
                     probe.matched = str_eq(payload, "{\"count\":1,\"activeIndex\":0}");
+                    const char* count = std::strstr(payload.chars, "\"count\":");
+                    if (count) probe.matches = uint32_t(std::strtoul(count + 8, nullptr, 10));
                 }, &result) &&
              inlay_surface_bind_action(surface, ETCH_STR_LIT("selected"),
                 [](InlaySurface*, EtchStr payload, void* user) {
@@ -2561,6 +2563,39 @@ function render(s) {
         ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{}"));
         draw();
         ok &= check(!inlay_doc_view_selection(doc, doc_id).active, "Doc clears a removed query with no event handlers");
+
+        ok &= inlay_doc_set_utf8(doc, ETCH_STR_LIT("```text\n"));
+        for (uint32_t i = 0u; i < 33u; ++i) ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("AB\n"));
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"query\":\"ab\\nab\",\"report\":true}"));
+        draw();
+        const EtchStr multiline = ETCH_STR_LIT("ab\nab");
+        const auto initial = inlay_doc_view_selection(doc, doc_id);
+        ok &= check(initial.active && result.matches == 16u, "Doc finds non-overlapping matches across code lines");
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            const uint32_t previous = result.matches, reports = result.finds;
+            ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("AB\n"));
+            draw();
+            const uint32_t expected = inlay_doc_view_find_all(doc, doc_id, multiline, nullptr, 0u);
+            const auto still_selected = inlay_doc_view_selection(doc, doc_id);
+            ok &= check(expected == (34u + i) / 2u && result.matches == expected &&
+                        result.finds == reports + (expected != previous ? 1u : 0u) &&
+                        still_selected.active && still_selected.anchor == initial.anchor &&
+                        still_selected.focus == initial.focus,
+                        "Doc updates streamed matches once and preserves the first selection");
+        }
+        ok &= inlay_doc_set_utf8(doc, ETCH_STR_LIT("AB only.\n\n"));
+        draw();
+        ok &= check(result.matches == 0u && !inlay_doc_view_selection(doc, doc_id).active,
+                    "Doc clears results after replacing the searchable text");
+
+        ok &= inlay_doc_set_utf8(doc, ETCH_STR_LIT("[shown][route]\n\n"));
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"query\":\"[route]\",\"report\":true}"));
+        draw();
+        ok &= check(result.matches == 1u, "Doc finds unresolved Markdown reference text");
+        ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("[route]: /ready\n"));
+        draw();
+        ok &= check(result.matches == 0u && !inlay_doc_view_selection(doc, doc_id).active,
+                    "Doc invalidates search when an appended reference rewrites earlier text");
     }
     inlay_surface_destroy(surface);
     inlay_doc_destroy(doc);

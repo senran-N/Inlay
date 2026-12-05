@@ -3427,6 +3427,11 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
  const uint32_t plain_len = resume_code ? previous_code.plain_len : (first_row ? measure->frozen_plain_len : 0u);
  const uint32_t plain_block = resume_code ? previous_code.plain_block : (first_row ? measure->frozen_plain_block : UINT32_MAX);
  build_plain_text_index(measure, first_row, plain_len, plain_block);
+ if (plain_len < measure->find.prefix_bytes) {
+  measure->find.prefix = {};
+  measure->find.prefix_bytes = 0u;
+ }
+ measure->find.dirty = true;
  if (measure->doc_sel_anchor > measure->plain_len) measure->doc_sel_anchor = measure->plain_len;
  if (measure->doc_sel_focus > measure->plain_len) measure->doc_sel_focus = measure->plain_len;
  measure->total_height = resume_code ? previous_code.height : (first_row ? measure->frozen_height : 0.0);
@@ -3606,6 +3611,7 @@ void update_doc_selection(InlayDoc* doc, InlayMeasure* m, const InlayDocViewDesc
  }
  if (m->doc_sel_anchor != prev_anchor || m->doc_sel_focus != prev_focus || m->doc_sel_active != prev_active) {
   m->doc_sel_sync_needed = true;
+  m->find.owns_selection = false;
  }
 }
 
@@ -3919,7 +3925,12 @@ uint64_t search_lanes(const char* text, SearchByte pattern) noexcept {
  return search_zero_lanes((search_word(text) | pattern.fold_mask) ^ pattern.target);
 }
 
-uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_t cap) noexcept {
+struct SearchScan {
+ uint32_t count,next;
+};
+
+SearchScan search_range(EtchStr text, EtchStr query, uint32_t pos, uint32_t end,
+                        InlayDocSelection* out, uint32_t cap) noexcept {
  const SearchFactor ascending = search_factor(query, false);
  const SearchFactor descending = search_factor(query, true);
  auto [cut, period] = ascending.cut >= descending.cut ? ascending : descending;
@@ -3937,8 +3948,7 @@ uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_
  const SearchByte first_byte = search_byte(first), second_byte = search_byte(second);
  const bool starts_codepoint = (first & 0xc0u) != 0x80u;
  const bool single_byte = query.length == 1u && starts_codepoint;
- const uint32_t end = text.length - query.length + 1u;
- uint32_t count = 0u, pos = 0u, remembered = 0u;
+ uint32_t count = 0u, remembered = 0u;
  uint32_t block = 0u, next_block = 0u;
  uint64_t lanes = 0u;
  while (pos < end) {
@@ -3992,7 +4002,20 @@ uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_
    remembered = remembered_after_shift;
   }
  }
- return count;
+ return {count, pos};
+}
+
+uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_t cap) noexcept {
+ return search_range(text, query, 0u, text.length - query.length + 1u, out, cap).count;
+}
+
+void advance_find(InlayFindProgress& progress, EtchStr text, EtchStr query, uint32_t end) noexcept {
+ if (progress.next >= end) return;
+ InlayDocSelection first = {};
+ const auto result = search_range(text, query, progress.next, end, &first, progress.count ? 0u : 1u);
+ if (first.active) progress.first = first.anchor;
+ progress.count += result.count;
+ progress.next = result.next;
 }
 
 void set_doc_selection(InlayMeasure& measure, uint32_t anchor, uint32_t focus) noexcept {
@@ -4002,31 +4025,59 @@ void set_doc_selection(InlayMeasure& measure, uint32_t anchor, uint32_t focus) n
  measure.doc_sel_dragging = false;
  measure.doc_sel_pending_span = false;
  measure.doc_sel_sync_needed = true;
+ measure.find.owns_selection = false;
+}
+
+bool update_doc_find(InlayMeasure& measure, InlayDocViewInteraction& interaction) noexcept {
+ auto& find = measure.find;
+ const EtchStr query = interaction.find_query;
+ const bool query_changed = find.hash != interaction.find_hash;
+ if (!query_changed && (!query.length || !find.dirty)) return false;
+ find.hash = interaction.find_hash;
+ find.dirty = false;
+
+ const uint32_t stable_bytes = measure.code_tail.source_end ? measure.code_tail.plain_len : measure.frozen_plain_len;
+ if (query_changed || stable_bytes < find.prefix_bytes) find.prefix = {};
+ find.prefix_bytes = query.length ? stable_bytes : 0u;
+ InlayFindProgress result = {};
+ if (query.length && query.length <= measure.plain_len) {
+  const EtchStr text = {measure.plain_text, measure.plain_len, false};
+  // Keep the byte after a match in the retained prefix for its UTF-8 boundary check.
+  if (stable_bytes > query.length) advance_find(find.prefix, text, query, stable_bytes - query.length);
+  result = find.prefix;
+  advance_find(result, text, query, text.length - query.length + 1u);
+ }
+ interaction.find_changed = query_changed || result.count != find.count;
+ interaction.find_count = result.count;
+ const bool first_changed = !find.count || result.first != find.first;
+ find.count = result.count;
+ find.first = result.first;
+
+ if (!result.count) {
+  if (find.owns_selection) set_doc_selection(measure, 0u, 0u);
+  return false;
+ }
+ const bool can_replace = find.owns_selection || !measure.doc_sel_active;
+ const bool needs_restore = find.owns_selection && !measure.doc_sel_active;
+ if (!query_changed && !needs_restore && !(first_changed && can_replace)) return false;
+
+ set_doc_selection(measure, result.first, result.first + query.length);
+ find.owns_selection = true;
+ measure.reveal_pending = true;
+ measure.reveal_revision = measure.revision;
+ measure.reveal_offset = result.first;
+ measure.reveal_align = ETCH_ALIGN_Y_CENTER;
+ return true;
 }
 
 void update_doc_interaction(InlayMeasure& measure, InlayDocViewInteraction& interaction) noexcept {
- if (measure.find_hash != interaction.find_hash) {
-  measure.find_hash = interaction.find_hash;
-  interaction.find_changed = true;
-  const EtchStr query = interaction.find_query;
-  InlayDocSelection match = {};
-  if (query.length && query.length <= measure.plain_len) {
-   interaction.find_count = search_all({measure.plain_text, measure.plain_len, false}, query, &match, 1u);
-  }
-  set_doc_selection(measure, match.anchor, match.focus);
-  if (match.active) {
-   measure.reveal_pending = true;
-   measure.reveal_revision = measure.revision;
-   measure.reveal_offset = match.anchor;
-   measure.reveal_align = ETCH_ALIGN_Y_CENTER;
-  }
- }
+ const bool revealed = update_doc_find(measure, interaction);
  if (interaction.track_selection) {
   const auto& reported = measure.reported_selection;
   const bool active = measure.doc_sel_active && measure.doc_sel_anchor != measure.doc_sel_focus;
   if (active != reported.active ||
       (active && (measure.doc_sel_anchor != reported.anchor || measure.doc_sel_focus != reported.focus))) {
-   if (active && interaction.find_changed) {
+   if (active && revealed) {
     // Selection callbacks can read the newly revealed row's bounds after layout.
     etch_request_redraw(measure.doc->context);
    } else {
