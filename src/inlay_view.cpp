@@ -1218,6 +1218,12 @@ float block_height(uint32_t index, void* user) {
  return height == 0 ? m.rows[index].estimate : height;
 }
 
+void invalidate_row_height(InlayMeasure& m, uint32_t row) noexcept {
+ m.heights[row] = 0.f;
+ m.rows[row].estimate = 0.f;
+ if (row < m.frozen_rows) m.frozen_rows = 0u;
+}
+
 bool cache_inline(InlayMeasure* m, EtchStr source, bool streaming_repair) noexcept {
  const uint32_t tail = m->width == 0 ? 0u : m->parsed_tail;
  while (m->token_count && m->tokens[m->token_count - 1u].offset >= tail) --m->token_count;
@@ -1486,7 +1492,10 @@ uint32_t hit_test_doc_offset(const InlayMeasure* m, EtchVec2 ptr) noexcept {
 
 bool append_plain_bytes(InlayMeasure* m, const char* s, uint32_t n) noexcept {
  if (!n) return true;
- if (!inlay_grow_pod(m->plain_text, m->plain_cap, m->plain_len + n, 1024u, 64u * 1024u * 1024u)) return false;
+ if (!inlay_grow_pod(m->plain_text, m->plain_cap, m->plain_len + n, 1024u, 64u * 1024u * 1024u)) {
+  m->frozen_rows = 0u; // Rebuild a partial index on the next projection.
+  return false;
+ }
  std::memcpy(m->plain_text + m->plain_len, s, n);
  m->plain_len += n;
  return true;
@@ -1634,14 +1643,18 @@ void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_o
  if (out_trim) *out_trim = trim;
 }
 
-void build_plain_text_index(InlayMeasure* m) noexcept {
- m->plain_len = 0;
+void build_plain_text_index(InlayMeasure* m, uint32_t first_row) noexcept {
+ m->plain_len = first_row ? m->frozen_plain_len : 0u;
  const InlayDoc* doc = m->doc;
  const EtchStr source = doc_source_str(doc);
- uint32_t prev_block = UINT32_MAX;
- bool prev_had_text = false;
+ uint32_t prev_block = first_row ? m->frozen_plain_block : UINT32_MAX;
 
- for (uint32_t i = 0; i < m->count; ++i) {
+ for (uint32_t i = first_row;; ++i) {
+  if (i == m->frozen_rows) {
+   m->frozen_plain_len = m->plain_len;
+   m->frozen_plain_block = prev_block;
+  }
+  if (i == m->count) break;
   auto& row = m->rows[i];
   row.doc_text_offset = m->plain_len;
   row.doc_text_length = 0;
@@ -1659,7 +1672,7 @@ void build_plain_text_index(InlayMeasure* m) noexcept {
 
   // Compute row text length first so we only insert block separators for non-empty rows!
   const uint32_t saved_len = m->plain_len;
-  if (prev_had_text) {
+  if (prev_block != UINT32_MAX) {
    if (new_block) append_plain_bytes(m, "\n\n", 2u);
    else if (sep_nl) append_plain_bytes(m, "\n", 1u);
   }
@@ -1809,7 +1822,6 @@ void build_plain_text_index(InlayMeasure* m) noexcept {
    row.doc_text_offset = row_start;
    row.doc_text_length = m->plain_len - row_start;
    prev_block = row.block;
-   prev_had_text = true;
   } else {
    m->plain_len = saved_len;
    row.doc_text_offset = saved_len;
@@ -3244,11 +3256,16 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
  const uint32_t limit = uint32_t(std::fmin(2048.f, std::fmax(32.f, (row_width - 48) / (view.font_size_px + 12) * 24)));
  const bool decorate = view.inline_decorator_fn != nullptr;
  const bool has_custom_fence_cb = view.custom_fence_estimate_fn && view.custom_fence_render_fn;
+ const bool reuse_prefix = !reflow && !has_custom_fence_cb && measure->frozen_rows &&
+  doc->source_size > measure->projected_source_size &&
+  measure->frozen_count <= doc->frozen_count;
+ const uint32_t first_block = reuse_prefix ? measure->frozen_count : 0u;
+ const uint32_t first_row = reuse_prefix ? measure->frozen_rows : 0u;
  float* custom_est = (doc->block_count && has_custom_fence_cb)
   ? static_cast<float*>(etch_frame_arena_alloc(doc->context, size_t(doc->block_count) * sizeof(float), alignof(float)))
   : nullptr;
- uint32_t needed = 0;
- for (uint32_t block = 0; block < doc->block_count; ++block) {
+ uint32_t needed = first_row;
+ for (uint32_t block = first_block; block < doc->block_count; ++block) {
   const auto& b = doc->blocks[block];
   float ch = 0.f;
   if (has_custom_fence_cb) {
@@ -3274,8 +3291,9 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   std::memset(measure->heights + old_cap, 0, size_t(hcap - old_cap) * sizeof(float));
   measure->capacity = hcap;
  }
- uint32_t row = 0;
- for (uint32_t block = 0; block < doc->block_count; ++block) {
+ uint32_t row = first_row;
+ uint32_t frozen_rows = first_row;
+ for (uint32_t block = first_block; block < doc->block_count; ++block) {
   const auto& b = doc->blocks[block];
   float ch = 0.f;
   if (has_custom_fence_cb) {
@@ -3362,9 +3380,11 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
    }
   }
   measure->rows[last].last_in_block = true;
+  if (block < doc->frozen_count) frozen_rows = row;
  }
  measure->count = row;
  measure->frozen_count = doc->frozen_count;
+ measure->frozen_rows = frozen_rows;
  measure->id = view.id;
  measure->width = row_width;
  measure->font = view.font_size_px;
@@ -3373,15 +3393,18 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
  measure->style = resolved_style(view);
  measure->view = view;
  measure->view.style = &measure->style;
- build_plain_text_index(measure);
+ build_plain_text_index(measure, first_row);
  if (measure->doc_sel_anchor > measure->plain_len) measure->doc_sel_anchor = measure->plain_len;
  if (measure->doc_sel_focus > measure->plain_len) measure->doc_sel_focus = measure->plain_len;
- measure->total_height = 0;
- for (uint32_t i = 0; i < measure->count; ++i) {
+ measure->total_height = first_row ? measure->frozen_height : 0.0;
+ measure->frozen_height = measure->total_height;
+ for (uint32_t i = first_row; i < measure->count; ++i) {
   if (measure->rows[i].estimate == 0) measure->rows[i].estimate = initial_row_height(*measure, measure->rows[i]);
   measure->total_height += block_height(i, measure);
   if (view.height_px == 0 && i && measure->rows[i].first) measure->total_height += view.block_gap_px;
+  if (i + 1u == measure->frozen_rows) measure->frozen_height = measure->total_height;
  }
+ measure->projected_source_size = doc->source_size;
  return true;
 }
 
@@ -4659,8 +4682,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
     const float cz = std::fmax(0.5f, std::fmin(3.0f, nz));
     if (std::fabs(cz - measure->diagram_zoom[info.block]) < 0.005f) return;
     measure->diagram_zoom[info.block] = cz;
-    measure->heights[i] = 0;
-    measure->rows[i].estimate = 0;
+    invalidate_row_height(*measure, i);
     if (!flow) etch_virtual_list_invalidate_heights(view.id);
     etch_request_redraw(doc->context);
    };
@@ -4770,8 +4792,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
      fbtn.padding = etch_padding_xy(6, 2);
      if (etch_button(&fbtn)) {
       measure->diagram_full_scale[info.block] = !measure->diagram_full_scale[info.block];
-      measure->heights[i] = 0;
-      measure->rows[i].estimate = 0;
+      invalidate_row_height(*measure, i);
       if (!flow) etch_virtual_list_invalidate_heights(view.id);
       etch_request_redraw(doc->context);
      }
@@ -4998,8 +5019,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
      measure->open[info.block] = !measure->open[info.block];
      measure->revision = doc->revision - 1u;
      for (uint32_t j = i; j < measure->count && measure->rows[j].block == info.block; ++j) {
-      measure->heights[j] = 0;
-      measure->rows[j].estimate = 0;
+      invalidate_row_height(*measure, j);
      }
      etch_request_redraw(doc->context);
     }
@@ -5065,8 +5085,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
      if (etch_button(&wbtn)) {
       measure->code_wrap[info.block] = !measure->code_wrap[info.block];
       for (uint32_t j = i; j < measure->count && measure->rows[j].block == info.block; ++j) {
-       measure->heights[j] = 0;
-       measure->rows[j].estimate = 0;
+       invalidate_row_height(*measure, j);
       }
       if (!flow) etch_virtual_list_invalidate_heights(view.id);
       etch_request_redraw(doc->context);
@@ -5225,7 +5244,9 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
    const float before = block_height(i, measure);
    measure->heights[i] = styled_height;
    const float after = block_height(i, measure);
-   measure->total_height += after - before;
+   const float change = after - before;
+   measure->total_height += change;
+   if (i < measure->frozen_rows) measure->frozen_height += change;
    if (!flow) etch_virtual_list_set_item_height(view.id, i, std::fmax(1.f, after));
    if (styled_height == collapsed_height || cached == collapsed_height) {
     previous_height = 0;
@@ -5237,7 +5258,9 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
   if (!height_updated && !reflow && cached != collapsed_height && measure->revision == doc->revision) {
    const EtchRect previous = etch_element_bounds(row_id);
    if (previous.h > 0 && std::fabs(previous.h - measure->heights[i]) > .01f) {
-    measure->total_height += previous.h - block_height(i, measure);
+    const float change = previous.h - block_height(i, measure);
+    measure->total_height += change;
+    if (i < measure->frozen_rows) measure->frozen_height += change;
     measure->heights[i] = previous.h;
     if (!flow) etch_virtual_list_set_item_height(view.id, i, previous.h);
    }
@@ -5257,6 +5280,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
     doc->list_items[k].checked = pending_toggle.checked ? 1u : 0u;
    }
   }
+  for (uint32_t vi = 0; vi < doc->view_count; ++vi) doc->views[vi].frozen_rows = 0u;
   ++doc->revision;
   etch_request_redraw(doc->context);
   if (view.task_toggle_fn) {

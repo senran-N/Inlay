@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Traverse outgoing Mermaid edges directly during cycle detection and rank assignment, and place rank members in layout order.
 - Index Mermaid node IDs during parsing to avoid scanning previously parsed nodes.
 - Advance through Markdown list items as document rows are prepared, avoiding repeated prefix scans on reflow.
+- Reuse frozen Markdown rows, plain text, and measured heights across streaming appends.
+- Resolve each native error boundary directly from its root node during TSX drawing.
 
 ### Refactored
 

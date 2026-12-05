@@ -1292,6 +1292,7 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
         st.ext_idx = INLAY_UI_NONE;
         st.handler = INLAY_UI_NONE;
         st.action = {};
+        st.boundary_slot = 0u;
         if (const ColdVisualStyle* src_c = inlay_ui_get_cold(s, s->tree.styles[orig])) {
             ColdVisualStyle c = *src_c;
             c.dnd_idx = INLAY_UI_NONE;
@@ -2213,13 +2214,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         inlay_ui_record_container_width(s, cur_draw_path, etch_element_bounds(id).w);
     }
     const TextSlice prev_draw_eb = ext(s)->draw_eb_key;
-    if (s->tree.boundary_root_count > 0u) {
-        for (uint32_t bi = 0u; bi < s->tree.boundary_root_count; ++bi) {
-            if (s->tree.boundary_roots[bi].node_idx == index) {
-                ext(s)->draw_eb_key = s->tree.boundary_roots[bi].eb_key;
-                break;
-            }
-        }
+    if (st.boundary_slot) {
+        ext(s)->draw_eb_key = s->tree.boundary_keys[st.boundary_slot - 1u];
     }
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     const CoreNodeExtra* extra = get_core_extra(s, index);

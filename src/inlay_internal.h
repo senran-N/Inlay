@@ -273,6 +273,8 @@ struct InlayMeasure {
  InlayRow* rows;
  float* heights;
  uint32_t count,capacity,frozen_count;
+ uint32_t frozen_rows,frozen_plain_len,frozen_plain_block,projected_source_size;
+ double frozen_height;
  InlayDetails* details;
  bool* open;
  bool* code_wrap;

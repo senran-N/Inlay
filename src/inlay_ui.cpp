@@ -4032,6 +4032,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         NodeStyle st = s->tree.styles[ni];
         if (st.cold_idx != INLAY_UI_NONE) st.cold_idx -= cold_start;
         st.action = memo_rel_slice(st.action, text_start);
+        st.boundary_slot = 0u;
         dst_styles[i] = st;
 
         const uint32_t xi = s->tree.node_extra_idx[ni];
@@ -4298,6 +4299,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     const uint32_t path_id = etch_id_index(parent_path, s->tree.nodes[index].id);
 
     const TextSlice prev_eb_key = s->tree.cur_eb_key;
+    uint8_t boundary_slot = 0u;
     if (ext(s)->atom_eb_key != JS_ATOM_NULL) {
         const JSValue eb_val = JS_GetProperty(s->js, value, ext(s)->atom_eb_key);
         if (JS_IsString(eb_val)) {
@@ -4313,7 +4315,8 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                     if (eb_sl.len > 0u) {
                         s->tree.cur_eb_key = eb_sl;
                         if (s->tree.boundary_root_count < kMaxBoundaryRoots) {
-                            s->tree.boundary_roots[s->tree.boundary_root_count++] = {index, eb_sl};
+                            s->tree.boundary_keys[s->tree.boundary_root_count++] = eb_sl;
+                            boundary_slot = static_cast<uint8_t>(s->tree.boundary_root_count);
                         }
                     }
                 }
@@ -4330,6 +4333,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     parse_style(s, props, kind, s->tree.styles[index], index, default_col_hint);
+    s->tree.styles[index].boundary_slot = boundary_slot;
     if (inline_cf2_hint != 0u && !JS_HasException(s->js)) {
         if (auto* c = inlay_ui_ensure_cold(s, s->tree.styles[index])) {
             c->cflags2 |= inline_cf2_hint;

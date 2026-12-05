@@ -576,6 +576,57 @@ bool streaming_row_id_and_scroll(EtchContext* ctx,InlayDoc* doc) {
                      para_row_id,code_row_id,initial_scroll,etch_scroll_offset(scroll_id).x);
  return ok;
 }
+
+bool frozen_projection_matches_reflow(EtchContext* ctx,InlayDoc* doc) {
+ auto view=inlay_doc_view_desc_default();
+ view.id=etch_id("frozen-projection");
+ view.width_px=320;
+ view.height_px=240;
+ view.streaming_repair=true;
+ auto f=etch_frame_desc_default();f.viewport_w=400;f.viewport_h=560;
+ const auto project=[&](const InlayDocViewDesc& desc) {
+  etch_begin_frame(ctx,&f);
+  const auto result=inlay_doc_view(doc,&desc);
+  etch_end_frame(ctx);
+  return result.total_rows>0u;
+ };
+ if(!inlay_doc_set_utf8(doc,ETCH_STR_LIT(
+   "# Heading\n\n"
+   "Some **wrapped** text and a [late][future] link before [inline](https://example.org).\n\n"
+   "A | B\n--- | ---\nfirst | second\n\n"
+   "```cpp\nint a;\nint b;\n```\n\n"
+   "---\n\n")) || !project(view) || doc->frozen_count==0u) return false;
+ const EtchStr chunks[]={
+  ETCH_STR_LIT("A **part"),ETCH_STR_LIT("ial** block\n\n"),
+  ETCH_STR_LIT("### Wider paragraph\n\n"),ETCH_STR_LIT("[future]: https://example.org/late\n\n"),
+  ETCH_STR_LIT("Another block after the new reference.\n\n")
+ };
+ const uint32_t fresh_id=etch_id("fresh-projection");
+ for(uint32_t i=0u;i<sizeof(chunks)/sizeof(*chunks);++i) {
+  if(i==2u)view.width_px=224;
+  auto fresh=view;
+  fresh.id=etch_id_index(fresh_id,i);
+  if(!inlay_doc_append_utf8(doc,chunks[i]) || !project(view) || !project(fresh))return false;
+  const InlayMeasure* incremental=nullptr;
+  const InlayMeasure* rebuilt=nullptr;
+  for(uint32_t vi=0u;vi<doc->view_count;++vi) {
+   if(doc->views[vi].id==view.id)incremental=&doc->views[vi];
+   if(doc->views[vi].id==fresh.id)rebuilt=&doc->views[vi];
+  }
+  if(!incremental || !rebuilt || incremental->count!=rebuilt->count ||
+     incremental->plain_len!=rebuilt->plain_len ||
+     std::memcmp(incremental->plain_text,rebuilt->plain_text,incremental->plain_len)!=0)return false;
+  for(uint32_t row=0u;row<incremental->count;++row) {
+   const auto& a=incremental->rows[row];
+   const auto& b=rebuilt->rows[row];
+   if(a.block!=b.block || a.offset!=b.offset || a.length!=b.length || a.kind!=b.kind ||
+      a.doc_text_offset!=b.doc_text_offset || a.doc_text_length!=b.doc_text_length ||
+      a.table_header!=b.table_header || a.last_in_block!=b.last_in_block)return false;
+  }
+ }
+ return true;
+}
+
 bool mermaid_single_pass_arena(EtchContext* ctx,InlayDoc* doc) {
  const auto diagram_src=ETCH_STR_LIT("flowchart TD\nA[Start] --> B[Middle]\nB --> C[Finish]\nC --> A");
  auto f=etch_frame_desc_default();f.viewport_w=400;f.viewport_h=400;
@@ -1969,6 +2020,10 @@ int main(int argc,char** argv) {
  ok &= inline_decorator_replacement_height(ctx,streamed);
  ok &= flow_height_after_refresh(ctx,streamed);
  ok &= streaming_row_id_and_scroll(ctx,streamed);
+ if(!frozen_projection_matches_reflow(ctx,streamed)) {
+  std::fprintf(stderr,"Frozen Markdown projection differs from a fresh projection\n");
+  ok=false;
+ }
  ok &= mermaid_single_pass_arena(ctx,streamed);
  ok &= doc_style_customization(ctx,streamed);
  ok &= doc_images_highlights_footnotes_tasks(ctx,reference,streamed);

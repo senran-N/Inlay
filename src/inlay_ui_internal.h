@@ -304,9 +304,11 @@ struct NodeStyle {
     uint8_t button_variant; // EtchButtonVariant
     uint8_t image_fit;   // EtchImageFit
     uint8_t flags3;      // NodeFlags3
-    uint8_t pad_[2];
+    uint8_t boundary_slot; // One-based index into the live tree's boundary keys.
+    uint8_t pad_;
 };
 static_assert(sizeof(NodeStyle) == 128);
+static_assert(kMaxBoundaryRoots <= UINT8_MAX);
 
 enum ColdFlags : uint32_t {
     CfNone                 = 0u,
@@ -1582,11 +1584,6 @@ struct CoreNodeExtra {
     float aux_f4;              // Switch thumb_padding_px
 };
 
-struct BoundaryRootEntry {
-    uint32_t node_idx;
-    TextSlice eb_key;
-};
-
 #define INLAY_FOR_EACH_REBUILD_AUX_POOL(X) \
     X(ColdVisualStyle,      cold_visuals,        cold_visual_count,        cold_visual_cap) \
     X(ShadowSpec,           shadow_pool,         shadow_pool_count,        shadow_pool_cap) \
@@ -1648,7 +1645,7 @@ struct RebuildTreePools {
 #define INLAY_DECL_REBUILD_POOL(T, ptr, cnt, cap) T* ptr; uint32_t cnt, cap;
     INLAY_FOR_EACH_REBUILD_AUX_POOL(INLAY_DECL_REBUILD_POOL)
 #undef INLAY_DECL_REBUILD_POOL
-    BoundaryRootEntry boundary_roots[kMaxBoundaryRoots];
+    TextSlice boundary_keys[kMaxBoundaryRoots];
     uint32_t boundary_root_count;
     TextSlice cur_eb_key;
     uint32_t responsive_cls_hits;
