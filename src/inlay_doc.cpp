@@ -181,6 +181,64 @@ uint64_t ref_label_hash(RefLabelBytes label) noexcept {
  return hash;
 }
 
+uint32_t ref_home_slot(uint64_t hash, uint32_t capacity) noexcept {
+ return static_cast<uint32_t>(hash ^ (hash >> 32u)) & (capacity - 1u);
+}
+
+uint32_t find_ref_slot(const InlayDoc* d, RefLabelBytes label, uint64_t hash) noexcept {
+ const uint32_t mask = d->ref_slot_capacity - 1u;
+ uint32_t slot = ref_home_slot(hash, d->ref_slot_capacity);
+ while (const uint32_t index = d->ref_slots[slot]) {
+  const auto& r = d->ref_defs[index - 1u];
+  if (r.norm_hash == hash) {
+   auto probe = label;
+   const auto* key = reinterpret_cast<const unsigned char*>(d->ast_text + r.norm_label_off);
+   uint32_t i = 0u;
+   while (i < r.norm_label_len && probe.next() == key[i]) ++i;
+   if (i == r.norm_label_len && probe.next() < 0) break;
+  }
+  slot = (slot + 1u) & mask;
+ }
+ return slot;
+}
+
+bool grow_ref_slots(InlayDoc* d) noexcept {
+ constexpr uint32_t initial_slots = 32u;
+ const uint32_t capacity = d->ref_slot_capacity ? d->ref_slot_capacity * 2u : initial_slots;
+ auto* slots = static_cast<uint32_t*>(SDL_calloc(capacity, sizeof(uint32_t)));
+ if (!slots) return false;
+ for (uint32_t i = 0u; i < d->ref_def_count; ++i) {
+  uint32_t slot = ref_home_slot(d->ref_defs[i].norm_hash, capacity);
+  while (slots[slot]) slot = (slot + 1u) & (capacity - 1u);
+  slots[slot] = i + 1u;
+ }
+ SDL_free(d->ref_slots);
+ d->ref_slots = slots;
+ d->ref_slot_capacity = capacity;
+ return true;
+}
+
+void add_ref_def(InlayDoc* d, RefLabelBytes label, uint32_t url_off, uint32_t url_len) noexcept {
+ const uint64_t hash = ref_label_hash(label);
+ uint32_t slot = 0u;
+ if (d->ref_slot_capacity) {
+  slot = find_ref_slot(d, label, hash);
+  if (d->ref_slots[slot]) return;
+ }
+ if (d->ref_def_count == d->ref_slot_capacity / 2u) {
+  if (!grow_ref_slots(d)) return;
+  slot = find_ref_slot(d, label, hash);
+ }
+ if (!reserve_ref_defs(d, d->ref_def_count + 1u) ||
+     !reserve_ast_text(d, d->ast_text_size + label.len)) return;
+ const uint32_t offset = d->ast_text_size;
+ for (int byte = label.next(); byte >= 0; byte = label.next()) {
+  d->ast_text[d->ast_text_size++] = static_cast<char>(byte);
+ }
+ d->ref_defs[d->ref_def_count++] = {offset, d->ast_text_size - offset, url_off, url_len, hash};
+ d->ref_slots[slot] = d->ref_def_count;
+}
+
 bool line_looks_like_ref_def(const char* line, uint32_t len) noexcept {
  uint32_t ind = 0;
  while (ind < len && ind < 3u && line[ind] == ' ') ++ind;
@@ -196,6 +254,7 @@ bool line_looks_like_ref_def(const char* line, uint32_t len) noexcept {
 
 void scan_ref_defs(InlayDoc* d) noexcept {
  d->ref_def_count = 0;
+ if (d->ref_slot_capacity) std::memset(d->ref_slots, 0, size_t(d->ref_slot_capacity) * sizeof(uint32_t));
  uint32_t pos = 0;
  bool in_code = false;
  char fence_ch = 0;
@@ -262,9 +321,8 @@ void scan_ref_defs(InlayDoc* d) noexcept {
    }
    if (valid && close > ind + 1u) {
     const uint32_t label_len = close - (ind + 1u);
-    auto label = RefLabelBytes{line + ind + 1u, label_len};
-    int byte = label.next();
-    if (byte >= 0) {
+    const auto label = RefLabelBytes{line + ind + 1u, label_len};
+    if (auto probe = label; probe.next() >= 0) {
      uint32_t p = pos + close + 2u;
      while (p < d->source_size && (d->source[p] == ' ' || d->source[p] == '\t')) ++p;
      if (p < d->source_size && d->source[p] == '\r') ++p;
@@ -290,16 +348,7 @@ void scan_ref_defs(InlayDoc* d) noexcept {
       }
       url_len = p - url_off;
      }
-     if (url_len > 0u && !inlay_doc_find_ref_def(d, label.src, label_len) &&
-         reserve_ref_defs(d, d->ref_def_count + 1u) && reserve_ast_text(d, d->ast_text_size + label_len)) {
-      const uint32_t offset = d->ast_text_size;
-      do {
-       d->ast_text[d->ast_text_size++] = static_cast<char>(byte);
-       byte = label.next();
-      } while (byte >= 0);
-      d->ref_defs[d->ref_def_count++] = {offset, d->ast_text_size - offset, url_off, url_len, false,
-                                      ref_label_hash({label.src, label_len})};
-     }
+     if (url_len > 0u) add_ref_def(d, label, url_off, url_len);
     }
    }
   }
@@ -1898,17 +1947,9 @@ void parse_tail(InlayDoc* d) noexcept {
 
 const InlayRefDef* inlay_doc_find_ref_def(const InlayDoc* doc, const char* label, uint32_t len) noexcept {
  if (!doc || !doc->ref_def_count || !label || !len) return nullptr;
- const uint64_t hash = ref_label_hash({label, len});
- for (uint32_t i = 0; i < doc->ref_def_count; ++i) {
-  const auto& r = doc->ref_defs[i];
-  if (r.norm_hash != hash) continue;
-  auto probe = RefLabelBytes{label, len};
-  const auto* key = reinterpret_cast<const unsigned char*>(doc->ast_text + r.norm_label_off);
-  uint32_t j = 0;
-  while (j < r.norm_label_len && probe.next() == key[j]) ++j;
-  if (j == r.norm_label_len && probe.next() < 0) return &r;
- }
- return nullptr;
+ const RefLabelBytes key{label, len};
+ const uint32_t index = doc->ref_slots[find_ref_slot(doc, key, ref_label_hash(key))];
+ return index ? &doc->ref_defs[index - 1u] : nullptr;
 }
 
 extern "C" {
@@ -1964,6 +2005,7 @@ INLAY_API void inlay_doc_destroy(InlayDoc* d) {
  SDL_free(d->list_items);
  SDL_free(d->ast_text);
  SDL_free(d->ref_defs);
+ SDL_free(d->ref_slots);
  inlay_doc_free_diagram_cache(d);
  SDL_free(d);
 }
@@ -2611,9 +2653,8 @@ void write_inline_html(const InlayDoc* doc, const char* s, uint32_t n, HtmlOut* 
      }
      const InlayRefDef* rd = inlay_doc_find_ref_def(doc, s + ref_a, ref_len);
      if (rd) {
-      const char* uptr = rd->url_in_pool ? (doc->ast_text + rd->url_off) : (doc->source + rd->url_off);
       out->write_lit("<a href=\"");
-      out->write_escaped(uptr, rd->url_len);
+      out->write_escaped(doc->source + rd->url_off, rd->url_len);
       out->write_lit("\">");
       write_inline_html(doc, s + lbl_a, lbl_len, out, depth + 1u);
       out->write_lit("</a>");

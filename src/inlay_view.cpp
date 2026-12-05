@@ -928,7 +928,7 @@ bool inline_line(InlayMeasure* m, const char* text, uint32_t pos, uint32_t end,
     uint32_t bracket = 0, paren = 0;
     if (scan_link_bracket(text, pos + 1u, end, &bracket)) {
      bool matched_link = false;
-     uint32_t url_off = 0, url_len = 0, next_pos = 0, extra_flags = 0;
+     uint32_t url_off = 0, url_len = 0, next_pos = 0;
      if (bracket + 1u < end && text[bracket + 1u] == '(' &&
          scan_balanced_paren_url(text, bracket + 2u, end, &paren)) {
       url_off = bracket + 2u;
@@ -958,7 +958,6 @@ bool inline_line(InlayMeasure* m, const char* text, uint32_t pos, uint32_t end,
       if (ref) {
        url_off = ref->url_off;
        url_len = ref->url_len;
-       if (ref->url_in_pool) extra_flags = InlayInlineUrlInPool;
        matched_link = true;
       }
      }
@@ -969,10 +968,10 @@ bool inline_line(InlayMeasure* m, const char* text, uint32_t pos, uint32_t end,
       }
       if (has_nested && bracket > pos + 1u) {
        const uint32_t before_nested = m->token_count;
-       if (!inline_line(m, text, pos + 1u, bracket, InlayInlineLink | extra_flags, url_off, url_len)) return false;
+       if (!inline_line(m, text, pos + 1u, bracket, InlayInlineLink, url_off, url_len)) return false;
        if (m->token_count > before_nested) { pos = next_pos; continue; }
       }
-      token = {pos + 1u, bracket - pos - 1u, url_off, url_len, InlayInlineLink | extra_flags};
+      token = {pos + 1u, bracket - pos - 1u, url_off, url_len, InlayInlineLink};
       pos = next_pos;
      }
     }
@@ -1285,7 +1284,7 @@ uint32_t finish_inline_row(const InlayMeasure* m, uint32_t pos, uint32_t stop, u
   const uint32_t text_end = t.offset + t.length;
   const bool link = (t.flags & InlayInlineLink) != 0, image = (t.flags & InlayInlineImage) != 0;
   if (link || image || (t.flags & InlayInlineCode)) {
-   const bool inline_url = (link || image) && !(t.flags & InlayInlineUrlInPool) && t.url_offset >= text_end &&
+   const bool inline_url = (link || image) && t.url_offset >= text_end &&
                            t.url_offset + t.url_length + 1u <= m->doc->source_size;
    const uint32_t token_end = inline_url ? t.url_offset + t.url_length + 1u
     : ((t.flags & InlayInlineCode) && !link && t.url_length ? t.url_offset + t.url_length : text_end + 1u);
@@ -1989,9 +1988,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
    const bool link = (t.flags & InlayInlineLink) != 0;
    EtchStr url = {};
    if (link) {
-    url = (t.flags & InlayInlineUrlInPool)
-     ? EtchStr{m->doc->ast_text + t.url_offset, t.url_length, false}
-     : slice(source, t.url_offset, t.url_length);
+    url = slice(source, t.url_offset, t.url_length);
     span.color = style.link_color.a != 0 ? style.link_color : theme.accent;
     span.underline = true;
     span.id = etch_id_index(base_id, t.offset + 1u);
@@ -2172,9 +2169,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
  for (uint32_t i = 0; i < count; ++i) {
   const auto& t = m->tokens[low + i];
   if ((t.flags & InlayInlineLink) && spans[i].id && spans[i].text.length) {
-   const EtchStr url = (t.flags & InlayInlineUrlInPool)
-    ? EtchStr{m->doc->ast_text + t.url_offset, t.url_length, false}
-    : slice(source, t.url_offset, t.url_length);
+   const EtchStr url = slice(source, t.url_offset, t.url_length);
    etch_emit_a11y_node(spans[i].id, ETCH_A11Y_LINK, spans[i].text, url,
                        ETCH_A11Y_STATE_NONE, etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS), 0.f, {});
   }
@@ -3669,9 +3664,7 @@ void emit_inline_markdown_slice(const InlayMeasure* m, EtchStr source, uint32_t 
    if (bold) out->write_lit("**");
    if (link) {
     out->write_lit("](");
-    const EtchStr url = (t.flags & InlayInlineUrlInPool)
-     ? EtchStr{m->doc->ast_text + t.url_offset, t.url_length, false}
-     : slice(source, t.url_offset, t.url_length);
+    const EtchStr url = slice(source, t.url_offset, t.url_length);
     out->write(url.chars, url.length);
     out->write_lit(")");
    }
@@ -3738,9 +3731,7 @@ void emit_inline_html_slice(const InlayMeasure* m, EtchStr source, uint32_t line
    }
    if (link) {
     out->write_lit("<a href=\"");
-    const EtchStr url = (t.flags & InlayInlineUrlInPool)
-     ? EtchStr{m->doc->ast_text + t.url_offset, t.url_length, false}
-     : slice(source, t.url_offset, t.url_length);
+    const EtchStr url = slice(source, t.url_offset, t.url_length);
     md_out_write_html_escaped(out, url.chars, url.length);
     out->write_lit("\">");
    }

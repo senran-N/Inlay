@@ -35,6 +35,41 @@ bool long_reference_labels(EtchContext* ctx) {
  return ok;
 }
 
+bool reference_index_survives_reparse(EtchContext* ctx) {
+ auto* doc = inlay_doc_create(ctx, nullptr);
+ if (!doc) return false;
+ const EtchStr intro = ETCH_STR_LIT("[First][route 0] [Last][route 256] [Missing][route 300]\n\n");
+ bool ok = inlay_doc_set_utf8(doc, intro);
+ for (uint32_t i = 0u; i <= 256u && ok; ++i) {
+  char line[64];
+  const int len = std::snprintf(line, sizeof(line), "[ROUTE  %u]: /build/%u\n", i, i);
+  ok = len > 0 && size_t(len) < sizeof(line) &&
+       inlay_doc_append_utf8(doc, {line, static_cast<uint32_t>(len), false});
+ }
+ ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("[route 0]: /duplicate\n"));
+ const auto export_contains = [&](const char* first_href, const char* last_href) {
+  char html[512];
+  const uint32_t size = inlay_doc_export_html(doc, html, sizeof(html));
+  return size > 0u && size < sizeof(html) && std::strstr(html, first_href) &&
+         std::strstr(html, last_href) && std::strstr(html, "[Missing][route 300]") &&
+         !std::strstr(html, "/duplicate");
+ };
+ ok &= export_contains("href=\"/build/0\">First", "href=\"/build/256\">Last");
+
+ // Reuse a large index with different keys and destinations.
+ ok &= inlay_doc_set_utf8(doc, intro);
+ ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("[route 0]:\n"));
+ inlay_doc_block_count(doc);
+ ok &= inlay_doc_append_utf8(doc, ETCH_STR_LIT("  /replaced\n"));
+ ok &= export_contains("href=\"/replaced\">First", "[Last][route 256]");
+ inlay_doc_clear(doc);
+ ok &= inlay_doc_append_utf8(doc, intro);
+ ok &= export_contains("[First][route 0]", "[Last][route 256]");
+ if (!ok) std::fprintf(stderr, "Markdown reference resolution changed after index growth or reparse\n");
+ inlay_doc_destroy(doc);
+ return ok;
+}
+
 bool inbox_regression() {
  if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) return false;
  const uint32_t wake_type = SDL_RegisterEvents(1);
@@ -1215,8 +1250,7 @@ bool phase4_md4c_selection_and_abi(EtchContext* ctx) {
    const auto& t=vm.tokens[ti];
    if(!(t.flags&InlayInlineLink))continue;
    const EtchStr txt={nested_md.chars+t.offset,t.length,false};
-   const EtchStr url=(t.flags&InlayInlineUrlInPool) ? EtchStr{ref_doc->ast_text+t.url_offset,t.url_length,false}
-                                                     : EtchStr{nested_md.chars+t.url_offset,t.url_length,false};
+   const EtchStr url={nested_md.chars+t.url_offset,t.url_length,false};
    if(str_equal(txt,ETCH_STR_LIT("Etch")) && str_equal(url,ETCH_STR_LIT("https://etch.dev")))ref_mask|=1u;
    if(str_equal(txt,ETCH_STR_LIT("Inlay")) && str_equal(url,ETCH_STR_LIT("https://inlay.dev")))ref_mask|=2u;
    if(str_equal(txt,ETCH_STR_LIT("Short")) && str_equal(url,ETCH_STR_LIT("https://short.dev")))ref_mask|=4u;
@@ -2076,6 +2110,7 @@ int main(int argc,char** argv) {
  etch_end_frame(ctx);
  ok &= markdown_and_scroll(ctx,streamed);
  ok &= long_reference_labels(ctx);
+ ok &= reference_index_survives_reparse(ctx);
  ok &= inline_decorator_row_boundaries(ctx,streamed);
  ok &= inline_decorator_wrapped_code(ctx,streamed);
  ok &= inline_decorator_replacement_height(ctx,streamed);

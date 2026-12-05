@@ -198,8 +198,7 @@ struct InlayListItemMeta {
 
 struct InlayRefDef {
  uint32_t norm_label_off,norm_label_len; /* in doc->ast_text */
- uint32_t url_off,url_len;               /* in doc->source unless url_in_pool */
- bool url_in_pool;
+ uint32_t url_off,url_len;               /* in doc->source */
  uint64_t norm_hash;
 };
 
@@ -225,9 +224,8 @@ enum InlayInlineStyle : uint32_t {
  InlayInlineCode=1u<<0, InlayInlineLink=1u<<1, InlayInlineMath=1u<<2,
  InlayInlineBold=1u<<3, InlayInlineEmphasis=1u<<4, InlayInlineStrike=1u<<5,
  InlayInlineHighlight=1u<<6, InlayInlineFootnote=1u<<7, InlayInlineImage=1u<<8,
- InlayInlineUrlInPool=1u<<9,
- InlayInlineKbd=1u<<10, InlayInlineSub=1u<<11, InlayInlineSup=1u<<12,
- InlayInlineUnderline=1u<<13, InlayInlineBreak=1u<<14
+ InlayInlineKbd=1u<<9, InlayInlineSub=1u<<10, InlayInlineSup=1u<<11,
+ InlayInlineUnderline=1u<<12, InlayInlineBreak=1u<<13
 };
 
 struct InlayInline {uint32_t offset,length,url_offset,url_length,flags;};
@@ -325,6 +323,8 @@ struct InlayDoc {
  uint32_t ast_text_size,ast_text_capacity,frozen_ast_text_size;
  InlayRefDef* ref_defs;
  uint32_t ref_def_count,ref_def_capacity;
+ uint32_t* ref_slots;
+ uint32_t ref_slot_capacity;
  bool has_ref_defs;
  bool parse_pending;
  uint32_t parse_from;

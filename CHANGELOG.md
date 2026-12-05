@@ -30,6 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Advance through Markdown list items as document rows are prepared, avoiding repeated prefix scans on reflow.
 - Reuse frozen Markdown rows, plain text, and measured heights across streaming appends.
 - Reuse completed rows within a streaming Markdown code fence, including syntax state, plain text, and measured heights.
+- Index Markdown reference labels so parsing, native projection, and HTML export resolve links without scanning the full definition list.
 - Resolve each native error boundary directly from its root node during TSX drawing.
 - Recycle ANSI terminal rows during parsing and fingerprint terminal input when publishing the native tree.
 
