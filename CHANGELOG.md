@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Index Markdown reference labels so parsing, native projection, and HTML export resolve links without scanning the full definition list.
 - Resolve each native error boundary directly from its root node during TSX drawing.
 - Recycle ANSI terminal rows during parsing and fingerprint terminal input when publishing the native tree.
+- Continue native ANSI terminal decoding from the previous screen when the published log only appends bytes.
 
 ### Refactored
 

@@ -676,7 +676,6 @@ struct TermSearchMatchItem {
 };
 
 struct TermWidgetSpec {
-    uint64_t content_hash;
     uint32_t cols;
     uint32_t rows;
     int32_t cursor_col;
@@ -1365,15 +1364,22 @@ struct DocCacheEntry {
 struct TermCacheEntry {
     uint32_t element_id;
     EtchTerminalCell* cells;
+    char* source;
     uint32_t cell_cap;
+    uint32_t source_cap;
+    uint32_t source_len;
     uint32_t cols;
     uint32_t rows;
-    int32_t cursor_col;
-    int32_t cursor_row;
-    uint64_t content_hash;
-    uint32_t content_len;
+    uint32_t cursor_col;
+    uint32_t cursor_row;
+    EtchTerminalColor foreground;
+    EtchTerminalColor background;
+    uint32_t spec_index;
+    uint32_t resume_offset;
+    bool bold, underline, inverse;
     uint32_t last_vis_cols;
     uint32_t last_vis_rows;
+    uint64_t revision;
     uint64_t last_used_frame;
 };
 

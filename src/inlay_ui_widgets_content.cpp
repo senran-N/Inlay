@@ -150,11 +150,10 @@ TermCacheEntry* find_or_add_term_cache(InlaySurface* s, uint32_t id) noexcept {
         }
         entry = &s->term_cache[victim];
         SDL_free(entry->cells);
+        SDL_free(entry->source);
         *entry = {};
     }
     entry->element_id = id;
-    entry->cursor_col = -1;
-    entry->cursor_row = -1;
     entry->last_used_frame = s->frame_counter;
     return entry;
 }
@@ -249,17 +248,16 @@ uint8_t term_codepoint_width(uint32_t cp) noexcept {
     return 1u;
 }
 
-void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uint32_t rows, uint64_t hash) noexcept {
+void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t start) noexcept {
+    const uint32_t cols = entry->cols, rows = entry->rows;
     const uint32_t total = cols * rows;
-    if (!inlay_grow_pod(entry->cells, entry->cell_cap, total, total, 512u * 512u)) return;
-
     const EtchTerminalCell blank = etch_terminal_cell_default();
     auto* const cells = entry->cells;
-    std::fill_n(cells, total, blank);
+    if (!start) std::fill_n(cells, total, blank);
     uint32_t top = 0u;
-    auto* line = cells;
-    uint32_t col = 0u;
-    uint32_t row = 0u;
+    uint32_t col = start ? entry->cursor_col : 0u;
+    uint32_t row = start ? entry->cursor_row : 0u;
+    auto* line = cells + row * cols;
     const auto next_line = [&]() noexcept {
         col = 0u;
         if (row + 1u < rows) {
@@ -272,32 +270,40 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
             if (top == total) top = 0u;
         }
     };
-    EtchTerminalColor fg = {ETCH_TERMINAL_DEFAULT, 0u};
-    EtchTerminalColor bg = {ETCH_TERMINAL_DEFAULT, 0u};
-    bool bold = false;
-    bool underline = false;
-    bool inverse = false;
-
+    const EtchTerminalColor default_color = {ETCH_TERMINAL_DEFAULT, 0u};
+    EtchTerminalColor fg = start ? entry->foreground : default_color;
+    EtchTerminalColor bg = start ? entry->background : default_color;
+    bool bold = start && entry->bold;
+    bool underline = start && entry->underline;
+    bool inverse = start && entry->inverse;
     const char* src = text.chars ? text.chars : "";
     const size_t len = text.length;
-    size_t pos = 0u;
+    size_t pos = start;
+    size_t resume = len;
 
     while (pos < len) {
         const uint8_t b = static_cast<uint8_t>(src[pos]);
         if (b == 0x1Bu && pos + 1u < len && src[pos + 1u] == ']') {
             // Skip OSC sequence (ESC ] ... BEL or ESC \) cleanly without leaking bytes.
+            const size_t escape = pos;
             pos += 2u;
+            resume = escape;
             while (pos < len) {
                 const uint8_t c = static_cast<uint8_t>(src[pos++]);
-                if (c == 0x07u) break;
+                if (c == 0x07u) {
+                    resume = len;
+                    break;
+                }
                 if (c == 0x1Bu && pos < len && src[pos] == '\\') {
                     ++pos;
+                    resume = len;
                     break;
                 }
             }
             continue;
         }
         if (b == 0x1Bu && pos + 1u < len && src[pos + 1u] == '[') {
+            const size_t escape = pos;
             pos += 2u;
             uint32_t params[16] = {};
             uint32_t param_count = 0u;
@@ -324,7 +330,9 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
                 }
             }
 
-            if (final_ch == 'm') {
+            if (!final_ch) {
+                resume = escape;
+            } else if (final_ch == 'm') {
                 if (param_count == 0u) {
                     params[0] = 0u;
                     param_count = 1u;
@@ -410,6 +418,7 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
             continue;
         }
         if (b < 0x20u || b == 0x7Fu) {
+            if (b == 0x1Bu && pos + 1u == len) resume = pos;
             ++pos;
             continue;
         }
@@ -430,14 +439,58 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
         col += w;
     }
 
+    if (resume == len) {
+        size_t tail = len;
+        while (tail > start && len - tail < 3u && (static_cast<uint8_t>(src[tail - 1u]) & 0xC0u) == 0x80u) --tail;
+        if (tail > start) {
+            const uint8_t lead = static_cast<uint8_t>(src[tail - 1u]);
+            if (lead >= 0xC2u && lead <= 0xF4u) {
+                const uint32_t width = lead < 0xE0u ? 2u : lead < 0xF0u ? 3u : 4u;
+                // A truncated character can already have painted replacement cells.
+                if (len - tail + 1u < width) resume = 0u;
+            }
+        }
+    }
     // Etch consumes a contiguous grid in logical row order.
     if (top) std::rotate(cells, cells + top, cells + total);
-    entry->cols = cols;
-    entry->rows = rows;
-    entry->cursor_col = static_cast<int32_t>(col);
-    entry->cursor_row = static_cast<int32_t>(row);
-    entry->content_hash = hash;
-    entry->content_len = text.length;
+    entry->cursor_col = col;
+    entry->cursor_row = row;
+    entry->foreground = fg;
+    entry->background = bg;
+    entry->bold = bold;
+    entry->underline = underline;
+    entry->inverse = inverse;
+    entry->resume_offset = static_cast<uint32_t>(resume);
+}
+
+bool update_terminal_ansi(InlaySurface* s, TermCacheEntry* entry, EtchStr text,
+                          uint32_t cols, uint32_t rows, uint32_t spec_index) noexcept {
+    const bool same_grid = entry->cols == cols && entry->rows == rows;
+    if (same_grid && entry->revision == s->tree_revision && entry->spec_index == spec_index) return true;
+    const bool same_prefix = entry->source_len && entry->source_len <= text.length &&
+        std::memcmp(entry->source, text.chars, entry->source_len) == 0;
+    const uint32_t prefix = same_prefix ? entry->source_len : 0u;
+    if (!same_grid || !same_prefix || prefix != text.length) {
+        const uint32_t total = cols * rows;
+        if (!inlay_grow_pod(entry->cells, entry->cell_cap, total, total, 512u * 512u)) return false;
+        entry->cols = cols;
+        entry->rows = rows;
+        parse_terminal_ansi(entry, text, same_grid && same_prefix ? entry->resume_offset : 0u);
+    }
+    if (text.length > entry->source_cap) {
+        uint32_t budget = s->desc.max_text_bytes;
+        for (uint32_t i = 0u; i < s->term_cache_count; ++i) {
+            const auto& other = s->term_cache[i];
+            if (&other != entry) budget -= other.source_cap;
+        }
+        constexpr uint32_t init_source_bytes = 1024u;
+        inlay_grow_pod(entry->source, entry->source_cap, text.length, init_source_bytes, budget);
+    }
+    entry->source_len = text.length <= entry->source_cap ? text.length : 0u;
+    if (entry->source_len > prefix) std::memcpy(entry->source + prefix, text.chars + prefix, entry->source_len - prefix);
+    entry->revision = s->tree_revision;
+    entry->spec_index = spec_index;
+    return true;
 }
 
 // ============================================================================
@@ -1690,11 +1743,7 @@ void inlay_ui_draw_terminal_widget(InlaySurface* s, const InlayUiNode& node, con
     if (!live_mode) {
         const uint32_t cols = spec.cols > 0u ? spec.cols : 80u;
         const uint32_t rows = spec.rows > 0u ? spec.rows : 24u;
-        if (!entry->cells || entry->content_hash != spec.content_hash || entry->content_len != node.text.length ||
-            entry->cols != cols || entry->rows != rows) {
-            parse_terminal_ansi(entry, node.text, cols, rows, spec.content_hash);
-        }
-        if (!entry->cells) return;
+        if (!update_terminal_ansi(s, entry, node.text, cols, rows, st.ext_idx)) return;
     }
 
     const bool dark = inlay_is_dark_theme(theme);
@@ -3514,7 +3563,7 @@ void inlay_ui_free_content_widget_caches(InlaySurface* s) noexcept {
     if (s->term_cache) {
         for (uint32_t i = 0u; i < s->term_cache_count; ++i) {
             SDL_free(s->term_cache[i].cells);
-            s->term_cache[i].cells = nullptr;
+            SDL_free(s->term_cache[i].source);
         }
         SDL_free(s->term_cache);
         s->term_cache = nullptr;

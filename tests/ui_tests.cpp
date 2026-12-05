@@ -1906,6 +1906,33 @@ function render(s) {
                 "terminal scroll fixture renders all input changes");
     ok &= check(direct_a == scrolling_a && direct_b == scrolling_b && scrolling_a != scrolling_b,
                 "terminal scroll, clear, wide glyph wrapping and same-length updates preserve final rows");
+
+    const auto streaming = ETCH_STR_LIT(R"JS(
+const parts = ['history\n'.repeat(12) + '\x1b[31mred', '中\nnext\tx', '\x1b', '[1;', '4mX',
+    '\x1b]link\x1b', '\\Y', '\x1b[2Jnew\rEND\x1b[K', '\nnext\nrow\nend'];
+function render(s) {
+    const step = s.step || 0;
+    const text = step < 10 ? parts.slice(0, step + 1).join('') : (step === 10 ? 'changed' : '');
+    const cols = (step === 8 || step === 9) ? 7 : 8;
+    return <Terminal id={s.cold ? 'cold-' + step : 'warm'} cols={cols} rows={3}
+                     width={225} height={95} showChrome={false}>{text}</Terminal>;
+}
+)JS");
+    ok &= check(inlay_surface_set_script(surface, streaming), "terminal append fixture loads");
+    uint64_t previous = 0u;
+    uint32_t different_frames = 0u;
+    for (uint32_t step = 0u; step < 12u && ok; ++step) {
+        uint64_t warm = 0u, cold = 0u;
+        char state[64];
+        const int warm_len = std::snprintf(state, sizeof(state), "{\"step\":%u}", step);
+        const bool got_warm = snapshot({state, static_cast<uint32_t>(warm_len), false}, warm);
+        const int cold_len = std::snprintf(state, sizeof(state), "{\"step\":%u,\"cold\":true}", step);
+        ok &= check(got_warm && snapshot({state, static_cast<uint32_t>(cold_len), false}, cold) && warm == cold,
+                    "terminal append matches a fresh decode through split escapes, resize and replacement");
+        if (step && warm != previous) ++different_frames;
+        previous = warm;
+    }
+    ok &= check(different_frames >= 6u, "terminal streaming fixture changes the rendered screen");
     inlay_surface_destroy(surface);
     return ok;
 }
