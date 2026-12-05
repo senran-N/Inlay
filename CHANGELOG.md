@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Clear a document search selection when its query is removed or has no matches.
 - Resolve long Markdown reference labels without truncating their normalized keys.
 - Preserve Markdown block ordering and source ranges through deeply nested quotes and lists.
 - Resolve Markdown reference links when their definitions arrive across separate appends.
@@ -22,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 
+- Reveal declarative document search results in the same frame and reuse the native view's selection state.
 - Scan Markdown view searches in word-sized groups and avoid rechecking long repeated prefixes.
 - Collect small timer batches in one scan and dispatch by slot while preserving cancellation and next-frame scheduling.
 - Append Markdown AST siblings in constant time and evaluate prefix freezing in one pass over projected blocks.

@@ -3995,6 +3995,49 @@ uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_
  return count;
 }
 
+void set_doc_selection(InlayMeasure& measure, uint32_t anchor, uint32_t focus) noexcept {
+ measure.doc_sel_anchor = anchor;
+ measure.doc_sel_focus = focus;
+ measure.doc_sel_active = anchor != focus;
+ measure.doc_sel_dragging = false;
+ measure.doc_sel_pending_span = false;
+ measure.doc_sel_sync_needed = true;
+}
+
+void update_doc_interaction(InlayMeasure& measure, InlayDocViewInteraction& interaction) noexcept {
+ if (measure.find_hash != interaction.find_hash) {
+  measure.find_hash = interaction.find_hash;
+  interaction.find_changed = true;
+  const EtchStr query = interaction.find_query;
+  InlayDocSelection match = {};
+  if (query.length && query.length <= measure.plain_len) {
+   interaction.find_count = search_all({measure.plain_text, measure.plain_len, false}, query, &match, 1u);
+  }
+  set_doc_selection(measure, match.anchor, match.focus);
+  if (match.active) {
+   measure.reveal_pending = true;
+   measure.reveal_revision = measure.revision;
+   measure.reveal_offset = match.anchor;
+   measure.reveal_align = ETCH_ALIGN_Y_CENTER;
+  }
+ }
+ if (interaction.track_selection) {
+  const auto& reported = measure.reported_selection;
+  const bool active = measure.doc_sel_active && measure.doc_sel_anchor != measure.doc_sel_focus;
+  if (active != reported.active ||
+      (active && (measure.doc_sel_anchor != reported.anchor || measure.doc_sel_focus != reported.focus))) {
+   if (active && interaction.find_changed) {
+    // Selection callbacks can read the newly revealed row's bounds after layout.
+    etch_request_redraw(measure.doc->context);
+   } else {
+    measure.reported_selection = {measure.doc_sel_anchor, measure.doc_sel_focus, measure.plain_len, active};
+    interaction.selection_changed = true;
+    interaction.selection = measure.reported_selection;
+   }
+  }
+ }
+}
+
 } // namespace
 
 extern "C" {
@@ -4169,35 +4212,22 @@ INLAY_API bool inlay_doc_view_reveal_text(
 INLAY_API void inlay_doc_view_set_selection(InlayDoc* doc, uint32_t view_id, uint32_t anchor, uint32_t focus) {
  InlayMeasure* m = find_view(doc, view_id);
  if (!m) return;
- m->doc_sel_anchor = utf8_clamp(m->plain_text, m->plain_len, anchor);
- m->doc_sel_focus = utf8_clamp(m->plain_text, m->plain_len, focus);
- m->doc_sel_active = (m->doc_sel_anchor != m->doc_sel_focus);
- m->doc_sel_dragging = false;
- m->doc_sel_pending_span = false;
- m->doc_sel_sync_needed = true;
+ set_doc_selection(*m, utf8_clamp(m->plain_text, m->plain_len, anchor),
+                   utf8_clamp(m->plain_text, m->plain_len, focus));
  etch_request_redraw(doc->context);
 }
 
 INLAY_API void inlay_doc_view_select_all(InlayDoc* doc, uint32_t view_id) {
  InlayMeasure* m = find_view(doc, view_id);
  if (!m) return;
- m->doc_sel_anchor = 0u;
- m->doc_sel_focus = m->plain_len;
- m->doc_sel_active = m->plain_len > 0u;
- m->doc_sel_dragging = false;
- m->doc_sel_pending_span = false;
- m->doc_sel_sync_needed = true;
+ set_doc_selection(*m, 0u, m->plain_len);
  etch_request_redraw(doc->context);
 }
 
 INLAY_API void inlay_doc_view_clear_selection(InlayDoc* doc, uint32_t view_id) {
  InlayMeasure* m = find_view(doc, view_id);
  if (!m) return;
- m->doc_sel_active = false;
- m->doc_sel_dragging = false;
- m->doc_sel_pending_span = false;
- m->doc_sel_sync_needed = true;
- m->doc_sel_anchor = m->doc_sel_focus = 0u;
+ set_doc_selection(*m, 0u, 0u);
  etch_request_redraw(doc->context);
 }
 
@@ -4484,7 +4514,10 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
  return out.len;
 }
 
-INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* input_in) {
+} // extern "C"
+
+InlayDocResult inlay_doc_view_interactive(
+ InlayDoc* doc, const InlayDocViewDesc* input_in, InlayDocViewInteraction* interaction) noexcept {
  InlayDocResult result = {};
  InlayDocViewDesc view = inlay_doc_view_desc_default();
  if (!doc || !inlay_read_abi_struct(input_in, &view) || !valid_dimensions(view.id, view.width_px, view.font_size_px) ||
@@ -4535,6 +4568,8 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
  measure->style = style;
  measure->view = view;
  measure->view.style = &measure->style;
+ update_doc_selection(doc, measure, view);
+ if (interaction) update_doc_interaction(*measure, *interaction);
  if (measure->reveal_pending) {
   measure->reveal_pending = false;
   if (!flow && measure->reveal_revision == doc->revision && measure->count) {
@@ -4551,8 +4586,6 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
   }
  }
 
- // Update unified document character-level cross-block selection BEFORE rendering so highlights appear on this frame!
- update_doc_selection(doc, measure, view);
  measure->vis_seg_count = 0;
  measure->vis_row_count = 0;
  measure->vis_ctrl_count = 0;
@@ -5427,6 +5460,11 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
   }
  }
  return result;
+}
+
+extern "C" {
+INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* input_in) {
+ return inlay_doc_view_interactive(doc, input_in, nullptr);
 }
 
 INLAY_API void inlay_doc_diagram_cache_stats(const InlayDoc* doc, uint32_t* out_entries, uint64_t* out_hits, uint64_t* out_misses) {

@@ -2486,6 +2486,87 @@ bool test_hmr_rebuild_pools_and_container_queries(EtchContext* ctx) {
     return ok;
 }
 
+bool test_doc_search_reveals_on_query_frame(EtchContext* ctx) {
+    auto* doc = inlay_doc_create(ctx, nullptr);
+    auto* surface = inlay_surface_create(ctx, nullptr);
+    bool ok = doc && surface;
+    constexpr EtchStr row = ETCH_STR_LIT("Earlier document paragraph.\n\n");
+    for (uint32_t i = 0u; ok && i < 160u; ++i) ok = inlay_doc_append_utf8(doc, row);
+    struct Probe {
+        uint32_t finds, selections;
+        bool matched, selection_positioned;
+    } result = {};
+    if (ok) {
+        ok = inlay_doc_append_utf8(doc, ETCH_STR_LIT("Only the needle at the end.\n\n")) &&
+             inlay_surface_bind_document(surface, ETCH_STR_LIT("records"), doc) &&
+             inlay_surface_bind_action(surface, ETCH_STR_LIT("found"),
+                [](InlaySurface*, EtchStr payload, void* user) {
+                    auto& probe = *static_cast<Probe*>(user);
+                    ++probe.finds;
+                    probe.matched = str_eq(payload, "{\"count\":1,\"activeIndex\":0}");
+                }, &result) &&
+             inlay_surface_bind_action(surface, ETCH_STR_LIT("selected"),
+                [](InlaySurface*, EtchStr payload, void* user) {
+                    auto& probe = *static_cast<Probe*>(user);
+                    ++probe.selections;
+                    const char* width = std::strstr(payload.chars, "\"w\":");
+                    probe.selection_positioned = width && std::strtof(width + 4, nullptr) > 0.f;
+                }, &result) &&
+             inlay_surface_set_script(surface, ETCH_STR_LIT(R"JS(
+function render(s) {
+    return <Doc id="find-reveal-document" document="records" width={500} height={260}
+                findQuery={s.query} onFindResult={s.report ? 'found' : undefined}
+                onSelectionChange={s.report ? 'selected' : undefined} />;
+}
+)JS"));
+    }
+    if (ok) {
+        auto frame = etch_frame_desc_default();
+        frame.viewport_w = 540;
+        frame.viewport_h = 300;
+        auto view = inlay_surface_view_desc_default();
+        view.id = etch_id("find-reveal-surface");
+        view.width_px = 540.f;
+        view.height_px = 300.f;
+        const auto draw = [&]() {
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(surface, &view);
+            etch_end_frame(ctx);
+        };
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"query\":\"needle\",\"report\":true}"));
+        draw();
+        uint32_t doc_id = 0u;
+        for (uint32_t i = 0u; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+            EtchA11yNode node = {};
+            if (etch_get_a11y_node(i, &node, ctx, nullptr) && node.role == ETCH_A11Y_DOCUMENT) doc_id = node.id;
+        }
+        EtchRect selected = {};
+        ok &= check(inlay_doc_view_selection_rect(doc, doc_id, &selected) &&
+                    selected.y >= 0.f && selected.y < 260.f && result.finds == 1u && result.matched,
+                    "Doc reveals the far match on the initial query frame");
+        draw();
+        ok &= check(result.selections == 1u && result.selection_positioned,
+                    "Doc reports the revealed selection with laid-out bounds");
+        const auto ticks = inlay_surface_stats(surface).js_ticks;
+        draw();
+        ok &= check(result.finds == 1u && result.selections == 1u && ticks == inlay_surface_stats(surface).js_ticks,
+                    "Doc does not rerun find or selection callbacks on idle frames");
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"query\":\"absent\",\"report\":true}"));
+        draw();
+        ok &= check(result.finds == 2u && !result.matched && !inlay_doc_view_selection(doc, doc_id).active,
+                    "Doc clears the previous match for a query with no results");
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"query\":\"needle\"}"));
+        draw();
+        ok &= check(inlay_doc_view_selection(doc, doc_id).active, "Doc searches with no event handlers");
+        ok &= inlay_surface_set_state_json(surface, ETCH_STR_LIT("{}"));
+        draw();
+        ok &= check(!inlay_doc_view_selection(doc, doc_id).active, "Doc clears a removed query with no event handlers");
+    }
+    inlay_surface_destroy(surface);
+    inlay_doc_destroy(doc);
+    return check(ok, "Doc search frame integration");
+}
+
 } // namespace
 
 int main() {
@@ -2510,6 +2591,7 @@ int main() {
     ok &= test_orca_round3_surface(ctx);
     ok &= test_orca_round4_convergence(ctx);
     ok &= test_hmr_rebuild_pools_and_container_queries(ctx);
+    ok &= test_doc_search_reveals_on_query_frame(ctx);
 
     etch_destroy_context(ctx);
     std::puts(ok ? "Workbench features PASS" : "Workbench features FAIL");

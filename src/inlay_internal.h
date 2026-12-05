@@ -264,6 +264,18 @@ struct InlayCodeTail {
  double height;
 };
 
+struct InlayDocViewInteraction {
+ EtchStr find_query;
+ uint64_t find_hash;
+ bool track_selection;
+ bool find_changed;
+ bool selection_changed;
+ uint32_t find_count;
+ InlayDocSelection selection;
+};
+
+InlayDocResult inlay_doc_view_interactive(InlayDoc*, const InlayDocViewDesc*, InlayDocViewInteraction*) noexcept;
+
 struct InlayMeasure {
  InlayDoc* doc;
  uint32_t id;
@@ -302,6 +314,8 @@ struct InlayMeasure {
  uint32_t vis_ctrl_count,vis_ctrl_cap;
  uint32_t* vis_span_ids;
  uint32_t vis_span_count,vis_span_cap;
+ uint64_t find_hash;
+ InlayDocSelection reported_selection;
  bool doc_sel_active,doc_sel_dragging,doc_sel_pending_span,doc_sel_sync_needed;
  uint32_t doc_sel_anchor,doc_sel_focus,doc_sel_drag_active_id,doc_sel_last_active;
  EtchVec2 doc_sel_press_pos;

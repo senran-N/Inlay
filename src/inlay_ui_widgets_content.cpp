@@ -1042,6 +1042,10 @@ bool inlay_ui_parse_doc_widget(InlaySurface* s, JSValueConst props, bool has_pro
         if (JS_HasException(s->js)) return false;
         spec.find_query = inlay_ui_string_slice_prop(s, props, "findQuery");
         if (JS_HasException(s->js)) return false;
+        if (spec.find_query.len) {
+            const EtchStr query = inlay_ui_slice(s, spec.find_query);
+            spec.find_hash = inlay_fnv1a_64(query.chars, query.length);
+        }
         inlay_ui_parse_event_prop(s, props, "onSelectionChange", &spec.on_sel_action, &spec.on_sel_handler);
         if (JS_HasException(s->js)) return false;
         inlay_ui_parse_event_prop(s, props, "onFindResult", &spec.on_find_action, &spec.on_find_handler);
@@ -1598,7 +1602,12 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
     }
 
     etch_begin_box(&box);
-    const InlayDocResult res = inlay_doc_view(document, &vd);
+    InlayDocViewInteraction interaction = {
+        .find_query = inlay_ui_slice(s, spec.find_query),
+        .find_hash = spec.find_hash,
+        .track_selection = events && has_event(spec.on_sel_action, spec.on_sel_handler)
+    };
+    const InlayDocResult res = inlay_doc_view_interactive(document, &vd, &interaction);
     etch_end_box();
 
     if (res.clicked_link.length > 0u && has_event(spec.on_link_action, spec.on_link_handler)) {
@@ -1633,86 +1642,44 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
         }
     }
 
-    const bool track_sel = events && has_event(spec.on_sel_action, spec.on_sel_handler);
-    const bool track_find = (spec.find_query.len > 0u) || (events && has_event(spec.on_find_action, spec.on_find_handler));
-    if (track_sel || track_find) {
-        DocViewTrackSlot* slot = nullptr;
-        for (uint32_t ti = 0u; ti < s->doc_track_slot_count; ++ti) {
-            if (s->doc_track_slots[ti].element_id == id) { slot = &s->doc_track_slots[ti]; break; }
+    if (interaction.selection_changed) {
+        const InlayDocSelection sel = interaction.selection;
+        EtchRect srect = {};
+        if (sel.active) (void)inlay_doc_view_selection_rect(document, vd.id, &srect);
+        char plain_buf[4096] = {};
+        char md_buf[4096] = {};
+        uint32_t plen = 0u, mlen = 0u;
+        if (sel.active) {
+            plen = inlay_doc_view_copy_plain_text(document, vd.id, plain_buf, sizeof(plain_buf));
+            if (plen >= sizeof(plain_buf)) plen = sizeof(plain_buf) - 1u;
+            mlen = inlay_doc_view_copy_markdown(document, vd.id, md_buf, sizeof(md_buf));
+            if (mlen >= sizeof(md_buf)) mlen = sizeof(md_buf) - 1u;
         }
-        if (!slot && inlay_grow_pod(s->doc_track_slots, s->doc_track_slot_cap, s->doc_track_slot_count + 1u, 8u, 64u)) {
-            slot = &s->doc_track_slots[s->doc_track_slot_count++];
-            *slot = {id, false, 0u, 0u, 0u, 0u, s->frame_counter};
+        const uint32_t cap = frame_json_cap(plen + mlen, 160u);
+        auto jb = frame_json_begin(s->etch, cap);
+        frame_json_lit(jb, "{\"active\":");
+        frame_json_lit(jb, sel.active ? "true" : "false");
+        frame_json_lit(jb, ",\"text\":");
+        frame_json_quoted(jb, {plain_buf, plen, false});
+        frame_json_lit(jb, ",\"markdown\":");
+        frame_json_quoted(jb, {md_buf, mlen, false});
+        char rbuf[128];
+        const int rn = std::snprintf(rbuf, sizeof(rbuf),
+            ",\"rect\":{\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f}}",
+            double(srect.x), double(srect.y), double(srect.w), double(srect.h));
+        if (rn > 0) frame_json_raw(jb, rbuf, uint32_t(rn));
+        const EtchStr payload = frame_json_finish(jb);
+        if (payload.length > 0u) {
+            queue_slice_event(s, events, spec.on_sel_action, spec.on_sel_handler, payload);
         }
-        if (slot) {
-            slot->last_used_frame = s->frame_counter;
-            if (track_sel) {
-                const InlayDocSelection sel = inlay_doc_view_selection(document, vd.id);
-                if (sel.active != slot->sel_active ||
-                    (sel.active && (sel.anchor != slot->sel_anchor || sel.focus != slot->sel_focus))) {
-                    slot->sel_active = sel.active;
-                    slot->sel_anchor = sel.anchor;
-                    slot->sel_focus = sel.focus;
-                    EtchRect srect = {};
-                    if (sel.active) (void)inlay_doc_view_selection_rect(document, vd.id, &srect);
-                    char plain_buf[4096] = {};
-                    char md_buf[4096] = {};
-                    uint32_t plen = 0u, mlen = 0u;
-                    if (sel.active) {
-                        plen = inlay_doc_view_copy_plain_text(document, vd.id, plain_buf, sizeof(plain_buf));
-                        if (plen >= sizeof(plain_buf)) plen = sizeof(plain_buf) - 1u;
-                        mlen = inlay_doc_view_copy_markdown(document, vd.id, md_buf, sizeof(md_buf));
-                        if (mlen >= sizeof(md_buf)) mlen = sizeof(md_buf) - 1u;
-                    }
-                    const uint32_t cap = frame_json_cap(plen + mlen, 160u);
-                    auto jb = frame_json_begin(s->etch, cap);
-                    frame_json_lit(jb, "{\"active\":");
-                    frame_json_lit(jb, sel.active ? "true" : "false");
-                    frame_json_lit(jb, ",\"text\":");
-                    frame_json_quoted(jb, {plain_buf, plen, false});
-                    frame_json_lit(jb, ",\"markdown\":");
-                    frame_json_quoted(jb, {md_buf, mlen, false});
-                    char rbuf[128];
-                    const int rn = std::snprintf(rbuf, sizeof(rbuf),
-                        ",\"rect\":{\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f}}",
-                        double(srect.x), double(srect.y), double(srect.w), double(srect.h));
-                    if (rn > 0) frame_json_raw(jb, rbuf, uint32_t(rn));
-                    const EtchStr payload = frame_json_finish(jb);
-                    if (payload.length > 0u) {
-                        queue_slice_event(s, events, spec.on_sel_action, spec.on_sel_handler, payload);
-                    }
-                }
-            }
-            if (track_find) {
-                const EtchStr q = inlay_ui_slice(s, spec.find_query);
-                const uint64_t qh = q.length > 0u ? inlay_fnv1a_64(q.chars, q.length) : 0u;
-                if (qh != slot->last_find_hash) {
-                    slot->last_find_hash = qh;
-                    uint32_t count = 0u;
-                    int32_t active_idx = -1;
-                    if (q.length > 0u) {
-                        InlayDocSelection matches[64] = {};
-                        count = inlay_doc_view_find_all(document, vd.id, q, matches, 64u);
-                        if (count > 0u) {
-                            active_idx = 0;
-                            const uint32_t lo = matches[0].anchor < matches[0].focus ? matches[0].anchor : matches[0].focus;
-                            inlay_doc_view_set_selection(document, vd.id, matches[0].anchor, matches[0].focus);
-                            (void)inlay_doc_view_reveal_text(document, vd.id, lo, ETCH_ALIGN_Y_CENTER);
-                        }
-                    } else {
-                        inlay_doc_view_clear_selection(document, vd.id);
-                    }
-                    slot->last_find_count = count;
-                    if (events && has_event(spec.on_find_action, spec.on_find_handler)) {
-                        char buf[64];
-                        const int n = std::snprintf(buf, sizeof(buf), "{\"count\":%u,\"activeIndex\":%d}", count, active_idx);
-                        if (n > 0) {
-                            queue_slice_event(s, events, spec.on_find_action, spec.on_find_handler,
-                                              inlay_ui_frame_text(s, {buf, uint32_t(n), false}));
-                        }
-                    }
-                }
-            }
+    }
+    if (interaction.find_changed && events && has_event(spec.on_find_action, spec.on_find_handler)) {
+        char buf[64];
+        const int n = std::snprintf(buf, sizeof(buf), "{\"count\":%u,\"activeIndex\":%d}",
+                                    interaction.find_count, interaction.find_count ? 0 : -1);
+        if (n > 0) {
+            queue_slice_event(s, events, spec.on_find_action, spec.on_find_handler,
+                              inlay_ui_frame_text(s, {buf, uint32_t(n), false}));
         }
     }
 }
@@ -3554,11 +3521,6 @@ void inlay_ui_free_content_widget_caches(InlaySurface* s) noexcept {
     }
     s->diff_cache_count = 0u;
     s->diff_cache_cap = 0u;
-
-    SDL_free(s->doc_track_slots);
-    s->doc_track_slots = nullptr;
-    s->doc_track_slot_count = 0u;
-    s->doc_track_slot_cap = 0u;
 
     if (s->term_cache) {
         for (uint32_t i = 0u; i < s->term_cache_count; ++i) {

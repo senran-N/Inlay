@@ -646,6 +646,7 @@ struct CodeEditorRichSpec {
 
 struct DocWidgetSpec {
     uint64_t content_hash;
+    uint64_t find_hash;
     uint32_t path_id, cache_index;
     TextSlice document_name;
     bool show_line_numbers;
@@ -1154,16 +1155,6 @@ struct PortalSyncSlot {
     uint64_t last_used_frame;
 };
 
-struct DocViewTrackSlot {
-    uint32_t element_id;
-    bool sel_active;
-    uint32_t sel_anchor;
-    uint32_t sel_focus;
-    uint64_t last_find_hash;
-    uint32_t last_find_count;
-    uint64_t last_used_frame;
-};
-
 struct DiffAnnotationItem {
     uint32_t line;
     bool is_new_side;
@@ -1668,8 +1659,6 @@ struct InlaySurface {
     // Persistent widget & style caches
     DocCacheEntry* doc_cache;
     uint32_t doc_cache_count, doc_cache_cap;
-    DocViewTrackSlot* doc_track_slots;
-    uint32_t doc_track_slot_count, doc_track_slot_cap;
     PortalSyncSlot* portal_sync_slots;
     uint32_t portal_sync_slot_count, portal_sync_slot_cap;
     DiffViewCacheEntry* diff_cache;
