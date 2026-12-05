@@ -676,6 +676,7 @@ struct TermSearchMatchItem {
 };
 
 struct TermWidgetSpec {
+    uint64_t content_hash;
     uint32_t cols;
     uint32_t rows;
     int32_t cursor_col;

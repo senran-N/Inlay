@@ -4553,6 +4553,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         const EtchStr text = s->tree.nodes[index].text;
         auto& spec = s->tree.doc_specs[s->tree.styles[index].ext_idx];
         if (!spec.document_name.len) spec.content_hash = inlay_fnv1a_64(text.chars, text.length);
+    } else if (kind == INLAY_UI_TERMINAL && s->tree.styles[index].ext_idx != INLAY_UI_NONE) {
+        const EtchStr text = s->tree.nodes[index].text;
+        auto& spec = s->tree.term_specs[s->tree.styles[index].ext_idx];
+        spec.content_hash = inlay_fnv1a_64(text.chars, text.length);
     } else if (kind == INLAY_UI_INPUT) {
         const auto* input = get_core_extra(s, index);
         auto& text = s->tree.nodes[index].text;

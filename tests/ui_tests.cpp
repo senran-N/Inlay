@@ -1854,6 +1854,62 @@ function onEvent(name, v, s) {
     return ok;
 }
 
+bool test_terminal_scrolled_rows(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    auto* surface = inlay_surface_create(ctx, &desc);
+    if (!surface) return false;
+    const auto script = ETCH_STR_LIT(R"JS(
+function render(s) {
+    const end = s.alternate ? 'finalB' : 'finalA';
+    const direct = '1234567\n\x1b[31m中\x1b[0m\n' + end;
+    const scrolling = 'discard\n'.repeat(10) + '\x1b[2J' + 'discard\n'.repeat(8) +
+        '1234567\x1b[31m中\x1b[0m\noutdated\r' + end + '\x1b[K';
+    return <Terminal cols={8} rows={3} width={225} height={95} showChrome={false}>
+        {s.scroll ? scrolling : direct}
+    </Terminal>;
+}
+)JS");
+    bool ok = check(inlay_surface_set_script(surface, script), "terminal scroll fixture loads");
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 240;
+    frame.viewport_h = 120;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("terminal-scrolled-rows");
+    view.width_px = 240;
+    view.height_px = 120;
+    auto pixels = etch_read_pixels_desc_default();
+    pixels.frame_width = 240;
+    pixels.frame_height = 120;
+    pixels.clear_color = etch_color_black(255);
+    pixels.receive = [](const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t pitch, void* data) {
+        uint64_t hash = 14695981039346656037ull;
+        for (uint32_t y = 0u; y < height; ++y)
+            for (uint32_t x = 0u; x < width * 4u; ++x)
+                hash = (hash ^ rgba[size_t(y) * pitch + x]) * 1099511628211ull;
+        *static_cast<uint64_t*>(data) = hash;
+        return true;
+    };
+    const auto snapshot = [&](EtchStr state, uint64_t& hash) {
+        if (!inlay_surface_set_state_json(surface, state)) return false;
+        for (unsigned i = 0u; i < 2u; ++i) {
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(surface, &view);
+            etch_end_frame(ctx);
+        }
+        pixels.user_data = &hash;
+        return etch_render_headless_pixels(ctx, &pixels);
+    };
+    uint64_t direct_a = 0u, scrolling_a = 0u, scrolling_b = 0u, direct_b = 0u;
+    ok &= check(snapshot(ETCH_STR_LIT("{}"), direct_a) &&
+                snapshot(ETCH_STR_LIT("{\"scroll\":true}"), scrolling_a) &&
+                snapshot(ETCH_STR_LIT("{\"scroll\":true,\"alternate\":true}"), scrolling_b) &&
+                snapshot(ETCH_STR_LIT("{\"alternate\":true}"), direct_b),
+                "terminal scroll fixture renders all input changes");
+    ok &= check(direct_a == scrolling_a && direct_b == scrolling_b && scrolling_a != scrolling_b,
+                "terminal scroll, clear, wide glyph wrapping and same-length updates preserve final rows");
+    inlay_surface_destroy(surface);
+    return ok;
+}
+
 bool test_extended_widgets_and_compositing(EtchContext *ctx, const InlaySurfaceDesc &desc) {
     InlaySurfaceDesc big_desc = desc;
     big_desc.max_text_bytes = 512u * 1024u;
@@ -6346,6 +6402,7 @@ int main(int argc, char **argv) {
     ok &= test_cls_colors_and_themes(context, functional_desc);
     ok &= test_transitions_zero_idle_ticks(context, functional_desc);
     ok &= test_surface_layout_and_click_regressions(context, functional_desc);
+    if (argc > 2) ok &= test_terminal_scrolled_rows(context, functional_desc);
     ok &= test_extended_widgets_and_compositing(context, functional_desc);
     ok &= test_payload_and_widget_edge_cases(context, functional_desc);
     const auto script = ETCH_STR_LIT(

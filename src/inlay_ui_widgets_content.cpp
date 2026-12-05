@@ -2,6 +2,8 @@
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 
+#include <algorithm>
+
 namespace {
 
 bool copy_terminal_lines(InlaySurface* s, JSValueConst lines_v, EtchStr* out_text) {
@@ -252,19 +254,24 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
     if (!inlay_grow_pod(entry->cells, entry->cell_cap, total, total, 512u * 512u)) return;
 
     const EtchTerminalCell blank = etch_terminal_cell_default();
-    for (uint32_t i = 0u; i < total; ++i) entry->cells[i] = blank;
-
-    auto scroll_up = [&]() noexcept {
-        if (rows > 1u) {
-            std::memmove(entry->cells, entry->cells + cols,
-                         size_t(rows - 1u) * size_t(cols) * sizeof(EtchTerminalCell));
-        }
-        const uint32_t last_off = (rows - 1u) * cols;
-        for (uint32_t c = 0u; c < cols; ++c) entry->cells[last_off + c] = blank;
-    };
-
+    auto* const cells = entry->cells;
+    std::fill_n(cells, total, blank);
+    uint32_t top = 0u;
+    auto* line = cells;
     uint32_t col = 0u;
     uint32_t row = 0u;
+    const auto next_line = [&]() noexcept {
+        col = 0u;
+        if (row + 1u < rows) {
+            ++row;
+            line += cols;
+        } else {
+            line = cells + top;
+            std::fill_n(line, cols, blank);
+            top += cols;
+            if (top == total) top = 0u;
+        }
+    };
     EtchTerminalColor fg = {ETCH_TERMINAL_DEFAULT, 0u};
     EtchTerminalColor bg = {ETCH_TERMINAL_DEFAULT, 0u};
     bool bold = false;
@@ -371,10 +378,11 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
                 }
             } else if (final_ch == 'K') {
                 // Erase from cursor to end of line.
-                const uint32_t row_off = row * cols;
-                for (uint32_t c = col; c < cols; ++c) entry->cells[row_off + c] = blank;
+                std::fill_n(line + col, cols - col, blank);
             } else if (final_ch == 'J' && param_count > 0u && params[0] == 2u) {
-                for (uint32_t i = 0u; i < total; ++i) entry->cells[i] = blank;
+                std::fill_n(cells, total, blank);
+                top = 0u;
+                line = cells;
                 col = 0u;
                 row = 0u;
             }
@@ -386,11 +394,7 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
             continue;
         }
         if (b == '\n') {
-            col = 0u;
-            if (++row >= rows) {
-                scroll_up();
-                row = rows - 1u;
-            }
+            next_line();
             ++pos;
             continue;
         }
@@ -398,7 +402,7 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
             uint32_t next_tab = (col + 8u) & ~7u;
             if (next_tab > cols) next_tab = cols;
             while (col < next_tab) {
-                entry->cells[row * cols + col] = {' ', fg, bg, 1u, bold, underline, inverse,
+                line[col] = {' ', fg, bg, 1u, bold, underline, inverse,
                     false, false, false, {}, {}, 0u, nullptr, 0u};
                 ++col;
             }
@@ -415,33 +419,19 @@ void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t cols, uin
         if (w == 0u) continue;
         if (w == 2u && cols == 1u) w = 1u;
 
-        if (w == 2u && col + 1u >= cols) {
-            col = 0u;
-            if (++row >= rows) {
-                scroll_up();
-                row = rows - 1u;
-            }
-        } else if (col >= cols) {
-            col = 0u;
-            if (++row >= rows) {
-                scroll_up();
-                row = rows - 1u;
-            }
-        }
-
-        const uint32_t idx = row * cols + col;
-        entry->cells[idx] = {cp, fg, bg, w, bold, underline, inverse,
+        if (col + w > cols) next_line();
+        line[col] = {cp, fg, bg, w, bold, underline, inverse,
             false, false, false, {}, {}, 0u, nullptr, 0u};
-        if (w == 2u && col + 1u < cols) {
-            entry->cells[idx + 1u] = entry->cells[idx];
-            entry->cells[idx + 1u].codepoint = ' ';
-            entry->cells[idx + 1u].width = 0u;
-            col += 2u;
-        } else {
-            col += 1u;
+        if (w == 2u) {
+            line[col + 1u] = line[col];
+            line[col + 1u].codepoint = ' ';
+            line[col + 1u].width = 0u;
         }
+        col += w;
     }
 
+    // Etch consumes a contiguous grid in logical row order.
+    if (top) std::rotate(cells, cells + top, cells + total);
     entry->cols = cols;
     entry->rows = rows;
     entry->cursor_col = static_cast<int32_t>(col);
@@ -1700,10 +1690,9 @@ void inlay_ui_draw_terminal_widget(InlaySurface* s, const InlayUiNode& node, con
     if (!live_mode) {
         const uint32_t cols = spec.cols > 0u ? spec.cols : 80u;
         const uint32_t rows = spec.rows > 0u ? spec.rows : 24u;
-        const uint64_t h = inlay_fnv1a_64(node.text.chars, node.text.length);
-        if (!entry->cells || entry->content_hash != h || entry->content_len != node.text.length ||
+        if (!entry->cells || entry->content_hash != spec.content_hash || entry->content_len != node.text.length ||
             entry->cols != cols || entry->rows != rows) {
-            parse_terminal_ansi(entry, node.text, cols, rows, h);
+            parse_terminal_ansi(entry, node.text, cols, rows, spec.content_hash);
         }
         if (!entry->cells) return;
     }
