@@ -621,10 +621,71 @@ bool frozen_projection_matches_reflow(EtchContext* ctx,InlayDoc* doc) {
    const auto& b=rebuilt->rows[row];
    if(a.block!=b.block || a.offset!=b.offset || a.length!=b.length || a.kind!=b.kind ||
       a.doc_text_offset!=b.doc_text_offset || a.doc_text_length!=b.doc_text_length ||
-      a.table_header!=b.table_header || a.last_in_block!=b.last_in_block)return false;
+      a.block_first_row!=b.block_first_row || a.last_in_block!=b.last_in_block)return false;
   }
  }
  return true;
+}
+
+bool open_code_projection_matches_rebuild(EtchContext* ctx, InlayDoc* streamed, InlayDoc* reference) {
+ auto view = inlay_doc_view_desc_default();
+ view.id = etch_id("streaming-code-tail");
+ view.width_px = 320;
+ view.height_px = 240;
+ view.show_code_line_numbers = true;
+ auto fresh = view;
+ fresh.id = etch_id("rebuilt-code-tail");
+ auto frame = etch_frame_desc_default();
+ frame.viewport_w = 400;
+ frame.viewport_h = 300;
+ const auto project = [&](InlayDoc* doc, const InlayDocViewDesc& desc) {
+  etch_begin_frame(ctx, &frame);
+  const auto result = inlay_doc_view(doc, &desc);
+  etch_end_frame(ctx);
+  return result.total_rows;
+ };
+ const auto find = [](const InlayDoc* doc, uint32_t id) -> const InlayMeasure* {
+  for (uint32_t i = 0u; i < doc->view_count; ++i) if (doc->views[i].id == id) return &doc->views[i];
+  return nullptr;
+ };
+ const auto compare = [&]() {
+  if (!inlay_doc_set_utf8(reference, inlay_doc_source(streamed))) return false;
+  fresh.width_px = view.width_px;
+  const uint32_t rows = project(streamed, view);
+  if (!rows || rows != project(reference, fresh)) return false;
+  const auto* incremental = find(streamed, view.id);
+  const auto* rebuilt = find(reference, fresh.id);
+  if (!incremental || !rebuilt || incremental->plain_len != rebuilt->plain_len ||
+      std::memcmp(incremental->plain_text, rebuilt->plain_text, incremental->plain_len) != 0) return false;
+  for (uint32_t i = 0u; i < rows; ++i) {
+   const auto& a = incremental->rows[i];
+   const auto& b = rebuilt->rows[i];
+   if (a.block != b.block || a.offset != b.offset || a.length != b.length ||
+       a.block_first_row != b.block_first_row || a.last_in_block != b.last_in_block ||
+       a.code_start_line != b.code_start_line || a.code_gutter_px != b.code_gutter_px ||
+       a.code_lex_state != b.code_lex_state || a.code_min_width != b.code_min_width ||
+       a.doc_text_offset != b.doc_text_offset || a.doc_text_length != b.doc_text_length) return false;
+  }
+  return true;
+ };
+ if (!inlay_doc_set_utf8(streamed, ETCH_STR_LIT("# Code\n\n```")) || !compare() ||
+     !inlay_doc_append_utf8(streamed, ETCH_STR_LIT("cpp\r")) || !compare() ||
+     !inlay_doc_append_utf8(streamed, ETCH_STR_LIT("\n/* open comment\r\n"))) return false;
+ for (uint32_t i = 0u; i < 94u; ++i) {
+  if (!inlay_doc_append_utf8(streamed, ETCH_STR_LIT("中文 comment\r\n"))) return false;
+ }
+ if (!compare()) return false;
+ const EtchStr chunks[] = {
+  ETCH_STR_LIT("*/\r"), ETCH_STR_LIT("\nlong_name_012345678901234567890123456789"), ETCH_STR_LIT("\r\n"),
+  ETCH_STR_LIT("const auto value = 42;\r\n\r\n"), ETCH_STR_LIT("/* another comment\n"),
+  ETCH_STR_LIT("``"), ETCH_STR_LIT("`\n\nAfter the fence.\n"),
+ };
+ for (uint32_t i = 0u; i < sizeof(chunks) / sizeof(*chunks); ++i) {
+  if (i == 4u) view.width_px = 264;
+  if (!inlay_doc_append_utf8(streamed, chunks[i]) || !compare()) return false;
+ }
+ constexpr EtchStr prefix = ETCH_STR_LIT("# Code\n\n```cpp\r\n");
+ return inlay_doc_replace_utf8(streamed, prefix.length, prefix.length + 2u, ETCH_STR_LIT("//")) && compare();
 }
 
 bool mermaid_single_pass_arena(EtchContext* ctx,InlayDoc* doc) {
@@ -3099,6 +3160,10 @@ int main(int argc,char** argv) {
   ok &= craft_ok;
  }
 
+ if (!open_code_projection_matches_rebuild(ctx, streamed, reference)) {
+  std::fprintf(stderr, "Open code projection differs from a rebuild\n");
+  ok = false;
+ }
  inlay_doc_destroy(reference);inlay_doc_destroy(streamed);etch_destroy_context(ctx);
  ok &= flow_document(nullptr);
  std::printf("32KB streaming equivalence: %s\n",ok ? "PASS" : "FAIL");return ok ? 0 : 1;

@@ -210,14 +210,15 @@ struct InlayBlockMeta {
 };
 
 struct InlayRow {
- uint32_t block,offset,length,table_header,table_columns;
- uint32_t code_start_line,code_total_lines;
+ uint32_t block,offset,length,block_first_row,table_columns;
+ uint32_t code_start_line;
  uint32_t doc_text_offset,doc_text_length;
  uint32_t list_item_index;               /* UINT32_MAX if none */
  float estimate,last_scroll_x,code_min_width;
- uint8_t code_lex_state;
+ uint8_t code_lex_state,code_gutter_px;
  bool first,zebra,separator,last_in_block,is_custom_fence;
  InlayBlockKind kind;
+ uint32_t height_revision = 0u;
 };
 
 enum InlayInlineStyle : uint32_t {
@@ -258,6 +259,13 @@ struct InlaySelSegment {
  bool wrap;
 };
 
+struct InlayCodeTail {
+ uint32_t source_end,block,row,first_row;
+ uint32_t longest_offset,longest_length;
+ uint32_t plain_len,plain_block;
+ double height;
+};
+
 struct InlayMeasure {
  InlayDoc* doc;
  uint32_t id;
@@ -275,6 +283,7 @@ struct InlayMeasure {
  uint32_t count,capacity,frozen_count;
  uint32_t frozen_rows,frozen_plain_len,frozen_plain_block,projected_source_size;
  double frozen_height;
+ InlayCodeTail code_tail;
  InlayDetails* details;
  bool* open;
  bool* code_wrap;

@@ -1207,13 +1207,20 @@ float initial_row_height(const InlayMeasure& m, const InlayRow& row) {
   : table_line(source, row, block.kind == INLAY_TABLE ? block.quote_depth : 0u);
  return estimate_row(m.view, m.style, m.width, block, row_text,
                      row.first, row.last_in_block, diagram_block(m.doc, block),
-                     row.kind == INLAY_TABLE ? m.rows[row.table_header].table_columns : 1u, img_src, row.block);
+                     row.kind == INLAY_TABLE ? m.rows[row.block_first_row].table_columns : 1u, img_src, row.block);
+}
+
+float measured_row_height(const InlayMeasure& m, uint32_t row) noexcept {
+ // Estimates survive an append. Actual layout heights in the open fence belong to one revision.
+ if (m.code_tail.first_row <= row && row <= m.code_tail.row &&
+     m.rows[row].height_revision != m.revision) return 0.f;
+ return m.heights[row];
 }
 
 float block_height(uint32_t index, void* user) {
  const auto& m = *static_cast<InlayMeasure*>(user);
  if (m.revision != m.doc->revision || index >= m.count) return 28;
- const float height = m.heights[index];
+ const float height = measured_row_height(m, index);
  if (height == collapsed_height) return 0;
  return height == 0 ? m.rows[index].estimate : height;
 }
@@ -1222,6 +1229,7 @@ void invalidate_row_height(InlayMeasure& m, uint32_t row) noexcept {
  m.heights[row] = 0.f;
  m.rows[row].estimate = 0.f;
  if (row < m.frozen_rows) m.frozen_rows = 0u;
+ if (row < m.code_tail.row) m.code_tail.source_end = 0u;
 }
 
 bool cache_inline(InlayMeasure* m, EtchStr source, bool streaming_repair) noexcept {
@@ -1494,6 +1502,7 @@ bool append_plain_bytes(InlayMeasure* m, const char* s, uint32_t n) noexcept {
  if (!n) return true;
  if (!inlay_grow_pod(m->plain_text, m->plain_cap, m->plain_len + n, 1024u, 64u * 1024u * 1024u)) {
   m->frozen_rows = 0u; // Rebuild a partial index on the next projection.
+  m->code_tail.source_end = 0u;
   return false;
  }
  std::memcpy(m->plain_text + m->plain_len, s, n);
@@ -1643,16 +1652,19 @@ void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_o
  if (out_trim) *out_trim = trim;
 }
 
-void build_plain_text_index(InlayMeasure* m, uint32_t first_row) noexcept {
- m->plain_len = first_row ? m->frozen_plain_len : 0u;
+void build_plain_text_index(InlayMeasure* m, uint32_t first_row, uint32_t plain_len, uint32_t prev_block) noexcept {
+ m->plain_len = plain_len;
  const InlayDoc* doc = m->doc;
  const EtchStr source = doc_source_str(doc);
- uint32_t prev_block = first_row ? m->frozen_plain_block : UINT32_MAX;
 
  for (uint32_t i = first_row;; ++i) {
   if (i == m->frozen_rows) {
    m->frozen_plain_len = m->plain_len;
    m->frozen_plain_block = prev_block;
+  }
+  if (m->code_tail.source_end && i == m->code_tail.row) {
+   m->code_tail.plain_len = m->plain_len;
+   m->code_tail.plain_block = prev_block;
   }
   if (i == m->count) break;
   auto& row = m->rows[i];
@@ -1698,7 +1710,7 @@ void build_plain_text_index(InlayMeasure* m, uint32_t first_row) noexcept {
    const bool synth_t = (full_blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC) != 0;
    const EtchStr tsrc = synth_t ? block_code_str(doc, row.block) : source;
    EtchStr line = table_line(tsrc, row, synth_t ? 0u : full_blk.quote_depth);
-   const uint32_t columns = m->rows[row.table_header].table_columns;
+   const uint32_t columns = m->rows[row.block_first_row].table_columns;
    uint32_t start = 0;
    table_row_range(&line, &start);
    for (uint32_t col = 0; col < columns && start < line.length; ++col) {
@@ -2598,7 +2610,7 @@ float compute_table_col_widths(const InlayMeasure* measure, EtchStr source, cons
  for (uint32_t c = 0; c < columns; ++c) natural[c] = min_col;
  const uint16_t qd = measure->doc->blocks[info.block].quote_depth;
  uint32_t scanned = 0;
- for (uint32_t r = info.table_header; r < measure->count && measure->rows[r].block == info.block && scanned < 32u; ++r) {
+ for (uint32_t r = info.block_first_row; r < measure->count && measure->rows[r].block == info.block && scanned < 32u; ++r) {
   const auto& row = measure->rows[r];
   if (row.separator) continue;
   ++scanned;
@@ -2708,7 +2720,7 @@ float get_table_col_widths(InlayMeasure* measure, EtchStr source, const InlayRow
  if (!columns) return width;
  if (columns > 32u) return compute_table_col_widths(measure, source, info, columns, width, font, style, view, out_widths);
  for (uint32_t i = 0; i < measure->table_cols_count; ++i) {
-  if (measure->table_cols[i].header_row == info.table_header && measure->table_cols[i].columns == columns) {
+  if (measure->table_cols[i].header_row == info.block_first_row && measure->table_cols[i].columns == columns) {
    std::memcpy(out_widths, measure->table_cols[i].widths, size_t(columns) * sizeof(float));
    return measure->table_cols[i].total_width > 0.f ? measure->table_cols[i].total_width : width;
   }
@@ -2716,7 +2728,7 @@ float get_table_col_widths(InlayMeasure* measure, EtchStr source, const InlayRow
  const float total_w = compute_table_col_widths(measure, source, info, columns, width, font, style, view, out_widths);
  if (!inlay_grow_pod(measure->table_cols, measure->table_cols_capacity, measure->table_cols_count + 1u, 16u, 1024u * 1024u)) return total_w;
  auto& entry = measure->table_cols[measure->table_cols_count++];
- entry.header_row = info.table_header;
+ entry.header_row = info.block_first_row;
  entry.columns = columns;
  entry.total_width = total_w;
  std::memcpy(entry.widths, out_widths, size_t(columns) * sizeof(float));
@@ -2860,7 +2872,7 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
   };
 
   if (b.kind == INLAY_TABLE) {
-   const auto& header = measure->rows[info.table_header];
+   const auto& header = measure->rows[info.block_first_row];
    const uint32_t columns = header.table_columns;
    if (full_blk.quote_depth > 0u) {
     const uint32_t qskip = strip_quote_prefix(line.chars, line.length, full_blk.quote_depth);
@@ -2869,9 +2881,9 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
    }
    EtchStr rule = {};
    uint32_t rule_start = 0;
-   if (info.table_header + 1u < measure->count && measure->rows[info.table_header + 1u].separator &&
-       measure->rows[info.table_header + 1u].block == info.block) {
-    rule = table_line(blk_buf, measure->rows[info.table_header + 1u], synth_blk ? 0u : full_blk.quote_depth);
+   if (info.block_first_row + 1u < measure->count && measure->rows[info.block_first_row + 1u].separator &&
+       measure->rows[info.block_first_row + 1u].block == info.block) {
+    rule = table_line(blk_buf, measure->rows[info.block_first_row + 1u], synth_blk ? 0u : full_blk.quote_depth);
     table_row_range(&rule, &rule_start);
    }
    float col_widths_stack[32] = {};
@@ -3259,8 +3271,23 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
  const bool reuse_prefix = !reflow && !has_custom_fence_cb && measure->frozen_rows &&
   doc->source_size > measure->projected_source_size &&
   measure->frozen_count <= doc->frozen_count;
- const uint32_t first_block = reuse_prefix ? measure->frozen_count : 0u;
- const uint32_t first_row = reuse_prefix ? measure->frozen_rows : 0u;
+ uint32_t open_code = UINT32_MAX;
+ if (doc->block_count && !has_custom_fence_cb) {
+  const uint32_t last = doc->block_count - 1u;
+  const auto& b = doc->blocks[last];
+  if (b.kind == INLAY_CODE_BLOCK && !b.complete && !b.depth && !b.list_depth && !b.quote_depth &&
+      !(b.flags & INLAY_BLOCK_FLAG_SYNTHETIC) && b.content_offset + b.content_length == doc->source_size &&
+      b.content_offset > b.offset && doc->source[b.content_offset - 1u] == '\n' &&
+      !measure->code_wrap[last] && !diagram_block(doc, b)) {
+   open_code = last;
+  }
+ }
+ const InlayCodeTail previous_code = measure->code_tail;
+ const bool resume_code = !reflow && previous_code.source_end && previous_code.block == open_code &&
+  doc->source_size >= previous_code.source_end && measure->frozen_count == doc->frozen_count;
+ const uint32_t first_block = resume_code ? open_code : (reuse_prefix ? measure->frozen_count : 0u);
+ const uint32_t first_row = resume_code ? previous_code.row : (reuse_prefix ? measure->frozen_rows : 0u);
+ const InlayRow resume_row = resume_code ? measure->rows[first_row] : InlayRow{};
  float* custom_est = (doc->block_count && has_custom_fence_cb)
   ? static_cast<float*>(etch_frame_arena_alloc(doc->context, size_t(doc->block_count) * sizeof(float), alignof(float)))
   : nullptr;
@@ -3275,8 +3302,8 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   }
   const bool is_custom = ch > 0.f;
   const bool synth = (b.flags & INLAY_BLOCK_FLAG_SYNTHETIC) != 0;
-  uint32_t pos = synth ? 0u : b.content_offset;
-  const uint32_t end = synth ? doc->block_meta[block].pool_length : (pos + b.content_length);
+  uint32_t pos = resume_code && block == open_code ? resume_row.offset : (synth ? 0u : b.content_offset);
+  const uint32_t end = synth ? doc->block_meta[block].pool_length : b.content_offset + b.content_length;
   do {
    const uint32_t stop = row_end(measure, b, block, pos, limit, decorate, is_custom);
    ++needed;
@@ -3292,7 +3319,9 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   measure->capacity = hcap;
  }
  uint32_t row = first_row;
- uint32_t frozen_rows = first_row;
+ uint32_t frozen_rows = resume_code ? measure->frozen_rows : first_row;
+ measure->code_tail = {};
+ measure->code_tail.first_row = UINT32_MAX;
  for (uint32_t block = first_block; block < doc->block_count; ++block) {
   const auto& b = doc->blocks[block];
   float ch = 0.f;
@@ -3302,9 +3331,10 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   }
   const bool is_custom = ch > 0.f;
   const bool synth = (b.flags & INLAY_BLOCK_FLAG_SYNTHETIC) != 0;
-  uint32_t pos = synth ? 0u : b.content_offset;
-  const uint32_t end = synth ? doc->block_meta[block].pool_length : (pos + b.content_length);
-  const uint32_t header = row;
+  const bool resume_block = resume_code && block == open_code;
+  uint32_t pos = resume_block ? resume_row.offset : (synth ? 0u : b.content_offset);
+  const uint32_t end = synth ? doc->block_meta[block].pool_length : b.content_offset + b.content_length;
+  const uint32_t header = resume_block ? resume_row.block_first_row : row;
   uint32_t last = row;
   bool zebra = false, need_separator = b.kind == INLAY_TABLE;
   uint32_t list_first = 0u, list_end = 0u;
@@ -3324,8 +3354,10 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
   const EtchStr lang = is_code ? slice(source, b.language_offset, b.language_length) : EtchStr{};
   const EtchStr code_src = is_code ? block_code_str(doc, block) : EtchStr{};
   const uint32_t code_base = synth ? 0u : b.content_offset;
-  uint32_t code_line_num = 1, max_line_off = 0, max_line_len = 0;
-  uint8_t lex_st = 0;
+  uint32_t code_line_num = resume_block ? resume_row.code_start_line : 1u;
+  uint32_t max_line_off = resume_block ? previous_code.longest_offset : 0u;
+  uint32_t max_line_len = resume_block ? previous_code.longest_length : 0u;
+  uint8_t lex_st = resume_block ? resume_row.code_lex_state : 0u;
   do {
    const uint32_t stop = row_end(measure, b, block, pos, limit, decorate, is_custom);
    const bool first = pos == (synth ? 0u : b.content_offset);
@@ -3336,9 +3368,14 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
     separator = inlay_table_rule(tbl_src.chars + pos + qskip, (stop - pos) - qskip);
    }
    const uint32_t li_idx = list_item_for_row(doc->list_items, list_first, list_end, pos, source_ordered);
-   InlayRow next = {block, pos, stop - pos, header, 0, code_line_num, 1, 0, 0, li_idx, 0.f, 0.f, 0.f, lex_st, first, zebra, separator, false, is_custom, b.kind};
+   InlayRow next = {block, pos, stop - pos, header, 0, code_line_num, 0, 0, li_idx, 0.f, 0.f, 0.f, lex_st, 24u, first, zebra, separator, false, is_custom, b.kind};
    if (is_custom) next.estimate = ch + 2.f * view.block_padding_px;
    if (is_code) {
+    if (block == open_code && stop == end) {
+     // Keep the last row mutable. Appending can extend its final line and change its lexer state.
+     measure->code_tail = {.source_end = doc->source_size, .block = block, .row = row, .first_row = header,
+                           .longest_offset = max_line_off, .longest_length = max_line_len};
+    }
     uint32_t lp = pos >= code_base ? (pos - code_base) : 0u;
     const uint32_t le = stop >= code_base ? (stop - code_base) : 0u;
     while (lp < le && lp < code_src.length) {
@@ -3374,10 +3411,8 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
                                         effective_mono_font(rstyle),
                                         effective_code_font_size(view.font_size_px, rstyle), 0.f).x);
    }
-   for (uint32_t r = header; r < row; ++r) {
-    measure->rows[r].code_total_lines = total_lines;
-    measure->rows[r].code_min_width = min_w;
-   }
+   measure->rows[header].code_gutter_px = total_lines >= 1000u ? 40u : (total_lines >= 100u ? 32u : 24u);
+   measure->rows[header].code_min_width = min_w;
   }
   measure->rows[last].last_in_block = true;
   if (block < doc->frozen_count) frozen_rows = row;
@@ -3393,12 +3428,15 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
  measure->style = resolved_style(view);
  measure->view = view;
  measure->view.style = &measure->style;
- build_plain_text_index(measure, first_row);
+ const uint32_t plain_len = resume_code ? previous_code.plain_len : (first_row ? measure->frozen_plain_len : 0u);
+ const uint32_t plain_block = resume_code ? previous_code.plain_block : (first_row ? measure->frozen_plain_block : UINT32_MAX);
+ build_plain_text_index(measure, first_row, plain_len, plain_block);
  if (measure->doc_sel_anchor > measure->plain_len) measure->doc_sel_anchor = measure->plain_len;
  if (measure->doc_sel_focus > measure->plain_len) measure->doc_sel_focus = measure->plain_len;
- measure->total_height = first_row ? measure->frozen_height : 0.0;
- measure->frozen_height = measure->total_height;
+ measure->total_height = resume_code ? previous_code.height : (first_row ? measure->frozen_height : 0.0);
+ if (!resume_code) measure->frozen_height = measure->total_height;
  for (uint32_t i = first_row; i < measure->count; ++i) {
+  if (measure->code_tail.source_end && i == measure->code_tail.row) measure->code_tail.height = measure->total_height;
   if (measure->rows[i].estimate == 0) measure->rows[i].estimate = initial_row_height(*measure, measure->rows[i]);
   measure->total_height += block_height(i, measure);
   if (view.height_px == 0 && i && measure->rows[i].first) measure->total_height += view.block_gap_px;
@@ -4294,7 +4332,7 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
 
   if (blk.kind == INLAY_TABLE) {
    EtchStr line = table_line(source, row, blk.quote_depth);
-   const uint32_t columns = m->rows[row.table_header].table_columns;
+   const uint32_t columns = m->rows[row.block_first_row].table_columns;
    uint32_t start = 0u;
    table_row_range(&line, &start);
    uint32_t cell_pcur = 0u;
@@ -4503,7 +4541,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
    if (!flow) {
     auto spacer = etch_box_desc_default();
     spacer.height = etch_sizing_fixed(1);
-    if (info.separator && !measure->rows[info.table_header].last_in_block) {
+    if (info.separator && !measure->rows[info.block_first_row].last_in_block) {
      const float sep_indent = block_nest_indent(doc->blocks[info.block], view.font_size_px);
      spacer.width = etch_sizing_fixed(row_width);
      spacer.padding = {sep_indent + view.block_padding_px, view.block_padding_px, 0.f, 0.f};
@@ -5117,7 +5155,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
    etch_begin_box(&cbody);
    const bool show_ln = view.show_code_line_numbers;
    const uint32_t start_line = info.code_start_line ? info.code_start_line : 1u;
-   const uint32_t total_lines = info.code_total_lines ? info.code_total_lines : 1u;
+   const auto& header = measure->rows[info.block_first_row];
    uint32_t chunk_lines = 0;
    float gutter_w = 0.f;
    if (show_ln) {
@@ -5129,7 +5167,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
      ++chunk_lines;
      lp = ln < le ? ln + 1u : le;
     }
-    gutter_w = total_lines >= 1000u ? 40.f : (total_lines >= 100u ? 32.f : 24.f);
+    gutter_w = float(header.code_gutter_px);
    }
    if (wrap_code) {
     auto scroll = etch_box_desc_default();
@@ -5216,7 +5254,7 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
     etch_begin_box(&scroll);
     auto content = etch_box_desc_default();
     content.axis = ETCH_AXIS_COL;
-    content.width = etch_sizing_fit(info.code_min_width, 0);
+    content.width = etch_sizing_fit(header.code_min_width, 0);
     content.height = etch_sizing_fit(0, 0);
     content.gap = 4;
     etch_begin_box(&content);
@@ -5227,8 +5265,9 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
    }
    etch_end_box(); // cbody
   } else {
-   const bool estimate = view.inline_decorator_fn && (measure->heights[i] == collapsed_height ||
-                         (measure->heights[i] == 0 && (refresh || etch_element_bounds(row_id).h <= 0)));
+   const float measured = measured_row_height(*measure, i);
+   const bool estimate = view.inline_decorator_fn && (measured == collapsed_height ||
+                         (measured == 0 && (refresh || etch_element_bounds(row_id).h <= 0)));
    const float font = b.kind == INLAY_HEADING ? effective_heading_font(view, style, b.level) : view.font_size_px;
    const EtchColor color_ov = b.kind == INLAY_HEADING ? style.heading_color
     : (b.kind == INLAY_BLOCKQUOTE ? style.muted_color : EtchColor{});
@@ -5237,16 +5276,18 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
   if (!pending_box) etch_end_box();
   while (open_wrappers--) etch_end_box();
 
-  const float cached = measure->heights[i];
+  const float cached = measured_row_height(*measure, i);
   bool height_updated = false;
   if (measure->revision == doc->revision && styled_height != cached &&
       (styled_height != 0 || cached == collapsed_height)) {
    const float before = block_height(i, measure);
    measure->heights[i] = styled_height;
+   measure->rows[i].height_revision = measure->revision;
    const float after = block_height(i, measure);
    const float change = after - before;
    measure->total_height += change;
    if (i < measure->frozen_rows) measure->frozen_height += change;
+   if (i < measure->code_tail.first_row && measure->code_tail.source_end) measure->code_tail.height += change;
    if (!flow) etch_virtual_list_set_item_height(view.id, i, std::fmax(1.f, after));
    if (styled_height == collapsed_height || cached == collapsed_height) {
     previous_height = 0;
@@ -5257,11 +5298,13 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
   if (styled_height == collapsed_height) continue;
   if (!height_updated && !reflow && cached != collapsed_height && measure->revision == doc->revision) {
    const EtchRect previous = etch_element_bounds(row_id);
-   if (previous.h > 0 && std::fabs(previous.h - measure->heights[i]) > .01f) {
+   if (previous.h > 0 && std::fabs(previous.h - cached) > .01f) {
     const float change = previous.h - block_height(i, measure);
     measure->total_height += change;
     if (i < measure->frozen_rows) measure->frozen_height += change;
+    if (i < measure->code_tail.first_row && measure->code_tail.source_end) measure->code_tail.height += change;
     measure->heights[i] = previous.h;
+    measure->rows[i].height_revision = measure->revision;
     if (!flow) etch_virtual_list_set_item_height(view.id, i, previous.h);
    }
   }
@@ -5280,7 +5323,10 @@ INLAY_API InlayDocResult inlay_doc_view(InlayDoc* doc, const InlayDocViewDesc* i
     doc->list_items[k].checked = pending_toggle.checked ? 1u : 0u;
    }
   }
-  for (uint32_t vi = 0; vi < doc->view_count; ++vi) doc->views[vi].frozen_rows = 0u;
+  for (uint32_t vi = 0; vi < doc->view_count; ++vi) {
+   doc->views[vi].frozen_rows = 0u;
+   doc->views[vi].code_tail.source_end = 0u;
+  }
   ++doc->revision;
   etch_request_redraw(doc->context);
   if (view.task_toggle_fn) {
