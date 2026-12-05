@@ -2544,7 +2544,8 @@ int main(int argc,char** argv) {
     "## Architecture\n\n"
     "```cpp\nint alpha = a < b;\n```\n\n"
     "### Details\n\n"
-    "Final Alpha note.\n");
+    "Final Alpha note.\n\n"
+    "```txt\n0000000aBAba / ABABABAC / 你你你 / @ ` [\n```\n");
    i3_outline_find_html &= inlay_doc_set_utf8(d2,md2);
 
    // Outline enumeration
@@ -2589,6 +2590,19 @@ int main(int argc,char** argv) {
     if(mi>0u) i3_outline_find_html &= all_matches[mi].anchor >= all_matches[mi-1u].focus;
    }
    i3_outline_find_html &= inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("\xe7"),all_matches,8u)==0u;
+   const auto mixed_start=inlay_doc_view_find_text(d2,v2.id,ETCH_STR_LIT("aBAba"),0u);
+   const auto periodic_start=inlay_doc_view_find_text(d2,v2.id,ETCH_STR_LIT("ABABABAC"),0u);
+   i3_outline_find_html &= mixed_start.active && periodic_start.active &&
+      inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("aba"),all_matches,8u)==3u &&
+      all_matches[0].anchor==mixed_start.anchor && all_matches[1].anchor==periodic_start.anchor &&
+      all_matches[2].anchor==periodic_start.anchor+4u;
+   i3_outline_find_html &= inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("ababac"),all_matches,8u)==1u &&
+      all_matches[0].anchor==periodic_start.anchor+2u;
+   i3_outline_find_html &= inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("你你"),all_matches,8u)==1u &&
+      all_matches[0].focus-all_matches[0].anchor==6u;
+   i3_outline_find_html &= inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("\xbd\xa0"),all_matches,8u)==0u &&
+      inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("@"),all_matches,8u)==1u &&
+      inlay_doc_view_find_all(d2,v2.id,ETCH_STR_LIT("["),all_matches,8u)==1u;
 
    // C04: copy_html on full selection + truncation check
    inlay_doc_view_select_all(d2,v2.id);

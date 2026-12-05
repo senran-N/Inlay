@@ -1,6 +1,7 @@
 #include "inlay_internal.h"
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -3860,6 +3861,140 @@ void emit_row_inline_html(const InlayDoc* doc, const InlayMeasure* m, EtchStr so
  }
 }
 
+uint8_t search_fold(uint8_t byte) noexcept {
+ return byte >= 'A' && byte <= 'Z' ? uint8_t(byte + ('a' - 'A')) : byte;
+}
+
+struct SearchFactor {
+ uint32_t cut, period;
+};
+
+// Two-Way search factors the folded query at its maximal suffix.
+SearchFactor search_factor(EtchStr query, bool descending) noexcept {
+ uint32_t cut = 0u, start = 0u, offset = 1u, period = 1u;
+ while (offset < query.length - start) {
+  const uint8_t a = search_fold(query.chars[start + offset]);
+  const uint8_t b = search_fold(query.chars[cut + offset - 1u]);
+  if (a == b) {
+   if (offset == period) {
+    start += period;
+    offset = 1u;
+   } else {
+    ++offset;
+   }
+  } else if ((a < b) != descending) {
+   start += offset;
+   offset = 1u;
+   period = start + 1u - cut;
+  } else {
+   cut = ++start;
+   offset = period = 1u;
+  }
+ }
+ return {cut, period};
+}
+
+struct SearchByte {
+ uint64_t fold_mask, target;
+};
+
+SearchByte search_byte(uint8_t byte) noexcept {
+ constexpr uint64_t broadcast = 0x0101010101010101ull;
+ return {byte >= 'a' && byte <= 'z' ? broadcast * 0x20u : 0u, broadcast * byte};
+}
+
+uint64_t search_word(const char* text) noexcept {
+ uint64_t word;
+ std::memcpy(&word, text, sizeof(word));
+ return word;
+}
+
+uint64_t search_zero_lanes(uint64_t diff) noexcept {
+ // Set the high bit for each equal byte, with no carry between lanes.
+ constexpr uint64_t low_bits = 0x7f7f7f7f7f7f7f7full;
+ return ~(((diff & low_bits) + low_bits) | diff | low_bits);
+}
+
+uint64_t search_lanes(const char* text, SearchByte pattern) noexcept {
+ return search_zero_lanes((search_word(text) | pattern.fold_mask) ^ pattern.target);
+}
+
+uint32_t search_all(EtchStr text, EtchStr query, InlayDocSelection* out, uint32_t cap) noexcept {
+ const SearchFactor ascending = search_factor(query, false);
+ const SearchFactor descending = search_factor(query, true);
+ auto [cut, period] = ascending.cut >= descending.cut ? ascending : descending;
+ uint32_t prefix = 0u;
+ while (prefix < cut && search_fold(query.chars[prefix]) == search_fold(query.chars[prefix + period])) {
+  ++prefix;
+ }
+ const uint32_t remembered_after_shift = prefix == cut ? query.length - period : 0u;
+ if (prefix != cut) period = std::max(cut, query.length - cut + 1u);
+
+ const uint8_t first = search_fold(query.chars[0]);
+ uint32_t probe = query.length - 1u;
+ while (probe > 0u && search_fold(query.chars[probe]) == first) --probe;
+ const uint8_t second = search_fold(query.chars[probe]);
+ const SearchByte first_byte = search_byte(first), second_byte = search_byte(second);
+ const bool starts_codepoint = (first & 0xc0u) != 0x80u;
+ const bool single_byte = query.length == 1u && starts_codepoint;
+ const uint32_t end = text.length - query.length + 1u;
+ uint32_t count = 0u, pos = 0u, remembered = 0u;
+ uint32_t block = 0u, next_block = 0u;
+ uint64_t lanes = 0u;
+ while (pos < end) {
+  // Keep the period's known bytes until the next comparison uses them.
+  if (!remembered) {
+   if (pos >= next_block) {
+    block = pos;
+    next_block = block + 1u;
+    if (std::endian::native == std::endian::little && end - block >= sizeof(uint64_t)) {
+     next_block = block + sizeof(uint64_t);
+     lanes = search_lanes(text.chars + block, first_byte);
+     if (probe && lanes) lanes &= search_lanes(text.chars + block + probe, second_byte);
+     if (single_byte && (!out || count >= cap) && next_block < end) {
+      // Only count matches whose following byte starts a new code point.
+      const uint64_t following = search_word(text.chars + block + 1u);
+      const uint64_t continuations = search_zero_lanes((following & 0xc0c0c0c0c0c0c0c0ull) ^ 0x8080808080808080ull);
+      count += uint32_t(std::popcount(lanes & ~continuations));
+      pos = next_block;
+      continue;
+     }
+    } else {
+     lanes = search_fold(text.chars[block]) == first && search_fold(text.chars[block + probe]) == second ? 0x80u : 0u;
+    }
+   }
+   lanes &= UINT64_MAX << ((pos - block) * 8u);
+   if (!lanes) {
+    pos = next_block;
+    continue;
+   }
+   pos = block + uint32_t(std::countr_zero(lanes) / 8);
+  }
+
+  uint32_t i = std::max(cut, remembered);
+  while (i < query.length && search_fold(query.chars[i]) == search_fold(text.chars[pos + i])) ++i;
+  if (i < query.length) {
+   pos += i - cut + 1u;
+   remembered = 0u;
+   continue;
+  }
+  i = cut;
+  while (i > remembered && search_fold(query.chars[i - 1u]) == search_fold(text.chars[pos + i - 1u])) --i;
+  const uint32_t match_end = pos + query.length;
+  if (i <= remembered && (starts_codepoint || pos == 0u) &&
+      (match_end == text.length || (uint8_t(text.chars[match_end]) & 0xc0u) != 0x80u)) {
+   if (out && count < cap) out[count] = {pos, match_end, text.length, true};
+   ++count;
+   pos = match_end;
+   remembered = 0u;
+  } else {
+   pos += period;
+   remembered = remembered_after_shift;
+  }
+ }
+ return count;
+}
+
 } // namespace
 
 extern "C" {
@@ -4015,40 +4150,7 @@ INLAY_API uint32_t inlay_doc_view_find_all(
  if (!m || m->revision != doc->revision || !query.chars || !query.length || query.length > m->plain_len) {
   return 0u;
  }
- const auto lo_ch = [](uint8_t c) noexcept -> uint8_t {
-  return (c >= 'A' && c <= 'Z') ? uint8_t(c + ('a' - 'A')) : c;
- };
- const uint8_t first_lo = lo_ch(static_cast<uint8_t>(query.chars[0]));
- const uint32_t last_start = m->plain_len - query.length;
- uint32_t total = 0u;
- uint32_t pos = 0u;
- while (pos <= last_start) {
-  if (lo_ch(static_cast<uint8_t>(m->plain_text[pos])) != first_lo) {
-   ++pos;
-   continue;
-  }
-  const uint32_t end = pos + query.length;
-  if (utf8_clamp(m->plain_text, m->plain_len, pos) == pos &&
-      utf8_clamp(m->plain_text, m->plain_len, end) == end) {
-   bool matched = true;
-   for (uint32_t k = 1u; k < query.length; ++k) {
-    if (lo_ch(static_cast<uint8_t>(m->plain_text[pos + k])) != lo_ch(static_cast<uint8_t>(query.chars[k]))) {
-     matched = false;
-     break;
-    }
-   }
-   if (matched) {
-    if (out_matches && total < max_matches) {
-     out_matches[total] = {pos, end, m->plain_len, true};
-    }
-    ++total;
-    pos = end;
-    continue;
-   }
-  }
-  ++pos;
- }
- return total;
+ return search_all({m->plain_text, m->plain_len, false}, query, out_matches, max_matches);
 }
 
 INLAY_API bool inlay_doc_view_reveal_text(
