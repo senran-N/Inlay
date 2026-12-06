@@ -10,6 +10,8 @@ Read `CLAUDE.md` first and follow the companion Etch contract in `../Etch/AGENTS
   - Keep `inlay_ui` in parity with Etch's visual, layout, typography, vector `<Canvas>`, selection, and physical motion primitives while guaranteeing **zero QuickJS execution on idle, hover, scroll, and spring-settle frames** and transactional staged HMR (`RebuildTreePools`) that preserves live state on reload errors.
   - Visually inspect Light and Dark headless PNG renders under ignored `.ci/` across `direct3d12` and `vulkan` after layout, styling, or rendering changes.
 - **Permitted Pure-C Kernels**: Single-purpose MIT/BSD pure-C kernels (`third_party/md4c`, `third_party/quickjs-ng`) are permitted; every `third_party/*` directory must be covered in `THIRD_PARTY_NOTICES.md`.
+- **Agent Execution Protocol (`pstack`)**: When `pstack` is installed, run non-trivial engineering tasks in `poteto-mode` by default — read `poteto-mode/SKILL.md` and the matching `playbooks/<name>.md` before coding, and re-read the active playbook after context compaction instead of relying on summary memory.
+- **0.x Developer Preview Architecture Policy**: While major version is `0`, optimize for clean end-state architecture over backward compatibility: subtract non-core modules first, migrate callers and delete legacy APIs in the same wave, and keep demo-grade / "exists-in-name-only" features out of the core library.
 - **Verification & Release Cadence**: Release builds must compile with `/W4 /WX` (zero warnings) and pass all CTest targets. Record routine features, fixes, and refactors under `## [Unreleased]` in `CHANGELOG.md` — **never bump `project(inlay VERSION ...)`, `INLAY_VERSION_*`, or `INLAY_ABI_VERSION` unless the user explicitly asks to cut a release**.
 
 ## Automated Rule-to-Gate Mapping (`/correct`)
@@ -22,7 +24,7 @@ Read `CLAUDE.md` first and follow the companion Etch contract in `../Etch/AGENTS
 | Elastic Restraint: growable pools instead of fixed deadlock arrays in `InlaySurface` | `cmake/check_repo_guardrails.cmake` + `tests/ui_tests.cpp` | `ctest` (`inlay_repo_guardrails`, `sandbox_reactive_hmr`) |
 | Compact hot layout style (`sizeof(NodeStyle) == 128`) | `static_assert` in `src/inlay_ui_internal.h` | Every compile |
 | Modular widget split (`inlay_ui_widgets_*.cpp`, `inlay_ui_canvas.cpp`) & module size caps | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
-| No removed legacy symbols (`INLAY_UI_CHART`, `Cf2Position*`, `Nf2Bare`, `etch_terminal_grid_ex`, etc.) | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
+| No removed legacy symbols (`INLAY_UI_CHART`, `Cf2Position*`, `Nf2Bare`, `inlay_genui_*`, `inlay_tokens_*`, `inlay_stream_*`, `inlay_*_export_*`, etc.) | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
 | SemVer, `## [Unreleased]` policy, Etch version sync & no hardcoded/version-stamped labels | `cmake/check_repo_guardrails.cmake` + `tests/consumer.c` / `tests/consumer.cpp` | `ctest` (`inlay_repo_guardrails`, `inlay_downstream_consumers`) |
 | Governance docs (`README.md`, `docs/QUICKSTART.md`, `CHANGELOG.md`, `THIRD_PARTY_NOTICES.md`) & clean root | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
 | Zero compiler warnings & dual-backend visual/behavioral verification | `/W4 /WX` + full `ctest` on `direct3d12` and `vulkan` + `.ci/` PNG inspection | Every build & pre-commit check |
