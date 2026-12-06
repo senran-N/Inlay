@@ -578,6 +578,8 @@ void write_stream_entry_json(JsonWriter& w, const StreamEntry& e) noexcept {
 
 struct InlayStream {
     StreamEntry* items;
+    uint32_t* id_slots;
+    uint32_t id_cap;
     uint32_t count;
     uint32_t cap;
     uint64_t cursor;
@@ -587,18 +589,82 @@ struct InlayStream {
 
 namespace {
 
+inline uint64_t stream_hash_id(uint64_t x) noexcept {
+    x ^= x >> 30u;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27u;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31u;
+    return x;
+}
+
+void stream_index_rebuild(InlayStream* s, uint32_t min_items) noexcept {
+    uint32_t want_cap = s->id_cap ? s->id_cap : 32u;
+    while (want_cap < min_items * 2u + 2u) {
+        if (want_cap >= (kMaxStreamItems * 4u)) break;
+        want_cap <<= 1u;
+    }
+    if (want_cap > s->id_cap || !s->id_slots) {
+        auto* next = static_cast<uint32_t*>(SDL_malloc(size_t(want_cap) * sizeof(uint32_t)));
+        if (!next) {
+            SDL_free(s->id_slots);
+            s->id_slots = nullptr;
+            s->id_cap = 0u;
+            return;
+        }
+        SDL_free(s->id_slots);
+        s->id_slots = next;
+        s->id_cap = want_cap;
+    }
+    std::memset(s->id_slots, 0xFF, size_t(s->id_cap) * sizeof(uint32_t));
+    const uint32_t mask = s->id_cap - 1u;
+    for (uint32_t i = 0u; i < s->count; ++i) {
+        uint32_t slot = static_cast<uint32_t>(stream_hash_id(s->items[i].id)) & mask;
+        while (s->id_slots[slot] != UINT32_MAX) {
+            slot = (slot + 1u) & mask;
+        }
+        s->id_slots[slot] = i;
+    }
+}
+
+void stream_index_insert(InlayStream* s, uint64_t id, uint32_t item_idx) noexcept {
+    if (!s->id_slots || (s->count + 1u) * 2u > s->id_cap) {
+        stream_index_rebuild(s, s->count + 1u);
+        return;
+    }
+    const uint32_t mask = s->id_cap - 1u;
+    uint32_t slot = static_cast<uint32_t>(stream_hash_id(id)) & mask;
+    while (s->id_slots[slot] != UINT32_MAX) {
+        slot = (slot + 1u) & mask;
+    }
+    s->id_slots[slot] = item_idx;
+}
+
 void clear_stream_entries(InlayStream& st) noexcept {
     for (uint32_t i = 0u; i < st.count; ++i) {
         entry_free(st.items[i]);
     }
     SDL_free(st.items);
+    SDL_free(st.id_slots);
     st.items = nullptr;
+    st.id_slots = nullptr;
+    st.id_cap = 0u;
     st.count = 0u;
     st.cap = 0u;
     st.total_bytes = 0u;
 }
 
 uint32_t find_index(const InlayStream* s, uint64_t id) noexcept {
+    if (s->id_slots && s->id_cap > 0u) {
+        const uint32_t mask = s->id_cap - 1u;
+        uint32_t slot = static_cast<uint32_t>(stream_hash_id(id)) & mask;
+        for (;;) {
+            const uint32_t idx = s->id_slots[slot];
+            if (idx == UINT32_MAX) return UINT32_MAX;
+            if (s->items[idx].id == id) return idx;
+            slot = (slot + 1u) & mask;
+        }
+    }
     for (uint32_t i = 0u; i < s->count; ++i) {
         if (s->items[i].id == id) return i;
     }
@@ -622,6 +688,9 @@ uint32_t evict_oldest_except(InlayStream* s, uint32_t keep_idx) noexcept {
         }
     }
     s->count = write_idx;
+    if (evicted > 0u && s->id_slots) {
+        stream_index_rebuild(s, s->count);
+    }
     return evicted;
 }
 
@@ -766,6 +835,11 @@ INLAY_API bool inlay_stream_upsert(InlayStream* s, const InlayStreamItem* item) 
     fresh.metadata_json = new_meta;
     s->items[s->count++] = fresh;
     s->total_bytes += new_bytes;
+    if (evict_count > 0u) {
+        stream_index_rebuild(s, s->count);
+    } else {
+        stream_index_insert(s, fresh.id, s->count - 1u);
+    }
     return true;
 }
 
@@ -846,6 +920,9 @@ INLAY_API bool inlay_stream_remove(InlayStream* s, uint64_t id) {
         std::memmove(&s->items[idx], &s->items[idx + 1u], size_t(tail) * sizeof(StreamEntry));
     }
     --s->count;
+    if (s->id_slots) {
+        stream_index_rebuild(s, s->count);
+    }
     ++s->cursor;
     return true;
 }
@@ -967,6 +1044,7 @@ INLAY_API bool inlay_stream_import_json(InlayStream* s, EtchStr json) {
                         }
                         tmp.items[tmp.count++] = entry;
                         tmp.total_bytes += item_bytes;
+                        stream_index_insert(&tmp, entry.id, tmp.count - 1u);
                         if (!sc.peek(&c)) {
                             ok = false;
                             break;
