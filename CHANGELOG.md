@@ -22,6 +22,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Mark non-interactive layout and display containers (`Box`, `Row`, `Col`, `Card`, `Badge`, `Kbd`, `Spacer`, `Divider`, `Tooltip`, `Avatar`, `Skeleton`, `Progress`, `Presence`, and text layout wrappers) with `ETCH_HITBOX_PASSIVE` so child containers and decorations inside clickable parents never steal clicks, press animations, or custom titlebar dragging.
 - Stop `<Icon>`, `<Svg>`, and icon-backed `<Image>` elements from stealing pointer clicks from parent buttons or from their own styled wrapper box, and honor `pointer-events-none` on icons.
 - Propagate unconsumed click, double-click, and right-click events from child `<Box>` elements to interactive ancestors unless `stopPropagation` (or an inherently consuming control such as `<Button>` or `<Tab>`) stops propagation.
+- Fix single-line `<details>` body projection and HTML export, `<details>` toggle freezing inside unclosed code fences, and quoted HTML attribute scanning in Markdown parsing.
+- Track portal pointer-down state unconditionally while disabled, validate portal history steps and poll batches before committing side effects, clear stale title/favicon state on `inlay_portal_load_html`, and avoid callback-induced history UAF during `go_back`/`go_forward`.
+- Reject overflowed DTCG token paths without resetting to root, validate Gregorian dates in Mermaid `gantt`, guard `timeline` period overflow and unclosed `classDiagram` blocks, clamp TeX `\!` negative spacing, and guard staged HMR haptics, stream cursor bounds, disabled `<Box>` propagation, and `localStorage` quota/NUL edge cases.
+
+### Performance
+
+- Index `InlayStream` item IDs with an open-addressed O(1) hash table for upsert, lookup, and JSON import.
+- Index `InlayDoc` anchors with an O(1) hash table and lazy in-place heapsort preserving sorted `inlay_doc_anchor_at` queries.
+- Replace O(N^2) Mermaid mindmap child scans with O(N) linked child lists.
+
+### Refactored
+
+- Unify duplicated heap arenas (`InlayHeapArena`), bounded text/XML writers (`InlayTextBuf`), RFC 8259 JSON scanner primitives (`InlayJsonScanner`), UTF-8 validation (`inlay_is_valid_utf8`), Base64 encoding, portal history stepping, and QuickJS timer/value helpers across `src/`.
+- Add `tests/property_invariants_tests.cpp`, bounded model verifier `tools/verify_inlay_invariants.py`, and project skill `.agents/skills/verify-inlay-invariants/SKILL.md`.
 
 ## [0.1.1] - 2026-12-06
 
