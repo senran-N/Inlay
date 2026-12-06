@@ -1278,7 +1278,7 @@ PresBlobOffsets compute_pres_blob_offsets(uint32_t node_cnt, uint32_t cold_cnt, 
     o.shadows = pres_align8(o.extras  + size_t(extra_cnt) * sizeof(CoreNodeExtra));
     o.grads   = pres_align8(o.shadows + size_t(sh_cnt)    * sizeof(ShadowSpec));
     o.items   = pres_align8(o.grads   + size_t(gr_cnt)    * sizeof(GradientSpec));
-    o.tracks  = pres_align8(o.items   + size_t(item_cnt)  * sizeof(EtchStr));
+    o.tracks  = pres_align8(o.items   + size_t(item_cnt)  * sizeof(InlayItemEntry));
     o.text    = pres_align8(o.tracks  + size_t(tr_cnt)    * sizeof(EtchGridTrack));
     o.total   = o.text + size_t(text_len) + 1u;
     return o;
@@ -1357,7 +1357,7 @@ uint32_t collect_presence_plan(PresPlan& pl, uint32_t first_orig, uint32_t depth
             const uint32_t ic = (c->cflags3 & Cf3HasItemCount) ? c->item_count : 0u;
             if (ic > 0u && c->item_offset + ic <= pl.s->tree.item_pool_count) {
                 pl.item_count += ic;
-                for (uint32_t k = 0u; k < ic; ++k) pl.text_bytes += pl.s->tree.item_pool[c->item_offset + k].length;
+                for (uint32_t k = 0u; k < ic; ++k) pl.text_bytes += pl.s->tree.item_pool[c->item_offset + k].label.length;
             }
             if ((c->cflags2 & Cf2HasGridColTracks) && c->grid_col_track_cnt > 0u &&
                 c->grid_col_track_off + c->grid_col_track_cnt <= pl.s->tree.grid_track_count) {
@@ -1418,7 +1418,7 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
     auto* dst_extras  = reinterpret_cast<CoreNodeExtra*>(blob + o.extras);
     auto* dst_shadows = reinterpret_cast<ShadowSpec*>(blob + o.shadows);
     auto* dst_grads   = reinterpret_cast<GradientSpec*>(blob + o.grads);
-    auto* dst_items   = reinterpret_cast<EtchStr*>(blob + o.items);
+    auto* dst_items   = reinterpret_cast<InlayItemEntry*>(blob + o.items);
     auto* dst_tracks  = reinterpret_cast<EtchGridTrack*>(blob + o.tracks);
     char* dst_text    = reinterpret_cast<char*>(blob + o.text);
     uint32_t text_cur = 0u;
@@ -1497,7 +1497,8 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
             if (ic > 0u && c.item_offset + ic <= s->tree.item_pool_count) {
                 const uint32_t new_off = item_cur;
                 for (uint32_t k = 0u; k < ic; ++k) {
-                    dst_items[item_cur++] = copy_str(s->tree.item_pool[c.item_offset + k]);
+                    const InlayItemEntry& src_it = s->tree.item_pool[c.item_offset + k];
+                    dst_items[item_cur++] = {copy_str(src_it.label), src_it.disabled};
                 }
                 c.item_offset = new_off;
             } else {
@@ -1650,7 +1651,7 @@ void replay_presence_snapshot(InlaySurface* s, const PresenceSnapshotSlot& snap,
     s->tree.shadow_pool_count = snap.shadow_count;
     s->tree.gradient_pool = reinterpret_cast<GradientSpec*>(snap.blob + o.grads);
     s->tree.gradient_pool_count = snap.grad_count;
-    s->tree.item_pool = reinterpret_cast<EtchStr*>(snap.blob + o.items);
+    s->tree.item_pool = reinterpret_cast<InlayItemEntry*>(snap.blob + o.items);
     s->tree.item_pool_count = snap.item_count;
     s->tree.grid_tracks = reinterpret_cast<EtchGridTrack*>(snap.blob + o.tracks);
     s->tree.grid_track_count = snap.grid_track_count;
@@ -4154,15 +4155,28 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             bool disabled;
             bool active;
         };
-        TabItemEntry tabs[64] = {};
+        TabItemEntry stack_tabs[64] = {};
+        TabItemEntry* tabs = stack_tabs;
+        uint32_t tab_cap = 64u;
         uint32_t tab_count = 0u;
         int32_t focused_tab_idx = -1;
         int32_t active_tab_idx = -1;
 
         if (composable) {
+            uint32_t total_tabs = 0u;
+            for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                if (s->tree.nodes[at].kind == INLAY_UI_TAB) ++total_tabs;
+            }
+            if (total_tabs > 64u) {
+                if (auto* dyn = static_cast<TabItemEntry*>(
+                        etch_frame_arena_alloc(s->etch, size_t(total_tabs) * sizeof(TabItemEntry), alignof(TabItemEntry)))) {
+                    tabs = dyn;
+                    tab_cap = total_tabs;
+                }
+            }
             const bool parent_has_str_val = cold && (cold->cflags2 & Cf2HasValueStr) != 0u;
             const EtchStr parent_str_val = parent_has_str_val ? inlay_ui_slice(s, cold->value_str) : EtchStr{};
-            for (uint32_t at = n.first_child; at != INLAY_UI_NONE && tab_count < 64u; at = s->tree.nodes[at].next_sibling) {
+            for (uint32_t at = n.first_child; at != INLAY_UI_NONE && tab_count < tab_cap; at = s->tree.nodes[at].next_sibling) {
                 if (s->tree.nodes[at].kind != INLAY_UI_TAB) continue;
                 const uint32_t tid = etch_id_index(id, s->tree.nodes[at].id);
                 const auto& tst = s->tree.styles[at];
@@ -4193,18 +4207,26 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const uint32_t avail_cnt = (item_off <= s->tree.item_pool_count)
                 ? (s->tree.item_pool_count - item_off)
                 : 0u;
-            const uint32_t cap_cnt = avail_cnt < 64u ? avail_cnt : 64u;
-            const uint32_t safe_cnt = raw_cnt < cap_cnt ? raw_cnt : cap_cnt;
-            const uint16_t dis_mask = extra ? extra->tabs_disabled : 0u;
+            uint32_t safe_cnt = raw_cnt < avail_cnt ? raw_cnt : avail_cnt;
+            if (safe_cnt > 64u) {
+                if (auto* dyn = static_cast<TabItemEntry*>(
+                        etch_frame_arena_alloc(s->etch, size_t(safe_cnt) * sizeof(TabItemEntry), alignof(TabItemEntry)))) {
+                    tabs = dyn;
+                    tab_cap = safe_cnt;
+                } else {
+                    safe_cnt = 64u;
+                }
+            }
             for (uint32_t i = 0u; i < safe_cnt; ++i) {
                 const uint32_t tid = etch_id_index(id, 0x7AB0u + i);
-                const bool tdis = disabled || (i < 16u && ((dis_mask & uint16_t(1u << i)) != 0u));
+                const InlayItemEntry& item = s->tree.item_pool[item_off + i];
+                const bool tdis = disabled || item.disabled;
                 const bool active = (int32_t(i) == st.int_value);
                 if (active && active_tab_idx < 0) active_tab_idx = int32_t(i);
                 if (etch_focused(tid)) focused_tab_idx = int32_t(i);
                 tabs[tab_count++] = {
                     INLAY_UI_NONE, tid,
-                    inlay_ui_frame_text(s, s->tree.item_pool[item_off + i]),
+                    inlay_ui_frame_text(s, item.label),
                     tdis, active
                 };
             }
@@ -4218,8 +4240,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const bool k_end = etch_key_pressed(SDLK_END, false);
             if (k_left || k_right) {
                 const int32_t dir = k_right ? 1 : -1;
+                const int32_t tc = static_cast<int32_t>(tab_count);
                 for (uint32_t step = 1u; step <= tab_count; ++step) {
-                    const int32_t cand = (focused_tab_idx + dir * int32_t(step) + int32_t(tab_count) * 4) % int32_t(tab_count);
+                    const int32_t cand = ((focused_tab_idx + dir * int32_t(step)) % tc + tc) % tc;
                     if (!tabs[cand].disabled) { kbd_select_idx = cand; break; }
                 }
             } else if (k_home) {
@@ -4447,7 +4470,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
 
         auto option_label = [&](uint32_t oi) noexcept -> EtchStr {
-            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi];
+            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi].label;
             const uint32_t ni = opt_nodes[oi];
             const ColdVisualStyle* oc = inlay_ui_get_cold(s, s->tree.styles[ni]);
             if (oc && (oc->cflags2 & Cf2HasLabelStr) && oc->label_str.len > 0u) return inlay_ui_slice(s, oc->label_str);
@@ -4455,7 +4478,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             return find_subtree_label(s, s->tree.nodes[ni].first_child);
         };
         auto option_value_str = [&](uint32_t oi) noexcept -> EtchStr {
-            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi];
+            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi].label;
             const uint32_t ni = opt_nodes[oi];
             const ColdVisualStyle* oc = inlay_ui_get_cold(s, s->tree.styles[ni]);
             if (oc && (oc->cflags2 & Cf2HasValueStr)) return inlay_ui_slice(s, oc->value_str);
@@ -4467,7 +4490,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             bool match = false;
             if (use_items_pool) {
                 if (cur_has_str) {
-                    const EtchStr ov = s->tree.item_pool[cold->item_offset + oi];
+                    const EtchStr ov = s->tree.item_pool[cold->item_offset + oi].label;
                     match = (ov.length == cur_str.length) && (ov.length == 0u || std::memcmp(ov.chars, cur_str.chars, ov.length) == 0);
                 } else if (cur_has_int) {
                     match = (int32_t(oi) == cur_int);

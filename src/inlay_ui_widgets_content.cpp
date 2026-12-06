@@ -666,7 +666,7 @@ bool parse_choice_items(InlaySurface* s, JSValueConst arr, uint32_t* out_off, ui
     if (!JS_IsArray(arr)) return true;
     uint32_t raw_len = 0u;
     if (!read_array_length(s, arr, &raw_len) || raw_len == 0u) return true;
-    const uint32_t count = raw_len > 32u ? 32u : raw_len;
+    const uint32_t count = raw_len > 4096u ? 4096u : raw_len;
     const uint32_t off = inlay_ui_alloc_pool(s, s->tree.choice_items, s->tree.choice_item_count,
                                              s->tree.choice_item_cap, count, 4096u);
     if (off == INLAY_UI_NONE) return false;
@@ -2524,14 +2524,14 @@ bool inlay_ui_parse_toggle_group_widget(InlaySurface* s, JSValueConst props, boo
             if (JS_IsArray(vals_v)) {
                 uint32_t vlen = 0u;
                 if (read_array_length(s, vals_v, &vlen)) {
-                    for (uint32_t vi = 0u; vi < vlen && vi < 32u; ++vi) {
+                    for (uint32_t vi = 0u; vi < vlen; ++vi) {
                         const JSValue vv = JS_GetPropertyUint32(s->js, vals_v, vi);
                         const EtchStr vs = inlay_ui_copy_text(s, vv);
                         JS_FreeValue(s->js, vv);
-                        for (uint32_t ii = 0u; ii < spec.item_cnt && ii < 32u; ++ii) {
+                        for (uint32_t ii = 0u; ii < spec.item_cnt; ++ii) {
                             const EtchStr iv = inlay_ui_slice(s, s->tree.choice_items[spec.item_off + ii].value);
                             if (iv.length == vs.length && (!iv.length || std::memcmp(iv.chars, vs.chars, iv.length) == 0)) {
-                                spec.selected_mask |= (1u << ii);
+                                s->tree.choice_items[spec.item_off + ii].selected = true;
                             }
                         }
                     }
@@ -2759,7 +2759,7 @@ void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uin
         const EtchStr iv = inlay_ui_slice(s, item.value);
         const EtchStr il = inlay_ui_slice(s, item.label);
         const bool active = spec.multiple
-            ? (i < 32u && (spec.selected_mask & (1u << i)) != 0u)
+            ? item.selected
             : ((cur_val.length == iv.length) && (!cur_val.length || std::memcmp(cur_val.chars, iv.chars, cur_val.length) == 0));
         const bool dis = item.disabled || ((st.flags & NfDisabled) != 0u);
         const uint32_t tid = etch_id_index(id, 0xB200u + i);
@@ -2797,21 +2797,24 @@ void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uin
             if (etch_hovered(tid)) etch_set_cursor(ETCH_CURSOR_HAND);
             if (is_activated(tid) && has_event(spec.on_change_action, spec.on_change_handler)) {
                 if (spec.multiple) {
-                    const uint32_t next_mask = (i < 32u) ? (spec.selected_mask ^ (1u << i)) : spec.selected_mask;
                     uint32_t raw_bytes = 0u, sel_cnt = 0u;
-                    for (uint32_t j = 0u; j < spec.item_cnt && j < 32u; ++j) {
-                        if ((next_mask & (1u << j)) == 0u) continue;
-                        raw_bytes += s->tree.choice_items[spec.item_off + j].value.len;
+                    for (uint32_t j = 0u; j < spec.item_cnt; ++j) {
+                        const ChoiceItemSpec& cj = s->tree.choice_items[spec.item_off + j];
+                        const bool next_sel = (j == i) ? !cj.selected : cj.selected;
+                        if (!next_sel) continue;
+                        raw_bytes += cj.value.len;
                         ++sel_cnt;
                     }
                     auto jb = frame_json_begin(s->etch, frame_json_cap(raw_bytes, sel_cnt * 3u + 8u));
                     frame_json_lit(jb, "[");
                     bool first = true;
-                    for (uint32_t j = 0u; j < spec.item_cnt && j < 32u; ++j) {
-                        if ((next_mask & (1u << j)) == 0u) continue;
+                    for (uint32_t j = 0u; j < spec.item_cnt; ++j) {
+                        const ChoiceItemSpec& cj = s->tree.choice_items[spec.item_off + j];
+                        const bool next_sel = (j == i) ? !cj.selected : cj.selected;
+                        if (!next_sel) continue;
                         if (!first) frame_json_lit(jb, ",");
                         first = false;
-                        frame_json_quoted(jb, inlay_ui_slice(s, s->tree.choice_items[spec.item_off + j].value));
+                        frame_json_quoted(jb, inlay_ui_slice(s, cj.value));
                     }
                     frame_json_lit(jb, "]");
                     queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, frame_json_finish(jb), true);

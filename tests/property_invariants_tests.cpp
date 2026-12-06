@@ -358,25 +358,59 @@ bool check_math_and_diagram_invariants(EtchContext* ctx) noexcept {
             fail("mermaid_unclosed_class_brace_accepted");
         }
 
-        // Timeline with 34 periods: continuation event for dropped period 33 must NOT attach to period 32.
-        char tl[2048];
-        uint32_t pos = static_cast<uint32_t>(std::snprintf(tl, sizeof(tl), "timeline\n"));
-        for (uint32_t i = 0u; i < 34u; ++i) {
-            pos += static_cast<uint32_t>(std::snprintf(tl + pos, sizeof(tl) - pos, "P%u : E%u\n", i, i));
-            if (i == 33u) {
-                pos += static_cast<uint32_t>(std::snprintf(tl + pos, sizeof(tl) - pos, "  : ORPHAN_EVENT\n"));
+        // Timeline with 34 periods must retain all 34 periods (elastic cap), and past the 256-period
+        // safety ceiling a continuation event for a dropped period must NOT attach to period 255.
+        {
+            char tl[2048];
+            uint32_t pos = static_cast<uint32_t>(std::snprintf(tl, sizeof(tl), "timeline\n"));
+            for (uint32_t i = 0u; i < 34u; ++i) {
+                pos += static_cast<uint32_t>(std::snprintf(tl + pos, sizeof(tl) - pos, "P%u : E%u\n", i, i));
+                if (i == 33u) {
+                    pos += static_cast<uint32_t>(std::snprintf(tl + pos, sizeof(tl) - pos, "  : TAIL_EVENT\n"));
+                }
+            }
+            const InlayDiagramResult tr = inlay_diagram_layout({tl, pos, false}, &dd);
+            bool saw_tail_on_33 = false;
+            if (!tr.valid) {
+                fail("mermaid_timeline_rejected_valid_fixture");
+            } else {
+                for (uint32_t i = 0u; i < tr.node_count; ++i) {
+                    if (tr.nodes[i].label.length == 10u &&
+                        std::memcmp(tr.nodes[i].label.chars, "TAIL_EVENT", 10u) == 0 &&
+                        tr.nodes[i].rank == 33u) {
+                        saw_tail_on_33 = true;
+                        break;
+                    }
+                }
+                if (!saw_tail_on_33) {
+                    fail("mermaid_timeline_elastic_34_periods_truncated");
+                }
             }
         }
-        const InlayDiagramResult tr = inlay_diagram_layout({tl, pos, false}, &dd);
-        if (!tr.valid) {
-            fail("mermaid_timeline_rejected_valid_fixture");
-        } else {
-            for (uint32_t i = 0u; i < tr.node_count; ++i) {
-                if (tr.nodes[i].label.length == 12u &&
-                    std::memcmp(tr.nodes[i].label.chars, "ORPHAN_EVENT", 12u) == 0) {
-                    fail("mermaid_timeline_dropped_period_attached_orphan");
-                    break;
+        {
+            constexpr size_t kBigCap = 8192u;
+            auto* tl = static_cast<char*>(SDL_malloc(kBigCap));
+            if (tl) {
+                uint32_t pos = static_cast<uint32_t>(std::snprintf(tl, kBigCap, "timeline\n"));
+                for (uint32_t i = 0u; i < 258u && pos + 64u < kBigCap; ++i) {
+                    pos += static_cast<uint32_t>(std::snprintf(tl + pos, kBigCap - pos, "P%u : E%u\n", i, i));
+                    if (i == 257u) {
+                        pos += static_cast<uint32_t>(std::snprintf(tl + pos, kBigCap - pos, "  : ORPHAN_EVENT\n"));
+                    }
                 }
+                const InlayDiagramResult tr = inlay_diagram_layout({tl, pos, false}, &dd);
+                if (!tr.valid) {
+                    fail("mermaid_timeline_rejected_large_fixture");
+                } else {
+                    for (uint32_t i = 0u; i < tr.node_count; ++i) {
+                        if (tr.nodes[i].label.length == 12u &&
+                            std::memcmp(tr.nodes[i].label.chars, "ORPHAN_EVENT", 12u) == 0) {
+                            fail("mermaid_timeline_dropped_period_attached_orphan");
+                            break;
+                        }
+                    }
+                }
+                SDL_free(tl);
             }
         }
         etch_end_frame(ctx);

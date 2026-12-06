@@ -60,7 +60,7 @@ Inlay compiles TSX/JSX into flat native POD trees once on state change, then han
 flowchart TB
     subgraph Authoring["Declarative & Host Inputs"]
         TSX["TSX / ES Modules<br/>(Built-in Transpiler + Hooks)"]
-        Stream["Streaming UTF-8 / Host Models<br/>(InlayDoc / InlayStream / InlayModel)"]
+        Stream["Streaming UTF-8 / Host Models<br/>(InlayDoc / InlayModel)"]
     end
 
     subgraph InlayCore["Inlay Native Core (Orthodox C++20 / C99 ABI)"]
@@ -83,7 +83,7 @@ flowchart TB
    - Typed C/C++ interop via synchronous `action(name, payload)`, cancellable async `request(name, payload)`, million-row `InlayModel` bindings, `EtchTextBuffer` `<CodeEditor>`, zero-copy `<Terminal>`, and custom native `<Slot>` views.
 2. **Zero-Browser Rich Content (`inlay_doc`, `inlay_math`, `inlay_diagram`, `inlay_portal`)**:
    - **Streaming Markdown & GFM (`InlayDoc`)**: Incremental CommonMark/GFM parser (`md4c`) with UTF-8 boundary carry, prefix freezing, sticky-bottom LLM streaming, virtualized long documents, cross-block selection, and HTML5 clipboard/export.
-   - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters, SVG/MathML export) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline).
+   - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline).
    - **Windowless Portals (`InlayPortal`)**: C99 backend vtable with native underlay support on Windows (WebView2), macOS (`WKWebView`), iOS/iPadOS (`WKWebView`), Android (`android.webkit.WebView`), and Linux (`WebKitGTK`).
 
 ---

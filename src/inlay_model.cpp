@@ -14,8 +14,6 @@ struct InlayModel {
     uint32_t count;
     uint64_t revision;
     InlayModelChange last_change;
-    int64_t pending_scroll_row_delta;
-    uint32_t last_structural_index;
     InlayModelChange history[kModelChangeHistoryCap];
     uint32_t history_head;
     uint32_t history_count;
@@ -138,8 +136,6 @@ INLAY_API void inlay_model_set_count(InlayModel* model, uint32_t count) {
     if (!model) return;
     if (model->count != count) {
         model->count = count;
-        model->pending_scroll_row_delta = 0;
-        model->last_structural_index = 0u;
         model_record_change(model, INLAY_MODEL_CHANGE_RESET, 0u, count, 0u);
     }
 }
@@ -156,8 +152,6 @@ INLAY_API void inlay_model_notify_insert(InlayModel* model, uint32_t index, uint
     const uint32_t added = count <= max_add ? count : max_add;
     if (added == 0u) return;
     model->count += added;
-    model->pending_scroll_row_delta += static_cast<int64_t>(added);
-    model->last_structural_index = clamped_idx;
     model_record_change(model, INLAY_MODEL_CHANGE_INSERT, clamped_idx, added, 0u);
 }
 
@@ -167,8 +161,6 @@ INLAY_API void inlay_model_notify_remove(InlayModel* model, uint32_t index, uint
     const uint32_t removed = count <= avail ? count : avail;
     if (removed == 0u) return;
     model->count -= removed;
-    model->pending_scroll_row_delta -= static_cast<int64_t>(removed);
-    model->last_structural_index = index;
     model_record_change(model, INLAY_MODEL_CHANGE_REMOVE, index, removed, 0u);
 }
 

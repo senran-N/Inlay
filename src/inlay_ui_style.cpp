@@ -9,17 +9,6 @@ void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
 
 namespace {
 
-inline uint8_t responsive_width_bucket(float w) noexcept {
-    if (w < 360.0f) return 0u;
-    if (w < 480.0f) return 1u;
-    if (w < 560.0f) return 2u;
-    if (w < 768.0f) return 3u;
-    if (w < 840.0f) return 4u;
-    if (w < 1024.0f) return 5u;
-    if (w < 1280.0f) return 6u;
-    return 7u;
-}
-
 constexpr uint32_t kMaxColorTweens = 256u;
 
 inline bool is_ascii_space(char c) noexcept {
@@ -3253,8 +3242,8 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
 
     const float vp_w = (s->last_view_width_px > 0.0f) ? s->last_view_width_px : s->current_container_width_px;
     const float ct_w = (s->current_container_width_px > 0.0f) ? s->current_container_width_px : s->last_view_width_px;
-    const uint8_t vp_bp = responsive_width_bucket(vp_w);
-    const uint8_t ct_bp = responsive_width_bucket(ct_w);
+    const uint8_t vp_bp = inlay_ui_responsive_width_bucket(vp_w);
+    const uint8_t ct_bp = inlay_ui_responsive_width_bucket(ct_w);
     bool is_rtl = inlay_ui_ext(s)->build_is_rtl;
     if (const ColdVisualStyle* own_cold = inlay_ui_get_cold(s, st)) {
         if (own_cold->dir_override == 1u) is_rtl = false;

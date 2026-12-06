@@ -438,18 +438,46 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
     const MenuSpec& spec = s->tree.menu_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
-    // Check for composable <DropdownMenu> with <MenuItem> / <MenuSeparator> JSX children!
+    // Check for composable <DropdownMenu> with <MenuItem> / <MenuSeparator> JSX children.
     bool has_composable_items = false;
-    uint32_t menu_item_nodes[64] = {};
-    uint32_t menu_item_cnt = 0u;
-    uint32_t trigger_nodes[16] = {};
-    uint32_t trigger_cnt = 0u;
+    uint32_t total_menu_items = 0u;
+    uint32_t total_triggers = 0u;
     for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
         const InlayUiKind ck = s->tree.nodes[at].kind;
         if (ck == INLAY_UI_MENU_ITEM || ck == INLAY_UI_MENU_SEPARATOR) {
             has_composable_items = true;
-            if (menu_item_cnt < 64u) menu_item_nodes[menu_item_cnt++] = at;
-        } else if (trigger_cnt < 16u) {
+            ++total_menu_items;
+        } else {
+            ++total_triggers;
+        }
+    }
+    uint32_t stack_menu_items[64] = {};
+    uint32_t* menu_item_nodes = stack_menu_items;
+    uint32_t menu_item_cap = 64u;
+    if (total_menu_items > 64u) {
+        if (auto* dyn = static_cast<uint32_t*>(
+                etch_frame_arena_alloc(s->etch, size_t(total_menu_items) * sizeof(uint32_t), alignof(uint32_t)))) {
+            menu_item_nodes = dyn;
+            menu_item_cap = total_menu_items;
+        }
+    }
+    uint32_t stack_triggers[16] = {};
+    uint32_t* trigger_nodes = stack_triggers;
+    uint32_t trigger_cap = 16u;
+    if (total_triggers > 16u) {
+        if (auto* dyn = static_cast<uint32_t*>(
+                etch_frame_arena_alloc(s->etch, size_t(total_triggers) * sizeof(uint32_t), alignof(uint32_t)))) {
+            trigger_nodes = dyn;
+            trigger_cap = total_triggers;
+        }
+    }
+    uint32_t menu_item_cnt = 0u;
+    uint32_t trigger_cnt = 0u;
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        const InlayUiKind ck = s->tree.nodes[at].kind;
+        if (ck == INLAY_UI_MENU_ITEM || ck == INLAY_UI_MENU_SEPARATOR) {
+            if (menu_item_cnt < menu_item_cap) menu_item_nodes[menu_item_cnt++] = at;
+        } else if (trigger_cnt < trigger_cap) {
             trigger_nodes[trigger_cnt++] = at;
         }
     }
@@ -1404,20 +1432,77 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
     const DockSpaceSpec& spec = s->tree.dock_space_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
-    uint32_t pane_nodes[32];
-    uint32_t pane_count = 0u;
+    uint32_t total_panes = 0u;
     bool any_split_second = false;
-    for (uint32_t at = node.first_child; at != INLAY_UI_NONE && pane_count < 32u; at = s->tree.nodes[at].next_sibling) {
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        if (s->tree.nodes[at].kind != INLAY_UI_DOCK_PANE) continue;
+        const uint32_t px = s->tree.styles[at].ext_idx;
+        if (px == INLAY_UI_NONE || px >= s->tree.dock_pane_spec_count) continue;
+        ++total_panes;
+        if (s->tree.dock_pane_specs[px].split_second) any_split_second = true;
+    }
+    uint32_t stack_panes[32] = {};
+    uint32_t* pane_nodes = stack_panes;
+    uint32_t pane_cap = 32u;
+    if (total_panes > 32u) {
+        if (auto* dyn = static_cast<uint32_t*>(
+                etch_frame_arena_alloc(s->etch, size_t(total_panes) * sizeof(uint32_t), alignof(uint32_t)))) {
+            pane_nodes = dyn;
+            pane_cap = total_panes;
+        }
+    }
+    uint32_t pane_count = 0u;
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE && pane_count < pane_cap; at = s->tree.nodes[at].next_sibling) {
         if (s->tree.nodes[at].kind != INLAY_UI_DOCK_PANE) continue;
         const uint32_t px = s->tree.styles[at].ext_idx;
         if (px == INLAY_UI_NONE || px >= s->tree.dock_pane_spec_count) continue;
         pane_nodes[pane_count++] = at;
-        if (s->tree.dock_pane_specs[px].split_second) any_split_second = true;
     }
 
-    uint32_t sync_idx = inlay_ui_lru_acquire_slot(
-        s->dock_sync_cache, s->dock_sync_cache_count, s->dock_sync_cache_cap,
-        8u, 32u, id, s->frame_counter);
+    uint32_t sync_idx = INLAY_UI_NONE;
+    for (uint32_t i = 0u; i < s->dock_sync_cache_count; ++i) {
+        if (s->dock_sync_cache[i].element_id == id) {
+            s->dock_sync_cache[i].last_used_frame = s->frame_counter;
+            sync_idx = i;
+            break;
+        }
+    }
+    if (sync_idx == INLAY_UI_NONE) {
+        if (s->dock_sync_cache_count < 32u &&
+            inlay_grow_pod(s->dock_sync_cache, s->dock_sync_cache_cap, s->dock_sync_cache_count + 1u, 8u, 32u)) {
+            sync_idx = s->dock_sync_cache_count++;
+            s->dock_sync_cache[sync_idx] = {};
+            s->dock_sync_cache[sync_idx].element_id = id;
+            s->dock_sync_cache[sync_idx].last_used_frame = s->frame_counter;
+        } else if (s->dock_sync_cache && s->dock_sync_cache_count > 0u) {
+            uint32_t victim = 0u;
+            for (uint32_t i = 1u; i < s->dock_sync_cache_count; ++i) {
+                if (s->dock_sync_cache[i].last_used_frame < s->dock_sync_cache[victim].last_used_frame) {
+                    victim = i;
+                }
+            }
+            SDL_free(s->dock_sync_cache[victim].known_panes);
+            s->dock_sync_cache[victim] = {};
+            s->dock_sync_cache[victim].element_id = id;
+            s->dock_sync_cache[victim].last_used_frame = s->frame_counter;
+            sync_idx = victim;
+        }
+    }
+    auto set_sync_known_panes = [&](DockSyncEntry* target) noexcept {
+        if (!target) return;
+        if (pane_count == 0u) {
+            target->known_pane_count = 0u;
+            return;
+        }
+        if (!inlay_grow_pod(target->known_panes, target->known_pane_cap, pane_count, 8u, 4096u)) {
+            target->known_pane_count = 0u;
+            return;
+        }
+        for (uint32_t i = 0u; i < pane_count; ++i) {
+            target->known_panes[i] = s->tree.dock_pane_specs[s->tree.styles[pane_nodes[i]].ext_idx].pane_id;
+        }
+        target->known_pane_count = pane_count;
+    };
     const auto get_sync = [&]() noexcept -> DockSyncEntry* {
         if (sync_idx < s->dock_sync_cache_count && s->dock_sync_cache[sync_idx].element_id == id) {
             return &s->dock_sync_cache[sync_idx];
@@ -1466,10 +1551,7 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
         }
         if (sync) {
             sync->initialized = true;
-            sync->known_pane_count = pane_count;
-            for (uint32_t i = 0u; i < pane_count; ++i) {
-                sync->known_panes[i] = s->tree.dock_pane_specs[s->tree.styles[pane_nodes[i]].ext_idx].pane_id;
-            }
+            set_sync_known_panes(sync);
         }
     } else if (sync) {
         // Apply explicit layoutJson prop only when it changes.
@@ -1515,10 +1597,7 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
                 }
             }
         }
-        sync->known_pane_count = pane_count;
-        for (uint32_t i = 0u; i < pane_count; ++i) {
-            sync->known_panes[i] = s->tree.dock_pane_specs[s->tree.styles[pane_nodes[i]].ext_idx].pane_id;
-        }
+        set_sync_known_panes(sync);
     }
 
     for (uint32_t i = 0u; i < pane_count; ++i) {
@@ -1606,17 +1685,37 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
             }
         }
         if (sync && has_event(spec.on_layout_action, spec.on_layout_handler)) {
-            char lbuf[4096];
-            const uint32_t llen = etch_dock_save_layout_json(id, lbuf, sizeof(lbuf));
-            if (llen > 0u && llen < sizeof(lbuf)) {
-                const uint64_t lh = inlay_fnv1a_64(lbuf, llen);
+            char stack_lbuf[4096];
+            const char* lptr = stack_lbuf;
+            uint32_t llen = etch_dock_save_layout_json(id, stack_lbuf, sizeof(stack_lbuf));
+            char* heap_lbuf = nullptr;
+            if (llen >= sizeof(stack_lbuf)) {
+                char* dyn = static_cast<char*>(etch_frame_arena_alloc(s->etch, size_t(llen) + 1u, 1u));
+                if (!dyn) {
+                    heap_lbuf = static_cast<char*>(SDL_malloc(size_t(llen) + 1u));
+                    dyn = heap_lbuf;
+                }
+                if (dyn) {
+                    const uint32_t got = etch_dock_save_layout_json(id, dyn, llen + 1u);
+                    if (got > 0u && got <= llen) {
+                        lptr = dyn;
+                        llen = got;
+                    } else {
+                        llen = 0u;
+                    }
+                } else {
+                    llen = 0u;
+                }
+            }
+            if (llen > 0u) {
+                const uint64_t lh = inlay_fnv1a_64(lptr, llen);
                 if (lh != sync->last_layout_hash) {
                     const bool had_prev = sync->last_layout_hash != 0u;
                     sync->last_layout_hash = lh;
                     if (had_prev) {
                         const uint32_t cap = frame_json_cap(llen, 16u);
                         auto jb = frame_json_begin(s->etch, cap);
-                        frame_json_quoted(jb, {lbuf, llen, false});
+                        frame_json_quoted(jb, {lptr, llen, false});
                         const EtchStr payload = frame_json_finish(jb);
                         if (payload.length > 0u) {
                             queue_slice_event(s, events, spec.on_layout_action, spec.on_layout_handler, payload);
@@ -1624,6 +1723,7 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
                     }
                 }
             }
+            SDL_free(heap_lbuf);
         }
     }
 }
@@ -2530,6 +2630,9 @@ void inlay_ui_free_overlay_widget_caches(InlaySurface* s) noexcept {
     s->mobile_state_count = 0u;
     s->mobile_state_cap = 0u;
     SDL_free(s->portal_sync_slots); s->portal_sync_slots = nullptr; s->portal_sync_slot_count = 0u; s->portal_sync_slot_cap = 0u;
+    for (uint32_t i = 0u; i < s->dock_sync_cache_count; ++i) {
+        SDL_free(s->dock_sync_cache[i].known_panes);
+    }
     SDL_free(s->dock_sync_cache);   s->dock_sync_cache = nullptr;   s->dock_sync_cache_count = 0u;  s->dock_sync_cache_cap = 0u;
     SDL_free(s->hover_card_states); s->hover_card_states = nullptr; s->hover_card_state_count = 0u; s->hover_card_state_cap = 0u;
     SDL_free(s->toast_timers);      s->toast_timers = nullptr;      s->toast_timer_count = 0u;      s->toast_timer_cap = 0u;

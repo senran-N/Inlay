@@ -30,10 +30,10 @@
 namespace {
 
 constexpr size_t kPathCap = 1024u;
-constexpr size_t kRelPathCap = 128u;
-constexpr uint32_t kMaxWatchedModules = 256u;
+constexpr size_t kRelPathCap = inlay_bundle::max_name_bytes + 1u;
+constexpr uint32_t kMaxWatchedModules = inlay_bundle::max_modules;
 constexpr uint32_t kMaxScanDepth = 16u;
-constexpr uint32_t kMaxStorageEntries = 512u;
+constexpr uint32_t kMaxStorageEntries = 4096u;
 constexpr uint32_t kMaxStorageKeyBytes = 256u;
 constexpr uint32_t kMaxStorageValBytes = 65536u;
 constexpr uint64_t kWatchIntervalMs = 100u;
@@ -1739,7 +1739,11 @@ SDL_EnumerationResult SDLCALL scan_dir_cb(void* userdata, const char* dirname, c
     }
 
     // New module discovered on disk.
-    if (w->module_count >= kMaxWatchedModules) return SDL_ENUM_CONTINUE;
+    if (w->module_count >= kMaxWatchedModules) {
+        std::fprintf(stderr, "inlay-dev: watched module cap (%u) reached; skipping '%s'\n",
+                     kMaxWatchedModules, rel);
+        return SDL_ENUM_CONTINUE;
+    }
     size_t flen = 0u;
     auto* fdata = static_cast<char*>(SDL_LoadFile(full, &flen));
     if (!fdata) return SDL_ENUM_CONTINUE;
@@ -3917,7 +3921,7 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     ok &= test_check(state_after_mod.chars && std::strstr(state_after_mod.chars, "\"probe\":77") != nullptr,
                      "surface state JSON preserved across dependency HMR");
 
-    // 4. Syntax-error resilience: write broken JSX to app.tsx, verify live tree stays intact, then recover!
+    // 4. Syntax-error resilience: write broken JSX to app.tsx, verify live tree stays intact, then recover.
     size_t saved_app_len = 0u;
     auto* saved_app = static_cast<char*>(SDL_LoadFile(app_path, &saved_app_len));
     ok &= test_check(saved_app != nullptr && saved_app_len > 0u, "backup valid app.tsx");
@@ -4055,7 +4059,7 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/sample.png"), out_p, sizeof(out_p)),
             "dev_resolve_safe_image_path rejects traversal/absolute paths and accepts project-relative paths");
 
-        // Verify a symlink / directory junction escaping the project root is rejected!
+        // Verify a symlink / directory junction escaping the project root is rejected.
         char outside_dir[kPathCap] = {};
         char outside_png[kPathCap] = {};
         char link_dir[kPathCap] = {};
@@ -4183,9 +4187,9 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         }
     }
 
-    // 7. `inlay-dev serve` loopback HTTP /health and /app.inlaybundle v2 round-trip (with SHA-256 + packaged PNG!).
+    // 7. `inlay-dev serve` loopback HTTP /health and /app.inlaybundle v2 round-trip (with SHA-256 + packaged PNG).
     {
-        // Restore valid locales/en.json so app.tsx bundles cleanly with assets/sample.png!
+        // Restore valid locales/en.json so app.tsx bundles cleanly with assets/sample.png.
         char en_json_p[kPathCap] = {};
         if (join_path(dir, "locales/en.json", en_json_p, sizeof(en_json_p))) {
             static constexpr char kEnOk[] = "{\"nav\":{\"home\":\"HTTP_SERVE_OK\"}}\n";

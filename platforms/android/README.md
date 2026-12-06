@@ -24,11 +24,11 @@ adb install -r platforms/android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n org.inlay.mobile/.InlayMobileActivity
 ```
 
-## Live Wireless / USB Hot Reload (Debug)
+## Debug Dev-Server Bundle Pull
 
 ```sh
 adb reverse tcp:8787 tcp:8787
 inlay-dev serve my-app --host 127.0.0.1 --port 8787 --transpile
 ```
 
-When running in Debug mode with `INLAY_HMR_URL` (or default `http://127.0.0.1:8787`), the host polls `/manifest.json` and hot-reloads `/bundle.inlaybundle` via `inlay_surface_load_bundle`, preserving live `useState` state across edits.
+In Debug builds, `platforms/shared/mobile_host.cpp` checks `INLAY_DEV_SERVER_URL` (for example `http://127.0.0.1:8787/app.inlaybundle`) at startup and loads the latest bundle via `inlay_surface_load_bundle`, falling back to the packaged `app.inlaybundle` APK asset if unset or unreachable. For continuous in-session reload, custom hosts can also poll `inlay-dev serve`'s `/manifest.json` and fetch `/bundle.inlaybundle` between frames.

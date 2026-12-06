@@ -89,7 +89,7 @@ foreach(mod src/inlay_ui_widgets_internal.h src/inlay_ui_widgets_data.cpp src/in
   message(FATAL_ERROR "${mod}: required widget module missing")
  endif()
 endforeach()
-file(GLOB ui_modules "${ROOT}/src/inlay_ui_*.cpp")
+file(GLOB ui_modules "${ROOT}/src/inlay_ui.cpp" "${ROOT}/src/inlay_ui_*.cpp")
 foreach(mod_path IN LISTS ui_modules)
  file(STRINGS "${mod_path}" mod_lines)
  list(LENGTH mod_lines mod_line_count)

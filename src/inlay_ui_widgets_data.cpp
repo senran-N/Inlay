@@ -338,6 +338,7 @@ void rebuild_table_sort_order(const InlaySurface* s, TableSortCache* cache, cons
     cache->sort_col = do_sort ? sort_col : UINT32_MAX;
     cache->sort_desc = sort_desc;
     cache->data_hash = data_hash;
+    cache->tree_revision = s->tree_revision;
 }
 
 bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_props,
@@ -1207,7 +1208,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
                 }
             }
             if (inferred > 0u) {
-                if (inferred > 32u) inferred = 32u;
+                if (inferred > 4096u) inferred = 4096u;
                 auto* tr = static_cast<EtchGridTrack*>(
                     etch_frame_arena_alloc(s->etch, size_t(inferred) * sizeof(EtchGridTrack), alignof(EtchGridTrack)));
                 if (tr) {
@@ -1529,13 +1530,25 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
     // Maintain cached index-indirection sort order (0 JS ticks when sorting natively).
     const bool sort_col_valid = res.sort_column < spec.col_count &&
                                 s->tree.table_cols[spec.col_offset + res.sort_column].sortable;
-    const uint64_t data_hash = compute_table_data_hash(s, spec, numeric_mask);
     const uint32_t target_sort_col = sort_col_valid ? res.sort_column : UINT32_MAX;
-    if (cache && (cache->data_hash != data_hash || cache->row_count != spec.row_count ||
-                  cache->sort_col != target_sort_col || cache->sort_desc != res.sort_descending)) {
-        const bool is_num = sort_col_valid && ((numeric_mask & (1u << res.sort_column)) != 0u);
-        rebuild_table_sort_order(s, cache, spec, res.sort_column, is_num, res.sort_descending,
-                                 sort_col_valid, data_hash);
+    if (cache) {
+        const bool same_tree = (cache->tree_revision == s->tree_revision &&
+                                cache->row_count == spec.row_count &&
+                                (spec.row_count == 0u || cache->row_order != nullptr));
+        const bool sort_changed = (cache->sort_col != target_sort_col || cache->sort_desc != res.sort_descending);
+        if (!same_tree || sort_changed) {
+            const uint64_t data_hash = same_tree
+                ? cache->data_hash
+                : compute_table_data_hash(s, spec, numeric_mask);
+            if (cache->data_hash != data_hash || cache->row_count != spec.row_count || sort_changed ||
+                (spec.row_count > 0u && !cache->row_order)) {
+                const bool is_num = sort_col_valid && ((numeric_mask & (1u << res.sort_column)) != 0u);
+                rebuild_table_sort_order(s, cache, spec, res.sort_column, is_num, res.sort_descending,
+                                         sort_col_valid, data_hash);
+            } else {
+                cache->tree_revision = s->tree_revision;
+            }
+        }
     }
 
     const EtchColor cell_fg = resolve_ref(st.color, theme, theme.text_primary);

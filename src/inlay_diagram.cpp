@@ -754,6 +754,14 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         g.reverse_dir = is_rl || is_bt;
     }
 
+    const auto count_remaining_lines = [&](uint32_t start_pos) noexcept -> uint32_t {
+        uint32_t lines = 1u;
+        for (uint32_t i = start_pos; i < source.length; ++i) {
+            if (source.chars[i] == '\n' || source.chars[i] == ';') ++lines;
+        }
+        return lines;
+    };
+
     // ---- Mermaid pie chart ----
     if (pie_diag) {
         bool show_data = false;
@@ -773,7 +781,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
             title = trim_slice(source, ts, g.pos);
         }
-        constexpr uint32_t kMaxSlices = 32u;
+        const uint32_t est_slices = count_remaining_lines(g.pos);
+        const uint32_t kMaxSlices = est_slices < 16u ? 16u : (est_slices > 1024u ? 1024u : est_slices);
         auto* slices = static_cast<InlayDiagramPieSlice*>(env.alloc(kMaxSlices * sizeof(InlayDiagramPieSlice), alignof(InlayDiagramPieSlice)));
         auto* pnodes = static_cast<InlayDiagramNode*>(env.alloc(kMaxSlices * sizeof(InlayDiagramNode), alignof(InlayDiagramNode)));
         auto* pshapes = static_cast<InlayDiagramShape*>(env.alloc(kMaxSlices * sizeof(InlayDiagramShape), alignof(InlayDiagramShape)));
@@ -918,7 +927,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         EtchStr title = {};
         EtchStr cur_section = {};
         bool cur_section_fresh = false;
-        constexpr uint32_t kMaxTasks = 64u;
+        const uint32_t est_tasks = count_remaining_lines(g.pos);
+        const uint32_t kMaxTasks = est_tasks < 16u ? 16u : (est_tasks > 1024u ? 1024u : est_tasks);
         struct GanttTaskTmp {
             EtchStr id;
             EtchStr label;
@@ -1112,11 +1122,14 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     // ---- Mermaid gitGraph ----
     if (git_diag) {
         while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
-        constexpr uint32_t kMaxBranches = 16u;
-        constexpr uint32_t kMaxCommits = 128u;
-        constexpr uint32_t kMaxGitEdges = 256u;
+        const uint32_t est_git = count_remaining_lines(g.pos);
+        const uint32_t kMaxCommits = est_git < 32u ? 32u : (est_git > 1024u ? 1024u : est_git);
+        const uint32_t kMaxBranches = (est_git + 1u) < 16u ? 16u : ((est_git + 1u) > 256u ? 256u : (est_git + 1u));
+        const uint32_t kMaxGitEdges = kMaxCommits * 2u;
         struct BranchRec { EtchStr name; int32_t head; };
-        BranchRec branches[kMaxBranches] = {};
+        auto* branches = static_cast<BranchRec*>(env.alloc(kMaxBranches * sizeof(BranchRec), alignof(BranchRec)));
+        if (!branches) return {};
+        std::memset(branches, 0, kMaxBranches * sizeof(BranchRec));
         uint32_t branch_count = 1u;
         branches[0] = { ETCH_STR_LIT("main"), -1 };
         uint32_t cur_branch = 0u;
@@ -1277,7 +1290,8 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     // ---- Mermaid mindmap ----
     if (mindmap_diag) {
         while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
-        constexpr uint32_t kMaxMindNodes = 128u;
+        const uint32_t est_mind = count_remaining_lines(g.pos);
+        const uint32_t kMaxMindNodes = est_mind < 32u ? 32u : (est_mind > 2048u ? 2048u : est_mind);
         struct MindItem { EtchStr label; int32_t parent; uint32_t depth; float sub_h; int32_t first_child; int32_t last_child; int32_t next_sibling; };
         auto* items = static_cast<MindItem*>(env.alloc(kMaxMindNodes * sizeof(MindItem), alignof(MindItem)));
         auto* mnodes = static_cast<InlayDiagramNode*>(env.alloc(kMaxMindNodes * sizeof(InlayDiagramNode), alignof(InlayDiagramNode)));
@@ -1411,20 +1425,26 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     // ---- Mermaid timeline ----
     if (timeline_diag) {
         while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
-        constexpr uint32_t kMaxPeriods = 32u;
-        constexpr uint32_t kMaxTlNodes = 160u;
-        constexpr uint32_t kMaxSections = 16u;
+        const uint32_t est_tl = count_remaining_lines(g.pos);
+        const uint32_t kMaxPeriods = est_tl < 32u ? 32u : (est_tl > 256u ? 256u : est_tl);
+        const uint32_t kMaxTlNodes = (est_tl * 4u) < 160u ? 160u : ((est_tl * 4u) > 2048u ? 2048u : (est_tl * 4u));
+        const uint32_t kMaxSections = est_tl < 16u ? 16u : (est_tl > 128u ? 128u : est_tl);
         EtchStr title = {};
         struct SecRec { EtchStr name; uint32_t first_col; uint32_t last_col; };
-        SecRec secs[kMaxSections] = {};
+        auto* secs = static_cast<SecRec*>(env.alloc(kMaxSections * sizeof(SecRec), alignof(SecRec)));
         uint32_t sec_count = 0u;
         auto* tnodes = static_cast<InlayDiagramNode*>(env.alloc(kMaxTlNodes * sizeof(InlayDiagramNode), alignof(InlayDiagramNode)));
         auto* tshapes = static_cast<InlayDiagramShape*>(env.alloc(kMaxTlNodes * sizeof(InlayDiagramShape), alignof(InlayDiagramShape)));
         auto* tsgs = static_cast<InlayDiagramSubgraph*>(env.alloc(kMaxSections * sizeof(InlayDiagramSubgraph), alignof(InlayDiagramSubgraph)));
-        if (!tnodes || !tshapes || !tsgs) return {};
+        auto* col_events = static_cast<uint32_t*>(env.alloc(kMaxPeriods * sizeof(uint32_t), alignof(uint32_t)));
+        auto* col_w = static_cast<float*>(env.alloc(kMaxPeriods * sizeof(float), alignof(float)));
+        auto* col_x = static_cast<float*>(env.alloc(kMaxPeriods * sizeof(float), alignof(float)));
+        auto* row_idx = static_cast<uint32_t*>(env.alloc(kMaxPeriods * sizeof(uint32_t), alignof(uint32_t)));
+        if (!secs || !tnodes || !tshapes || !tsgs || !col_events || !col_w || !col_x || !row_idx) return {};
+        std::memset(secs, 0, kMaxSections * sizeof(SecRec));
+        std::memset(col_events, 0, kMaxPeriods * sizeof(uint32_t));
         uint32_t tcount = 0u;
         uint32_t col_count = 0u;
-        uint32_t col_events[kMaxPeriods] = {};
         bool drop_period = false;
         while (g.pos < source.length && tcount < kMaxTlNodes) {
             spaces(&g);
@@ -1488,7 +1508,6 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             const float card_h = std::fmax(eff_font * 1.55f + 10.0f * s, 28.0f * s);
             const float col_gap = 18.0f * s;
             const float card_gap = 8.0f * s;
-            float col_w[kMaxPeriods] = {};
             for (uint32_t c = 0u; c < col_count; ++c) col_w[c] = 96.0f * s;
             for (uint32_t i = 0u; i < tcount; ++i) {
                 const uint32_t c = tnodes[i].rank;
@@ -1496,11 +1515,10 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
                 const float tw = env.measure_text(tnodes[i].label, f, eff_font * 0.9f).x + 24.0f * s;
                 if (tw > col_w[c]) col_w[c] = std::fmin(220.0f * s, tw);
             }
-            float col_x[kMaxPeriods] = {};
             float cx = input->pos.x + pad;
             for (uint32_t c = 0u; c < col_count; ++c) { col_x[c] = cx; cx += col_w[c] + col_gap; }
             const float hdr_y = input->pos.y + pad + title_h + sec_h;
-            uint32_t row_idx[kMaxPeriods] = {};
+            std::memset(row_idx, 0, col_count * sizeof(uint32_t));
             float max_y = hdr_y + hdr_h;
             for (uint32_t i = 0u; i < tcount; ++i) {
                 const uint32_t c = tnodes[i].rank;

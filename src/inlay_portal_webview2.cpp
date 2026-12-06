@@ -1,23 +1,9 @@
 #include "inlay_internal.h"
-#ifndef INLAY_PORTAL_HOST_HOOKS_DEFINED
-#define INLAY_PORTAL_HOST_HOOKS_DEFINED
-struct InlayPortalHostHooks {
-  InlayPortalNavDecision (*on_nav_check)(void *ctx, EtchStr url,
-                                         bool is_new_window) noexcept;
-  void (*on_web_message)(void *ctx, EtchStr msg) noexcept;
-  bool (*on_perm_check)(void *ctx, EtchStr origin, EtchStr perm_kind) noexcept;
-  void (*on_title_changed)(void *ctx, EtchStr title) noexcept;
-  void (*on_loading_changed)(void *ctx, bool is_loading) noexcept;
-  void (*on_source_changed)(void *ctx, EtchStr url) noexcept;
-  void (*on_favicon_changed)(void *ctx, EtchStr favicon_url) noexcept;
-  void *ctx;
-};
-#endif
+#include "inlay_portal_mobile.h"
 void inlay_portal_webview2_set_hooks(void *backend,
                                      const InlayPortalHostHooks *hooks) noexcept;
 bool inlay_portal_webview2_set_zoom(void *backend, float zoom_factor) noexcept;
 bool inlay_portal_webview2_inject_mouse_button(void *backend, EtchVec2 local_pos, uint8_t button, bool down) noexcept;
-bool inlay_portal_open_external_url(EtchStr url) noexcept;
 #if defined(_WIN32) && INLAY_ENABLE_PORTAL_WEBVIEW2
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

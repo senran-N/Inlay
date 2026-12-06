@@ -260,9 +260,9 @@ bool ensure_text_space(InlaySurface* s, size_t extra) {
             }
         }
         for (uint32_t i = 0u; i < s->tree.item_pool_count; ++i) {
-            const char* p = s->tree.item_pool[i].chars;
+            const char* p = s->tree.item_pool[i].label.chars;
             if (p >= old_base && p < old_end) {
-                s->tree.item_pool[i].chars = s->tree.text + (p - old_base);
+                s->tree.item_pool[i].label.chars = s->tree.text + (p - old_base);
             }
         }
     }
@@ -318,8 +318,6 @@ bool hash_string_prop_atom(InlaySurface* s, JSValueConst props, JSAtom atom, uin
     JS_FreeValue(s->js, v);
     return ok;
 }
-
-// Helper moved to inlay_ui_hmr.cpp: inlay_ui_clear_timers, inlay_ui_finish_tick_ex, inlay_ui_rejection_tracker.
 
 static void parse_value_str_or_int(InlaySurface* s, JSValueConst props, NodeStyle& st) noexcept {
     const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
@@ -1286,7 +1284,7 @@ void parse_opentype_props(InlaySurface* s, JSValueConst props, NodeStyle& st) {
 }
 
 void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
-                      NodeStyle& st, uint32_t node_index, bool support_disabled_objs) {
+                      NodeStyle& st, bool support_disabled_objs) {
     const JSValue arr = JS_GetPropertyStr(s->js, props, "items");
     if (JS_IsArray(arr)) {
         const JSValue lv = JS_GetPropertyStr(s->js, arr, "length");
@@ -1300,35 +1298,30 @@ void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
             const uint32_t off = inlay_ui_alloc_pool(s, s->tree.item_pool, s->tree.item_pool_count,
                                                      s->tree.item_pool_cap, count, hard_cap);
             if (off != INLAY_UI_NONE) {
-                std::memset(s->tree.item_pool + off, 0, size_t(count) * sizeof(EtchStr));
+                std::memset(s->tree.item_pool + off, 0, size_t(count) * sizeof(InlayItemEntry));
                 uint32_t written = 0u;
-                uint16_t disabled_mask = 0u;
                 for (uint32_t i = 0u; i < count && !JS_HasException(s->js); ++i) {
                     const JSValue el = JS_GetPropertyUint32(s->js, arr, i);
                     EtchStr label = {};
+                    bool is_disabled = false;
                     if (support_disabled_objs && JS_IsObject(el) && !JS_IsNull(el)) {
                         label = inlay_ui_string_prop(s, el, "label");
                         if (!label.length && !JS_HasException(s->js)) {
                             label = inlay_ui_string_prop(s, el, "text");
                         }
-                        if (!JS_HasException(s->js) && inlay_ui_bool_prop(s, el, "disabled") && i < 16u) {
-                            disabled_mask |= uint16_t(1u << i);
+                        if (!JS_HasException(s->js)) {
+                            is_disabled = inlay_ui_bool_prop(s, el, "disabled");
                         }
                     } else {
                         label = inlay_ui_copy_text(s, el);
                     }
-                    s->tree.item_pool[off + written++] = label;
+                    s->tree.item_pool[off + written++] = {label, is_disabled};
                     JS_FreeValue(s->js, el);
                 }
                 if (auto* cold = inlay_ui_ensure_cold(s, st)) {
                     cold->item_offset = off;
                     cold->item_count = written;
                     cold->cflags3 |= Cf3HasItemCount;
-                }
-                if (disabled_mask != 0u) {
-                    if (auto* cx = ensure_core_extra(s, node_index)) {
-                        cx->tabs_disabled = disabled_mask;
-                    }
                 }
             }
         }
@@ -3066,7 +3059,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             return true;
         });
     } else if (kind == INLAY_UI_TABS) {
-        parse_items_prop(s, props, 16u, st, node_index, true);
+        parse_items_prop(s, props, 4096u, st, true);
         bool tabs_underline = false;
         peek_str_prop(s, props, "variant", [&](const char* c, size_t n) noexcept {
             if (inlay_ui_str_eq(c, n, "underline") || inlay_ui_str_eq(c, n, "line")) {
@@ -3080,7 +3073,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         static constexpr const char* kTabStrKeys[3] = {"value", "active", "selected"};
         static constexpr const char* kTabIntKeys[3] = {"active", "selected", "value"};
-        parse_keyed_str_or_int_value(s, props, st, kTabStrKeys, kTabIntKeys, 15);
+        parse_keyed_str_or_int_value(s, props, st, kTabStrKeys, kTabIntKeys, 4095);
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
         }
@@ -3116,7 +3109,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (pm & PmClick) parse_clickable_events(s, props, st, node_index);
         }
     } else if (kind == INLAY_UI_COMBOBOX || kind == INLAY_UI_SELECT) {
-        parse_items_prop(s, props, 65536u, st, node_index, false);
+        parse_items_prop(s, props, 65536u, st, false);
         bool open_v = false;
         if (inlay_ui_opt_bool_prop(s, props, "open", &open_v)) {
             st.flags2 |= Nf2HasOpen;
@@ -3765,414 +3758,6 @@ void coalesce_inline_text_children(InlaySurface* s, uint32_t parent_index) {
     }
 }
 
-uint8_t responsive_width_bucket(float w) noexcept {
-    if (w >= 1280.f) return 7u;
-    if (w >= 1024.f) return 6u;
-    if (w >= 840.f)  return 5u;
-    if (w >= 768.f)  return 4u;
-    if (w >= 560.f)  return 3u;
-    if (w >= 480.f)  return 2u;
-    if (w >= 360.f)  return 1u;
-    return 0u;
-}
-
-uint8_t current_bp_bucket(const InlaySurface* s) noexcept {
-    const uint8_t vp = responsive_width_bucket(s->last_view_width_px);
-    const float cw = s->current_container_width_px > 0.f ? s->current_container_width_px : s->last_view_width_px;
-    const uint8_t ct = responsive_width_bucket(cw);
-    return static_cast<uint8_t>((vp & 7u) | ((ct & 7u) << 3));
-}
-
-inline size_t memo_align8(size_t v) noexcept {
-    return (v + 7u) & ~size_t(7u);
-}
-
-inline bool memo_slice_in_range(TextSlice sl, uint32_t text_start, uint32_t text_end) noexcept {
-    return sl.len == 0u || (sl.off >= text_start && sl.off <= text_end && sl.len <= text_end - sl.off);
-}
-
-inline TextSlice memo_rel_slice(TextSlice sl, uint32_t text_start) noexcept {
-    return sl.len ? TextSlice{sl.off - text_start, sl.len} : TextSlice{};
-}
-
-inline TextSlice memo_abs_slice(TextSlice sl, uint32_t base_text) noexcept {
-    return sl.len ? TextSlice{sl.off + base_text, sl.len} : TextSlice{};
-}
-
-struct MemoBlobOffsets {
-    size_t nodes;
-    size_t node_texts;
-    size_t styles;
-    size_t extra_idx;
-    size_t colds;
-    size_t extras;
-    size_t text;
-    size_t total;
-};
-
-MemoBlobOffsets compute_memo_blob_offsets(uint32_t node_count, uint32_t cold_count,
-                                          uint32_t extra_count, uint32_t text_len) noexcept {
-    MemoBlobOffsets o = {};
-    o.nodes = 0u;
-    o.node_texts = memo_align8(o.nodes + size_t(node_count) * sizeof(InlayUiNode));
-    o.styles = memo_align8(o.node_texts + size_t(node_count) * sizeof(TextSlice));
-    o.extra_idx = memo_align8(o.styles + size_t(node_count) * sizeof(NodeStyle));
-    o.colds = memo_align8(o.extra_idx + size_t(node_count) * sizeof(uint32_t));
-    o.extras = memo_align8(o.colds + size_t(cold_count) * sizeof(ColdVisualStyle));
-    o.text = memo_align8(o.extras + size_t(extra_count) * sizeof(CoreNodeExtra));
-    o.total = o.text + size_t(text_len);
-    return o;
-}
-
-uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev, uint32_t sibling_slot) {
-    auto* e = ext(s);
-    const uint8_t bp = current_bp_bucket(s);
-    MemoNativeEntry* hit = nullptr;
-    if (e->memo_cache) {
-        for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
-            auto& ent = e->memo_cache[i];
-            if (ent.blob && ent.memo_key == memo_key && ent.memo_rev == memo_rev &&
-                ent.bp_bucket == bp && ent.dir_is_rtl == static_cast<uint8_t>(ext(s)->build_is_rtl)) {
-                hit = &ent;
-                break;
-            }
-        }
-    }
-    if (!hit || hit->node_count == 0u) return INLAY_UI_NONE;
-
-    if (!ensure_node_capacity_for(s, hit->node_count)) {
-        JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
-        return INLAY_UI_NONE;
-    }
-    if (hit->text_len > 0u && !ensure_text_space(s, hit->text_len)) {
-        return INLAY_UI_NONE;
-    }
-
-    uint32_t base_cold = 0u;
-    if (hit->cold_count > 0u) {
-        base_cold = inlay_ui_alloc_pool(s, s->tree.cold_visuals, s->tree.cold_visual_count,
-                                        s->tree.cold_visual_cap, hit->cold_count, s->desc.max_nodes);
-        if (base_cold == INLAY_UI_NONE) return INLAY_UI_NONE;
-    }
-    uint32_t base_extra = 0u;
-    if (hit->extra_count > 0u) {
-        base_extra = inlay_ui_alloc_pool(s, s->tree.core_extras, s->tree.core_extra_count,
-                                         s->tree.core_extra_cap, hit->extra_count, s->desc.max_nodes);
-        if (base_extra == INLAY_UI_NONE) {
-            s->tree.cold_visual_count -= hit->cold_count;
-            return INLAY_UI_NONE;
-        }
-    }
-
-    const MemoBlobOffsets o = compute_memo_blob_offsets(hit->node_count, hit->cold_count,
-                                                        hit->extra_count, hit->text_len);
-    const uint8_t* blob = hit->blob;
-    const auto* src_nodes = reinterpret_cast<const InlayUiNode*>(blob + o.nodes);
-    const auto* src_ntext = reinterpret_cast<const TextSlice*>(blob + o.node_texts);
-    const auto* src_styles = reinterpret_cast<const NodeStyle*>(blob + o.styles);
-    const auto* src_xidx = reinterpret_cast<const uint32_t*>(blob + o.extra_idx);
-    const auto* src_colds = reinterpret_cast<const ColdVisualStyle*>(blob + o.colds);
-    const auto* src_extras = reinterpret_cast<const CoreNodeExtra*>(blob + o.extras);
-    const char* src_text = reinterpret_cast<const char*>(blob + o.text);
-
-    const uint32_t base_node = s->tree.node_count;
-    const uint32_t base_text = s->tree.text_used;
-    if (hit->text_len > 0u) {
-        std::memcpy(s->tree.text + base_text, src_text, hit->text_len);
-        s->tree.text_used += hit->text_len;
-    }
-
-    for (uint32_t i = 0u; i < hit->cold_count; ++i) {
-        ColdVisualStyle c = src_colds[i];
-        c.placeholder = memo_abs_slice(c.placeholder, base_text);
-        c.src = memo_abs_slice(c.src, base_text);
-        c.on_hover_action = memo_abs_slice(c.on_hover_action, base_text);
-        c.on_focus_action = memo_abs_slice(c.on_focus_action, base_text);
-        c.icon_name = memo_abs_slice(c.icon_name, base_text);
-        c.trailing_icon_name = memo_abs_slice(c.trailing_icon_name, base_text);
-        c.svg_path = memo_abs_slice(c.svg_path, base_text);
-        c.value_str = memo_abs_slice(c.value_str, base_text);
-        c.label_str = memo_abs_slice(c.label_str, base_text);
-        s->tree.cold_visuals[base_cold + i] = c;
-    }
-
-    for (uint32_t i = 0u; i < hit->extra_count; ++i) {
-        CoreNodeExtra cx = src_extras[i];
-        cx.dbl_action = memo_abs_slice(cx.dbl_action, base_text);
-        cx.rclick_action = memo_abs_slice(cx.rclick_action, base_text);
-        cx.password_text = memo_abs_slice(cx.password_text, base_text);
-        cx.submit_action = memo_abs_slice(cx.submit_action, base_text);
-        cx.field_name = memo_abs_slice(cx.field_name, base_text);
-        cx.field_error = memo_abs_slice(cx.field_error, base_text);
-        cx.field_pattern = memo_abs_slice(cx.field_pattern, base_text);
-        cx.default_val_str = memo_abs_slice(cx.default_val_str, base_text);
-        cx.slot_props_json = memo_abs_slice(cx.slot_props_json, base_text);
-        cx.a11y_label = memo_abs_slice(cx.a11y_label, base_text);
-        cx.a11y_description = memo_abs_slice(cx.a11y_description, base_text);
-        s->tree.core_extras[base_extra + i] = cx;
-    }
-
-    for (uint32_t i = 0u; i < hit->node_count; ++i) {
-        InlayUiNode nd = src_nodes[i];
-        if (nd.first_child != INLAY_UI_NONE) nd.first_child += base_node;
-        if (nd.next_sibling != INLAY_UI_NONE) nd.next_sibling += base_node;
-        const TextSlice nt = src_ntext[i];
-        nd.text = nt.len ? EtchStr{s->tree.text + base_text + nt.off, nt.len, false} : EtchStr{};
-        s->tree.nodes[base_node + i] = nd;
-
-        NodeStyle st = src_styles[i];
-        if (st.cold_idx != INLAY_UI_NONE) st.cold_idx += base_cold;
-        st.action = memo_abs_slice(st.action, base_text);
-        s->tree.styles[base_node + i] = st;
-
-        const uint32_t xi = src_xidx[i];
-        s->tree.node_extra_idx[base_node + i] = (xi != INLAY_UI_NONE) ? (xi + base_extra) : INLAY_UI_NONE;
-    }
-
-    s->tree.nodes[base_node].next_sibling = INLAY_UI_NONE;
-    if (!hit->root_explicit_id) {
-        s->tree.nodes[base_node].id = hash_slot_id(sibling_slot, s->tree.nodes[base_node].kind);
-    }
-    s->tree.node_count += hit->node_count;
-    if (hit->has_responsive) inlay_ui_note_responsive_cls(s);
-    if (hit->uses_dir_cls) inlay_ui_note_dir_cls(s);
-    hit->last_used = ++e->memo_cache_clock;
-    s->memo_reused_nodes += hit->node_count;
-    return base_node;
-}
-
-void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
-                       uint32_t node_start, uint32_t cold_start, uint32_t extra_start,
-                       uint32_t text_start, uint32_t handler_start, uint32_t shadow_start,
-                       uint32_t grad_start, uint32_t item_start, uint32_t grid_track_start,
-                       uint32_t resp_hits_start, uint32_t dir_hits_start, bool root_explicit_id) noexcept {
-    if (JS_HasException(s->js)) return;
-    auto* e = ext(s);
-    if (s->tree.node_count <= node_start) return;
-    const uint32_t node_count = s->tree.node_count - node_start;
-    const uint32_t cold_count = s->tree.cold_visual_count - cold_start;
-    const uint32_t extra_count = s->tree.core_extra_count - extra_start;
-    const uint32_t text_len = s->tree.text_used - text_start;
-    if (node_count > kMaxMemoSubtreeNodes || text_len > kMaxMemoSubtreeText) return;
-    if (s->tree.handler_count != handler_start || s->tree.shadow_pool_count != shadow_start ||
-        s->tree.gradient_pool_count != grad_start || s->tree.item_pool_count != item_start ||
-        s->tree.grid_track_count != grid_track_start) {
-        return;
-    }
-
-    const uint32_t text_end = s->tree.text_used;
-    const char* text_lo = s->tree.text ? (s->tree.text + text_start) : nullptr;
-    const char* text_hi = s->tree.text ? (s->tree.text + text_end) : nullptr;
-    for (uint32_t i = 0u; i < node_count; ++i) {
-        const uint32_t ni = node_start + i;
-        const auto& nd = s->tree.nodes[ni];
-        const auto& st = s->tree.styles[ni];
-        if (inlay_ui_is_ext_widget(nd.kind) || nd.kind == INLAY_UI_FORM) return;
-        if (st.boundary_slot != 0u) return;
-        if ((st.flags2 & kNf2Container) != 0u) return;
-        if (st.ext_idx != INLAY_UI_NONE || st.handler != INLAY_UI_NONE) return;
-        if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
-            const auto& c = s->tree.cold_visuals[st.cold_idx];
-            if (c.dnd_idx != INLAY_UI_NONE || c.on_key_handler != INLAY_UI_NONE || c.on_key_action.len > 0u ||
-                c.on_text_handler != INLAY_UI_NONE || c.on_text_action.len > 0u) return;
-        }
-        if (nd.first_child != INLAY_UI_NONE && (nd.first_child < node_start || nd.first_child >= s->tree.node_count)) return;
-        if (i > 0u && nd.next_sibling != INLAY_UI_NONE &&
-            (nd.next_sibling < node_start || nd.next_sibling >= s->tree.node_count)) return;
-        if (nd.text.length > 0u) {
-            if (!text_lo || !nd.text.chars || nd.text.chars < text_lo ||
-                size_t(text_hi - nd.text.chars) < nd.text.length) return;
-        }
-        if (!memo_slice_in_range(st.action, text_start, text_end)) return;
-        if (st.cold_idx != INLAY_UI_NONE) {
-            if (st.cold_idx < cold_start || st.cold_idx >= s->tree.cold_visual_count) return;
-            const auto& c = s->tree.cold_visuals[st.cold_idx];
-            if (c.on_hover_handler != INLAY_UI_NONE || c.on_focus_handler != INLAY_UI_NONE) return;
-            if (c.shadow_count > 0u || c.gradient_idx != INLAY_UI_NONE ||
-                c.grid_col_track_cnt > 0u || c.grid_row_track_cnt > 0u) return;
-            if (!memo_slice_in_range(c.placeholder, text_start, text_end) ||
-                !memo_slice_in_range(c.src, text_start, text_end) ||
-                !memo_slice_in_range(c.on_hover_action, text_start, text_end) ||
-                !memo_slice_in_range(c.on_focus_action, text_start, text_end) ||
-                !memo_slice_in_range(c.icon_name, text_start, text_end) ||
-                !memo_slice_in_range(c.trailing_icon_name, text_start, text_end) ||
-                !memo_slice_in_range(c.svg_path, text_start, text_end) ||
-                !memo_slice_in_range(c.value_str, text_start, text_end) ||
-                !memo_slice_in_range(c.label_str, text_start, text_end)) {
-                return;
-            }
-        }
-        const uint32_t xi = s->tree.node_extra_idx[ni];
-        if (xi != INLAY_UI_NONE) {
-            if (xi < extra_start || xi >= s->tree.core_extra_count) return;
-            const auto& cx = s->tree.core_extras[xi];
-            if (cx.dbl_handler != INLAY_UI_NONE || cx.rclick_handler != INLAY_UI_NONE ||
-                cx.submit_handler != INLAY_UI_NONE || cx.invalid_handler != INLAY_UI_NONE ||
-                cx.long_press_handler != INLAY_UI_NONE || cx.long_press_action.len > 0u ||
-                cx.tab_badge.len > 0u || cx.navigation_actions != INLAY_UI_NONE) {
-                return;
-            }
-            if (!memo_slice_in_range(cx.dbl_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.rclick_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.password_text, text_start, text_end) ||
-                !memo_slice_in_range(cx.submit_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_name, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_error, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_pattern, text_start, text_end) ||
-                !memo_slice_in_range(cx.default_val_str, text_start, text_end) ||
-                !memo_slice_in_range(cx.slot_props_json, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_label, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_description, text_start, text_end)) {
-                return;
-            }
-        }
-    }
-
-    const MemoBlobOffsets o = compute_memo_blob_offsets(node_count, cold_count, extra_count, text_len);
-    if (o.total > kMaxMemoCacheTotalBytes) return;
-    auto* blob = static_cast<uint8_t*>(SDL_malloc(o.total));
-    if (!blob) return;
-
-    auto* dst_nodes = reinterpret_cast<InlayUiNode*>(blob + o.nodes);
-    auto* dst_ntext = reinterpret_cast<TextSlice*>(blob + o.node_texts);
-    auto* dst_styles = reinterpret_cast<NodeStyle*>(blob + o.styles);
-    auto* dst_xidx = reinterpret_cast<uint32_t*>(blob + o.extra_idx);
-    auto* dst_colds = reinterpret_cast<ColdVisualStyle*>(blob + o.colds);
-    auto* dst_extras = reinterpret_cast<CoreNodeExtra*>(blob + o.extras);
-    char* dst_text = reinterpret_cast<char*>(blob + o.text);
-
-    if (text_len > 0u) {
-        std::memcpy(dst_text, s->tree.text + text_start, text_len);
-    }
-    for (uint32_t i = 0u; i < cold_count; ++i) {
-        ColdVisualStyle c = s->tree.cold_visuals[cold_start + i];
-        c.placeholder = memo_rel_slice(c.placeholder, text_start);
-        c.src = memo_rel_slice(c.src, text_start);
-        c.on_hover_action = memo_rel_slice(c.on_hover_action, text_start);
-        c.on_focus_action = memo_rel_slice(c.on_focus_action, text_start);
-        c.icon_name = memo_rel_slice(c.icon_name, text_start);
-        c.trailing_icon_name = memo_rel_slice(c.trailing_icon_name, text_start);
-        c.svg_path = memo_rel_slice(c.svg_path, text_start);
-        c.value_str = memo_rel_slice(c.value_str, text_start);
-        c.label_str = memo_rel_slice(c.label_str, text_start);
-        dst_colds[i] = c;
-    }
-    for (uint32_t i = 0u; i < extra_count; ++i) {
-        CoreNodeExtra cx = s->tree.core_extras[extra_start + i];
-        cx.dbl_action = memo_rel_slice(cx.dbl_action, text_start);
-        cx.rclick_action = memo_rel_slice(cx.rclick_action, text_start);
-        cx.password_text = memo_rel_slice(cx.password_text, text_start);
-        cx.submit_action = memo_rel_slice(cx.submit_action, text_start);
-        cx.field_name = memo_rel_slice(cx.field_name, text_start);
-        cx.field_error = memo_rel_slice(cx.field_error, text_start);
-        cx.field_pattern = memo_rel_slice(cx.field_pattern, text_start);
-        cx.default_val_str = memo_rel_slice(cx.default_val_str, text_start);
-        cx.slot_props_json = memo_rel_slice(cx.slot_props_json, text_start);
-        cx.a11y_label = memo_rel_slice(cx.a11y_label, text_start);
-        cx.a11y_description = memo_rel_slice(cx.a11y_description, text_start);
-        dst_extras[i] = cx;
-    }
-    for (uint32_t i = 0u; i < node_count; ++i) {
-        const uint32_t ni = node_start + i;
-        InlayUiNode nd = s->tree.nodes[ni];
-        if (nd.first_child != INLAY_UI_NONE) nd.first_child -= node_start;
-        if (i == 0u) nd.next_sibling = INLAY_UI_NONE;
-        else if (nd.next_sibling != INLAY_UI_NONE) nd.next_sibling -= node_start;
-        dst_ntext[i] = nd.text.length > 0u
-            ? TextSlice{static_cast<uint32_t>(nd.text.chars - text_lo), nd.text.length}
-            : TextSlice{};
-        nd.text = {};
-        dst_nodes[i] = nd;
-
-        NodeStyle st = s->tree.styles[ni];
-        if (st.cold_idx != INLAY_UI_NONE) st.cold_idx -= cold_start;
-        st.action = memo_rel_slice(st.action, text_start);
-        st.boundary_slot = 0u;
-        dst_styles[i] = st;
-
-        const uint32_t xi = s->tree.node_extra_idx[ni];
-        dst_xidx[i] = (xi != INLAY_UI_NONE) ? (xi - extra_start) : INLAY_UI_NONE;
-    }
-
-    // Reuse slot with matching memo_key, or empty slot, growing geometrically up to kMemoCacheHardCap
-    // while enforcing kMaxMemoCacheTotalBytes (8 MiB) via LRU eviction.
-    if (!e->memo_cache) {
-        if (!inlay_grow_pod(e->memo_cache, e->memo_cache_cap, kMemoCacheInitCap,
-                            kMemoCacheInitCap, kMemoCacheHardCap)) {
-            SDL_free(blob);
-            return;
-        }
-        std::memset(e->memo_cache, 0, size_t(e->memo_cache_cap) * sizeof(MemoNativeEntry));
-    }
-    MemoNativeEntry* slot = nullptr;
-    for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
-        if (e->memo_cache[i].blob && e->memo_cache[i].memo_key == memo_key) {
-            slot = &e->memo_cache[i];
-            e->memo_cache_bytes -= slot->blob_bytes;
-            SDL_free(slot->blob);
-            *slot = {};
-            break;
-        }
-        if (!e->memo_cache[i].blob && !slot) {
-            slot = &e->memo_cache[i];
-        }
-    }
-    while (e->memo_cache_bytes + o.total > kMaxMemoCacheTotalBytes) {
-        uint32_t lru = e->memo_cache_cap;
-        for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
-            if (!e->memo_cache[i].blob) continue;
-            if (lru == e->memo_cache_cap || e->memo_cache[i].last_used < e->memo_cache[lru].last_used) {
-                lru = i;
-            }
-        }
-        if (lru == e->memo_cache_cap) break;
-        e->memo_cache_bytes -= e->memo_cache[lru].blob_bytes;
-        SDL_free(e->memo_cache[lru].blob);
-        e->memo_cache[lru] = {};
-        if (!slot) slot = &e->memo_cache[lru];
-    }
-    if (!slot) {
-        if (e->memo_cache_cap < kMemoCacheHardCap) {
-            const uint32_t old_cap = e->memo_cache_cap;
-            if (inlay_grow_pod(e->memo_cache, e->memo_cache_cap, old_cap + 1u,
-                               kMemoCacheInitCap, kMemoCacheHardCap)) {
-                std::memset(e->memo_cache + old_cap, 0,
-                            size_t(e->memo_cache_cap - old_cap) * sizeof(MemoNativeEntry));
-                slot = &e->memo_cache[old_cap];
-            }
-        }
-        if (!slot) {
-            uint32_t victim = 0u;
-            for (uint32_t i = 1u; i < e->memo_cache_cap; ++i) {
-                if (e->memo_cache[i].last_used < e->memo_cache[victim].last_used) {
-                    victim = i;
-                }
-            }
-            slot = &e->memo_cache[victim];
-            e->memo_cache_bytes -= slot->blob_bytes;
-            SDL_free(slot->blob);
-            *slot = {};
-        }
-    }
-    *slot = {
-        memo_key,
-        memo_rev,
-        ++e->memo_cache_clock,
-        node_count,
-        cold_count,
-        extra_count,
-        text_len,
-        current_bp_bucket(s),
-        root_explicit_id,
-        s->tree.responsive_cls_hits > resp_hits_start,
-        s->tree.dir_cls_hits > dir_hits_start,
-        static_cast<uint8_t>(ext(s)->build_is_rtl),
-        blob,
-        o.total
-    };
-    e->memo_cache_bytes += o.total;
-}
-
 inline uint8_t container_width_bucket(float w) noexcept {
     if (w >= 840.0f) return 3u;
     if (w >= 560.0f) return 2u;
@@ -4315,7 +3900,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             JS_FreeValue(s->js, mk);
         }
         if (has_memo) {
-            const uint32_t spliced = splice_memo_native(s, memo_key, memo_rev, sibling_slot);
+            const uint32_t spliced = inlay_ui_splice_memo_native(s, memo_key, memo_rev, sibling_slot);
             if (spliced != INLAY_UI_NONE) return spliced;
             if (JS_HasException(s->js)) return INLAY_UI_NONE;
         }
@@ -4793,10 +4378,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         }
     }
     if (has_memo && !JS_HasException(s->js)) {
-        store_memo_native(s, memo_key, memo_rev, index, memo_cold_start, memo_extra_start,
-                          memo_text_start, memo_handler_start, memo_shadow_start,
-                          memo_grad_start, memo_item_start, memo_grid_track_start,
-                          memo_resp_start, memo_dir_start, explicit_id);
+        inlay_ui_store_memo_native(s, memo_key, memo_rev, index, memo_cold_start, memo_extra_start,
+                                   memo_text_start, memo_handler_start, memo_shadow_start,
+                                   memo_grad_start, memo_item_start, memo_grid_track_start,
+                                   memo_resp_start, memo_dir_start, explicit_id);
     }
     return index;
 }
@@ -5279,6 +4864,7 @@ void clear_context(InlaySurface* s) {
         free_atom(storage->atoms.radius);
         free_atom(storage->atoms.disabled);
         free_atom(storage->atoms.wrap);
+        free_atom(storage->atoms.actions);
         if (storage->has_hot_js_vals) {
             JS_FreeValue(s->js, storage->vnode_proto);
             JS_FreeValue(s->js, storage->val_switch);
@@ -5362,6 +4948,15 @@ bool inlay_ui_rebuild(InlaySurface* s, bool eager_state) { return rebuild(s, eag
 void inlay_ui_clear_context(InlaySurface* s) { clear_context(s); }
 void inlay_ui_record_container_width(InlaySurface* s, uint32_t path_id, float width_px) noexcept {
     observe_container_width(s, path_id, width_px);
+}
+bool inlay_ui_ensure_node_capacity_for(InlaySurface* s, uint32_t extra) {
+    return ensure_node_capacity_for(s, extra);
+}
+bool inlay_ui_ensure_text_space(InlaySurface* s, size_t extra) {
+    return ensure_text_space(s, extra);
+}
+uint32_t inlay_ui_hash_slot_id(uint32_t slot, InlayUiKind kind) noexcept {
+    return hash_slot_id(slot, kind);
 }
 
 // ============================================================================
@@ -5986,8 +5581,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         if (eff_view_w > 0.f) {
             const bool had_width = ext(s)->has_view_width;
             const float prev_view_w = s->last_view_width_px;
-            const uint8_t prev_bp = responsive_width_bucket(prev_view_w);
-            const uint8_t next_bp = responsive_width_bucket(eff_view_w);
+            const uint8_t prev_bp = inlay_ui_responsive_width_bucket(prev_view_w);
+            const uint8_t next_bp = inlay_ui_responsive_width_bucket(eff_view_w);
             s->last_view_width_px = eff_view_w;
             s->current_container_width_px = eff_view_w;
             ext(s)->has_view_width = true;

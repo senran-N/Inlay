@@ -9601,6 +9601,232 @@ export function render() {
     return ok;
 }
 
+bool test_wave4_p2_caps_and_fastpath(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    bool ok = true;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("w4p2_view");
+    view.width_px = 4096.f;
+    view.height_px = 2400.f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 4096u;
+    frame.viewport_h = 2400u;
+    frame.dt_seconds = 1.f / 60.f;
+
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto click_pt = [&](InlaySurface *s, float x, float y) {
+        frame.pointer_pos = {x, y};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_down = false; step(s);
+        step(s);
+    };
+    auto has_text = [](InlaySurface *s, const char *needle) {
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const size_t nlen = std::strlen(needle);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (nodes[i].text.chars && nodes[i].text.length == nlen &&
+                std::memcmp(nodes[i].text.chars, needle, nlen) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. NativeVNode zero-alloc fast path preserves nested components, props.actions, and ErrorBoundary
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        ok &= check(s != nullptr, "W4P2-1 create surface");
+        if (s) {
+            static const char kScript[] = R"TSX(
+                function Inner({ label }: { label: string }) {
+                    return <Text id="inner_txt">{label}</Text>;
+                }
+                function ActBtn() {
+                    return <Button id="act_btn">Act</Button>;
+                }
+                function Boom() {
+                    throw new Error('boom');
+                }
+                export function render() {
+                    const pure = <Col><Box><Text>Pure</Text></Box></Col>;
+                    const withChild = <Col><Inner label="NestedOK" /></Col>;
+                    const withAct = <Box actions={<ActBtn />} />;
+                    const cPure = globalThis.__inlay_vnode_clean(pure);
+                    const cChild = globalThis.__inlay_vnode_clean(withChild);
+                    const cAct = globalThis.__inlay_vnode_clean(withAct);
+                    return (
+                        <Col width={400} height={300}>
+                            <Text>{`clean:${cPure}:${cChild}:${cAct}`}</Text>
+                            {pure}
+                            {withChild}
+                            <ErrorBoundary fallback={() => <Text>EB_CAUGHT_OK</Text>}>
+                                <Col><Boom /></Col>
+                            </ErrorBoundary>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}),
+                        "W4P2-1 load NativeVNode fast-path script");
+            step(s);
+            ok &= check(has_text(s, "clean:true:false:false"),
+                        "W4P2-1 __inlay_vnode_clean accepts pure NativeVNode and rejects nested fn / props.actions");
+            ok &= check(has_text(s, "Pure") && has_text(s, "NestedOK") && has_text(s, "EB_CAUGHT_OK"),
+                        "W4P2-1 __inlay_resolve renders pure NativeVNode, nested component, and ErrorBoundary");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 2. <Tabs> beyond 16 disabled mask and beyond 64 rendered tabs
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kScript[] = R"TSX(
+                export function render() {
+                    const [active, setActive] = useState(75);
+                    const items = [];
+                    for (let i = 0; i < 80; ++i) {
+                        items.push({ label: 'T' + i, disabled: (i === 20 || i === 70) });
+                    }
+                    return (
+                        <Col width={4000} height={120}>
+                            <Tabs id="tabs80" items={items} value={active} onChange={(v: number) => setActive(v)} />
+                            <Text>{`tab_active:${active}`}</Text>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}),
+                        "W4P2-2 load 80-tab script");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t tabs_eid = find_surface_eid(nodes, cnt, view.id, "tabs80");
+            const uint32_t tid20 = etch_id_index(tabs_eid, 0x7AB0u + 20u);
+            const uint32_t tid70 = etch_id_index(tabs_eid, 0x7AB0u + 70u);
+            const uint32_t tid72 = etch_id_index(tabs_eid, 0x7AB0u + 72u);
+            const EtchRect b20 = etch_element_bounds(tid20);
+            const EtchRect b70 = etch_element_bounds(tid70);
+            const EtchRect b72 = etch_element_bounds(tid72);
+            const bool have_bounds = (b20.w > 0.f && b70.w > 0.f && b72.w > 0.f);
+            ok &= check(have_bounds, "W4P2-2 <Tabs> renders items past 64 (indices 20, 70, 72 all laid out)");
+            if (have_bounds) {
+                click_pt(s, b20.x + b20.w * 0.5f, b20.y + b20.h * 0.5f);
+                click_pt(s, b70.x + b70.w * 0.5f, b70.y + b70.h * 0.5f);
+                ok &= check(has_text(s, "tab_active:75"),
+                            "W4P2-2 disabled tabs at indices 20 and 70 (past old 16-bit mask) block activation");
+                click_pt(s, b72.x + b72.w * 0.5f, b72.y + b72.h * 0.5f);
+                ok &= check(has_text(s, "tab_active:72"),
+                            "W4P2-2 enabled tab at index 72 (past old 64 cap) activates cleanly");
+            }
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 3. <ToggleGroup multiple> beyond 32 items
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kScript[] = R"TSX(
+                export function render() {
+                    const [vals, setVals] = useState<string[]>(['v0', 'v35']);
+                    const items = [];
+                    for (let i = 0; i < 40; ++i) items.push({ label: 'I' + i, value: 'v' + i });
+                    return (
+                        <Col width={4000} height={120}>
+                            <ToggleGroup id="tg40" multiple items={items} values={vals} onChange={(v: string[]) => setVals(v)} />
+                            <Text>{`tg:${vals.join(',')}`}</Text>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}),
+                        "W4P2-3 load 40-item ToggleGroup");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t tg_eid = find_surface_eid(nodes, cnt, view.id, "tg40");
+            const uint32_t seg36 = etch_id_index(tg_eid, 0xB200u + 36u);
+            const EtchRect b36 = etch_element_bounds(seg36);
+            ok &= check(b36.w > 0.f && b36.h > 0.f, "W4P2-3 <ToggleGroup> renders item #36 past 32 cap");
+            if (b36.w > 0.f) {
+                click_pt(s, b36.x + b36.w * 0.5f, b36.y + b36.h * 0.5f);
+                ok &= check(has_text(s, "tg:v0,v35,v36"),
+                            "W4P2-3 <ToggleGroup multiple> toggles index 36 preserving index 0 and 35");
+            }
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 4. <Menu> >64 items, <DockSpace> >32 panes, and composable <Table> >32 inferred cols + idle sort cache
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kScript[] = R"TSX(
+                export function render() {
+                    const [picked, setPicked] = useState('none');
+                    const menuItems = [];
+                    for (let i = 0; i < 70; ++i) {
+                        menuItems.push(<MenuItem key={i} id={`mi_${i}`} onClick={() => setPicked('M' + i)}>{'Item ' + i}</MenuItem>);
+                    }
+                    const dockPanes = [];
+                    for (let i = 0; i < 36; ++i) {
+                        dockPanes.push(<DockPane key={i} id={`dp_${i}`} title={'P' + i}><Text>{'Pane ' + i}</Text></DockPane>);
+                    }
+                    const cells = [];
+                    for (let i = 0; i < 40; ++i) {
+                        cells.push(<TableCell key={i} id={`tc_${i}`}><Text>{'C' + i}</Text></TableCell>);
+                    }
+                    const tcols = [{ key: 'k', title: 'K', sortable: true }, { key: 'v', title: 'V', numeric: true, sortable: true }];
+                    const trows = [{ k: 'b', v: '20' }, { k: 'a', v: '10' }, { k: 'c', v: '30' }];
+                    return (
+                        <Col width={2400} height={2200}>
+                            <Text>{`picked:${picked}`}</Text>
+                            <DropdownMenu id="menu70" open={true}>
+                                <Button id="m70_trig">Open</Button>
+                                {menuItems}
+                            </DropdownMenu>
+                            <DockSpace id="dock36" width={600} height={200}>{dockPanes}</DockSpace>
+                            <Table id="tbl40" width={2000}><TableRow>{cells}</TableRow></Table>
+                            <Table id="tbl_sort" width={400} height={160} columns={tcols} rows={trows} sortColumn={1} />
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}),
+                        "W4P2-4 load >64 Menu, >32 DockSpace, >32 Table cols");
+            step(s);
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t menu_eid = find_surface_eid(nodes, cnt, view.id, "menu70");
+            const uint32_t popup_id = etch_id_index(menu_eid, 0xE102u);
+            const uint32_t mi68_eid = etch_id_index(popup_id, etch_id("mi_68"));
+            const uint32_t tc39 = find_surface_eid(nodes, cnt, view.id, "tc_39");
+            const EtchRect b_tc39 = etch_element_bounds(tc39);
+            ok &= check(b_tc39.w > 0.f && b_tc39.h > 0.f,
+                        "W4P2-4 composable <Table> lays out inferred column #39 past old 32 cap");
+            const EtchRect b_mi68 = etch_element_bounds(mi68_eid);
+            ok &= check(b_mi68.w > 0.f && b_mi68.h > 0.f,
+                        "W4P2-4 composable <DropdownMenu> lays out MenuItem #68 past old 64 cap");
+            const InlaySurfaceStats st = inlay_surface_stats(s);
+            ok &= check(!st.has_error && st.node_count > 140u,
+                        "W4P2-4 >32 DockPane & idle sortable Table survive multi-frame draw cleanly");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -9927,6 +10153,7 @@ int main(int argc, char **argv) {
     ok &= test_tier2b_production_hardening(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= test_wave4_p0_logic_hardening(context, functional_desc);
     ok &= test_wave4_p1_behavioral_parity(context, functional_desc);
+    ok &= test_wave4_p2_caps_and_fastpath(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

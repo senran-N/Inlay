@@ -1105,6 +1105,12 @@ struct ChoiceItemSpec {
     uint16_t icon_id;
     bool has_icon;
     bool disabled;
+    bool selected;
+};
+
+struct InlayItemEntry {
+    EtchStr label;
+    bool disabled;
 };
 
 struct RadioGroupSpec {
@@ -1125,7 +1131,6 @@ struct ToggleGroupSpec {
     uint32_t item_off;
     uint32_t item_cnt;
     TextSlice value;
-    uint32_t selected_mask;
     bool multiple;
     bool outline;
     TextSlice on_change_action;
@@ -1276,8 +1281,9 @@ struct DiffViewCacheEntry {
 
 struct DockSyncEntry {
     uint32_t element_id;
-    uint32_t known_panes[32];
+    uint32_t* known_panes;
     uint32_t known_pane_count;
+    uint32_t known_pane_cap;
     bool initialized;
     uint64_t applied_layout_hash;
     uint64_t last_layout_hash;
@@ -1432,6 +1438,7 @@ struct TableSortCache {
     int32_t last_controlled_col;
     bool last_controlled_desc;
     uint64_t data_hash;
+    uint64_t tree_revision;
     uint64_t last_used_frame;
 };
 
@@ -1610,7 +1617,6 @@ struct MobileInputProps {
 struct CoreNodeExtra {
     uint32_t flags;         // CoreExtraFlags
     uint16_t flags2;        // CoreExtraFlags2
-    uint16_t tabs_disabled; // Bitmask of disabled tab items (up to 16)
     uint8_t badge_variant;  // BadgeVariant
     TextSlice dbl_action;
     uint32_t dbl_handler;
@@ -1649,7 +1655,7 @@ struct CoreNodeExtra {
     X(ColdVisualStyle,      cold_visuals,        cold_visual_count,        cold_visual_cap) \
     X(ShadowSpec,           shadow_pool,         shadow_pool_count,        shadow_pool_cap) \
     X(GradientSpec,         gradient_pool,       gradient_pool_count,      gradient_pool_cap) \
-    X(EtchStr,              item_pool,           item_pool_count,          item_pool_cap) \
+    X(InlayItemEntry,       item_pool,           item_pool_count,          item_pool_cap) \
     X(EtchGridTrack,        grid_tracks,         grid_track_count,         grid_track_cap) \
     X(CoreNodeExtra,        core_extras,         core_extra_count,         core_extra_cap) \
     X(DocWidgetSpec,        doc_specs,           doc_spec_count,           doc_spec_cap) \
@@ -2117,6 +2123,7 @@ struct HotJsAtoms {
     JSAtom radius;
     JSAtom disabled;
     JSAtom wrap;
+    JSAtom actions;
 };
 
 struct RegisteredFontFamily {
@@ -2593,6 +2600,16 @@ void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const 
 void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,
                                   bool use_layer, WidgetEvents* events);
 
+inline uint8_t inlay_ui_responsive_width_bucket(float w) noexcept {
+    if (w >= 1280.f) return 7u;
+    if (w >= 1024.f) return 6u;
+    if (w >= 840.f)  return 5u;
+    if (w >= 768.f)  return 4u;
+    if (w >= 560.f)  return 3u;
+    if (w >= 480.f)  return 2u;
+    if (w >= 360.f)  return 1u;
+    return 0u;
+}
 void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
 inline void inlay_ui_note_dir_cls(InlaySurface* s) noexcept {
     if (!s) return;
@@ -2614,6 +2631,15 @@ inline void inlay_ui_clear_memo_cache(InlaySurface* s) noexcept {
     e->memo_cache_bytes = 0u;
 }
 void inlay_ui_record_container_width(InlaySurface* s, uint32_t path_id, float width_px) noexcept;
+bool inlay_ui_ensure_node_capacity_for(InlaySurface* s, uint32_t extra);
+bool inlay_ui_ensure_text_space(InlaySurface* s, size_t extra);
+uint32_t inlay_ui_hash_slot_id(uint32_t slot, InlayUiKind kind) noexcept;
+uint32_t inlay_ui_splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev, uint32_t sibling_slot);
+void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
+                                uint32_t node_start, uint32_t cold_start, uint32_t extra_start,
+                                uint32_t text_start, uint32_t handler_start, uint32_t shadow_start,
+                                uint32_t grad_start, uint32_t item_start, uint32_t grid_track_start,
+                                uint32_t resp_hits_start, uint32_t dir_hits_start, bool root_explicit_id) noexcept;
 TextSlice inlay_ui_copy_text_slice(InlaySurface* s, JSValueConst value);
 EtchStr inlay_ui_copy_text(InlaySurface* s, JSValueConst value);
 TextSlice inlay_ui_string_slice_prop(InlaySurface* s, JSValueConst obj, const char* name);

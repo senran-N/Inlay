@@ -15,9 +15,9 @@ You can use **Inlay** in two ways:
 ./build/inlay-dev my-app
 ```
 
-`inlay-dev init` creates an entry `index.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts` so VS Code / Cursor / Zed give full TypeScript autocomplete out of the box — with **no `npm install` or `node_modules`**.
+`inlay-dev init` creates `app.tsx`, `components/MetricCard.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts` so VS Code / Cursor / Zed give full TypeScript autocomplete out of the box — with **no `npm install` or `node_modules`**.
 
-### 2. Edit `my-app/index.tsx` Live
+### 2. Edit `my-app/app.tsx` Live
 
 Save changes in your editor while `inlay-dev` is running; the staged HMR VM reloads in place while preserving your `useState` values:
 
@@ -212,7 +212,7 @@ inlay-dev serve ./my-app --port 8787 --transpile
 
 A bundle includes the project's script files, with paths relative to the project root. Add the file to the Android APK assets or iOS app bundle and load it using `inlay_surface_load_bundle_file`. On Android pass the asset-relative name. On iOS pass the path resolved from the app bundle.
 
-For wireless reload, have the development host poll `/manifest.json`, fetch `/bundle.inlaybundle` when the revision changes, and call `inlay_surface_load_bundle` on the surface thread between frames. The server checks source timestamps and sizes when either endpoint is requested. Apply the new revision after a successful load. The loader retains the current UI and hook state if staging fails. A successful reload migrates serializable values held by `useState`. Values tied to the previous VM, such as functions, initialize in the new VM. The development server serves source over plain HTTP, so run it on a trusted LAN.
+The included mobile template (`platforms/shared/mobile_host.cpp`) supports startup bundle pulls in Debug builds when `INLAY_DEV_SERVER_URL` is set (defaulting the request path to `/app.inlaybundle` and falling back to the packaged `app.inlaybundle` asset). Custom development hosts that want continuous wireless reload can poll `/manifest.json`, fetch `/bundle.inlaybundle` (or `/app.inlaybundle`) when the revision changes, and call `inlay_surface_load_bundle` on the surface thread between frames. The server checks source timestamps and sizes when either endpoint is requested. Apply the new revision after a successful load. The loader retains the current UI and hook state if staging fails. A successful reload migrates serializable values held by `useState`. Values tied to the previous VM, such as functions, initialize in the new VM. The development server serves source over plain HTTP, so run it on a trusted LAN.
 
 Create native portals in `INLAY_PORTAL_MODE_UNDERLAY` with the platform backend and its options as `backend_user_data`. The app's native surface must allow the portal beneath it to show through.
 
