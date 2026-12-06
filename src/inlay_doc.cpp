@@ -64,8 +64,9 @@ uint32_t line_start_of(const char* src, uint32_t pos, uint32_t min_pos) noexcept
 }
 
 uint32_t line_end_of(const char* src, uint32_t pos, uint32_t max_pos) noexcept {
- while (pos < max_pos && src[pos] != '\n') ++pos;
- return pos;
+ if (pos >= max_pos) return max_pos;
+ const void* nl = std::memchr(src + pos, '\n', max_pos - pos);
+ return nl ? uint32_t(static_cast<const char*>(nl) - src) : max_pos;
 }
 
 uint32_t line_end_with_nl(const char* src, uint32_t pos, uint32_t max_pos) noexcept {
@@ -407,9 +408,6 @@ struct MdFrame {
  uint32_t first_text_off, last_text_end;
  uint32_t own_first_off, own_last_end;
  bool has_text, has_own_text;
- uint32_t img_count, non_img_count;
- bool in_img;
- uint32_t img_alt_off, img_alt_len, img_src_off, img_src_len;
  uint32_t code_pool_off, code_pool_len;
  uint32_t lang_off, lang_len;
  char fence_char;
@@ -424,16 +422,54 @@ struct MdBuilder {
  uint32_t scan_cursor;
  AstExtra* extras;
  uint32_t extra_cap;
+ bool extras_heap;
  MdFrame* stack;
  uint32_t sp, stack_cap;
+ bool stack_heap;
  uint16_t quote_depth, list_depth;
  bool failed;
+ MdFrame inline_stack[16];
+ AstExtra inline_extras[64];
 
  bool ensure_extra(uint32_t rel_idx) noexcept {
   if (rel_idx < extra_cap) return true;
   const uint32_t old_cap = extra_cap;
-  if (!inlay_grow_pod(extras, extra_cap, rel_idx + 1u, 64u, max_bytes)) { failed = true; return false; }
+  if (!extras_heap) {
+   uint32_t cap = 128u;
+   while (cap <= rel_idx) {
+    if (cap > max_bytes / 2u) { cap = rel_idx + 1u; break; }
+    cap *= 2u;
+   }
+   auto* mem = static_cast<AstExtra*>(SDL_malloc(size_t(cap) * sizeof(AstExtra)));
+   if (!mem) { failed = true; return false; }
+   if (old_cap > 0u) std::memcpy(mem, extras, size_t(old_cap) * sizeof(AstExtra));
+   std::memset(mem + old_cap, 0, size_t(cap - old_cap) * sizeof(AstExtra));
+   extras = mem;
+   extra_cap = cap;
+   extras_heap = true;
+   return true;
+  }
+  if (!inlay_grow_pod(extras, extra_cap, rel_idx + 1u, 128u, max_bytes)) { failed = true; return false; }
   std::memset(extras + old_cap, 0, size_t(extra_cap - old_cap) * sizeof(AstExtra));
+  return true;
+ }
+
+ bool ensure_stack(uint32_t needed, uint32_t max_frames) noexcept {
+  if (needed <= stack_cap) return true;
+  if (needed > max_frames) { failed = true; return false; }
+  if (!stack_heap) {
+   uint32_t cap = 32u;
+   while (cap < needed && cap < max_frames) cap *= 2u;
+   if (cap > max_frames) cap = max_frames;
+   auto* mem = static_cast<MdFrame*>(SDL_malloc(size_t(cap) * sizeof(MdFrame)));
+   if (!mem) { failed = true; return false; }
+   if (sp > 0u) std::memcpy(mem, stack, size_t(sp) * sizeof(MdFrame));
+   stack = mem;
+   stack_cap = cap;
+   stack_heap = true;
+   return true;
+  }
+  if (!inlay_grow_pod(stack, stack_cap, needed, 32u, max_frames)) { failed = true; return false; }
   return true;
  }
 
@@ -445,6 +481,60 @@ struct MdBuilder {
   return sp ? doc->ast_nodes[stack[sp - 1u].ast_idx].alert_kind : uint8_t(INLAY_ALERT_NONE);
  }
 };
+
+struct StandaloneImgProbe {
+ const char* doc_src;
+ uint32_t doc_size;
+ uint32_t img_count, non_img_count;
+ bool in_img;
+ uint32_t alt_off, alt_len, src_off, src_len;
+};
+
+int img_probe_enter_block(MD_BLOCKTYPE, void*, void*) { return 0; }
+int img_probe_leave_block(MD_BLOCKTYPE, void*, void*) { return 0; }
+
+int img_probe_enter_span(MD_SPANTYPE type, void* detail, void* userdata) {
+ auto* p = static_cast<StandaloneImgProbe*>(userdata);
+ if (type == MD_SPAN_IMG) {
+  ++p->img_count;
+  p->in_img = true;
+  p->alt_off = UINT32_MAX;
+  p->alt_len = 0u;
+  const auto* det = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
+  if (det && det->src.text && det->src.text >= p->doc_src && det->src.text + det->src.size <= p->doc_src + p->doc_size) {
+   p->src_off = uint32_t(det->src.text - p->doc_src);
+   p->src_len = det->src.size;
+  }
+ } else if (!p->in_img) {
+  ++p->non_img_count;
+ }
+ return 0;
+}
+
+int img_probe_leave_span(MD_SPANTYPE type, void*, void* userdata) {
+ auto* p = static_cast<StandaloneImgProbe*>(userdata);
+ if (type == MD_SPAN_IMG) p->in_img = false;
+ return 0;
+}
+
+int img_probe_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
+ auto* p = static_cast<StandaloneImgProbe*>(userdata);
+ if (!text || !size) return 0;
+ if (p->in_img) {
+  if (text >= p->doc_src && text + size <= p->doc_src + p->doc_size) {
+   const uint32_t off = uint32_t(text - p->doc_src);
+   if (p->alt_off == UINT32_MAX) {
+    p->alt_off = off;
+    p->alt_len = size;
+   } else {
+    p->alt_len = (off + size) - p->alt_off;
+   }
+  }
+ } else if (type != MD_TEXT_SOFTBR) {
+  ++p->non_img_count;
+ }
+ return 0;
+}
 
 void propagate_range_up(MdBuilder* b, uint32_t off, uint32_t end) noexcept {
  for (uint32_t i = 0; i < b->sp; ++i) {
@@ -465,7 +555,7 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
  // The public block metadata stores depth in uint16_t. Include the document frame and depth-zero blocks.
  constexpr uint32_t max_frames = uint32_t(UINT16_MAX) + 2u;
  if (((type == MD_BLOCK_QUOTE || type == MD_BLOCK_ADMONITION) && b->quote_depth == UINT16_MAX) ||
-     !inlay_grow_pod(b->stack, b->stack_cap, b->sp + 1u, 16u, max_frames)) {
+     !b->ensure_stack(b->sp + 1u, max_frames)) {
   b->failed = true;
   return -1;
  }
@@ -594,43 +684,7 @@ int md_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
  return 0;
 }
 
-int md_enter_span(MD_SPANTYPE type, void* detail, void* userdata) {
- auto* b = static_cast<MdBuilder*>(userdata);
- if (!b->sp) return 0;
- auto& f = b->stack[b->sp - 1u];
- if (f.type == MD_BLOCK_P) {
-  if (type == MD_SPAN_IMG) {
-   ++f.img_count;
-   f.in_img = true;
-   f.img_alt_off = UINT32_MAX;
-   f.img_alt_len = 0;
-   const auto* det = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
-   if (det && det->src.text) {
-    const char* base = b->doc->source;
-    if (det->src.text >= base && det->src.text + det->src.size <= base + b->doc->source_size) {
-     f.img_src_off = uint32_t(det->src.text - base);
-     f.img_src_len = det->src.size;
-     propagate_range_up(b, f.img_src_off, f.img_src_off + f.img_src_len);
-    }
-   }
-  } else if (!f.in_img) {
-   ++f.non_img_count;
-  }
- }
- return 0;
-}
-
-int md_leave_span(MD_SPANTYPE type, void*, void* userdata) {
- auto* b = static_cast<MdBuilder*>(userdata);
- if (!b->sp) return 0;
- auto& f = b->stack[b->sp - 1u];
- if (f.type == MD_BLOCK_P && type == MD_SPAN_IMG) {
-  f.in_img = false;
- }
- return 0;
-}
-
-int md_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
+int md_text(MD_TEXTTYPE, const MD_CHAR* text, MD_SIZE size, void* userdata) {
  auto* b = static_cast<MdBuilder*>(userdata);
  if (b->failed || !b->sp || !text || !size) return 0;
  auto& f = b->stack[b->sp - 1u];
@@ -648,21 +702,6 @@ int md_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
   }
   if (in_src) propagate_range_up(b, off, off + size);
   return 0;
- }
-
- if (f.type == MD_BLOCK_P) {
-  if (f.in_img) {
-   if (in_src) {
-    if (f.img_alt_off == UINT32_MAX) {
-     f.img_alt_off = off;
-     f.img_alt_len = size;
-    } else {
-     f.img_alt_len = (off + size) - f.img_alt_off;
-    }
-   }
-  } else if (type != MD_TEXT_SOFTBR) {
-   ++f.non_img_count;
-  }
  }
 
  if (in_src) {
@@ -700,6 +739,37 @@ bool list_children_are_simple(MdBuilder* b, const InlayAstNode& list) noexcept {
    else if ((kind != InlayAstUl && kind != InlayAstOl) || !b->extra_for(child).pure_list) return false;
   }
  }
+ return true;
+}
+
+static bool try_promote_standalone_md_image(const MdBuilder* b, uint32_t a, uint32_t le,
+                                            InlayAstNode& node, AstExtra& ex) noexcept {
+ const char* src = b->doc->source;
+ uint32_t c = le;
+ if (c > a && src[c - 1u] == '\r') --c;
+ while (c > a && (src[c - 1u] == ' ' || src[c - 1u] == '\t')) --c;
+ if (c - a < 5u || src[c - 1u] != ')') return false;
+ StandaloneImgProbe probe = {};
+ probe.doc_src = src;
+ probe.doc_size = b->doc->source_size;
+ probe.alt_off = UINT32_MAX;
+ MD_PARSER ip = {};
+ ip.abi_version = 0;
+ ip.flags = MD_FLAG_NOINDENTEDCODEBLOCKS | MD_FLAG_NOHTMLBLOCKS;
+ ip.enter_block = img_probe_enter_block;
+ ip.leave_block = img_probe_leave_block;
+ ip.enter_span = img_probe_enter_span;
+ ip.leave_span = img_probe_leave_span;
+ ip.text = img_probe_text;
+ if (md_parse(src + a, c - a, &ip, &probe) != 0 ||
+     probe.img_count != 1u || probe.non_img_count != 0u || probe.src_len == 0u) {
+  return false;
+ }
+ node.kind = InlayAstImage;
+ ex.content_off = probe.alt_off != UINT32_MAX ? probe.alt_off : a + 2u;
+ ex.content_len = probe.alt_off != UINT32_MAX ? probe.alt_len : 0u;
+ ex.img_src_off = probe.src_off;
+ ex.img_src_len = probe.src_len;
  return true;
 }
 
@@ -906,38 +976,27 @@ int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
   ex.content_off = ls;
   ex.content_len = after - ls;
   ex.closed_nl = le < b->seg_end;
-  // Promote standalone ![alt](src) top-level paragraph to INLAY_IMAGE.
-  if (type == MD_BLOCK_P && node.quote_depth == 0u && node.list_depth == 0u &&
-      f.img_count == 1u && f.non_img_count == 0u && f.img_src_len > 0u) {
-   uint32_t line_len = le - ls;
-   if (line_len && src[le - 1u] == '\r') --line_len;
-   uint32_t a = ls, c = ls + line_len;
-   while (a < c && (src[a] == ' ' || src[a] == '\t')) ++a;
-   while (c > a && (src[c - 1u] == ' ' || src[c - 1u] == '\t')) --c;
-   if (c - a >= 5u && src[a] == '!' && src[a + 1u] == '[' && src[c - 1u] == ')') {
-    node.kind = InlayAstImage;
-    ex.content_off = f.img_alt_off != UINT32_MAX ? f.img_alt_off : a + 2u;
-    ex.content_len = f.img_alt_off != UINT32_MAX ? f.img_alt_len : 0u;
-    ex.img_src_off = f.img_src_off;
-    ex.img_src_len = f.img_src_len;
-   }
-  }
-  // Promote standalone HTML <img src="..." alt="..." /> (optionally wrapped in <p>/<div>/<center>) to INLAY_IMAGE.
-  if (node.kind != InlayAstImage && node.quote_depth == 0u && node.list_depth == 0u) {
-   uint32_t a = ls, c = le;
+  if (node.quote_depth == 0u && node.list_depth == 0u) {
    auto is_ws_ch = [](char ch) noexcept { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
-   auto ci_eq = [](const char* p, uint32_t n, const char* lit) noexcept {
-    uint32_t k = 0u;
-    while (lit[k] && k < n) {
-     char ch = p[k];
-     if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
-     if (ch != lit[k]) return false;
-     ++k;
-    }
-    return lit[k] == '\0' && k == n;
-   };
-   while (a < c && is_ws_ch(src[a])) ++a;
-   while (c > a && is_ws_ch(src[c - 1u])) --c;
+   uint32_t a = ls;
+   while (a < le && is_ws_ch(src[a])) ++a;
+   const char lead_ch = (a < le) ? src[a] : '\0';
+   if (type == MD_BLOCK_P && lead_ch == '!' && a + 1u < le && src[a + 1u] == '[') {
+    try_promote_standalone_md_image(b, a, le, node, ex);
+   }
+   if (node.kind != InlayAstImage && lead_ch == '<') {
+    uint32_t c = le;
+    auto ci_eq = [](const char* p, uint32_t n, const char* lit) noexcept {
+     uint32_t k = 0u;
+     while (lit[k] && k < n) {
+      char ch = p[k];
+      if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+      if (ch != lit[k]) return false;
+      ++k;
+     }
+     return lit[k] == '\0' && k == n;
+    };
+    while (c > a && is_ws_ch(src[c - 1u])) --c;
    // Unwrap one optional outer container tag (<p ...>...</p>, <div ...>...</div>, <center>...</center>).
    if (c - a >= 7u && src[a] == '<' && src[c - 1u] == '>') {
     uint32_t t0 = a + 1u, t1 = t0;
@@ -1129,6 +1188,7 @@ int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
      }
     }
     SDL_free(tbuf);
+   }
    }
   }
   if (after > b->scan_cursor) b->scan_cursor = after;
@@ -1515,16 +1575,22 @@ void run_md4c_segment(InlayDoc* d, uint32_t seg_start, uint32_t seg_end, bool at
  builder.at_eof = at_eof;
  builder.ast_base = d->ast_node_count;
  builder.scan_cursor = seg_start;
+ builder.stack = builder.inline_stack;
+ builder.stack_cap = 16u;
+ builder.extras = builder.inline_extras;
+ builder.extra_cap = 64u;
+
+ const uint32_t seg_len = seg_end - seg_start;
+ (void)seg_len;
 
  MD_PARSER parser = {};
  parser.abi_version = 0;
- parser.flags = MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH |
-                MD_FLAG_TASKLISTS | MD_FLAG_ADMONITIONS | MD_FLAG_HIGHLIGHT |
-                MD_FLAG_NOINDENTEDCODEBLOCKS;
+ parser.flags = MD_FLAG_TABLES | MD_FLAG_TASKLISTS | MD_FLAG_ADMONITIONS |
+                MD_FLAG_NOINDENTEDCODEBLOCKS | MD_FLAG_BLOCKONLY;
  parser.enter_block = md_enter_block;
  parser.leave_block = md_leave_block;
- parser.enter_span = md_enter_span;
- parser.leave_span = md_leave_span;
+ parser.enter_span = nullptr;
+ parser.leave_span = nullptr;
  parser.text = md_text;
 
  const int rc = md_parse(d->source + seg_start, seg_end - seg_start, &parser, &builder);
@@ -1535,33 +1601,49 @@ void run_md4c_segment(InlayDoc* d, uint32_t seg_start, uint32_t seg_end, bool at
    idx = next_ast_node(d->ast_nodes, root, idx, descend);
   }
  }
- SDL_free(builder.stack);
- SDL_free(builder.extras);
+ if (builder.stack_heap) SDL_free(builder.stack);
+ if (builder.extras_heap) SDL_free(builder.extras);
 }
 
 bool has_blank_line_between(const char* src, uint32_t from, uint32_t to, uint32_t* out_after_blank) noexcept {
- uint32_t p = from;
- while (p < to) {
-  const uint32_t e = line_end_of(src, p, to);
-  if (e >= to) return false;
-  uint32_t l = e - p;
-  if (l && src[e - 1u] == '\r') --l;
-  const uint32_t after = e + 1u;
-  if (is_blank_line(src + p, l)) {
-   // Consume any consecutive complete blank lines
-   uint32_t cur = after;
-   while (cur < to) {
-    const uint32_t ce = line_end_of(src, cur, to);
-    if (ce >= to) break;
-    uint32_t cl = ce - cur;
-    if (cl && src[ce - 1u] == '\r') --cl;
-    if (!is_blank_line(src + cur, cl)) break;
-    cur = ce + 1u;
-   }
-   if (out_after_blank) *out_after_blank = cur;
-   return true;
+ if (from >= to) return false;
+ const char c0 = src[from];
+ if (c0 != '\n' && c0 != '\r' && c0 != ' ' && c0 != '\t') return false;
+ if (c0 == '\n') {
+  uint32_t cur = from + 1u;
+  while (cur < to) {
+   const char cn = src[cur];
+   if (cn != '\n' && cn != '\r' && cn != ' ' && cn != '\t') break;
+   if (cn == '\n') { ++cur; continue; }
+   const uint32_t ce = line_end_of(src, cur, to);
+   if (ce >= to) break;
+   uint32_t cl = ce - cur;
+   if (cl && src[ce - 1u] == '\r') --cl;
+   if (!is_blank_line(src + cur, cl)) break;
+   cur = ce + 1u;
   }
-  return false;
+  if (out_after_blank) *out_after_blank = cur;
+  return true;
+ }
+ const uint32_t e = line_end_of(src, from, to);
+ if (e >= to) return false;
+ uint32_t l = e - from;
+ if (l && src[e - 1u] == '\r') --l;
+ if (is_blank_line(src + from, l)) {
+  uint32_t cur = e + 1u;
+  while (cur < to) {
+   const char cn = src[cur];
+   if (cn != '\n' && cn != '\r' && cn != ' ' && cn != '\t') break;
+   if (cn == '\n') { ++cur; continue; }
+   const uint32_t ce = line_end_of(src, cur, to);
+   if (ce >= to) break;
+   uint32_t cl = ce - cur;
+   if (cl && src[ce - 1u] == '\r') --cl;
+   if (!is_blank_line(src + cur, cl)) break;
+   cur = ce + 1u;
+  }
+  if (out_after_blank) *out_after_blank = cur;
+  return true;
  }
  return false;
 }
@@ -1584,7 +1666,30 @@ PoolOffsets* collect_suffix_pool_offsets(const InlayDoc* d, uint32_t first) noex
  return offsets;
 }
 
-void parse_tail(InlayDoc* d) noexcept {
+static bool blank_line_breaks_top_level(const char* src, uint32_t size, uint32_t after_blank,
+                                        uint32_t* out_next_nonblank) noexcept {
+ uint32_t nb = after_blank;
+ while (nb < size) {
+  const uint32_t nbe = line_end_of(src, nb, size);
+  uint32_t nbl = nbe - nb;
+  if (nbl && src[nbe - 1u] == '\r') --nbl;
+  if (!is_blank_line(src + nb, nbl)) break;
+  if (nbe >= size) { nb = size; break; }
+  nb = nbe + 1u;
+ }
+ if (nb >= size) return false;
+ const uint32_t nbe = line_end_of(src, nb, size);
+ uint32_t nbl = nbe - nb;
+ if (nbl && src[nbe - 1u] == '\r') --nbl;
+ const char nc = src[nb];
+ if (nbe >= size || nc == ' ' || nc == '\t' || is_list_starter_line(src + nb, nbl)) return false;
+ if (out_next_nonblank) *out_next_nonblank = nb;
+ return true;
+}
+
+void parse_tail(InlayDoc* d, uint32_t ref_scan_from = UINT32_MAX) noexcept {
+ bool check_refs = ref_scan_from < d->source_size;
+restart_parse_tail:
  if (d->has_ref_defs && d->tail_start == 0u) {
   d->ast_text_size = 0;
   scan_ref_defs(d);
@@ -1599,6 +1704,7 @@ void parse_tail(InlayDoc* d) noexcept {
  uint32_t pos = d->tail_start;
  uint32_t md_seg_start = pos;
  bool in_code = false;
+ bool seg_has_html = false;
  char fence_ch = 0;
  uint32_t fence_len = 0;
 
@@ -1611,25 +1717,260 @@ void parse_tail(InlayDoc* d) noexcept {
   const uint32_t after = full ? end + 1u : end;
 
   if (in_code) {
-   if (is_code_fence_close(line, len, fence_ch, fence_len)) in_code = false;
-   pos = after;
-   continue;
-  }
-
-  if (is_code_fence_open(line, len, &fence_ch, &fence_len, nullptr)) {
-   in_code = true;
+   uint32_t ci = 0;
+   while (ci < len && ci < 3u && line[ci] == ' ') ++ci;
+   if (ci < len && line[ci] == fence_ch && is_code_fence_close(line, len, fence_ch, fence_len)) in_code = false;
    pos = after;
    continue;
   }
 
   uint32_t ind = 0;
   while (ind < len && ind < 3u && line[ind] == ' ') ++ind;
-  const char* s = line + ind;
   const uint32_t n = len - ind;
+  if (n == 0u) {
+   if (pos == md_seg_start) {
+    md_seg_start = after;
+   } else if (full && !seg_has_html) {
+    uint32_t nb = 0u;
+    if (blank_line_breaks_top_level(d->source, d->source_size, after, &nb)) {
+     run_md4c_segment(d, md_seg_start, after, false);
+     md_seg_start = nb;
+     seg_has_html = false;
+     pos = nb;
+     continue;
+    }
+   }
+   pos = after;
+   continue;
+  }
+  const char* s = line + ind;
+  const char lead = s[0];
+  if (pos > md_seg_start && lead == '<') seg_has_html = true;
+
+  if (pos == md_seg_start) {
+   const uint8_t ulead = static_cast<uint8_t>(lead);
+   if (ind == 0u && full &&
+       ((ulead >= 'A' && ulead <= 'Z') || (ulead >= 'a' && ulead <= 'z') || ulead >= 0x80u) &&
+       after < d->source_size &&
+       (d->source[after] == '\n' ||
+        (d->source[after] == '\r' && after + 1u < d->source_size && d->source[after + 1u] == '\n'))) {
+    InlayBlock blk = {};
+    blk.kind = INLAY_PARAGRAPH;
+    blk.offset = pos;
+    blk.length = after - pos;
+    blk.content_offset = pos;
+    blk.content_length = after - pos;
+    blk.complete = true;
+    blk.parent_index = -1;
+    blk.task_mark_offset = UINT32_MAX;
+    emit_block(d, blk, {-1, 0, 0, 0, 0});
+    pos = after;
+    md_seg_start = after;
+    continue;
+   }
+
+   if (lead == '#') {
+    uint32_t h = 0u;
+    while (h < n && h < 7u && s[h] == '#') ++h;
+    if (h >= 1u && h <= 6u && h < n && (s[h] == ' ' || s[h] == '\t')) {
+     const uint32_t co = pos + ind + h + 1u;
+     const uint32_t ce = pos + len;
+     bool has_non_hash = false;
+     for (uint32_t k = co; k < ce; ++k) {
+      if (d->source[k] != ' ' && d->source[k] != '\t' && d->source[k] != '#') {
+       has_non_hash = true;
+       break;
+      }
+     }
+     if (has_non_hash) {
+      InlayBlock blk = {};
+      blk.kind = INLAY_HEADING;
+      blk.offset = pos;
+      blk.length = after - pos;
+      blk.content_offset = co;
+      blk.content_length = ce - co;
+      blk.level = uint16_t(h);
+      blk.complete = full;
+      blk.parent_index = -1;
+      blk.task_mark_offset = UINT32_MAX;
+      emit_block(d, blk, {-1, 0, 0, 0, 0});
+      pos = after;
+      md_seg_start = after;
+      continue;
+     }
+    }
+   }
+
+   if ((lead == '`' || lead == '~') && is_code_fence_open(line, len, &fence_ch, &fence_len, nullptr)) {
+    uint32_t lo = ind + fence_len;
+    uint32_t le_trim = len;
+    while (lo < le_trim && line[lo] == ' ') ++lo;
+    while (le_trim > lo && line[le_trim - 1u] == ' ') --le_trim;
+    uint32_t lang_end = lo;
+    bool simple_lang = true;
+    while (lang_end < le_trim && line[lang_end] != ' ' && line[lang_end] != '\t') {
+     if (line[lang_end] == '\\' || line[lang_end] == '&') { simple_lang = false; break; }
+     ++lang_end;
+    }
+    if (simple_lang) {
+     const uint32_t lang_off = (lang_end > lo) ? (pos + lo) : 0u;
+     const uint32_t lang_len = lang_end - lo;
+     const uint32_t after_open = after;
+     uint32_t content_len = 0u;
+     uint32_t block_end = after_open;
+     bool closed_nl = false;
+     uint32_t scan = after_open;
+     while (scan < d->source_size) {
+      const uint32_t ce = line_end_of(d->source, scan, d->source_size);
+      uint32_t cl = ce - scan;
+      if (cl && d->source[ce - 1u] == '\r') --cl;
+      const uint32_t cafter = ce < d->source_size ? ce + 1u : ce;
+      uint32_t ci = 0u;
+      while (ci < cl && ci < 3u && d->source[scan + ci] == ' ') ++ci;
+      if (ci < cl && d->source[scan + ci] == fence_ch && is_code_fence_close(d->source + scan, cl, fence_ch, fence_len)) {
+       content_len = scan - after_open;
+       block_end = cafter;
+       closed_nl = ce < d->source_size;
+       break;
+      }
+      content_len = cafter - after_open;
+      block_end = cafter;
+      scan = cafter;
+     }
+     InlayBlock blk = {};
+     blk.kind = INLAY_CODE_BLOCK;
+     blk.offset = pos;
+     blk.length = block_end - pos;
+     blk.content_offset = after_open;
+     blk.content_length = content_len;
+     blk.language_offset = lang_off;
+     blk.language_length = lang_len;
+     blk.level = uint16_t(fence_len);
+     blk.complete = closed_nl;
+     blk.parent_index = -1;
+     blk.task_mark_offset = UINT32_MAX;
+     emit_block(d, blk, {-1, 0, 0, 0, 0});
+     pos = block_end;
+     md_seg_start = block_end;
+     continue;
+    }
+   }
+
+   if (ind == 0u && full && (lead == '-' || lead == '*' || lead == '+') && n >= 2u && s[1] == ' ') {
+    const char marker = lead;
+    uint32_t scan = pos;
+    uint32_t item_count = 0u;
+    bool any_task = false;
+    bool ok_fast_list = true;
+    bool closed_by_blank = false;
+    const uint32_t first_li = d->list_item_count;
+    while (scan < d->source_size) {
+     const uint32_t le = line_end_of(d->source, scan, d->source_size);
+     const bool lfull = le < d->source_size;
+     uint32_t ll = le - scan;
+     if (ll && d->source[le - 1u] == '\r') --ll;
+     const uint32_t lafter = lfull ? le + 1u : le;
+     const char* lp = d->source + scan;
+     if (is_blank_line(lp, ll)) {
+      if (!lfull || !blank_line_breaks_top_level(d->source, d->source_size, lafter, nullptr)) {
+       ok_fast_list = false;
+      } else {
+       closed_by_blank = true;
+      }
+      break;
+     }
+     if (!lfull || ll < 3u || lp[0] != marker || lp[1] != ' ' || is_thematic_break_line(lp, ll)) {
+      ok_fast_list = false;
+      break;
+     }
+     uint32_t body = 2u;
+     while (body < ll && lp[body] == ' ') ++body;
+     bool is_task = false;
+     bool checked = false;
+     uint32_t task_off = UINT32_MAX;
+     if (body + 3u <= ll && body <= 4u && lp[body] == '[' &&
+         (lp[body + 1u] == 'x' || lp[body + 1u] == 'X' || lp[body + 1u] == ' ') &&
+         lp[body + 2u] == ']' && (body + 3u == ll || lp[body + 3u] == ' ' || lp[body + 3u] == '\t')) {
+      is_task = true;
+      checked = (lp[body + 1u] == 'x' || lp[body + 1u] == 'X');
+      task_off = scan + body + 1u;
+      body += 3u;
+      while (body < ll && (lp[body] == ' ' || lp[body] == '\t')) ++body;
+     }
+     if (body >= ll) { ok_fast_list = false; break; }
+     const uint8_t bc = static_cast<uint8_t>(lp[body]);
+     if (!((bc >= 'A' && bc <= 'Z') || (bc >= 'a' && bc <= 'z') || (bc >= '0' && bc <= '9') || bc >= 0x80u)) {
+      ok_fast_list = false;
+      break;
+     }
+     if (!reserve_list_items(d, d->list_item_count + 1u)) { ok_fast_list = false; break; }
+     InlayListItemMeta m = {};
+     m.line_offset = scan;
+     m.line_length = lafter - scan;
+     m.content_offset = scan;
+     m.content_length = lafter - scan;
+     m.ordinal = 0u;
+     m.task_mark_offset = task_off;
+     m.ast_index = -1;
+     m.list_depth = 1u;
+     m.ordered = 0u;
+     m.is_task = is_task ? 1u : 0u;
+     m.checked = checked ? 1u : 0u;
+     d->list_items[d->list_item_count++] = m;
+     if (is_task) any_task = true;
+     ++item_count;
+     scan = lafter;
+    }
+    if (ok_fast_list && closed_by_blank && item_count > 0u) {
+     InlayBlock blk = {};
+     blk.kind = any_task ? INLAY_TASK_LIST : INLAY_LIST;
+     blk.offset = pos;
+     blk.length = scan - pos;
+     blk.content_offset = pos;
+     blk.content_length = scan - pos;
+     blk.list_depth = 1u;
+     if (any_task) blk.flags |= INLAY_BLOCK_FLAG_TASK;
+     blk.complete = true;
+     blk.parent_index = -1;
+     blk.task_mark_offset = UINT32_MAX;
+     emit_block(d, blk, {-1, first_li, item_count, 0, 0});
+     pos = scan;
+     md_seg_start = scan;
+     continue;
+    }
+    d->list_item_count = first_li;
+   }
+  }
+
+  if (lead == '<') seg_has_html = true;
+  if (lead != '`' && lead != '~' && lead != '$' && lead != '\\' && lead != '<' && lead != '[') {
+   pos = after;
+   continue;
+  }
+
+  if ((lead == '`' || lead == '~') && is_code_fence_open(line, len, &fence_ch, &fence_len, nullptr)) {
+   in_code = true;
+   pos = after;
+   continue;
+  }
+
+  if (check_refs && pos >= ref_scan_from && lead == '[' && line_looks_like_ref_def(line, len)) {
+   d->has_ref_defs = true;
+   d->frozen_count = 0;
+   d->frozen_ast_count = 0;
+   d->frozen_list_item_count = 0;
+   d->frozen_ast_text_size = 0;
+   d->tail_start = 0;
+   for (uint32_t vi = 0; vi < d->view_count; ++vi) {
+    d->views[vi].width = 0;
+   }
+   check_refs = false;
+   goto restart_parse_tail;
+  }
 
   // Special block 1: Display math block ($$ ... $$ or \[ ... \])
-  if (starts(s, n, "$$") || starts(s, n, "\\[")) {
-   if (pos > md_seg_start) run_md4c_segment(d, md_seg_start, pos, false);
+  if ((lead == '$' || lead == '\\') && (starts(s, n, "$$") || starts(s, n, "\\["))) {
+   if (pos > md_seg_start) { run_md4c_segment(d, md_seg_start, pos, false); seg_has_html = false; }
    const bool bracket = s[0] == '\\';
    const char* close = bracket ? "\\]" : "$$";
    const uint32_t open_off = pos;
@@ -1687,8 +2028,8 @@ void parse_tail(InlayDoc* d) noexcept {
   }
 
   // Special block 2: <details> ... </details>
-  if (starts(s, n, "<details")) {
-   if (pos > md_seg_start) run_md4c_segment(d, md_seg_start, pos, false);
+  if (lead == '<' && starts(s, n, "<details")) {
+   if (pos > md_seg_start) { run_md4c_segment(d, md_seg_start, pos, false); seg_has_html = false; }
    const uint32_t open_off = pos;
    uint32_t block_end = after;
    bool closed = false;
@@ -1734,8 +2075,9 @@ void parse_tail(InlayDoc* d) noexcept {
 
   // Special block 3: Footnote definition [^label]: body (+ 2-space/tab continuation lines)
   uint32_t fn_ind = 0, fn_lbl_off = 0, fn_lbl_len = 0, fn_body_off = 0;
-  if (is_footnote_def_line(line, len, &fn_ind, &fn_lbl_off, &fn_lbl_len, &fn_body_off)) {
-   if (pos > md_seg_start) run_md4c_segment(d, md_seg_start, pos, false);
+  if (lead == '[' && n >= 4u && s[1] == '^' &&
+      is_footnote_def_line(line, len, &fn_ind, &fn_lbl_off, &fn_lbl_len, &fn_body_off)) {
+   if (pos > md_seg_start) { run_md4c_segment(d, md_seg_start, pos, false); seg_has_html = false; }
    const uint32_t open_off = pos;
    uint32_t block_end = after;
    uint32_t scan = after;
@@ -1784,16 +2126,11 @@ void parse_tail(InlayDoc* d) noexcept {
  // Finalize `complete` flags for newly parsed blocks and advance incremental freeze boundary.
  for (uint32_t i = start_blocks; i < d->block_count; ++i) {
   auto& blk = d->blocks[i];
-  const uint32_t blk_end = blk.offset + blk.length;
-  const bool has_next = (i + 1u < d->block_count);
-  uint32_t after_blank = blk_end;
-  const bool blank_after = has_blank_line_between(d->source, blk_end, d->source_size, &after_blank);
-  if (!blk.complete) {
-   if (blk.kind == INLAY_CODE_BLOCK || blk.kind == INLAY_MATH_BLOCK || blk.kind == INLAY_DETAILS) {
-    // Only complete when explicitly closed with trailing newline (already set above).
-   } else if (has_next || blank_after) {
-    blk.complete = true;
-   }
+  if (blk.complete || blk.kind == INLAY_CODE_BLOCK || blk.kind == INLAY_MATH_BLOCK || blk.kind == INLAY_DETAILS) {
+   continue;
+  }
+  if (i + 1u < d->block_count || has_blank_line_between(d->source, blk.offset + blk.length, d->source_size, nullptr)) {
+   blk.complete = true;
   }
  }
 
@@ -2048,6 +2385,19 @@ bool scan_doc_utf8(EtchStr chunk, const char* carry, uint32_t carry_len, uint32_
   return uint8_t(i < carry_len ? carry[i] : chunk.chars[i - carry_len]);
  };
  while (valid < total) {
+  if (valid >= carry_len) {
+   const char* p = chunk.chars + (valid - carry_len);
+   uint32_t rem8 = total - valid;
+   while (rem8 >= 8u) {
+    uint64_t w;
+    std::memcpy(&w, p, 8u);
+    if (((w | (w - 0x0101010101010101ULL)) & 0x8080808080808080ULL) != 0ULL) break;
+    p += 8u;
+    valid += 8u;
+    rem8 -= 8u;
+   }
+   if (valid >= total) break;
+  }
   const uint8_t lead = byte(valid);
   if (lead == 0u) return false;
   if (lead < 0x80u) {
@@ -2071,17 +2421,14 @@ bool scan_doc_utf8(EtchStr chunk, const char* carry, uint32_t carry_len, uint32_
    }
    break;
   }
-  char tmp[4];
-  const char* seq = nullptr;
-  if (valid >= carry_len) {
-   seq = chunk.chars + (valid - carry_len);
-  } else {
-   for (uint32_t j = 0u; j < n; ++j) tmp[j] = char(byte(valid + j));
-   seq = tmp;
+  const uint8_t b1 = byte(valid + 1u);
+  if ((b1 & 0xC0u) != 0x80u) return false;
+  if (n >= 3u) {
+   if ((lead == 0xE0u && b1 < 0xA0u) || (lead == 0xEDu && b1 >= 0xA0u) ||
+       (lead == 0xF0u && b1 < 0x90u) || (lead == 0xF4u && b1 >= 0x90u)) return false;
+   if ((byte(valid + 2u) & 0xC0u) != 0x80u) return false;
+   if (n == 4u && (byte(valid + 3u) & 0xC0u) != 0x80u) return false;
   }
-  size_t pos = 0;
-  (void)inlay_utf8_next(seq, n, &pos);
-  if (pos != n) return false;
   valid += n;
  }
  return true;
@@ -2237,7 +2584,8 @@ void inlay_doc_parse_pending(InlayDoc* d) noexcept {
  uint32_t scan = line_start_of(d->source, d->parse_from, 0u);
  // A reference destination can stream in on the line after its label.
  if (d->has_ref_defs && scan > 0u) scan = line_start_of(d->source, scan - 1u, 0u);
- while (scan < d->source_size) {
+ bool reset_for_refs = false;
+ while (scan < d->tail_start) {
   const uint32_t le = line_end_of(d->source, scan, d->source_size);
   uint32_t ll = le - scan;
   if (ll && d->source[le - 1u] == '\r') --ll;
@@ -2251,11 +2599,12 @@ void inlay_doc_parse_pending(InlayDoc* d) noexcept {
    for (uint32_t vi = 0; vi < d->view_count; ++vi) {
     d->views[vi].width = 0;
    }
+   reset_for_refs = true;
    break;
   }
   scan = le < d->source_size ? le + 1u : le;
  }
- parse_tail(d);
+ parse_tail(d, reset_for_refs ? UINT32_MAX : scan);
  d->parse_pending = false;
 }
 

@@ -5620,32 +5620,87 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)
         MD_ENTER_BLOCK(block->type, (void*) &det);
 
-    /* Process the block contents accordingly to is type. */
-    switch(block->type) {
-        case MD_BLOCK_HR:
-        case MD_BLOCK_BLANK:
-            /* noop (no contents) */
-            break;
+    /* Process the block contents accordingly to its type. */
+    if(ctx->parser.flags & MD_FLAG_BLOCKONLY) {
+        switch(block->type) {
+            case MD_BLOCK_HR:
+            case MD_BLOCK_BLANK:
+                break;
 
-        case MD_BLOCK_CODE:
-            MD_CHECK(md_process_code_block_contents(ctx, (block->data != 0),
-                            (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
-            break;
+            case MD_BLOCK_CODE:
+                if(ctx->n_containers == 0  &&  block->data != 0) {
+                    const MD_VERBATIMLINE* vlines = (const MD_VERBATIMLINE*)(block + 1);
+                    MD_SIZE i;
+                    for(i = 1; i < block->n_lines; i++) {
+                        if(vlines[i].end > vlines[i].beg) {
+                            MD_TEXT(MD_TEXT_CODE, STR(vlines[i].beg), vlines[i].end - vlines[i].beg);
+                            break;
+                        }
+                    }
+                } else {
+                    MD_CHECK(md_process_code_block_contents(ctx, (block->data != 0),
+                                    (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
+                }
+                break;
 
-        case MD_BLOCK_HTML:
-            MD_CHECK(md_process_verbatim_block_contents(ctx, MD_TEXT_HTML,
-                            (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
-            break;
+            case MD_BLOCK_HTML: {
+                const MD_VERBATIMLINE* vlines = (const MD_VERBATIMLINE*)(block + 1);
+                MD_SIZE first = 0, last = block->n_lines;
+                while(first < block->n_lines  &&  vlines[first].end <= vlines[first].beg)
+                    first++;
+                if(first < block->n_lines) {
+                    MD_TEXT(MD_TEXT_HTML, STR(vlines[first].beg), vlines[first].end - vlines[first].beg);
+                    while(last > first + 1  &&  vlines[last - 1].end <= vlines[last - 1].beg)
+                        last--;
+                    if(last - 1 > first)
+                        MD_TEXT(MD_TEXT_HTML, STR(vlines[last - 1].beg), vlines[last - 1].end - vlines[last - 1].beg);
+                }
+                break;
+            }
 
-        case MD_BLOCK_TABLE:
-            MD_CHECK(md_process_table_block_contents(ctx, block->data,
-                            (const MD_LINE*)(block + 1), block->n_lines));
-            break;
+            case MD_BLOCK_TABLE:
+            default: {
+                const MD_LINE* llines = (const MD_LINE*)(block + 1);
+                MD_SIZE first = 0, last = block->n_lines;
+                while(first < block->n_lines  &&  llines[first].end <= llines[first].beg)
+                    first++;
+                if(first < block->n_lines) {
+                    MD_TEXT(MD_TEXT_NORMAL, STR(llines[first].beg), llines[first].end - llines[first].beg);
+                    while(last > first + 1  &&  llines[last - 1].end <= llines[last - 1].beg)
+                        last--;
+                    if(last - 1 > first)
+                        MD_TEXT(MD_TEXT_NORMAL, STR(llines[last - 1].beg), llines[last - 1].end - llines[last - 1].beg);
+                }
+                break;
+            }
+        }
+    } else {
+        switch(block->type) {
+            case MD_BLOCK_HR:
+            case MD_BLOCK_BLANK:
+                /* noop (no contents) */
+                break;
 
-        default:
-            MD_CHECK(md_process_normal_block_contents(ctx,
-                            (const MD_LINE*)(block + 1), block->n_lines));
-            break;
+            case MD_BLOCK_CODE:
+                MD_CHECK(md_process_code_block_contents(ctx, (block->data != 0),
+                                (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
+                break;
+
+            case MD_BLOCK_HTML:
+                MD_CHECK(md_process_verbatim_block_contents(ctx, MD_TEXT_HTML,
+                                (const MD_VERBATIMLINE*)(block + 1), block->n_lines));
+                break;
+
+            case MD_BLOCK_TABLE:
+                MD_CHECK(md_process_table_block_contents(ctx, block->data,
+                                (const MD_LINE*)(block + 1), block->n_lines));
+                break;
+
+            default:
+                MD_CHECK(md_process_normal_block_contents(ctx,
+                                (const MD_LINE*)(block + 1), block->n_lines));
+                break;
+        }
     }
 
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)
@@ -7367,7 +7422,8 @@ md_process_doc(MD_CTX *ctx)
 
     MD_CHECK(md_end_current_block(ctx));
 
-    MD_CHECK(md_build_ref_def_hashtable(ctx));
+    if(!(ctx->parser.flags & MD_FLAG_BLOCKONLY))
+        MD_CHECK(md_build_ref_def_hashtable(ctx));
     if(ctx->parser.flags & MD_FLAG_FOOTNOTES)
         MD_CHECK(md_build_footnote_def_hashtable(ctx));
 
@@ -7435,7 +7491,14 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
     memcpy(&ctx.parser, parser, sizeof(MD_PARSER));
     ctx.userdata = userdata;
     ctx.code_indent_offset = (ctx.parser.flags & MD_FLAG_NOINDENTEDCODEBLOCKS) ? (OFF)(-1) : 4;
-    md_build_mark_char_map(&ctx);
+    if(!(ctx.parser.flags & MD_FLAG_BLOCKONLY))
+        md_build_mark_char_map(&ctx);
+    if(size >= 2048) {
+        int est_bytes = (int)MIN((size_t)size, (size_t)(2 * 1024 * 1024));
+        ctx.block_bytes = malloc((size_t)est_bytes);
+        if(ctx.block_bytes != NULL)
+            ctx.alloc_block_bytes = est_bytes;
+    }
     ctx.ref_def_hashtable.def_size = sizeof(MD_REF_DEF);
     ctx.max_ref_def_output = 16 * MIN(size, (MD_SIZE)(1024 * 1024 / 16));
     ctx.footnote_hashtable.def_size = sizeof(MD_FOOTNOTE_DEF);

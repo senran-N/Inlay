@@ -272,7 +272,9 @@ enum NodeFlags2 : uint16_t {
 
 enum NodeFlags3 : uint8_t {
     Nf3None            = 0u,
-    Nf3AnimateChildren = 1u << 0
+    Nf3AnimateChildren = 1u << 0,
+    Nf3StaticCacheable = 1u << 1,
+    Nf3StaticCacheHost = 1u << 2
 };
 
 // Compact hot per-node style (128 B = 2 cache lines).
@@ -645,7 +647,6 @@ struct CodeEditorRichSpec {
 };
 
 struct DocWidgetSpec {
-    uint64_t content_hash;
     uint64_t find_hash;
     uint32_t path_id, cache_index;
     TextSlice document_name;
@@ -1346,9 +1347,9 @@ struct SkeletonSpec {
 // Persistent caches surviving across JS rebuilds (bounded LRU; freed on surface destroy).
 struct DocCacheEntry {
     uint32_t element_id;
+    uint32_t spec_index;
     InlayDoc* doc;
-    uint64_t content_hash;
-    uint32_t content_len;
+    uint64_t revision;
     uint64_t last_used_frame;
 };
 
@@ -1954,6 +1955,58 @@ struct LocalStorageMutation;
 struct HostEffect;
 struct CommandEffect;
 
+enum NativeVNodeFlags : uint8_t {
+    NvnValidKind  = 1u << 0,
+    NvnDefaultCol = 1u << 1,
+    NvnHasKey     = 1u << 2,
+};
+
+struct NativeVNode {
+    JSValue tag;
+    JSValue props;
+    JSValue children;
+    JSValue key;
+    InlayUiKind kind;
+    uint8_t flags;
+    uint16_t pad;
+    uint32_t inline_cf2;
+    uint32_t next_free;
+};
+
+struct VNodePool {
+    NativeVNode* items;
+    uint32_t count;
+    uint32_t cap;
+    uint32_t free_head;
+    JSClassID class_id;
+};
+
+struct HotJsAtoms {
+    JSAtom tag;
+    JSAtom props;
+    JSAtom children;
+    JSAtom length;
+    JSAtom id;
+    JSAtom key;
+    JSAtom text;
+    JSAtom cls;
+    JSAtom className;
+    JSAtom width;
+    JSAtom height;
+    JSAtom color;
+    JSAtom bg;
+    JSAtom background;
+    JSAtom fontSize;
+    JSAtom gap;
+    JSAtom padding;
+    JSAtom axis;
+    JSAtom onClick;
+    JSAtom opacity;
+    JSAtom radius;
+    JSAtom disabled;
+    JSAtom wrap;
+};
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
     double last_hmr_check_ms;
@@ -1982,6 +2035,25 @@ struct SurfaceStorage {
     JSAtom atom_memo_key;
     JSAtom atom_memo_rev;
     JSAtom atom_eb_key;
+    HotJsAtoms atoms;
+    bool has_hot_js_vals;
+    bool globals_installed;
+    bool memo_used;
+    bool eb_used;
+    uint32_t active_eb_depth;
+    JSClassID vnode_class_id;
+    JSValue vnode_proto;
+    JSValue val_switch;
+    JSValue val_toggle;
+    JSValue val_text;
+    JSValue val_box;
+    JSValue val_row;
+    JSValue val_col;
+    JSValue val_scroll;
+    JSValue val_button;
+    JSValue val_span;
+    JSValue val_card;
+    JSValue val_h_slow;
     TextSlice draw_eb_key;
     EventBoundaryTag event_eb_tags[kMaxEventBoundaryTags];
     uint32_t event_eb_tag_count;
@@ -1998,6 +2070,8 @@ struct SurfaceStorage {
     uint8_t child_consumed_mask;
     uint8_t* bootstrap_bc;
     size_t bootstrap_bc_len;
+    uint8_t* bootstrap_globals_bc;
+    size_t bootstrap_globals_bc_len;
     InlaySurface* host_surface;
     bool validating_candidate;
     HostEffect* host_effects;
@@ -2064,6 +2138,7 @@ struct SurfaceStorage {
     FocusWithinFrameEntry focus_within_stack[kMaxFocusWithinStk];
     uint32_t              focus_within_depth;
     bool                  cur_node_focus_within;
+    bool                  in_cached_layout;
     uint32_t              active_canvas_spec_idx;
     bool                  in_canvas_paint;
 };

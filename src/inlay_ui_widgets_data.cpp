@@ -828,6 +828,11 @@ void draw_vlist_standard_row(uint32_t row_id, float row_h, float font_px, uint16
     row.focusable = focusable;
     etch_begin_box(&row);
 
+    // label_ft/detail_ft/badge_ft/meta_ft are already backed by frame_arena; avoid duplicate copies in non-selectable etch_text/a11y.
+    label_ft.is_static = true;
+    detail_ft.is_static = true;
+    badge_ft.is_static = true;
+    meta_ft.is_static = true;
     if (emit_a11y) {
         etch_emit_a11y_node(row_id, ETCH_A11Y_LIST_ITEM, label_ft, detail_ft,
                             is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u, 3u, 0.f, {});

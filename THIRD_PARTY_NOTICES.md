@@ -33,6 +33,7 @@ THE SOFTWARE.
 ## third_party/md4c
 MD4C v0.6.0, commit f9e5eb232b95b737373ae706648cb75bd259ed1a.
 Source: https://github.com/mity/md4c
+Local modifications: optional MD_FLAG_BLOCKONLY mode and word-parallel UTF-8 scanning.
 
 The MIT License (MIT)
 

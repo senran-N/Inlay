@@ -124,6 +124,7 @@ DocCacheEntry* find_or_add_doc_cache(InlaySurface* s, DocWidgetSpec& spec) noexc
         return nullptr;
     }
     entry->element_id = id;
+    entry->spec_index = INLAY_UI_NONE;
     spec.cache_index = static_cast<uint32_t>(entry - s->doc_cache);
     entry->last_used_frame = s->frame_counter;
     return entry;
@@ -1487,29 +1488,25 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
     }
     if (!document) return;
 
-    // Sync markdown content with streaming append fast-path when unchanged prefix matches.
-    if (entry && (spec.content_hash != entry->content_hash || node.text.length != entry->content_len)) {
+    if (entry && (entry->revision != s->tree_revision || entry->spec_index != st.ext_idx)) {
+        const EtchStr existing = inlay_doc_source(document);
         bool updated = true;
         if (node.text.length == 0u) {
-            inlay_doc_clear(entry->doc);
-        } else {
-            const EtchStr existing = inlay_doc_source(entry->doc);
-            if (existing.length > 0u && node.text.length > existing.length &&
-                existing.chars && node.text.chars &&
-                std::memcmp(existing.chars, node.text.chars, existing.length) == 0) {
-                const EtchStr delta = {
-                    node.text.chars + existing.length,
-                    node.text.length - existing.length,
-                    false
-                };
-                updated = inlay_doc_append_utf8(entry->doc, delta);
-            } else {
-                updated = inlay_doc_set_utf8(entry->doc, node.text);
+            if (existing.length) inlay_doc_clear(document);
+        } else if (existing.length && existing.length <= node.text.length &&
+                   existing.chars && node.text.chars &&
+                   std::memcmp(existing.chars, node.text.chars, existing.length) == 0) {
+            if (node.text.length != existing.length) {
+                updated = inlay_doc_append_utf8(document, {
+                    node.text.chars + existing.length, node.text.length - existing.length, false
+                });
             }
+        } else {
+            updated = inlay_doc_set_utf8(document, node.text);
         }
         if (updated) {
-            entry->content_hash = spec.content_hash;
-            entry->content_len = node.text.length;
+            entry->revision = s->tree_revision;
+            entry->spec_index = st.ext_idx;
         }
     }
 

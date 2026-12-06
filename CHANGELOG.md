@@ -40,6 +40,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Resolve each native error boundary directly from its root node during TSX drawing.
 - Recycle ANSI terminal rows during parsing and fingerprint terminal input when publishing the native tree.
 - Continue native ANSI terminal decoding from the previous screen when the published log only appends bytes.
+- Add block-only Markdown scanning, word-parallel UTF-8 scanning, and blank-line segment flushing to speed up one-shot and streaming CommonMark parsing.
+- Bucket Mermaid diagram vertices by rank in linear time and fast-path single-line label measurement during Sugiyama layout.
+- Tag pure static TSX subtrees bottom-up and wrap static hosts in Etch cached layout scopes so unchanged UI frames skip per-node re-emission.
+- Represent TSX virtual nodes as runtime-pooled native QuickJS objects with pre-interned atoms, separate-key JSX lowering (`__jsxk`), and lazy standard-global bootstrapping.
+- Compare inline Markdown with the retained document on tree-revision changes and drop the full-string hash during TSX publication.
+- Mark frame-arena virtual-list row text static so Etch reuses its static text and deferred accessibility paths.
 
 ### Refactored
 

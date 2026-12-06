@@ -297,6 +297,564 @@ static bool eval_entry_module(InlaySurface* s, const char* src, size_t len, cons
 
 
 
+static JSValue js_inlay_eb_push(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    if (s) {
+        auto* stg = ext(s);
+        stg->eb_used = true;
+        ++stg->active_eb_depth;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_inlay_eb_pop(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    if (s && ext(s)->active_eb_depth > 0u) --ext(s)->active_eb_depth;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_inlay_memo_mark(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    if (s) ext(s)->memo_used = true;
+    return JS_UNDEFINED;
+}
+
+static void vnode_pool_runtime_finalizer(JSRuntime*, void* arg) {
+    auto* pool = static_cast<VNodePool*>(arg);
+    if (!pool) return;
+    SDL_free(pool->items);
+    SDL_free(pool);
+}
+
+static void vnode_finalizer(JSRuntime* rt, JSValue val) {
+    auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(rt));
+    if (!pool) return;
+    const uintptr_t h = reinterpret_cast<uintptr_t>(JS_GetOpaque(val, pool->class_id));
+    if (h == 0u || h > pool->count) return;
+    const uint32_t idx = static_cast<uint32_t>(h - 1u);
+    NativeVNode& vn = pool->items[idx];
+    JS_FreeValueRT(rt, vn.tag);
+    JS_FreeValueRT(rt, vn.props);
+    JS_FreeValueRT(rt, vn.children);
+    JS_FreeValueRT(rt, vn.key);
+    vn.tag = JS_UNDEFINED;
+    vn.props = JS_UNDEFINED;
+    vn.children = JS_UNDEFINED;
+    vn.key = JS_UNDEFINED;
+    vn.flags = 0u;
+    vn.next_free = pool->free_head;
+    pool->free_head = idx;
+}
+
+static void vnode_gc_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark_func) {
+    auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(rt));
+    if (!pool) return;
+    const uintptr_t h = reinterpret_cast<uintptr_t>(JS_GetOpaque(val, pool->class_id));
+    if (h == 0u || h > pool->count) return;
+    const NativeVNode& vn = pool->items[h - 1u];
+    JS_MarkValue(rt, vn.tag, mark_func);
+    JS_MarkValue(rt, vn.props, mark_func);
+    JS_MarkValue(rt, vn.children, mark_func);
+    JS_MarkValue(rt, vn.key, mark_func);
+}
+
+static NativeVNode* vnode_from_this(JSContext* ctx, JSValueConst this_val, SurfaceStorage** out_stg = nullptr) noexcept {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    auto* stg = s ? ext(s) : nullptr;
+    if (out_stg) *out_stg = stg;
+    if (!stg || stg->vnode_class_id == 0u) return nullptr;
+    auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+    const uintptr_t h = reinterpret_cast<uintptr_t>(JS_GetOpaque(this_val, stg->vnode_class_id));
+    if (!pool || h == 0u || h > pool->count) return nullptr;
+    return &pool->items[h - 1u];
+}
+
+static JSValue vnode_get_tag(JSContext* ctx, JSValueConst this_val) {
+    NativeVNode* vn = vnode_from_this(ctx, this_val);
+    return vn ? JS_DupValue(ctx, vn->tag) : JS_UNDEFINED;
+}
+
+static JSValue vnode_set_tag(JSContext* ctx, JSValueConst this_val, JSValueConst val) {
+    NativeVNode* vn = vnode_from_this(ctx, this_val);
+    if (!vn) return JS_UNDEFINED;
+    JS_FreeValue(ctx, vn->tag);
+    vn->tag = JS_DupValue(ctx, val);
+    vn->flags &= static_cast<uint8_t>(~(NvnValidKind | NvnDefaultCol));
+    return JS_UNDEFINED;
+}
+
+static JSValue vnode_get_props(JSContext* ctx, JSValueConst this_val) {
+    SurfaceStorage* stg = nullptr;
+    NativeVNode* vn = vnode_from_this(ctx, this_val, &stg);
+    if (!vn) return JS_UNDEFINED;
+    if (JS_IsUndefined(vn->props)) {
+        JSValue obj = JS_NewObject(ctx);
+        if (JS_IsException(obj)) return obj;
+        if ((vn->flags & NvnHasKey) != 0u && stg) {
+            JS_DefinePropertyValue(ctx, obj, stg->atoms.key, JS_DupValue(ctx, vn->key), JS_PROP_C_W_E);
+            JS_FreeValue(ctx, vn->key);
+            vn->key = JS_UNDEFINED;
+            vn->flags &= static_cast<uint8_t>(~NvnHasKey);
+        }
+        vn->props = obj;
+    }
+    return JS_DupValue(ctx, vn->props);
+}
+
+static JSValue vnode_set_props(JSContext* ctx, JSValueConst this_val, JSValueConst val) {
+    NativeVNode* vn = vnode_from_this(ctx, this_val);
+    if (!vn) return JS_UNDEFINED;
+    JS_FreeValue(ctx, vn->props);
+    vn->props = JS_DupValue(ctx, val);
+    if ((vn->flags & NvnHasKey) != 0u) {
+        JS_FreeValue(ctx, vn->key);
+        vn->key = JS_UNDEFINED;
+        vn->flags &= static_cast<uint8_t>(~NvnHasKey);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue vnode_get_children(JSContext* ctx, JSValueConst this_val) {
+    NativeVNode* vn = vnode_from_this(ctx, this_val);
+    if (!vn) return JS_UNDEFINED;
+    if (JS_IsArray(vn->children)) return JS_DupValue(ctx, vn->children);
+    JSValue arr = JS_NewArray(ctx);
+    if (JS_IsException(arr)) return arr;
+    if (!JS_IsUndefined(vn->children)) {
+        JS_DefinePropertyValueUint32(ctx, arr, 0u, vn->children, JS_PROP_C_W_E);
+    }
+    vn->children = arr;
+    return JS_DupValue(ctx, vn->children);
+}
+
+static JSValue vnode_set_children(JSContext* ctx, JSValueConst this_val, JSValueConst val) {
+    NativeVNode* vn = vnode_from_this(ctx, this_val);
+    if (!vn) return JS_UNDEFINED;
+    JS_FreeValue(ctx, vn->children);
+    vn->children = JS_DupValue(ctx, val);
+    return JS_UNDEFINED;
+}
+
+static uint32_t vnode_alloc_slot(VNodePool* pool) noexcept {
+    if (!pool) return INLAY_UI_NONE;
+    if (pool->free_head != INLAY_UI_NONE) {
+        const uint32_t idx = pool->free_head;
+        pool->free_head = pool->items[idx].next_free;
+        return idx;
+    }
+    if (pool->count >= pool->cap) {
+        constexpr uint32_t kHard = 4u * 1024u * 1024u;
+        if (pool->cap >= kHard) return INLAY_UI_NONE;
+        uint32_t ncap = pool->cap ? (pool->cap * 2u) : 64u;
+        if (ncap > kHard) ncap = kHard;
+        auto* nb = static_cast<NativeVNode*>(SDL_realloc(pool->items, size_t(ncap) * sizeof(NativeVNode)));
+        if (!nb) return INLAY_UI_NONE;
+        pool->items = nb;
+        pool->cap = ncap;
+    }
+    return pool->count++;
+}
+
+static JSValue make_native_vnode(JSContext* ctx, InlaySurface* s, SurfaceStorage* stg,
+                                 JSValueConst tag_arg, JSValueConst props_arg,
+                                 JSValueConst key_arg, bool has_key,
+                                 int child_start, int argc, JSValueConst* argv) {
+    auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+    const uint32_t idx = vnode_alloc_slot(pool);
+    if (idx == INLAY_UI_NONE) return JS_ThrowOutOfMemory(ctx);
+    JSValue v = JS_NewObjectProtoClass(ctx, stg->vnode_proto, stg->vnode_class_id);
+    if (JS_IsException(v)) {
+        pool->items[idx].next_free = pool->free_head;
+        pool->free_head = idx;
+        return v;
+    }
+    NativeVNode& vn = pool->items[idx];
+    vn.inline_cf2 = 0u;
+    vn.pad = 0u;
+    vn.next_free = INLAY_UI_NONE;
+    uint8_t flags = has_key ? uint8_t(NvnHasKey) : uint8_t(0u);
+    InlayUiKind kind = INLAY_UI_TEXT;
+    JSValue tag_v = JS_UNDEFINED;
+    if (JS_IsStrictEqual(ctx, tag_arg, stg->val_text)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_TEXT;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_box) || JS_IsStrictEqual(ctx, tag_arg, stg->val_row)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_BOX;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_col)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_BOX;
+        flags |= (NvnValidKind | NvnDefaultCol);
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_scroll)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_SCROLL;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_button)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_BUTTON;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_span)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_SPAN;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_card)) {
+        tag_v = JS_DupValue(ctx, tag_arg);
+        kind = INLAY_UI_CARD;
+        flags |= NvnValidKind;
+    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_switch)) {
+        tag_v = JS_DupValue(ctx, stg->val_toggle);
+        kind = INLAY_UI_TOGGLE;
+        flags |= NvnValidKind;
+    } else {
+        tag_v = JS_DupValue(ctx, tag_arg);
+    }
+    vn.tag = tag_v;
+    vn.kind = kind;
+    vn.flags = flags;
+    if (has_key) {
+        vn.props = JS_UNDEFINED;
+        vn.key = JS_DupValue(ctx, key_arg);
+    } else {
+        vn.key = JS_UNDEFINED;
+        if (JS_IsUndefined(props_arg) || JS_IsNull(props_arg)) {
+            vn.props = JS_UNDEFINED;
+        } else if (JS_IsObject(props_arg) || JS_ToBool(ctx, props_arg) > 0) {
+            vn.props = JS_DupValue(ctx, props_arg);
+        } else {
+            vn.props = JS_UNDEFINED;
+        }
+    }
+    if (argc <= child_start) {
+        vn.children = JS_UNDEFINED;
+    } else if (argc == child_start + 1 && !JS_IsArray(argv[child_start])) {
+        vn.children = JS_DupValue(ctx, argv[child_start]);
+    } else {
+        JSValue arr = JS_NewArray(ctx);
+        if (!JS_IsException(arr)) {
+            for (int i = child_start; i < argc; ++i) {
+                JS_DefinePropertyValueUint32(ctx, arr, static_cast<uint32_t>(i - child_start),
+                                             JS_DupValue(ctx, argv[i]), JS_PROP_C_W_E);
+            }
+        }
+        vn.children = arr;
+    }
+    JS_SetOpaque(v, reinterpret_cast<void*>(static_cast<uintptr_t>(idx) + 1u));
+    return v;
+}
+
+static JSValue js_inlay_h(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    auto* stg = s ? ext(s) : nullptr;
+    if (stg && stg->has_hot_js_vals && argc >= 1 && JS_IsString(argv[0]) && stg->active_eb_depth == 0u) {
+        return make_native_vnode(ctx, s, stg, argv[0], argc >= 2 ? argv[1] : JS_UNDEFINED,
+                                 JS_UNDEFINED, false, 2, argc, argv);
+    }
+    if (stg && stg->has_hot_js_vals && !JS_IsUndefined(stg->val_h_slow)) {
+        return JS_Call(ctx, stg->val_h_slow, this_val, argc, argv);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_inlay_jsxk(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    auto* stg = s ? ext(s) : nullptr;
+    if (stg && stg->has_hot_js_vals && argc >= 2 && JS_IsString(argv[0]) && stg->active_eb_depth == 0u) {
+        return make_native_vnode(ctx, s, stg, argv[0], JS_UNDEFINED, argv[1], true, 2, argc, argv);
+    }
+    if (stg && stg->has_hot_js_vals && !JS_IsUndefined(stg->val_h_slow) && argc >= 2) {
+        JSValue props = JS_NewObject(ctx);
+        if (JS_IsException(props)) return props;
+        JS_DefinePropertyValue(ctx, props, stg->atoms.key, JS_DupValue(ctx, argv[1]), JS_PROP_C_W_E);
+        JSValue stack_args[16];
+        JSValue* call_args = argc <= 16 ? stack_args : static_cast<JSValue*>(SDL_malloc(size_t(argc) * sizeof(JSValue)));
+        if (!call_args) {
+            JS_FreeValue(ctx, props);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        call_args[0] = argv[0];
+        call_args[1] = props;
+        for (int i = 2; i < argc; ++i) call_args[i] = argv[i];
+        const JSValue res = JS_Call(ctx, stg->val_h_slow, this_val, argc, call_args);
+        if (call_args != stack_args) SDL_free(call_args);
+        JS_FreeValue(ctx, props);
+        return res;
+    }
+    return JS_UNDEFINED;
+}
+
+static constexpr const char* kLazyWebGlobals[6] = {
+    "queueMicrotask", "structuredClone", "TextEncoder", "TextDecoder", "URLSearchParams", "URL"
+};
+
+static constexpr char kBootstrapGlobalsSrc[] = R"JS(
+    (() => {
+        const G = globalThis;
+        if (typeof G.queueMicrotask !== 'function') {
+            G.queueMicrotask = fn => { Promise.resolve().then(fn); };
+        }
+        if (typeof G.structuredClone !== 'function') {
+            G.structuredClone = val => {
+                const seen = new WeakMap();
+                const clone = v => {
+                    if (v === null || typeof v !== 'object') return v;
+                    if (seen.has(v)) return seen.get(v);
+                    if (v instanceof Date) return new Date(v.getTime());
+                    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+                    if (v instanceof ArrayBuffer) return v.slice(0);
+                    if (ArrayBuffer.isView(v)) {
+                        const Ctor = v.constructor;
+                        return new Ctor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+                    }
+                    if (v instanceof Map) {
+                        const out = new Map();
+                        seen.set(v, out);
+                        for (const [k, x] of v) out.set(clone(k), clone(x));
+                        return out;
+                    }
+                    if (v instanceof Set) {
+                        const out = new Set();
+                        seen.set(v, out);
+                        for (const x of v) out.add(clone(x));
+                        return out;
+                    }
+                    if (Array.isArray(v)) {
+                        const out = new Array(v.length);
+                        seen.set(v, out);
+                        for (let i = 0; i < v.length; ++i) out[i] = clone(v[i]);
+                        return out;
+                    }
+                    const out = {};
+                    seen.set(v, out);
+                    for (const k of Object.keys(v)) out[k] = clone(v[k]);
+                    return out;
+                };
+                return clone(val);
+            };
+        }
+        if (typeof G.TextEncoder !== 'function') {
+            G.TextEncoder = class TextEncoder {
+                constructor() { this.encoding = 'utf-8'; }
+                encode(str = '') {
+                    const s = String(str), out = [];
+                    for (let i = 0; i < s.length; ++i) {
+                        let cp = s.charCodeAt(i);
+                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
+                            const lo = s.charCodeAt(i + 1);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); ++i; }
+                        }
+                        if (cp < 0x80) out.push(cp);
+                        else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+                        else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+                        else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+                    }
+                    return new Uint8Array(out);
+                }
+                encodeInto(str, dest) {
+                    const bytes = this.encode(str);
+                    const n = Math.min(bytes.length, dest.length);
+                    dest.set(bytes.subarray(0, n));
+                    return { read: str.length, written: n };
+                }
+            };
+        }
+        if (typeof G.TextDecoder !== 'function') {
+            G.TextDecoder = class TextDecoder {
+                constructor(enc = 'utf-8') { this.encoding = String(enc).toLowerCase(); }
+                decode(input) {
+                    if (!input) return '';
+                    const b = input instanceof Uint8Array ? input
+                        : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+                        : new Uint8Array(input);
+                    let res = '';
+                    for (let i = 0; i < b.length; ) {
+                        const c0 = b[i++];
+                        if (c0 < 0x80) { res += String.fromCharCode(c0); continue; }
+                        if ((c0 & 0xE0) === 0xC0 && i < b.length) {
+                            const cp = ((c0 & 0x1F) << 6) | (b[i++] & 0x3F);
+                            res += String.fromCharCode(cp);
+                        } else if ((c0 & 0xF0) === 0xE0 && i + 1 < b.length) {
+                            const cp = ((c0 & 0x0F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
+                            res += String.fromCharCode(cp);
+                        } else if ((c0 & 0xF8) === 0xF0 && i + 2 < b.length) {
+                            let cp = ((c0 & 0x07) << 18) | ((b[i++] & 0x3F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
+                            cp -= 0x10000;
+                            res += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+                        } else {
+                            res += '\uFFFD';
+                        }
+                    }
+                    return res;
+                }
+            };
+        }
+        if (typeof G.URLSearchParams !== 'function') {
+            const decQ = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_) { return s; } };
+            const encQ = s => encodeURIComponent(String(s)).replace(/%20/g, '+');
+            G.URLSearchParams = class URLSearchParams {
+                constructor(init = '') {
+                    this._p = [];
+                    this._cb = null;
+                    if (typeof init === 'string') {
+                        const s = init.startsWith('?') ? init.slice(1) : init;
+                        if (s) for (const part of s.split('&')) {
+                            if (!part) continue;
+                            const eq = part.indexOf('=');
+                            this._p.push(eq >= 0 ? [decQ(part.slice(0, eq)), decQ(part.slice(eq + 1))] : [decQ(part), '']);
+                        }
+                    } else if (Array.isArray(init)) {
+                        for (const kv of init) if (kv && kv.length >= 2) this._p.push([String(kv[0]), String(kv[1])]);
+                    } else if (init && typeof init === 'object') {
+                        if (init instanceof URLSearchParams) {
+                            for (const [k, v] of init._p) this._p.push([k, v]);
+                        } else {
+                            for (const k of Object.keys(init)) this._p.push([k, String(init[k])]);
+                        }
+                    }
+                }
+                _sync() { if (this._cb) this._cb(); }
+                get size() { return this._p.length; }
+                append(k, v) { this._p.push([String(k), String(v)]); this._sync(); }
+                delete(k) { const ks = String(k); this._p = this._p.filter(e => e[0] !== ks); this._sync(); }
+                get(k) { const ks = String(k); const e = this._p.find(x => x[0] === ks); return e ? e[1] : null; }
+                getAll(k) { const ks = String(k); return this._p.filter(x => x[0] === ks).map(x => x[1]); }
+                has(k) { const ks = String(k); return this._p.some(x => x[0] === ks); }
+                set(k, v) {
+                    const ks = String(k), vs = String(v);
+                    let found = false;
+                    this._p = this._p.filter(x => { if (x[0] !== ks) return true; if (!found) { x[1] = vs; found = true; return true; } return false; });
+                    if (!found) this._p.push([ks, vs]);
+                    this._sync();
+                }
+                sort() { this._p.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); this._sync(); }
+                entries() { return this._p.map(e => [e[0], e[1]])[Symbol.iterator](); }
+                keys() { return this._p.map(e => e[0])[Symbol.iterator](); }
+                values() { return this._p.map(e => e[1])[Symbol.iterator](); }
+                forEach(fn, thisArg) { for (const [k, v] of this._p) fn.call(thisArg, v, k, this); }
+                [Symbol.iterator]() { return this.entries(); }
+                toString() { return this._p.map(([k, v]) => encQ(k) + '=' + encQ(v)).join('&'); }
+            };
+        }
+        if (typeof G.URL !== 'function') {
+            G.URL = class URL {
+                constructor(url, base) {
+                    let raw = String(url);
+                    if (base !== undefined) {
+                        const b = base instanceof URL ? base : new URL(base);
+                        if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+                            if (raw.startsWith('//')) raw = b.protocol + raw;
+                            else if (raw.startsWith('/')) raw = b.origin + raw;
+                            else if (raw.startsWith('?')) raw = b.origin + b.pathname + raw;
+                            else if (raw.startsWith('#')) raw = b.origin + b.pathname + b.search + raw;
+                            else {
+                                const dir = b.pathname.slice(0, b.pathname.lastIndexOf('/') + 1);
+                                raw = b.origin + dir + raw;
+                            }
+                        }
+                    }
+                    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]+\]|[^:/?#]*)(?::(\d*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
+                    if (!m) throw new TypeError('Invalid URL: ' + raw);
+                    this.protocol = m[1].toLowerCase();
+                    this.username = m[2] || '';
+                    this.password = m[3] || '';
+                    this.hostname = (m[4] || '').toLowerCase();
+                    this.port = m[5] || '';
+                    this.pathname = m[6] || (this.hostname ? '/' : '');
+                    this._search = m[7] || '';
+                    this.hash = m[8] || '';
+                    this.searchParams = new G.URLSearchParams(this._search);
+                    this.searchParams._cb = () => { const s = this.searchParams.toString(); this._search = s ? ('?' + s) : ''; };
+                }
+                get host() { return this.port ? (this.hostname + ':' + this.port) : this.hostname; }
+                set host(v) { const s = String(v), c = s.lastIndexOf(':'); if (c >= 0) { this.hostname = s.slice(0, c); this.port = s.slice(c + 1); } else { this.hostname = s; this.port = ''; } }
+                get origin() { return this.hostname ? (this.protocol + '//' + this.host) : 'null'; }
+                get search() { return this._search; }
+                set search(v) { const s = String(v); this._search = s ? (s.startsWith('?') ? s : '?' + s) : ''; this.searchParams = new G.URLSearchParams(this._search); this.searchParams._cb = () => { const qs = this.searchParams.toString(); this._search = qs ? ('?' + qs) : ''; }; }
+                get href() {
+                    const auth = this.username ? (this.username + (this.password ? ':' + this.password : '') + '@') : '';
+                    const authHost = this.hostname ? ('//' + auth + this.host) : '';
+                    return this.protocol + authHost + this.pathname + this._search + this.hash;
+                }
+                toString() { return this.href; }
+                toJSON() { return this.href; }
+            };
+        }
+    })();
+)JS";
+
+static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueConst*, int magic) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
+    auto* stg = s ? ext(s) : nullptr;
+    if (!stg || magic < 0 || magic >= 6) return JS_UNDEFINED;
+    const JSValue global = JS_GetGlobalObject(ctx);
+    if (!stg->globals_installed) {
+        stg->globals_installed = true;
+        for (int i = 0; i < 6; ++i) {
+            const JSAtom a = JS_NewAtom(ctx, kLazyWebGlobals[i]);
+            JSPropertyDescriptor desc = {};
+            if (JS_GetOwnProperty(ctx, &desc, global, a) > 0) {
+                const bool is_getset = (desc.flags & JS_PROP_GETSET) != 0;
+                JS_FreeValue(ctx, desc.value);
+                JS_FreeValue(ctx, desc.getter);
+                JS_FreeValue(ctx, desc.setter);
+                if (is_getset) JS_DeleteProperty(ctx, global, a, 0);
+            }
+            JS_FreeAtom(ctx, a);
+        }
+        bool ran = false;
+        if (stg->bootstrap_globals_bc && stg->bootstrap_globals_bc_len > 0u) {
+            const JSValue fn = JS_ReadObject(ctx, stg->bootstrap_globals_bc, stg->bootstrap_globals_bc_len, JS_READ_OBJ_BYTECODE);
+            if (!JS_IsException(fn)) {
+                const JSValue r = JS_EvalFunction(ctx, fn);
+                ran = !JS_IsException(r);
+                JS_FreeValue(ctx, r);
+            }
+            if (!ran && JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        if (!ran) {
+            const JSValue fn = JS_Eval(ctx, kBootstrapGlobalsSrc, sizeof(kBootstrapGlobalsSrc) - 1u,
+                                       "<inlay-web>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (!JS_IsException(fn)) {
+                if (!stg->bootstrap_globals_bc) {
+                    size_t bc_len = 0u;
+                    uint8_t* raw = JS_WriteObject(ctx, &bc_len, fn,
+                                                  JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+                    if (raw) {
+                        if (bc_len > 0u) {
+                            auto* copy = static_cast<uint8_t*>(SDL_malloc(bc_len));
+                            if (copy) {
+                                std::memcpy(copy, raw, bc_len);
+                                stg->bootstrap_globals_bc = copy;
+                                stg->bootstrap_globals_bc_len = bc_len;
+                            }
+                        }
+                        js_free(ctx, raw);
+                    } else if (JS_HasException(ctx)) {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                    }
+                }
+                const JSValue r = JS_EvalFunction(ctx, fn);
+                JS_FreeValue(ctx, r);
+            }
+        }
+    }
+    const JSValue out = JS_GetPropertyStr(ctx, global, kLazyWebGlobals[magic]);
+    JS_FreeValue(ctx, global);
+    return out;
+}
+
+static JSValue js_inlay_lazy_web_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
+    if (magic < 0 || magic >= 6) return JS_UNDEFINED;
+    const JSValue global = JS_GetGlobalObject(ctx);
+    const JSAtom a = JS_NewAtom(ctx, kLazyWebGlobals[magic]);
+    JS_DeleteProperty(ctx, global, a, 0);
+    JS_DefinePropertyValue(ctx, global, a, argc >= 1 ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED, JS_PROP_C_W_E);
+    JS_FreeAtom(ctx, a);
+    JS_FreeValue(ctx, global);
+    return JS_UNDEFINED;
+}
+
 bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     inlay_ui_clear_context(s);
     if (s->runtime) {
@@ -320,12 +878,100 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     }
     JS_SetContextOpaque(s->js, s);
     auto* stg = ext(s);
+    auto* vpool = static_cast<VNodePool*>(SDL_calloc(1u, sizeof(VNodePool)));
+    if (!vpool) {
+        if (out_err) *out_err = "Unable to allocate VNode pool";
+        return false;
+    }
+    vpool->free_head = INLAY_UI_NONE;
+    uint32_t init_vnodes = s->tree.node_capacity > 64u ? s->tree.node_capacity : 64u;
+    if (init_vnodes > 16384u) init_vnodes = 16384u;
+    vpool->items = static_cast<NativeVNode*>(SDL_malloc(size_t(init_vnodes) * sizeof(NativeVNode)));
+    if (vpool->items) vpool->cap = init_vnodes;
+    stg->vnode_class_id = 0u;
+    JS_NewClassID(s->runtime, &stg->vnode_class_id);
+    vpool->class_id = stg->vnode_class_id;
+    static constexpr JSClassDef kVNodeClassDef = {
+        "InlayVNode",
+        vnode_finalizer,
+        vnode_gc_mark,
+        nullptr,
+        nullptr,
+    };
+    JS_NewClass(s->runtime, stg->vnode_class_id, &kVNodeClassDef);
+    JS_SetRuntimeOpaque(s->runtime, vpool);
+    JS_AddRuntimeFinalizer(s->runtime, vnode_pool_runtime_finalizer, vpool);
+
     stg->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
     stg->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
     stg->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
+    stg->atoms.tag = JS_NewAtom(s->js, "tag");
+    stg->atoms.props = JS_NewAtom(s->js, "props");
+    stg->atoms.children = JS_NewAtom(s->js, "children");
+    stg->atoms.length = JS_NewAtom(s->js, "length");
+    stg->atoms.id = JS_NewAtom(s->js, "id");
+    stg->atoms.key = JS_NewAtom(s->js, "key");
+    stg->atoms.text = JS_NewAtom(s->js, "text");
+    stg->atoms.cls = JS_NewAtom(s->js, "cls");
+    stg->atoms.className = JS_NewAtom(s->js, "className");
+    stg->atoms.width = JS_NewAtom(s->js, "width");
+    stg->atoms.height = JS_NewAtom(s->js, "height");
+    stg->atoms.color = JS_NewAtom(s->js, "color");
+    stg->atoms.bg = JS_NewAtom(s->js, "bg");
+    stg->atoms.background = JS_NewAtom(s->js, "background");
+    stg->atoms.fontSize = JS_NewAtom(s->js, "fontSize");
+    stg->atoms.gap = JS_NewAtom(s->js, "gap");
+    stg->atoms.padding = JS_NewAtom(s->js, "padding");
+    stg->atoms.axis = JS_NewAtom(s->js, "axis");
+    stg->atoms.onClick = JS_NewAtom(s->js, "onClick");
+    stg->atoms.opacity = JS_NewAtom(s->js, "opacity");
+    stg->atoms.radius = JS_NewAtom(s->js, "radius");
+    stg->atoms.disabled = JS_NewAtom(s->js, "disabled");
+    stg->atoms.wrap = JS_NewAtom(s->js, "wrap");
+
+    stg->vnode_proto = JS_NewObject(s->js);
+    {
+        static const JSCFunctionListEntry kVNodeProtoFuncs[] = {
+            JS_CGETSET_DEF("tag", vnode_get_tag, vnode_set_tag),
+            JS_CGETSET_DEF("props", vnode_get_props, vnode_set_props),
+            JS_CGETSET_DEF("children", vnode_get_children, vnode_set_children),
+        };
+        JS_SetPropertyFunctionList(s->js, stg->vnode_proto, kVNodeProtoFuncs, 3);
+        JS_SetClassProto(s->js, stg->vnode_class_id, JS_DupValue(s->js, stg->vnode_proto));
+    }
+
+    stg->val_switch = JS_NewStringLen(s->js, "switch", 6u);
+    stg->val_toggle = JS_NewStringLen(s->js, "toggle", 6u);
+    stg->val_text = JS_NewStringLen(s->js, "text", 4u);
+    stg->val_box = JS_NewStringLen(s->js, "box", 3u);
+    stg->val_row = JS_NewStringLen(s->js, "row", 3u);
+    stg->val_col = JS_NewStringLen(s->js, "col", 3u);
+    stg->val_scroll = JS_NewStringLen(s->js, "scroll", 6u);
+    stg->val_button = JS_NewStringLen(s->js, "button", 6u);
+    stg->val_span = JS_NewStringLen(s->js, "span", 4u);
+    stg->val_card = JS_NewStringLen(s->js, "card", 4u);
+    stg->val_h_slow = JS_UNDEFINED;
+    stg->active_eb_depth = 0u;
+    stg->globals_installed = false;
+    stg->memo_used = false;
+    stg->eb_used = false;
+    stg->has_hot_js_vals = true;
 
     const JSValue global = JS_GetGlobalObject(s->js);
     inlay_ui_install_host_globals(s, global);
+    JS_SetPropertyStr(s->js, global, "__inlay_eb_push",
+                      JS_NewCFunction(s->js, js_inlay_eb_push, "__inlay_eb_push", 0));
+    JS_SetPropertyStr(s->js, global, "__inlay_eb_pop",
+                      JS_NewCFunction(s->js, js_inlay_eb_pop, "__inlay_eb_pop", 0));
+    JS_SetPropertyStr(s->js, global, "__inlay_memo_mark",
+                      JS_NewCFunction(s->js, js_inlay_memo_mark, "__inlay_memo_mark", 0));
+    for (int i = 0; i < 6; ++i) {
+        const JSAtom a = JS_NewAtom(s->js, kLazyWebGlobals[i]);
+        const JSValue getter = JS_NewCFunctionMagic(s->js, js_inlay_lazy_web_get, kLazyWebGlobals[i], 0, JS_CFUNC_generic_magic, i);
+        const JSValue setter = JS_NewCFunctionMagic(s->js, js_inlay_lazy_web_set, kLazyWebGlobals[i], 1, JS_CFUNC_generic_magic, i);
+        JS_DefinePropertyGetSet(s->js, global, a, getter, setter, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(s->js, a);
+    }
     JS_FreeValue(s->js, global);
 
     static constexpr char bootstrap[] =
@@ -343,7 +989,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_has_hm=any;}const fx=globalThis.__inlay_fx;if(!fx.length)return;"
         "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j){const r=fx[j];if(typeof r.cl==='function')r.cl();"
         "const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}};"
-        "globalThis.h=(tag,props,...children)=>{"
+        "globalThis.__inlay_h_js=(tag,props,...children)=>{"
         "if(tag===globalThis.__frag)return children;"
         "if(tag===Math)tag='math';"
         "if(typeof tag==='function'){"
@@ -359,49 +1005,46 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "const v={tag:tag==='switch'?'toggle':tag,props:props||{},children};"
         "if(pf&&pf.eb)Object.defineProperty(v,'__ebKey',{value:pf.eb,configurable:true});"
         "return v;};"
-        "globalThis.__jsx=globalThis.h;"
+        "globalThis.h=globalThis.__inlay_h_js;globalThis.__jsx=globalThis.__inlay_h_js;"
         "(()=>{"
         "const isP=p=>!!(p&&typeof p==='object'&&!Array.isArray(p)&&typeof p.tag!=='string'),"
         "mk=f=>{f.__ui=true;return f;},"
         "m=t=>mk((p,...c)=>isP(p)?h(t,p,...c):((p===undefined||p===null)&&!c.length?h(t,{}):h(t,{},p,...c))),"
         "x=(t,k='text')=>mk((p,...c)=>typeof p==='string'?h(t,{[k]:p},...c):m(t)(p,...c));"
-        "globalThis.ui={"
-        "box:m('box'),row:m('row'),col:m('col'),card:m('card'),form:m('form'),spacer:m('spacer'),"
-        "text:x('text'),button:x('button'),input:m('input'),toggle:m('toggle'),switch:m('toggle'),"
-        "checkbox:m('checkbox'),tabs:m('tabs'),combobox:m('combobox'),scroll:m('scroll'),"
-        "progress:m('progress'),slider:m('slider'),badge:x('badge'),divider:m('divider'),"
-        "image:m('image'),modal:m('modal'),popover:m('popover'),tooltip:m('tooltip'),"
-        "split:m('split'),math:x('math'),diagram:x('diagram'),slot:x('slot','name'),portal:x('portal','name'),"
-        "doc:x('doc','markdown'),codeEditor:x('codeEditor','buffer'),terminal:x('terminal','ansi'),virtualList:m('virtualList'),"
-        "table:m('table'),tree:m('tree'),treeItem:x('treeItem','label'),"
-        "menu:m('menu'),contextMenu:m('contextMenu'),avatar:x('avatar','name'),"
-        "toast:x('toast','description'),accordion:x('accordion','title'),skeleton:m('skeleton'),"
-        "dockSpace:m('dockSpace'),dockPane:m('dockPane'),sheet:m('sheet'),hoverCard:m('hoverCard'),"
-        "radioGroup:m('radioGroup'),toggleGroup:m('toggleGroup'),colorPicker:m('colorPicker'),"
-        "viewZone:m('viewZone'),diffView:m('diffView'),"
-        "icon:x('icon','name'),svg:x('svg','path'),kbd:x('kbd'),presence:m('presence'),"
-        "tab:m('tab'),select:m('select'),selectTrigger:m('selectTrigger'),option:m('option'),"
-        "dropdownMenu:m('menu'),menuItem:m('menuItem'),menuSeparator:m('menuSeparator'),"
-        "tableHeader:m('tableHeader'),tableRow:m('tableRow'),tableCell:m('tableCell'),"
-        "inputGroup:m('inputGroup'),dialog:m('modal'),span:x('span'),link:x('link'),"
-        "swipeable:m('swipeable'),selectionGroup:m('selectionGroup'),"
-        "canvasLine:m('canvas-line'),canvasPolyline:m('canvas-polyline'),canvasArea:m('canvas-area'),"
-        "canvasBezier:m('canvas-bezier'),canvasPath:m('canvas-path'),canvasPolygon:m('canvas-polygon'),"
-        "canvasRing:m('canvas-ring'),canvasRect:m('canvas-rect'),canvasCircle:m('canvas-circle'),"
-        "canvasText:m('canvas-text'),canvasIcon:m('canvas-icon'),"
-        "h:globalThis.h,fragment:(...c)=>c};"
-        "const cv=m('canvas');"
+        "const xk={text:'text',button:'text',badge:'text',math:'text',diagram:'text',slot:'name',portal:'name',"
+        "doc:'markdown',codeEditor:'buffer',terminal:'ansi',treeItem:'label',avatar:'name',toast:'description',"
+        "accordion:'title',icon:'name',svg:'path',kbd:'text',span:'text',link:'text'};"
+        "const ma={switch:'toggle',dropdownMenu:'menu',dialog:'modal',canvasLine:'canvas-line',"
+        "canvasPolyline:'canvas-polyline',canvasArea:'canvas-area',canvasBezier:'canvas-bezier',"
+        "canvasPath:'canvas-path',canvasPolygon:'canvas-polygon',canvasRing:'canvas-ring',"
+        "canvasRect:'canvas-rect',canvasCircle:'canvas-circle',canvasText:'canvas-text',canvasIcon:'canvas-icon'};"
+        "const md={box:1,row:1,col:1,card:1,form:1,spacer:1,input:1,toggle:1,checkbox:1,tabs:1,combobox:1,scroll:1,"
+        "progress:1,slider:1,divider:1,image:1,modal:1,popover:1,tooltip:1,split:1,virtualList:1,table:1,tree:1,"
+        "menu:1,contextMenu:1,skeleton:1,dockSpace:1,dockPane:1,sheet:1,hoverCard:1,radioGroup:1,toggleGroup:1,"
+        "colorPicker:1,viewZone:1,diffView:1,presence:1,tab:1,select:1,selectTrigger:1,option:1,menuItem:1,"
+        "menuSeparator:1,tableHeader:1,tableRow:1,tableCell:1,inputGroup:1,swipeable:1,selectionGroup:1};"
+        "const G=globalThis;"
+        "let cvCache=null;"
+        "const getCv=()=>{if(cvCache)return cvCache;const cv=m('canvas');"
         "cv.Line='canvas-line';cv.Polyline='canvas-polyline';cv.Area='canvas-area';"
         "cv.Bezier='canvas-bezier';cv.Path='canvas-path';cv.Polygon='canvas-polygon';"
         "cv.Ring='canvas-ring';cv.Rect='canvas-rect';cv.Circle='canvas-circle';"
         "cv.Text='canvas-text';cv.Icon='canvas-icon';"
-        "cv.line=ui.canvasLine;cv.polyline=ui.canvasPolyline;cv.area=ui.canvasArea;"
-        "cv.bezier=ui.canvasBezier;cv.path=ui.canvasPath;cv.polygon=ui.canvasPolygon;"
-        "cv.ring=ui.canvasRing;cv.rect=ui.canvasRect;cv.circle=ui.canvasCircle;"
-        "cv.text=ui.canvasText;cv.icon=ui.canvasIcon;"
-        "globalThis.ui.canvas=cv;"
-        "const G=globalThis;"
-        "G.Canvas=cv;G.Swipeable='swipeable';G.SelectionGroup='selectionGroup';"
+        "cv.line=G.ui.canvasLine;cv.polyline=G.ui.canvasPolyline;cv.area=G.ui.canvasArea;"
+        "cv.bezier=G.ui.canvasBezier;cv.path=G.ui.canvasPath;cv.polygon=G.ui.canvasPolygon;"
+        "cv.ring=G.ui.canvasRing;cv.rect=G.ui.canvasRect;cv.circle=G.ui.canvasCircle;"
+        "cv.text=G.ui.canvasText;cv.icon=G.ui.canvasIcon;cvCache=cv;return cv;};"
+        "const uiTarget={h:G.h,fragment:(...c)=>c};"
+        "G.ui=new Proxy(uiTarget,{get(t,k,r){"
+        "if(k in t)return t[k];"
+        "if(typeof k!=='string')return Reflect.get(t,k,r);"
+        "if(k==='canvas')return getCv();"
+        "if(k in xk){const f=x(k,xk[k]);t[k]=f;return f;}"
+        "if(k in ma){const f=m(ma[k]);t[k]=f;return f;}"
+        "if(k in md){const f=m(k);t[k]=f;return f;}"
+        "return undefined;}});"
+        "Object.defineProperty(G,'Canvas',{configurable:true,enumerable:true,get:getCv,set(v){Object.defineProperty(G,'Canvas',{value:v,writable:true,configurable:true,enumerable:true});}});"
+        "G.Swipeable='swipeable';G.SelectionGroup='selectionGroup';"
         "G.CanvasLine='canvas-line';G.CanvasPolyline='canvas-polyline';G.CanvasArea='canvas-area';"
         "G.CanvasBezier='canvas-bezier';G.CanvasPath='canvas-path';G.CanvasPolygon='canvas-polygon';"
         "G.CanvasRing='canvas-ring';G.CanvasRect='canvas-rect';G.CanvasCircle='canvas-circle';"
@@ -483,6 +1126,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
             }
             let nextMemoKey = 1;
             G.memo = (component, equal = equalProps) => {
+                G.__inlay_memo_mark();
                 function Memo(props) {
                     const ref = G.useRef(null);
                     const cache = ref.current || (ref.current = {id: nextMemoKey++, rev: 0});
@@ -534,7 +1178,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
             function Content(p) {
                 const stk = G.__inlay_stk;
                 if (stk.length) stk[stk.length - 1].eb = p.ebKey;
-                return p.render();
+                G.__inlay_eb_push();
+                try { return p.render(); } finally { G.__inlay_eb_pop(); }
             }
             function Fallback(p) { return p.render(p.error, p.retry); }
             function ErrorBoundary(p) {
@@ -580,201 +1225,6 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
             G.ui.errorBoundary.__ui = true;
         })();
         )JS";
-    static constexpr char bootstrap_globals[] = R"JS(
-        (() => {
-            const G = globalThis;
-            // Standard JS/Web globals: queueMicrotask, structuredClone, TextEncoder/Decoder, URL/URLSearchParams
-            if (typeof G.queueMicrotask !== 'function') {
-                G.queueMicrotask = fn => { Promise.resolve().then(fn); };
-            }
-            if (typeof G.structuredClone !== 'function') {
-                G.structuredClone = val => {
-                    const seen = new WeakMap();
-                    const clone = v => {
-                        if (v === null || typeof v !== 'object') return v;
-                        if (seen.has(v)) return seen.get(v);
-                        if (v instanceof Date) return new Date(v.getTime());
-                        if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-                        if (v instanceof ArrayBuffer) return v.slice(0);
-                        if (ArrayBuffer.isView(v)) {
-                            const Ctor = v.constructor;
-                            return new Ctor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
-                        }
-                        if (v instanceof Map) {
-                            const out = new Map();
-                            seen.set(v, out);
-                            for (const [k, x] of v) out.set(clone(k), clone(x));
-                            return out;
-                        }
-                        if (v instanceof Set) {
-                            const out = new Set();
-                            seen.set(v, out);
-                            for (const x of v) out.add(clone(x));
-                            return out;
-                        }
-                        if (Array.isArray(v)) {
-                            const out = new Array(v.length);
-                            seen.set(v, out);
-                            for (let i = 0; i < v.length; ++i) out[i] = clone(v[i]);
-                            return out;
-                        }
-                        const out = {};
-                        seen.set(v, out);
-                        for (const k of Object.keys(v)) out[k] = clone(v[k]);
-                        return out;
-                    };
-                    return clone(val);
-                };
-            }
-            if (typeof G.TextEncoder !== 'function') {
-                G.TextEncoder = class TextEncoder {
-                    constructor() { this.encoding = 'utf-8'; }
-                    encode(str = '') {
-                        const s = String(str), out = [];
-                        for (let i = 0; i < s.length; ++i) {
-                            let cp = s.charCodeAt(i);
-                            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
-                                const lo = s.charCodeAt(i + 1);
-                                if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); ++i; }
-                            }
-                            if (cp < 0x80) out.push(cp);
-                            else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
-                            else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
-                            else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
-                        }
-                        return new Uint8Array(out);
-                    }
-                    encodeInto(str, dest) {
-                        const bytes = this.encode(str);
-                        const n = Math.min(bytes.length, dest.length);
-                        dest.set(bytes.subarray(0, n));
-                        return { read: str.length, written: n };
-                    }
-                };
-            }
-            if (typeof G.TextDecoder !== 'function') {
-                G.TextDecoder = class TextDecoder {
-                    constructor(enc = 'utf-8') { this.encoding = String(enc).toLowerCase(); }
-                    decode(input) {
-                        if (!input) return '';
-                        const b = input instanceof Uint8Array ? input
-                            : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-                            : new Uint8Array(input);
-                        let res = '';
-                        for (let i = 0; i < b.length; ) {
-                            const c0 = b[i++];
-                            if (c0 < 0x80) { res += String.fromCharCode(c0); continue; }
-                            if ((c0 & 0xE0) === 0xC0 && i < b.length) {
-                                const cp = ((c0 & 0x1F) << 6) | (b[i++] & 0x3F);
-                                res += String.fromCharCode(cp);
-                            } else if ((c0 & 0xF0) === 0xE0 && i + 1 < b.length) {
-                                const cp = ((c0 & 0x0F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
-                                res += String.fromCharCode(cp);
-                            } else if ((c0 & 0xF8) === 0xF0 && i + 2 < b.length) {
-                                let cp = ((c0 & 0x07) << 18) | ((b[i++] & 0x3F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
-                                cp -= 0x10000;
-                                res += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
-                            } else {
-                                res += '\uFFFD';
-                            }
-                        }
-                        return res;
-                    }
-                };
-            }
-            if (typeof G.URLSearchParams !== 'function') {
-                const decQ = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_) { return s; } };
-                const encQ = s => encodeURIComponent(String(s)).replace(/%20/g, '+');
-                G.URLSearchParams = class URLSearchParams {
-                    constructor(init = '') {
-                        this._p = [];
-                        this._cb = null;
-                        if (typeof init === 'string') {
-                            const s = init.startsWith('?') ? init.slice(1) : init;
-                            if (s) for (const part of s.split('&')) {
-                                if (!part) continue;
-                                const eq = part.indexOf('=');
-                                this._p.push(eq >= 0 ? [decQ(part.slice(0, eq)), decQ(part.slice(eq + 1))] : [decQ(part), '']);
-                            }
-                        } else if (Array.isArray(init)) {
-                            for (const kv of init) if (kv && kv.length >= 2) this._p.push([String(kv[0]), String(kv[1])]);
-                        } else if (init && typeof init === 'object') {
-                            if (init instanceof URLSearchParams) {
-                                for (const [k, v] of init._p) this._p.push([k, v]);
-                            } else {
-                                for (const k of Object.keys(init)) this._p.push([k, String(init[k])]);
-                            }
-                        }
-                    }
-                    _sync() { if (this._cb) this._cb(); }
-                    get size() { return this._p.length; }
-                    append(k, v) { this._p.push([String(k), String(v)]); this._sync(); }
-                    delete(k) { const ks = String(k); this._p = this._p.filter(e => e[0] !== ks); this._sync(); }
-                    get(k) { const ks = String(k); const e = this._p.find(x => x[0] === ks); return e ? e[1] : null; }
-                    getAll(k) { const ks = String(k); return this._p.filter(x => x[0] === ks).map(x => x[1]); }
-                    has(k) { const ks = String(k); return this._p.some(x => x[0] === ks); }
-                    set(k, v) {
-                        const ks = String(k), vs = String(v);
-                        let found = false;
-                        this._p = this._p.filter(x => { if (x[0] !== ks) return true; if (!found) { x[1] = vs; found = true; return true; } return false; });
-                        if (!found) this._p.push([ks, vs]);
-                        this._sync();
-                    }
-                    sort() { this._p.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); this._sync(); }
-                    entries() { return this._p.map(e => [e[0], e[1]])[Symbol.iterator](); }
-                    keys() { return this._p.map(e => e[0])[Symbol.iterator](); }
-                    values() { return this._p.map(e => e[1])[Symbol.iterator](); }
-                    forEach(fn, thisArg) { for (const [k, v] of this._p) fn.call(thisArg, v, k, this); }
-                    [Symbol.iterator]() { return this.entries(); }
-                    toString() { return this._p.map(([k, v]) => encQ(k) + '=' + encQ(v)).join('&'); }
-                };
-            }
-            if (typeof G.URL !== 'function') {
-                G.URL = class URL {
-                    constructor(url, base) {
-                        let raw = String(url);
-                        if (base !== undefined) {
-                            const b = base instanceof URL ? base : new URL(base);
-                            if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
-                                if (raw.startsWith('//')) raw = b.protocol + raw;
-                                else if (raw.startsWith('/')) raw = b.origin + raw;
-                                else if (raw.startsWith('?')) raw = b.origin + b.pathname + raw;
-                                else if (raw.startsWith('#')) raw = b.origin + b.pathname + b.search + raw;
-                                else {
-                                    const dir = b.pathname.slice(0, b.pathname.lastIndexOf('/') + 1);
-                                    raw = b.origin + dir + raw;
-                                }
-                            }
-                        }
-                        const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]+\]|[^:/?#]*)(?::(\d*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
-                        if (!m) throw new TypeError('Invalid URL: ' + raw);
-                        this.protocol = m[1].toLowerCase();
-                        this.username = m[2] || '';
-                        this.password = m[3] || '';
-                        this.hostname = (m[4] || '').toLowerCase();
-                        this.port = m[5] || '';
-                        this.pathname = m[6] || (this.hostname ? '/' : '');
-                        this._search = m[7] || '';
-                        this.hash = m[8] || '';
-                        this.searchParams = new G.URLSearchParams(this._search);
-                        this.searchParams._cb = () => { const s = this.searchParams.toString(); this._search = s ? ('?' + s) : ''; };
-                    }
-                    get host() { return this.port ? (this.hostname + ':' + this.port) : this.hostname; }
-                    set host(v) { const s = String(v), c = s.lastIndexOf(':'); if (c >= 0) { this.hostname = s.slice(0, c); this.port = s.slice(c + 1); } else { this.hostname = s; this.port = ''; } }
-                    get origin() { return this.hostname ? (this.protocol + '//' + this.host) : 'null'; }
-                    get search() { return this._search; }
-                    set search(v) { const s = String(v); this._search = s ? (s.startsWith('?') ? s : '?' + s) : ''; this.searchParams = new G.URLSearchParams(this._search); this.searchParams._cb = () => { const qs = this.searchParams.toString(); this._search = qs ? ('?' + qs) : ''; }; }
-                    get href() {
-                        const auth = this.username ? (this.username + (this.password ? ':' + this.password : '') + '@') : '';
-                        const authHost = this.hostname ? ('//' + auth + this.host) : '';
-                        return this.protocol + authHost + this.pathname + this._search + this.hash;
-                    }
-                    toString() { return this.href; }
-                    toJSON() { return this.href; }
-                };
-            }
-        })();
-        )JS";
 
     bool ran_bc = false;
     if (stg->bootstrap_bc && stg->bootstrap_bc_len > 0u) {
@@ -789,21 +1239,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         }
     }
     if (!ran_bc) {
-        const size_t len1 = sizeof(bootstrap) - 1u;
-        const size_t len2 = sizeof(bootstrap_globals) - 1u;
-        const size_t total = len1 + 1u + len2;
-        auto* joined = static_cast<char*>(SDL_malloc(total + 1u));
-        if (!joined) {
-            if (out_err) *out_err = "Unable to allocate script bootstrap";
-            return false;
-        }
-        std::memcpy(joined, bootstrap, len1);
-        joined[len1] = '\n';
-        std::memcpy(joined + len1 + 1u, bootstrap_globals, len2);
-        joined[total] = '\0';
-        const JSValue fn = JS_Eval(s->js, joined, total, "<inlay>",
+        const JSValue fn = JS_Eval(s->js, bootstrap, sizeof(bootstrap) - 1u, "<inlay>",
                                    JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
-        SDL_free(joined);
         if (!JS_IsException(fn)) {
             if (!stg->bootstrap_bc) {
                 size_t bc_len = 0u;
@@ -831,7 +1268,22 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         if (out_err) *out_err = "Unable to initialize script bootstrap";
         return false;
     }
-    return true;
+    {
+        const JSValue g = JS_GetGlobalObject(s->js);
+        stg->val_h_slow = JS_GetPropertyStr(s->js, g, "__inlay_h_js");
+        const JSValue fast_h = JS_NewCFunction(s->js, js_inlay_h, "h", 2);
+        const JSValue fast_jsxk = JS_NewCFunction(s->js, js_inlay_jsxk, "__jsxk", 2);
+        JS_SetPropertyStr(s->js, g, "h", JS_DupValue(s->js, fast_h));
+        JS_SetPropertyStr(s->js, g, "__jsx", fast_h);
+        JS_SetPropertyStr(s->js, g, "__jsxk", fast_jsxk);
+        const JSValue ui_obj = JS_GetPropertyStr(s->js, g, "ui");
+        if (JS_IsObject(ui_obj)) {
+            JS_SetPropertyStr(s->js, ui_obj, "h", JS_GetPropertyStr(s->js, g, "h"));
+        }
+        JS_FreeValue(s->js, ui_obj);
+        JS_FreeValue(s->js, g);
+    }
+    return !JS_HasException(s->js);
 }
 
 static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr) {
@@ -918,6 +1370,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->async_action_name_cap = live_ext->async_action_name_cap;
     staged->bootstrap_bc = live_ext->bootstrap_bc;
     staged->bootstrap_bc_len = live_ext->bootstrap_bc_len;
+    staged->bootstrap_globals_bc = live_ext->bootstrap_globals_bc;
+    staged->bootstrap_globals_bc_len = live_ext->bootstrap_globals_bc_len;
 
     bool borrowed_released = false;
     auto release_borrowed = [&]() noexcept {
@@ -930,6 +1384,10 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         if (!live_ext->bootstrap_bc && staged->bootstrap_bc) {
             live_ext->bootstrap_bc = staged->bootstrap_bc;
             live_ext->bootstrap_bc_len = staged->bootstrap_bc_len;
+        }
+        if (!live_ext->bootstrap_globals_bc && staged->bootstrap_globals_bc) {
+            live_ext->bootstrap_globals_bc = staged->bootstrap_globals_bc;
+            live_ext->bootstrap_globals_bc_len = staged->bootstrap_globals_bc_len;
         }
         st->actions = nullptr;
         st->action_count = 0u;
@@ -962,6 +1420,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         staged->async_action_name_cap = 0u;
         staged->bootstrap_bc = nullptr;
         staged->bootstrap_bc_len = 0u;
+        staged->bootstrap_globals_bc = nullptr;
+        staged->bootstrap_globals_bc_len = 0u;
     };
 
     auto destroy_staged = [&]() noexcept {
@@ -992,13 +1452,17 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         SDL_free(staged);
     };
 
-    const uint32_t init_nodes = st->desc.max_nodes < 64u ? st->desc.max_nodes : 64u;
-    const uint32_t init_text = st->desc.max_text_bytes < 2048u ? st->desc.max_text_bytes : 2048u;
-    st->tree.nodes = static_cast<InlayUiNode*>(SDL_calloc(init_nodes, sizeof(InlayUiNode)));
-    st->tree.styles = static_cast<NodeStyle*>(SDL_calloc(init_nodes, sizeof(NodeStyle)));
+    uint32_t init_nodes = s->tree.node_capacity > 64u ? s->tree.node_capacity : 64u;
+    if (init_nodes > 65536u) init_nodes = 65536u;
+    if (init_nodes > st->desc.max_nodes) init_nodes = st->desc.max_nodes;
+    uint32_t init_text = s->tree.text_capacity > 2048u ? s->tree.text_capacity : 2048u;
+    if (init_text > 1024u * 1024u) init_text = 1024u * 1024u;
+    if (init_text > st->desc.max_text_bytes) init_text = st->desc.max_text_bytes;
+    st->tree.nodes = static_cast<InlayUiNode*>(SDL_malloc(size_t(init_nodes) * sizeof(InlayUiNode)));
+    st->tree.styles = static_cast<NodeStyle*>(SDL_malloc(size_t(init_nodes) * sizeof(NodeStyle)));
     st->tree.node_extra_idx = static_cast<uint32_t*>(SDL_malloc(size_t(init_nodes) * sizeof(uint32_t)));
     if (st->tree.node_extra_idx) {
-        for (uint32_t i = 0u; i < init_nodes; ++i) st->tree.node_extra_idx[i] = INLAY_UI_NONE;
+        std::memset(st->tree.node_extra_idx, 0xFF, size_t(init_nodes) * sizeof(uint32_t));
     }
     st->tree.node_capacity = init_nodes;
     const bool text_ok = inlay_grow_pod(st->tree.text, st->tree.text_capacity, init_text, init_text, st->desc.max_text_bytes);
@@ -1143,6 +1607,25 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     live_ext->atom_memo_key = staged->atom_memo_key; staged->atom_memo_key = JS_ATOM_NULL;
     live_ext->atom_memo_rev = staged->atom_memo_rev; staged->atom_memo_rev = JS_ATOM_NULL;
     live_ext->atom_eb_key = staged->atom_eb_key;     staged->atom_eb_key = JS_ATOM_NULL;
+    live_ext->atoms = staged->atoms;                 staged->atoms = {};
+    live_ext->has_hot_js_vals = staged->has_hot_js_vals; staged->has_hot_js_vals = false;
+    live_ext->globals_installed = staged->globals_installed;
+    live_ext->memo_used = staged->memo_used;
+    live_ext->eb_used = staged->eb_used;
+    live_ext->active_eb_depth = 0u;
+    live_ext->vnode_class_id = staged->vnode_class_id; staged->vnode_class_id = 0u;
+    live_ext->vnode_proto = staged->vnode_proto;
+    live_ext->val_switch = staged->val_switch;
+    live_ext->val_toggle = staged->val_toggle;
+    live_ext->val_text = staged->val_text;
+    live_ext->val_box = staged->val_box;
+    live_ext->val_row = staged->val_row;
+    live_ext->val_col = staged->val_col;
+    live_ext->val_scroll = staged->val_scroll;
+    live_ext->val_button = staged->val_button;
+    live_ext->val_span = staged->val_span;
+    live_ext->val_card = staged->val_card;
+    live_ext->val_h_slow = staged->val_h_slow;
     JS_SetInterruptHandler(s->runtime, inlay_ui_interrupt, s);
     JS_SetHostPromiseRejectionTracker(s->runtime, inlay_ui_rejection_tracker, s);
     JS_SetModuleLoaderFunc(s->runtime, inlay_ui_module_normalize_cb, inlay_ui_module_loader_cb, s);

@@ -2171,11 +2171,46 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
     }
 }
 
+static bool try_draw_plain_static_text(InlaySurface* s, uint32_t index, uint32_t id,
+                                       const InlayUiNode& n, const NodeStyle& st,
+                                       const EtchTheme& theme) noexcept {
+    if (n.kind != INLAY_UI_TEXT || n.first_child != INLAY_UI_NONE || st.cold_idx != INLAY_UI_NONE ||
+        (st.flags & (NfHasOpacity | NfClickable | NfHasFlexGrow | NfHasAlignSelf)) != 0u ||
+        (st.flags2 & (Nf2WExplicit | Nf2HExplicit | kNf2Container | Nf2RichInline)) != 0u ||
+        st.boundary_slot != 0u || get_core_extra(s, index) != nullptr ||
+        ext(s)->focus_within_depth != 0u || ext(s)->selection_group_depth != 0u ||
+        has_event(st.action, st.handler)) {
+        return false;
+    }
+    inlay_ui_stamp_drawn(s, index, id);
+    const InheritedTextStyle* inh = inlay_ui_current_text_inherit(s);
+    auto td = etch_text_desc_default();
+    td.id = id;
+    td.font_size_px = (st.flags & NfHasSize) ? st.font_size
+                    : ((inh && inh->has_font_size) ? inh->font_size : st.font_size);
+    td.font_id = (st.flags & NfHasFontId) ? st.font_id
+               : ((inh && inh->has_font_id) ? inh->font_id : uint16_t(ETCH_FONT_SANS));
+    const EtchColor fallback_col = (inh && inh->has_color) ? inh->color : theme.text_primary;
+    td.color = st.color.set ? inlay_ui_resolve_color(st.color, theme, fallback_col) : fallback_col;
+    if (st.flags & NfHasWrap) td.wrap = (st.flags & NfWrapFlag) != 0u;
+    if (inh && inh->has_line_height) td.line_height_px = inh->line_height;
+    if (inh && inh->has_letter_spacing) td.letter_spacing = inh->letter_spacing;
+    if (st.flags & NfHasAlignX) td.align_x = static_cast<EtchAlignX>(st.align_x);
+    if (st.flags & NfEllipsis) td.ellipsis = true;
+    if (st.max_lines > 0u) td.max_lines = st.max_lines;
+    EtchStr ft = inlay_ui_frame_text(s, n.text);
+    ft.is_static = true;
+    etch_text(ft, &td);
+    return true;
+}
+
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events) {
     const auto& n = s->tree.nodes[index];
     const auto& st = s->tree.styles[index];
     const uint32_t id = etch_id_index(parent, n.id);
+
+    if (try_draw_plain_static_text(s, index, id, n, st, theme)) return;
 
     // Exit-motion presence gating for <Presence>, <Modal>, and <Popover> (no single-frame hard cutoffs!).
     EtchPresenceResult pres = {true, 1.0f, false};
@@ -2521,8 +2556,58 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         {
             const bool prev_col = s->draw_parent_col;
             s->draw_parent_col = (box.axis == ETCH_AXIS_COL);
-            for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                inlay_ui_draw_node(s, at, id, theme, events);
+            const bool can_cache_children =
+                (st.flags3 & Nf3StaticCacheHost) != 0u && !open_sel_group &&
+                !ext(s)->in_cached_layout && !ext(s)->inspector_open &&
+                !ext(s)->inspector_pick_mode && !ext(s)->in_presence_replay &&
+                ext(s)->selection_group_depth == 0u && ext(s)->group_depth == 0u &&
+                ext(s)->focus_within_depth == 0u && !ext(s)->active_form &&
+                box.axis == ETCH_AXIS_COL && box.gap == 0.f &&
+                box.align_x == ETCH_ALIGN_X_LEFT && box.align_y == ETCH_ALIGN_Y_TOP &&
+                box.justify == ETCH_JUSTIFY_START && !box.wrap &&
+                box.grid_columns == 0u &&
+                box.grid_track_count == 0u && box.grid_row_track_count == 0u;
+            if (can_cache_children) {
+                uint64_t rev = 14695981039346656037ULL;
+                rev = hash_u64_mix(rev, s->tree_revision);
+                rev = hash_u64_mix(rev, (uint64_t(index) << 32) | uint64_t(id));
+                rev = hash_u64_mix(rev, dark ? 1ULL : 0ULL);
+                auto pack_col = [](EtchColor c) noexcept -> uint64_t {
+                    return uint64_t(c.r) | (uint64_t(c.g) << 8) | (uint64_t(c.b) << 16) | (uint64_t(c.a) << 24);
+                };
+                rev = hash_u64_mix(rev, pack_col(theme.text_primary) | (pack_col(theme.text_secondary) << 32));
+                rev = hash_u64_mix(rev, pack_col(theme.bg_canvas) | (pack_col(theme.bg_elevated) << 32));
+                rev = hash_u64_mix(rev, pack_col(theme.accent) | (pack_col(theme.border_subtle) << 32));
+                uint32_t wbits = 0u, vwbits = 0u;
+                std::memcpy(&wbits, &box.width.value, sizeof(wbits));
+                std::memcpy(&vwbits, &s->last_view_width_px, sizeof(vwbits));
+                rev = hash_u64_mix(rev, (uint64_t(box.width.kind) << 32) | uint64_t(wbits));
+                rev = hash_u64_mix(rev, vwbits);
+                if (const InheritedTextStyle* inh = inlay_ui_current_text_inherit(s)) {
+                    uint32_t fsb = 0u, lhb = 0u, lsb = 0u;
+                    std::memcpy(&fsb, &inh->font_size, sizeof(fsb));
+                    std::memcpy(&lhb, &inh->line_height, sizeof(lhb));
+                    std::memcpy(&lsb, &inh->letter_spacing, sizeof(lsb));
+                    rev = hash_u64_mix(rev, pack_col(inh->color) | (uint64_t(inh->font_id) << 32));
+                    rev = hash_u64_mix(rev, (uint64_t(fsb) << 32) | uint64_t(lhb));
+                    rev = hash_u64_mix(rev, uint64_t(lsb) |
+                        (uint64_t(inh->has_color) << 32) | (uint64_t(inh->has_font_size) << 33) |
+                        (uint64_t(inh->has_font_id) << 34) | (uint64_t(inh->has_line_height) << 35) |
+                        (uint64_t(inh->has_letter_spacing) << 36));
+                }
+                const uint32_t cache_id = etch_id_index(id, 0xC4C3u);
+                if (etch_begin_cached_layout(cache_id, rev)) {
+                    ext(s)->in_cached_layout = true;
+                    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                        inlay_ui_draw_node(s, at, id, theme, events);
+                    }
+                    ext(s)->in_cached_layout = false;
+                    etch_end_cached_subtree();
+                }
+            } else {
+                for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                    inlay_ui_draw_node(s, at, id, theme, events);
+                }
             }
             s->draw_parent_col = prev_col;
         }

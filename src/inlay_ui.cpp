@@ -278,11 +278,22 @@ uint32_t hash_slot_id(uint32_t slot, InlayUiKind kind) noexcept {
     return h ? h : 1u;
 }
 
-bool hash_string_prop(InlaySurface* s, JSValueConst props, const char* name, uint32_t seed, uint32_t* out) {
-    const JSValue v = JS_GetPropertyStr(s->js, props, name);
-    if (JS_IsUndefined(v) || JS_IsNull(v)) {
-        JS_FreeValue(s->js, v);
-        return false;
+bool hash_js_val_id(InlaySurface* s, JSValueConst v, uint32_t seed, uint32_t* out) {
+    if (JS_IsUndefined(v) || JS_IsNull(v)) return false;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+        const int32_t iv = JS_VALUE_GET_INT(v);
+        char buf[16];
+        char* p = buf + sizeof(buf);
+        uint32_t u = iv < 0 ? (0u - static_cast<uint32_t>(iv)) : static_cast<uint32_t>(iv);
+        do {
+            *--p = static_cast<char>('0' + (u % 10u));
+            u /= 10u;
+        } while (u != 0u);
+        if (iv < 0) *--p = '-';
+        const size_t n = static_cast<size_t>((buf + sizeof(buf)) - p);
+        const uint32_t h = inlay_fnv1a_32(p, n, seed);
+        *out = h ? h : 1u;
+        return true;
     }
     size_t n = 0u;
     const char* chars = JS_ToCStringLen(s->js, &n, v);
@@ -292,6 +303,12 @@ bool hash_string_prop(InlaySurface* s, JSValueConst props, const char* name, uin
         *out = h ? h : 1u;
     }
     if (chars) JS_FreeCString(s->js, chars);
+    return ok;
+}
+
+bool hash_string_prop_atom(InlaySurface* s, JSValueConst props, JSAtom atom, uint32_t seed, uint32_t* out) {
+    const JSValue v = JS_GetProperty(s->js, props, atom);
+    const bool ok = hash_js_val_id(s, v, seed, out);
     JS_FreeValue(s->js, v);
     return ok;
 }
@@ -1538,19 +1555,43 @@ enum StylePropMask : uint32_t {
     PmAll         = 0x3FFFu
 };
 
-uint32_t scan_style_prop_mask(JSContext* js, JSValueConst props) {
+struct PropsSummary {
+    uint32_t pm;
+    bool has_id;
+    bool has_key;
+    bool has_text;
+};
+
+PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
+    JSContext* js = s->js;
+    const HotJsAtoms& a = ext(s)->atoms;
     JSPropertyEnum* names = nullptr;
     uint32_t count = 0u;
     if (JS_GetOwnPropertyNames(js, &names, &count, props, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
-        return PmAll;
+        return {PmAll, true, true, true};
     }
-    uint32_t mask = PmNone;
-    auto sw = [](const char* s, const char* pre) noexcept -> bool {
-        return std::strncmp(s, pre, std::strlen(pre)) == 0;
+    PropsSummary res = {PmNone, false, false, false};
+    auto sw = [](const char* str, const char* pre) noexcept -> bool {
+        return std::strncmp(str, pre, std::strlen(pre)) == 0;
     };
     for (uint32_t i = 0u; i < count; ++i) {
-        const char* k = JS_AtomToCString(js, names[i].atom);
+        const JSAtom atom = names[i].atom;
+        if (atom == a.key) { res.has_key = true; continue; }
+        if (atom == a.id) { res.has_id = true; continue; }
+        if (atom == a.text) { res.has_text = true; continue; }
+        if (atom == a.cls || atom == a.className) { res.pm |= PmCls; continue; }
+        if (atom == a.width || atom == a.height || atom == a.bg || atom == a.background) { res.pm |= PmSizing; continue; }
+        if (atom == a.color) { res.pm |= PmColor; continue; }
+        if (atom == a.fontSize) { res.pm |= PmSizing | PmTextExtras; continue; }
+        if (atom == a.gap || atom == a.padding || atom == a.radius) { res.pm |= PmBorderPad; continue; }
+        if (atom == a.axis) { res.pm |= PmAxis | PmBorderPad; continue; }
+        if (atom == a.onClick) { res.pm |= PmClick; continue; }
+        if (atom == a.opacity) { res.pm |= PmOpacity; continue; }
+        if (atom == a.disabled) { res.pm |= PmDisabled; continue; }
+        if (atom == a.wrap) { res.pm |= PmVisualCraft | PmTextExtras; continue; }
+        const char* k = JS_AtomToCString(js, atom);
         if (!k) continue;
+        uint32_t& mask = res.pm;
         switch (k[0]) {
             case 'a':
                 if (std::strcmp(k, "axis") == 0) mask |= PmAxis | PmBorderPad;
@@ -1671,19 +1712,18 @@ uint32_t scan_style_prop_mask(JSContext* js, JSValueConst props) {
         JS_FreeCString(js, k);
     }
     JS_FreePropertyEnum(js, names, count);
-    return mask;
+    return res;
 }
 
 void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
-                 NodeStyle& st, uint32_t node_index, bool default_col_hint) {
+                 NodeStyle& st, uint32_t node_index, bool default_col_hint, uint32_t pm) {
     inlay_ui_init_node_style(st);
     const bool default_col = default_col_hint ||
         kind == INLAY_UI_SCROLL || kind == INLAY_UI_CARD || kind == INLAY_UI_FORM ||
         kind == INLAY_UI_POPOVER || kind == INLAY_UI_TREE || kind == INLAY_UI_ACCORDION ||
         kind == INLAY_UI_DOC || kind == INLAY_UI_TERMINAL;
     if (default_col) st.flags |= NfColumn;
-
-    const uint32_t pm = scan_style_prop_mask(s->js, props);
+    if (pm == PmNone && (kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL)) return;
 
     // Pre-apply explicit `axis` before `cls` so axis-dependent utilities (`items-*`, `gap-y-*`) resolve accurately.
     if (pm & PmAxis) {
@@ -3390,6 +3430,30 @@ bool parse_tag_kind(const char* chars, size_t len, InlayUiKind* out,
                     bool* out_default_col, uint32_t* out_inline_cf2 = nullptr) noexcept {
     *out_default_col = false;
     if (out_inline_cf2) *out_inline_cf2 = 0u;
+    if (!chars || len == 0u) return false;
+    switch (chars[0]) {
+        case 't':
+            if (len == 4u && std::memcmp(chars, "text", 4u) == 0) { *out = INLAY_UI_TEXT; return true; }
+            break;
+        case 'b':
+            if (len == 3u && std::memcmp(chars, "box", 3u) == 0) { *out = INLAY_UI_BOX; return true; }
+            if (len == 6u && std::memcmp(chars, "button", 6u) == 0) { *out = INLAY_UI_BUTTON; return true; }
+            break;
+        case 'r':
+            if (len == 3u && std::memcmp(chars, "row", 3u) == 0) { *out = INLAY_UI_BOX; return true; }
+            break;
+        case 'c':
+            if (len == 3u && std::memcmp(chars, "col", 3u) == 0) { *out = INLAY_UI_BOX; *out_default_col = true; return true; }
+            if (len == 4u && std::memcmp(chars, "card", 4u) == 0) { *out = INLAY_UI_CARD; return true; }
+            break;
+        case 's':
+            if (len == 6u && std::memcmp(chars, "scroll", 6u) == 0) { *out = INLAY_UI_SCROLL; return true; }
+            if (len == 4u && std::memcmp(chars, "span", 4u) == 0) { *out = INLAY_UI_SPAN; return true; }
+            if (len == 6u && std::memcmp(chars, "spacer", 6u) == 0) { *out = INLAY_UI_SPACER; return true; }
+            break;
+        default:
+            break;
+    }
     if (inlay_ui_str_eq(chars, len, "box") || inlay_ui_str_eq(chars, len, "row")) {
         *out = INLAY_UI_BOX; return true;
     }
@@ -3570,7 +3634,7 @@ void append_children(InlaySurface* s, uint32_t parent_index, JSValueConst arr,
         JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
         return;
     }
-    const JSValue len_v = JS_GetPropertyStr(s->js, arr, "length");
+    const JSValue len_v = JS_GetProperty(s->js, arr, ext(s)->atoms.length);
     uint32_t count = 0u;
     JS_ToUint32(s->js, &count, len_v);
     JS_FreeValue(s->js, len_v);
@@ -3631,7 +3695,7 @@ bool children_have_vnode_element(JSContext* js, JSValueConst arr, uint32_t depth
 // so interpolated JSX expressions don't truncate after the first child.
 void collect_leaf_children_text(InlaySurface* s, JSValueConst arr, uint32_t depth, uint32_t* io_bytes) {
     if (depth > 64u || JS_HasException(s->js)) return;
-    const JSValue len_v = JS_GetPropertyStr(s->js, arr, "length");
+    const JSValue len_v = JS_GetProperty(s->js, arr, ext(s)->atoms.length);
     uint32_t count = 0u;
     JS_ToUint32(s->js, &count, len_v);
     JS_FreeValue(s->js, len_v);
@@ -4196,7 +4260,7 @@ void observe_container_width(InlaySurface* s, uint32_t path_id, float width_px) 
 }
 
 uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_t sibling_slot, uint32_t parent_path) {
-    if (interrupt(s->js, s)) {
+    if ((s->tree.node_count & 63u) == 0u && interrupt(s->js, s)) {
         JS_ThrowInternalError(s->js, "UI conversion deadline exceeded");
         return INLAY_UI_NONE;
     }
@@ -4205,12 +4269,45 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
         return INLAY_UI_NONE;
     }
+    const auto* stg = ext(s);
+    const HotJsAtoms& atoms = stg->atoms;
+
+    uint32_t vn_idx = INLAY_UI_NONE;
+    if (stg->vnode_class_id != 0u) {
+        const uintptr_t vh = reinterpret_cast<uintptr_t>(JS_GetOpaque(value, stg->vnode_class_id));
+        if (vh != 0u) {
+            auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+            if (pool && vh <= pool->count) {
+                vn_idx = static_cast<uint32_t>(vh - 1u);
+                const NativeVNode& vn = pool->items[vn_idx];
+                if (!stg->memo_used && !stg->eb_used &&
+                    (vn.flags & NvnValidKind) != 0u && vn.kind == INLAY_UI_TEXT &&
+                    JS_IsUndefined(vn.props) &&
+                    (JS_IsString(vn.children) || JS_IsUndefined(vn.children))) {
+                    if (s->tree.node_count == s->desc.max_nodes || !ensure_node_capacity(s)) {
+                        JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
+                        return INLAY_UI_NONE;
+                    }
+                    const uint32_t idx = s->tree.node_count++;
+                    uint32_t nid = 0u;
+                    if ((vn.flags & NvnHasKey) == 0u ||
+                        !hash_js_val_id(s, vn.key, 0x811c9dc5u ^ 0x6b65793au, &nid)) {
+                        nid = hash_slot_id(sibling_slot, INLAY_UI_TEXT);
+                    }
+                    const EtchStr txt = JS_IsString(vn.children) ? inlay_ui_copy_text(s, vn.children) : EtchStr{};
+                    s->tree.nodes[idx] = {INLAY_UI_TEXT, nid, INLAY_UI_NONE, INLAY_UI_NONE, txt};
+                    inlay_ui_init_node_style(s->tree.styles[idx]);
+                    s->tree.node_extra_idx[idx] = INLAY_UI_NONE;
+                    return idx;
+                }
+            }
+        }
+    }
 
     uint32_t memo_key = 0u;
     uint32_t memo_rev = 0u;
     bool has_memo = false;
-    if (JS_IsObject(value) && !JS_IsArray(value)) {
-        const auto* stg = ext(s);
+    if (stg->memo_used && JS_IsObject(value) && !JS_IsArray(value)) {
         if (stg->atom_memo_key != JS_ATOM_NULL && stg->atom_memo_rev != JS_ATOM_NULL) {
             const JSValue mk = JS_GetProperty(s->js, value, stg->atom_memo_key);
             if (JS_IsNumber(mk)) {
@@ -4273,26 +4370,67 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     InlayUiKind kind = INLAY_UI_TEXT;
     bool default_col_hint = false;
     uint32_t inline_cf2_hint = 0u;
-    const bool valid_tag = peek_str_prop(s, value, "tag", [&](const char* c, size_t n) noexcept {
-        return parse_tag_kind(c, n, &kind, &default_col_hint, &inline_cf2_hint);
-    });
+    bool valid_tag = false;
+    JSValue props = JS_UNDEFINED;
+    bool props_owned = false;
+    bool props_empty = false;
+    bool vn_has_key = false;
+    JSValue vn_key = JS_UNDEFINED;
+    if (vn_idx != INLAY_UI_NONE) {
+        auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+        const NativeVNode& vn = pool->items[vn_idx];
+        if ((vn.flags & NvnValidKind) != 0u) {
+            kind = vn.kind;
+            default_col_hint = (vn.flags & NvnDefaultCol) != 0u;
+            inline_cf2_hint = vn.inline_cf2;
+            valid_tag = true;
+        } else if (JS_IsString(vn.tag)) {
+            size_t tlen = 0u;
+            const char* tchars = JS_ToCStringLen(s->js, &tlen, vn.tag);
+            if (tchars) {
+                valid_tag = parse_tag_kind(tchars, tlen, &kind, &default_col_hint, &inline_cf2_hint);
+                JS_FreeCString(s->js, tchars);
+            }
+        }
+        props = vn.props;
+        props_empty = JS_IsUndefined(props);
+        vn_has_key = (vn.flags & NvnHasKey) != 0u;
+        vn_key = vn.key;
+    } else {
+        const JSValue tag_v = JS_GetProperty(s->js, value, atoms.tag);
+        if (JS_IsString(tag_v)) {
+            size_t tlen = 0u;
+            const char* tchars = JS_ToCStringLen(s->js, &tlen, tag_v);
+            if (tchars) {
+                valid_tag = parse_tag_kind(tchars, tlen, &kind, &default_col_hint, &inline_cf2_hint);
+                JS_FreeCString(s->js, tchars);
+            }
+        }
+        JS_FreeValue(s->js, tag_v);
+        if (valid_tag) {
+            props = JS_GetProperty(s->js, value, atoms.props);
+            props_owned = true;
+        }
+    }
     if (!valid_tag) {
         JS_ThrowTypeError(s->js, "Unknown UI tag");
         return INLAY_UI_NONE;
     }
     s->tree.nodes[index].kind = kind;
 
-    const JSValue props = JS_GetPropertyStr(s->js, value, "props");
-    if (!JS_IsObject(props) || JS_IsNull(props)) {
-        JS_FreeValue(s->js, props);
+    if (!props_empty && (!JS_IsObject(props) || JS_IsNull(props))) {
+        if (props_owned) JS_FreeValue(s->js, props);
         JS_ThrowTypeError(s->js, "UI props must be an object");
         return INLAY_UI_NONE;
     }
 
+    const PropsSummary ps = props_empty ? PropsSummary{} : scan_props_summary(s, props);
+
     // Assign stable node ID and root-relative path ID BEFORE parsing extended widgets.
-    const bool explicit_id =
-        hash_string_prop(s, props, "id", 2166136261u, &s->tree.nodes[index].id) ||
-        hash_string_prop(s, props, "key", 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id);
+    const bool explicit_id = props_empty
+        ? (vn_has_key && hash_js_val_id(s, vn_key, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id))
+        : ((ps.has_id && hash_string_prop_atom(s, props, atoms.id, 2166136261u, &s->tree.nodes[index].id)) ||
+           (ps.has_key && hash_string_prop_atom(s, props, atoms.key, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id)));
     if (!explicit_id) {
         s->tree.nodes[index].id = hash_slot_id(sibling_slot, kind);
     }
@@ -4300,8 +4438,8 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
 
     const TextSlice prev_eb_key = s->tree.cur_eb_key;
     uint8_t boundary_slot = 0u;
-    if (ext(s)->atom_eb_key != JS_ATOM_NULL) {
-        const JSValue eb_val = JS_GetProperty(s->js, value, ext(s)->atom_eb_key);
+    if (stg->eb_used && stg->atom_eb_key != JS_ATOM_NULL) {
+        const JSValue eb_val = JS_GetProperty(s->js, value, stg->atom_eb_key);
         if (JS_IsString(eb_val)) {
             size_t eb_len = 0u;
             const char* eb_chars = JS_ToCStringLen(s->js, &eb_len, eb_val);
@@ -4327,12 +4465,30 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     const float prev_container_w = s->current_container_width_px;
-    ContainerWidthEntry* cw_entry = find_container_width(s, path_id);
+    ContainerWidthEntry* cw_entry = stg->container_width_count > 0u ? find_container_width(s, path_id) : nullptr;
     if (cw_entry && cw_entry->measured && cw_entry->width_px > 1.0f) {
         s->current_container_width_px = cw_entry->width_px;
     }
 
-    parse_style(s, props, kind, s->tree.styles[index], index, default_col_hint);
+    if (props_empty) {
+        NodeStyle& st = s->tree.styles[index];
+        inlay_ui_init_node_style(st);
+        const bool default_col = default_col_hint ||
+            kind == INLAY_UI_SCROLL || kind == INLAY_UI_CARD || kind == INLAY_UI_FORM ||
+            kind == INLAY_UI_MODAL || kind == INLAY_UI_POPOVER || kind == INLAY_UI_TOOLTIP ||
+            kind == INLAY_UI_TREE || kind == INLAY_UI_MENU || kind == INLAY_UI_CONTEXT_MENU ||
+            kind == INLAY_UI_ACCORDION || kind == INLAY_UI_TOAST || kind == INLAY_UI_TABLE ||
+            kind == INLAY_UI_DOCK_PANE || kind == INLAY_UI_SHEET || kind == INLAY_UI_HOVER_CARD ||
+            kind == INLAY_UI_RADIO_GROUP || kind == INLAY_UI_COLOR_PICKER ||
+            kind == INLAY_UI_VIEW_ZONE || kind == INLAY_UI_DIFF_VIEW ||
+            kind == INLAY_UI_PRESENCE || kind == INLAY_UI_SELECT ||
+            kind == INLAY_UI_SWIPEABLE || kind == INLAY_UI_SELECTION_GROUP;
+        if (default_col) st.flags |= NfColumn;
+        if (kind == INLAY_UI_MATH) st.flags |= NfDisplayMath;
+        if (kind == INLAY_UI_POPOVER) st.flags |= NfOpen;
+    } else {
+        parse_style(s, props, kind, s->tree.styles[index], index, default_col_hint, ps.pm);
+    }
     s->tree.styles[index].boundary_slot = boundary_slot;
     if (inline_cf2_hint != 0u && !JS_HasException(s->js)) {
         if (auto* c = inlay_ui_ensure_cold(s, s->tree.styles[index])) {
@@ -4342,7 +4498,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
         s->tree.cur_eb_key = prev_eb_key;
-        JS_FreeValue(s->js, props);
+        if (props_owned) JS_FreeValue(s->js, props);
         return INLAY_UI_NONE;
     }
 
@@ -4370,18 +4526,27 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     if (inlay_ui_is_ext_widget(kind)) {
-        if (!inlay_ui_parse_ext_widget(s, props, kind, s->tree.nodes[index], s->tree.styles[index], path_id)) {
+        JSValue ext_props = props;
+        bool ext_props_tmp = false;
+        if (props_empty) {
+            ext_props = JS_NewObject(s->js);
+            ext_props_tmp = true;
+        }
+        const bool ext_ok = inlay_ui_parse_ext_widget(s, ext_props, kind, s->tree.nodes[index], s->tree.styles[index], path_id);
+        if (ext_props_tmp) JS_FreeValue(s->js, ext_props);
+        if (!ext_ok) {
             s->current_container_width_px = prev_container_w;
             s->tree.cur_eb_key = prev_eb_key;
-            JS_FreeValue(s->js, props);
+            if (props_owned) JS_FreeValue(s->js, props);
             return INLAY_UI_NONE;
         }
     } else if (kind == INLAY_UI_CODE_EDITOR) {
-        s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "buffer");
+        if (!props_empty) s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "buffer");
         if (!s->tree.nodes[index].text.length && !JS_HasException(s->js)) {
             JS_ThrowTypeError(s->js, "CodeEditor requires a buffer name");
         }
-    } else if (kind == INLAY_UI_INPUT) {
+    } else if (!props_empty) {
+    if (kind == INLAY_UI_INPUT) {
         s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "value");
         const TextSlice ph = inlay_ui_string_slice_prop(s, props, "placeholder");
         if (ph.len > 0u) {
@@ -4436,14 +4601,21 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         }
         JS_FreeValue(s->js, sp);
     } else {
-        s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "text");
+        if (ps.has_text) {
+            const JSValue tv = JS_GetProperty(s->js, props, atoms.text);
+            if (!JS_IsUndefined(tv) && !JS_IsNull(tv)) {
+                s->tree.nodes[index].text = inlay_ui_copy_text(s, tv);
+            }
+            JS_FreeValue(s->js, tv);
+        }
         if (kind == INLAY_UI_PROGRESS && !s->tree.nodes[index].text.length) {
             s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "label");
         }
     }
+    }
 
     bool built_vlist_items = false;
-    if (kind == INLAY_UI_VIRTUAL_LIST && !JS_HasException(s->js)) {
+    if (!props_empty && kind == INLAY_UI_VIRTUAL_LIST && !JS_HasException(s->js)) {
         const uint32_t ext_idx = s->tree.styles[index].ext_idx;
         if (ext_idx != INLAY_UI_NONE && ext_idx < s->tree.vlist_spec_count &&
             s->tree.vlist_specs[ext_idx].mode == VListRenderItem) {
@@ -4499,7 +4671,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             JS_FreeValue(s->js, render_fn);
         }
     }
-    JS_FreeValue(s->js, props);
+    if (props_owned) JS_FreeValue(s->js, props);
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
         s->tree.cur_eb_key = prev_eb_key;
@@ -4507,30 +4679,60 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     if (!built_vlist_items) {
-        const JSValue children = JS_GetPropertyStr(s->js, value, "children");
+        JSValue children = JS_UNDEFINED;
+        bool children_owned = false;
+        if (vn_idx != INLAY_UI_NONE) {
+            auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+            children = (pool && vn_idx < pool->count) ? pool->items[vn_idx].children : JS_UNDEFINED;
+        } else {
+            children = JS_GetProperty(s->js, value, atoms.children);
+            children_owned = true;
+        }
         const bool is_rich_text_host = (kind == INLAY_UI_TEXT || kind == INLAY_UI_SPAN || kind == INLAY_UI_LINK);
-        if (JS_IsArray(children)) {
-            if (is_rich_text_host && children_have_vnode_element(s->js, children, 0u)) {
-                s->tree.styles[index].flags2 |= Nf2RichInline;
-                uint32_t previous = INLAY_UI_NONE;
-                append_children(s, index, children, depth, 0u, path_id, false, &previous);
-                if (!JS_HasException(s->js)) coalesce_inline_text_children(s, index);
-            } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length) {
-                // Leaf text-carrying kind (<Text>Count: {n}</Text>, <Kbd>⌘K</Kbd>, <Doc>...</Doc>, etc.)
-                const uint32_t start_off = s->tree.text_used;
-                uint32_t total_len = 0u;
-                collect_leaf_children_text(s, children, depth + 1u, &total_len);
-                if (total_len > 0u && !JS_HasException(s->js)) {
-                    s->tree.nodes[index].text = {s->tree.text + start_off, total_len, false};
+        if (JS_IsString(children) && !is_container_kind(kind) && !s->tree.nodes[index].text.length) {
+            s->tree.nodes[index].text = inlay_ui_copy_text(s, children);
+        } else if (JS_IsArray(children)) {
+            bool handled_single_leaf = false;
+            if (is_rich_text_host && !s->tree.nodes[index].text.length) {
+                const JSValue lv = JS_GetProperty(s->js, children, atoms.length);
+                uint32_t clen = 0u;
+                JS_ToUint32(s->js, &clen, lv);
+                JS_FreeValue(s->js, lv);
+                if (clen == 0u) {
+                    handled_single_leaf = true;
+                } else if (clen == 1u) {
+                    const JSValue c0 = JS_GetPropertyUint32(s->js, children, 0u);
+                    if (!JS_IsObject(c0)) {
+                        if (!JS_IsNull(c0) && !JS_IsUndefined(c0) && !JS_IsBool(c0)) {
+                            s->tree.nodes[index].text = inlay_ui_copy_text(s, c0);
+                        }
+                        handled_single_leaf = true;
+                    }
+                    JS_FreeValue(s->js, c0);
                 }
-            } else {
-                uint32_t previous = INLAY_UI_NONE;
-                append_children(s, index, children, depth, 0u, path_id, false, &previous);
-                if ((kind == INLAY_UI_BUTTON || kind == INLAY_UI_BADGE ||
-                     kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION ||
-                     kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_TABLE_CELL) &&
-                    !JS_HasException(s->js)) {
-                    coalesce_inline_text_children(s, index);
+            }
+            if (!handled_single_leaf) {
+                if (is_rich_text_host && children_have_vnode_element(s->js, children, 0u)) {
+                    s->tree.styles[index].flags2 |= Nf2RichInline;
+                    uint32_t previous = INLAY_UI_NONE;
+                    append_children(s, index, children, depth, 0u, path_id, false, &previous);
+                    if (!JS_HasException(s->js)) coalesce_inline_text_children(s, index);
+                } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length) {
+                    const uint32_t start_off = s->tree.text_used;
+                    uint32_t total_len = 0u;
+                    collect_leaf_children_text(s, children, depth + 1u, &total_len);
+                    if (total_len > 0u && !JS_HasException(s->js)) {
+                        s->tree.nodes[index].text = {s->tree.text + start_off, total_len, false};
+                    }
+                } else {
+                    uint32_t previous = INLAY_UI_NONE;
+                    append_children(s, index, children, depth, 0u, path_id, false, &previous);
+                    if ((kind == INLAY_UI_BUTTON || kind == INLAY_UI_BADGE ||
+                         kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION ||
+                         kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_TABLE_CELL) &&
+                        !JS_HasException(s->js)) {
+                        coalesce_inline_text_children(s, index);
+                    }
                 }
             }
         } else if (!JS_IsUndefined(children) && !JS_IsNull(children) && !JS_IsBool(children)) {
@@ -4545,15 +4747,11 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                 if (at != INLAY_UI_NONE) s->tree.nodes[index].first_child = at;
             }
         }
-        JS_FreeValue(s->js, children);
+        if (children_owned) JS_FreeValue(s->js, children);
     }
     s->current_container_width_px = prev_container_w;
     s->tree.cur_eb_key = prev_eb_key;
-    if (kind == INLAY_UI_DOC && s->tree.styles[index].ext_idx != INLAY_UI_NONE) {
-        const EtchStr text = s->tree.nodes[index].text;
-        auto& spec = s->tree.doc_specs[s->tree.styles[index].ext_idx];
-        if (!spec.document_name.len) spec.content_hash = inlay_fnv1a_64(text.chars, text.length);
-    } else if (kind == INLAY_UI_INPUT) {
+    if (kind == INLAY_UI_INPUT) {
         const auto* input = get_core_extra(s, index);
         auto& text = s->tree.nodes[index].text;
         if (input && (input->flags & CefInputPassword) && text.length) {
@@ -4656,6 +4854,84 @@ void sync_state_json(InlaySurface* s) {
     s->running = false;
 }
 
+static void tag_static_cache_subtrees(InlaySurface* s) noexcept {
+    const auto is_node_self_static = [&](uint32_t idx) noexcept -> bool {
+        const auto& nd = s->tree.nodes[idx];
+        switch (nd.kind) {
+            case INLAY_UI_BOX:
+            case INLAY_UI_SCROLL:
+            case INLAY_UI_CARD:
+            case INLAY_UI_TEXT:
+            case INLAY_UI_SPACER:
+            case INLAY_UI_DIVIDER:
+            case INLAY_UI_BADGE:
+            case INLAY_UI_KBD:
+                break;
+            default:
+                return false;
+        }
+        const auto& st = s->tree.styles[idx];
+        if (st.action.len > 0u || st.handler != INLAY_UI_NONE ||
+            st.ext_idx != INLAY_UI_NONE || st.boundary_slot != 0u) return false;
+        if ((st.flags & (NfClickable | NfAnimateLayout)) != 0u) return false;
+        if ((st.flags2 & (kNf2Container | Nf2RichInline)) != 0u) return false;
+        if ((st.flags3 & Nf3AnimateChildren) != 0u) return false;
+        if (inlay_ui_get_core_extra(s, idx) != nullptr) return false;
+        if (st.cold_idx != INLAY_UI_NONE) {
+            const ColdVisualStyle* c = inlay_ui_get_cold(s, st);
+            if (!c) return false;
+            if (c->hover_bg.set || c->hover_border_color.set || c->hover_text_color.set ||
+                c->press_bg.set || c->press_border_color.set ||
+                c->focus_border_color.set || c->focus_ring_color.set) return false;
+            if (c->dnd_idx != INLAY_UI_NONE ||
+                c->on_hover_handler != INLAY_UI_NONE || c->on_hover_action.len > 0u ||
+                c->on_focus_handler != INLAY_UI_NONE || c->on_focus_action.len > 0u ||
+                c->on_key_handler != INLAY_UI_NONE || c->on_key_action.len > 0u ||
+                c->on_text_handler != INLAY_UI_NONE || c->on_text_action.len > 0u) return false;
+            if ((c->cflags & (CfHasHoverScale | CfHasPressScale | CfHasHoverOpacity |
+                              CfHasTransition | CfHasCursor)) != 0u) return false;
+            if ((c->cflags2 & (Cf2HasHeroId | Cf2Group | Cf2HasGroupHover |
+                               Cf2HasGroupActive | Cf2HasFocusWithin | Cf2HoverHighlight)) != 0u) return false;
+            if ((c->cflags3 & Cf3SelectionGroup) != 0u) return false;
+            if ((c->cflags3 & Cf3HasPositionMode) != 0u &&
+                c->position_mode != uint8_t(ETCH_POSITION_FLOW)) return false;
+        }
+        return true;
+    };
+    for (uint32_t i = s->tree.node_count; i-- > 0u;) {
+        auto& st = s->tree.styles[i];
+        st.flags3 &= static_cast<uint8_t>(~(Nf3StaticCacheable | Nf3StaticCacheHost));
+        if (!is_node_self_static(i)) continue;
+        bool children_static = true;
+        bool children_fit_safe = true;
+        uint32_t child_cnt = 0u;
+        for (uint32_t at = s->tree.nodes[i].first_child; at != INLAY_UI_NONE;
+             at = s->tree.nodes[at].next_sibling) {
+            ++child_cnt;
+            const auto& cst = s->tree.styles[at];
+            if ((cst.flags3 & Nf3StaticCacheable) == 0u) {
+                children_static = false;
+                break;
+            }
+            if ((cst.flags & (NfHasFlexGrow | NfHasAlignSelf)) != 0u ||
+                ((cst.flags2 & Nf2WExplicit) != 0u &&
+                 (cst.w_kind == uint8_t(ETCH_SIZING_GROW) || cst.w_kind == uint8_t(ETCH_SIZING_PERCENT))) ||
+                ((cst.flags2 & Nf2HExplicit) != 0u &&
+                 (cst.h_kind == uint8_t(ETCH_SIZING_GROW) || cst.h_kind == uint8_t(ETCH_SIZING_PERCENT)))) {
+                children_fit_safe = false;
+            }
+        }
+        if (children_static) {
+            st.flags3 |= Nf3StaticCacheable;
+            const auto kind = s->tree.nodes[i].kind;
+            if (children_fit_safe && child_cnt >= 16u &&
+                (kind == INLAY_UI_SCROLL || kind == INLAY_UI_BOX)) {
+                st.flags3 |= Nf3StaticCacheHost;
+            }
+        }
+    }
+}
+
 bool rebuild(InlaySurface* s, bool eager_state) {
     if (!drain_jobs(s)) return false;
     bool repeat = false;
@@ -4718,6 +4994,9 @@ bool rebuild(InlaySurface* s, bool eager_state) {
         }
     } while (repeat);
     if (s->rejection_count) JS_ThrowInternalError(s->js, "Unhandled Promise rejection");
+    if (s->tree.node_count > 0u && !JS_HasException(s->js)) {
+        tag_static_cache_subtrees(s);
+    }
     s->stats.node_count = s->tree.node_count;
     ++s->tree_revision;
     return !JS_HasException(s->js);
@@ -4907,6 +5186,55 @@ void clear_context(InlaySurface* s) {
         if (storage->atom_eb_key != JS_ATOM_NULL) {
             JS_FreeAtom(s->js, storage->atom_eb_key);
             storage->atom_eb_key = JS_ATOM_NULL;
+        }
+        auto free_atom = [&](JSAtom& atom) noexcept {
+            if (atom != JS_ATOM_NULL) {
+                JS_FreeAtom(s->js, atom);
+                atom = JS_ATOM_NULL;
+            }
+        };
+        free_atom(storage->atoms.tag);
+        free_atom(storage->atoms.props);
+        free_atom(storage->atoms.children);
+        free_atom(storage->atoms.length);
+        free_atom(storage->atoms.id);
+        free_atom(storage->atoms.key);
+        free_atom(storage->atoms.text);
+        free_atom(storage->atoms.cls);
+        free_atom(storage->atoms.className);
+        free_atom(storage->atoms.width);
+        free_atom(storage->atoms.height);
+        free_atom(storage->atoms.color);
+        free_atom(storage->atoms.bg);
+        free_atom(storage->atoms.background);
+        free_atom(storage->atoms.fontSize);
+        free_atom(storage->atoms.gap);
+        free_atom(storage->atoms.padding);
+        free_atom(storage->atoms.axis);
+        free_atom(storage->atoms.onClick);
+        free_atom(storage->atoms.opacity);
+        free_atom(storage->atoms.radius);
+        free_atom(storage->atoms.disabled);
+        free_atom(storage->atoms.wrap);
+        if (storage->has_hot_js_vals) {
+            JS_FreeValue(s->js, storage->vnode_proto);
+            JS_FreeValue(s->js, storage->val_switch);
+            JS_FreeValue(s->js, storage->val_toggle);
+            JS_FreeValue(s->js, storage->val_text);
+            JS_FreeValue(s->js, storage->val_box);
+            JS_FreeValue(s->js, storage->val_row);
+            JS_FreeValue(s->js, storage->val_col);
+            JS_FreeValue(s->js, storage->val_scroll);
+            JS_FreeValue(s->js, storage->val_button);
+            JS_FreeValue(s->js, storage->val_span);
+            JS_FreeValue(s->js, storage->val_card);
+            JS_FreeValue(s->js, storage->val_h_slow);
+            storage->has_hot_js_vals = false;
+            storage->globals_installed = false;
+            storage->memo_used = false;
+            storage->eb_used = false;
+            storage->active_eb_depth = 0u;
+            storage->vnode_class_id = 0u;
         }
         JS_FreeContext(s->js);
         s->js = nullptr;
@@ -5291,6 +5619,7 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     SDL_free(storage->async_actions);
     SDL_free(storage->async_action_names);
     SDL_free(storage->bootstrap_bc);
+    SDL_free(storage->bootstrap_globals_bc);
     if (s->runtime) JS_FreeRuntime(s->runtime);
     inlay_ui_destroy_transient_state(s);
     SDL_free(s->cls_cache);

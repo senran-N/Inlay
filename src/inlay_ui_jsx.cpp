@@ -831,6 +831,7 @@ struct JsxTranspiler {
                 --depth;
                 return;
             }
+            const size_t call_pos = out.len;
             out.lit("__jsx(");
             if (!tag_has_dot && tag_len > 0u && tag_ptr[0] >= 'a' && tag_ptr[0] <= 'z') {
                 out.put('"');
@@ -847,12 +848,26 @@ struct JsxTranspiler {
             bool first_in_obj = true;
             bool props_started = false;
             size_t props_start = 0;
+            uint32_t attr_count = 0u;
+            bool only_key_attr = false;
+            size_t key_val_start = 0u;
 
             auto finalize_props = [&]() noexcept {
                 if (!has_spread && !in_obj) {
                     out.lit("null");
                 } else if (!has_spread && in_obj) {
-                    out.put('}');
+                    if (only_key_attr && attr_count == 1u &&
+                        key_val_start > props_start && key_val_start < out.len &&
+                        call_pos + 5u < props_start && !out.oom && !out.overflow && *out.io_buf) {
+                        const size_t drop = key_val_start - props_start;
+                        char* b = *out.io_buf;
+                        std::memmove(b + props_start, b + key_val_start, out.len - key_val_start);
+                        out.len -= drop;
+                        b[out.len] = '\0';
+                        out.splice(call_pos + 5u, "k", 1u);
+                    } else {
+                        out.put('}');
+                    }
                 } else {
                     if (in_obj) out.put('}');
                     out.put(')');
@@ -946,12 +961,20 @@ struct JsxTranspiler {
                         in_obj = true;
                         first_in_obj = true;
                     }
+                    ++attr_count;
                     if (!first_in_obj) out.put(',');
                     first_in_obj = false;
                     out.put('"');
                     out.write(src + astart, alen);
                     out.lit("\":");
                     check_out_error();
+                    if (!has_spread && attr_count == 1u && alen == 3u &&
+                        std::memcmp(src + astart, "key", 3u) == 0) {
+                        only_key_attr = true;
+                        key_val_start = out.len;
+                    } else {
+                        only_key_attr = false;
+                    }
 
                     skip_jsx_ws_and_comments();
                     if (peek() == '=') {

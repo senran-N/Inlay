@@ -144,16 +144,23 @@ uint32_t match_br_tag(const char* s, uint32_t len, uint32_t pos) noexcept {
 }
 
 EtchVec2 measure_label_env(EtchStr label, uint16_t font_id, float font_size, const DiagramEnv& env, float* out_line_h = nullptr) noexcept {
-    const float line_h = env.line_height(font_id, font_size);
-    if (out_line_h) *out_line_h = line_h;
-    if (!label.chars || !label.length) return { 0.0f, 0.0f };
+    if (!label.chars || !label.length) {
+        if (out_line_h) *out_line_h = env.line_height(font_id, font_size);
+        return { 0.0f, 0.0f };
+    }
     bool multiline = false;
     for (uint32_t i = 0; i < label.length; ++i) {
-        if (match_br_tag(label.chars, label.length, i) > 0u) { multiline = true; break; }
+        const char ch = label.chars[i];
+        if (ch == '\n' || ch == '\\' || ch == '<') {
+            if (match_br_tag(label.chars, label.length, i) > 0u) { multiline = true; break; }
+        }
     }
     if (!multiline) {
+        if (out_line_h) *out_line_h = env.line_height(font_id, font_size);
         return env.measure_text(label, font_id, font_size);
     }
+    const float line_h = env.line_height(font_id, font_size);
+    if (out_line_h) *out_line_h = line_h;
     float max_w = 0.0f;
     uint32_t lines = 0;
     uint32_t pos = 0;
@@ -161,8 +168,11 @@ EtchVec2 measure_label_env(EtchStr label, uint16_t font_id, float font_size, con
         uint32_t stop = pos;
         uint32_t tag_len = 0;
         while (stop < label.length) {
-            tag_len = match_br_tag(label.chars, label.length, stop);
-            if (tag_len > 0u) break;
+            const char ch = label.chars[stop];
+            if (ch == '\n' || ch == '\\' || ch == '<') {
+                tag_len = match_br_tag(label.chars, label.length, stop);
+                if (tag_len > 0u) break;
+            }
             ++stop;
         }
         const EtchStr seg = trim_slice(label, pos, stop);
@@ -2173,22 +2183,72 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     }
 
     // 4. Bidirectional barycentric crossing minimization (downward + upward alternating sweeps).
-    for (uint32_t i = 0; i < vnode_count; ++i) order[i] = i;
-    const auto sort_by_rank_bary = [&]() noexcept {
-        for (uint32_t i = 1; i < vnode_count; ++i) {
-            const uint32_t val = order[i];
-            uint32_t j = i;
-            while (j && (vrank[order[j - 1]] > vrank[val] ||
-                         (vrank[order[j - 1]] == vrank[val] && bary[order[j - 1]] > bary[val])))
-            {
-                order[j] = order[j - 1];
-                --j;
+    auto* rank_off = static_cast<uint32_t*>(env.alloc(size_t(max_rank + 2u) * sizeof(uint32_t), alignof(uint32_t)));
+    auto* rank_write = static_cast<uint32_t*>(env.alloc(size_t(max_rank + 1u) * sizeof(uint32_t), alignof(uint32_t)));
+    auto* sort_tmp = static_cast<uint32_t*>(env.alloc(size_t(vnode_count ? vnode_count : 1u) * sizeof(uint32_t), alignof(uint32_t)));
+    if (!rank_off || !rank_write || !sort_tmp) return {};
+    std::memset(rank_off, 0, size_t(max_rank + 2u) * sizeof(uint32_t));
+    for (uint32_t i = 0; i < vnode_count; ++i) ++rank_off[vrank[i] + 1u];
+    for (uint32_t r = 0; r <= max_rank; ++r) {
+        rank_off[r + 1u] += rank_off[r];
+        rank_write[r] = rank_off[r];
+    }
+    for (uint32_t i = 0; i < vnode_count; ++i) order[rank_write[vrank[i]]++] = i;
+
+    const auto stable_sort_rank_slices_by_bary = [&]() noexcept {
+        for (uint32_t r = 0; r <= max_rank; ++r) {
+            const uint32_t lo = rank_off[r];
+            const uint32_t hi = rank_off[r + 1u];
+            const uint32_t len = hi - lo;
+            if (len <= 1u) continue;
+            if (len <= 24u) {
+                for (uint32_t i = lo + 1u; i < hi; ++i) {
+                    const uint32_t val = order[i];
+                    const float vb = bary[val];
+                    uint32_t j = i;
+                    while (j > lo && bary[order[j - 1u]] > vb) {
+                        order[j] = order[j - 1u];
+                        --j;
+                    }
+                    order[j] = val;
+                }
+                continue;
             }
-            order[j] = val;
+            constexpr uint32_t kRun = 16u;
+            for (uint32_t base = lo; base < hi; base += kRun) {
+                const uint32_t end = (base + kRun < hi) ? (base + kRun) : hi;
+                for (uint32_t i = base + 1u; i < end; ++i) {
+                    const uint32_t val = order[i];
+                    const float vb = bary[val];
+                    uint32_t j = i;
+                    while (j > base && bary[order[j - 1u]] > vb) {
+                        order[j] = order[j - 1u];
+                        --j;
+                    }
+                    order[j] = val;
+                }
+            }
+            uint32_t* src = order + lo;
+            uint32_t* dst = sort_tmp;
+            bool in_tmp = false;
+            for (uint32_t width = kRun; width < len; width *= 2u) {
+                for (uint32_t a = 0u; a < len; a += width * 2u) {
+                    const uint32_t m = (a + width < len) ? (a + width) : len;
+                    const uint32_t b = (a + width * 2u < len) ? (a + width * 2u) : len;
+                    uint32_t i = a, j = m, k = a;
+                    while (i < m && j < b) {
+                        if (!(bary[src[i]] > bary[src[j]])) dst[k++] = src[i++];
+                        else dst[k++] = src[j++];
+                    }
+                    while (i < m) dst[k++] = src[i++];
+                    while (j < b) dst[k++] = src[j++];
+                }
+                uint32_t* swap = src; src = dst; dst = swap;
+                in_tmp = !in_tmp;
+            }
+            if (in_tmp) std::memcpy(order + lo, sort_tmp, size_t(len) * sizeof(uint32_t));
         }
     };
-    for (uint32_t i = 0; i < vnode_count; ++i) bary[i] = float(i);
-    sort_by_rank_bary();
 
     for (uint32_t pass = 0; pass < 6; ++pass) {
         const bool downward = (pass & 1u) == 0u;
@@ -2206,7 +2266,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             const uint32_t count = neighbor_count[v];
             bary[v] = count ? bary[v] / float(count) : float(pos_in_rank[v]);
         }
-        sort_by_rank_bary();
+        stable_sort_rank_slices_by_bary();
     }
 
     // 5-7. Geometry placement (reusable in-place for native layout-space auto-fit).
