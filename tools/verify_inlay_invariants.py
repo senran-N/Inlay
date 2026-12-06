@@ -19,13 +19,16 @@ import re
 import sys
 
 
-def verify_portal_input_bfs(reset_pointer_down_on_cancel: bool) -> tuple[bool, int, str]:
+def verify_portal_input_bfs(track_pointer_down_while_disabled: bool,
+                            clear_pointer_down_on_cancel: bool = False) -> tuple[bool, int, str]:
     """Exhaustive BFS of InlayPortal pointer/capture/focus state machine.
 
     State: (enabled: bool, physical_down: bool, p_pointer_down: bool, captured: bool, focused: bool)
-    Property: In every reachable state where enabled==True and physical_down==False,
-    a fresh physical mouse press inside the portal MUST acquire capture and focus
-    (no stuck-button click swallowing after modal/occlusion disable).
+    Properties checked on EVERY reachable state:
+      P1 (No swallowed fresh click): When enabled and physical button is UP, a fresh press inside
+          MUST acquire capture/focus (not rejected by stale p->pointer_down).
+      P2 (No spurious held-drag capture): When enabled, !captured, and physical button is STILL HELD
+          from before disable, pointer motion inside MUST NOT masquerade as a fresh press.
     """
     init = (True, False, False, False, False)
     visited = {init}
@@ -36,16 +39,20 @@ def verify_portal_input_bfs(reset_pointer_down_on_cancel: bool) -> tuple[bool, i
         st, trace = queue.popleft()
         enabled, phys_down, p_down, captured, focused = st
 
-        # Check liveness property: if enabled and physical button is currently UP,
-        # a fresh press inside MUST NOT be rejected as stale held button.
         if enabled and not phys_down:
-            pressed = True and (not p_down)
-            rejected = (not captured) and True and (not pressed)
+            pressed = not p_down
+            rejected = (not captured) and (not pressed)
             if rejected:
                 return False, len(visited), (
-                    f"COUNTEREXAMPLE at depth {len(trace)} {trace}: "
-                    f"fresh click swallowed (enabled={enabled}, phys_down={phys_down}, "
-                    f"stale p->pointer_down={p_down}, captured={captured})"
+                    f"COUNTEREXAMPLE P1 at depth {len(trace)} {trace}: "
+                    f"fresh click swallowed (stale p->pointer_down={p_down})"
+                )
+        if enabled and phys_down and not captured:
+            spurious_press = not p_down
+            if spurious_press:
+                return False, len(visited), (
+                    f"COUNTEREXAMPLE P2 at depth {len(trace)} {trace}: "
+                    f"held-button motion spuriously acquired capture/focus (p->pointer_down={p_down})"
                 )
 
         if len(trace) >= MAX_DEPTH:
@@ -54,7 +61,7 @@ def verify_portal_input_bfs(reset_pointer_down_on_cancel: bool) -> tuple[bool, i
         transitions = []
         # 1. Disable input (e.g. modal opens -> cancel_portal_input)
         if enabled:
-            nxt_p_down = False if reset_pointer_down_on_cancel else p_down
+            nxt_p_down = False if clear_pointer_down_on_cancel else p_down
             transitions.append(("disable(modal)", (False, phys_down, nxt_p_down, False, False)))
         # 2. Enable input (e.g. modal closes)
         if not enabled:
@@ -62,20 +69,19 @@ def verify_portal_input_bfs(reset_pointer_down_on_cancel: bool) -> tuple[bool, i
         # 3. Physical mouse press inside portal
         if not phys_down:
             if not enabled:
-                # inlay_portal_inject_pointer returns early at line 944
-                transitions.append(("press_while_disabled", (False, True, p_down, captured, focused)))
+                nxt_p_down = True if track_pointer_down_while_disabled else p_down
+                transitions.append(("press_while_disabled", (False, True, nxt_p_down, captured, focused)))
             else:
                 pressed = not p_down
                 if not captured and not pressed:
-                    # swallowed
                     transitions.append(("press_inside_swallowed", (True, True, p_down, captured, focused)))
                 else:
                     transitions.append(("press_inside", (True, True, True, True, True)))
         # 4. Physical mouse release
         if phys_down:
             if not enabled:
-                # returns early at line 944 without updating p->pointer_down!
-                transitions.append(("release_while_disabled", (False, False, p_down, captured, focused)))
+                nxt_p_down = False if track_pointer_down_while_disabled else p_down
+                transitions.append(("release_while_disabled", (False, False, nxt_p_down, captured, focused)))
             else:
                 transitions.append(("release_inside", (True, False, False, False, focused)))
 
@@ -84,7 +90,7 @@ def verify_portal_input_bfs(reset_pointer_down_on_cancel: bool) -> tuple[bool, i
                 visited.add(nxt)
                 queue.append((nxt, trace + (name,)))
 
-    return True, len(visited), f"VERIFIED {len(visited)} reachable states (depth<={MAX_DEPTH})"
+    return True, len(visited), f"VERIFIED {len(visited)} reachable states (depth<={MAX_DEPTH}, P1+P2)"
 
 
 def verify_dtcg_path_overflow(skip_overflow_subtree: bool) -> tuple[bool, int, str]:
@@ -172,19 +178,40 @@ def verify_timer_slot_aba_bfs(check_id_on_dispatch: bool = True) -> tuple[bool, 
     return True, checked, f"VERIFIED all {checked} timer callback re-entrancy interleavings"
 
 
-def check_source_state(repo_root: pathlib.Path) -> tuple[bool, bool, bool]:
-    portal_src = (repo_root / "src" / "inlay_portal.cpp").read_text(encoding="utf-8")
-    m_portal = re.search(r"void cancel_portal_input\([^)]*\)[\s\S]*?\n\}", portal_src)
-    portal_fixed = bool(m_portal and "pointer_down = false" in m_portal.group(0))
+def strip_cpp_comments(text: str) -> str:
+    text = re.sub(r"/\*[\s\S]*?\*/", "", text)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
 
-    tokens_src = (repo_root / "src" / "inlay_tokens.cpp").read_text(encoding="utf-8")
-    m_tok = re.search(r"if \(c == '\{' && !ktrunc\) \{[\s\S]*?else \{", tokens_src)
-    tokens_fixed = bool(m_tok and "child_len == 0u" in m_tok.group(0))
 
-    bridge_src = (repo_root / "src" / "inlay_ui_bridge.cpp").read_text(encoding="utf-8")
-    m_hap = re.search(r"if \(magic == MobileHaptic\) \{[\s\S]*?return JS_UNDEFINED;", bridge_src)
-    haptic_fixed = bool(m_hap and "host_surface" in m_hap.group(0))
-    return portal_fixed, tokens_fixed, haptic_fixed
+def check_source_state(repo_root: pathlib.Path) -> tuple[bool, bool, bool, bool, bool]:
+    portal_src = strip_cpp_comments((repo_root / "src" / "inlay_portal.cpp").read_text(encoding="utf-8"))
+    m_cancel = re.search(r"void cancel_portal_input\([^)]*\)[\s\S]*?\n\}", portal_src)
+    cancel_clears_down = bool(m_cancel and re.search(r"pointer_down\s*=\s*false\s*;", m_cancel.group(0)))
+
+    m_inj = re.search(r"inlay_portal_inject_pointer\([^)]*\)\s*\{[\s\S]*?if\s*\(!portal_accepts_input\(p\)\)\s*\{([\s\S]*?)return false;", portal_src)
+    tracks_disabled_down = bool(m_inj and re.search(r"p->pointer_down\s*=\s*down\s*;", m_inj.group(1)))
+
+    tokens_src = strip_cpp_comments((repo_root / "src" / "inlay_tokens.cpp").read_text(encoding="utf-8"))
+    m_tok = re.search(r"if\s*\(c == '\{' && !ktrunc\)\s*\{([\s\S]*?)\}\s*else\s*\{", tokens_src)
+    tokens_fixed = bool(m_tok and re.search(
+        r"if\s*\(child_len\s*==\s*0u\)\s*\{\s*if\s*\(!skip_value\(depth \+ 1u\)\)\s*return false;\s*\}\s*else if\s*\(!parse_object",
+        m_tok.group(1),
+    ))
+
+    bridge_src = strip_cpp_comments((repo_root / "src" / "inlay_ui_bridge.cpp").read_text(encoding="utf-8"))
+    m_hap = re.search(r"if\s*\(magic == MobileHaptic\)\s*\{([\s\S]*?)return JS_UNDEFINED;", bridge_src)
+    haptic_fixed = bool(m_hap and re.search(
+        r"if\s*\(!ext\(s\)->host_surface\)\s*etch_trigger_haptic\(style\)\s*;",
+        m_hap.group(1),
+    ))
+
+    ui_src = strip_cpp_comments((repo_root / "src" / "inlay_ui.cpp").read_text(encoding="utf-8"))
+    timer_id_guard = bool(re.search(
+        r"if\s*\(timer\.id\s*!=\s*due\[di\]\.id\s*\|\|\s*JS_IsUndefined\(timer\.function\)\)\s*continue\s*;",
+        ui_src,
+    ))
+    return tracks_disabled_down, cancel_clears_down, tokens_fixed, haptic_fixed, timer_id_guard
 
 
 def main() -> int:
@@ -195,19 +222,27 @@ def main() -> int:
 
     if args.mutate_selftest:
         print("=== INLAY MUTATION SELF-TEST (every check MUST fail on broken variant) ===")
-        ok1, _, m1 = verify_portal_input_bfs(reset_pointer_down_on_cancel=False)
+        ok1a, _, m1a = verify_portal_input_bfs(track_pointer_down_while_disabled=False, clear_pointer_down_on_cancel=False)
+        ok1b, _, m1b = verify_portal_input_bfs(track_pointer_down_while_disabled=False, clear_pointer_down_on_cancel=True)
         ok2, _, m2 = verify_dtcg_path_overflow(skip_overflow_subtree=False)
         ok3, _, m3 = verify_timer_slot_aba_bfs(check_id_on_dispatch=False)
-        print(f"  [portal-bug] caught={not ok1} :: {m1}")
+        print(f"  [portal-p1]  caught={not ok1a} :: {m1a}")
+        print(f"  [portal-p2]  caught={not ok1b} :: {m1b}")
         print(f"  [dtcg-bug]   caught={not ok2} :: {m2}")
         print(f"  [timer-bug]  caught={not ok3} :: {m3}")
-        return 0 if (not ok1 and not ok2 and not ok3) else 1
+        return 0 if (not ok1a and not ok1b and not ok2 and not ok3) else 1
 
-    portal_fixed, tokens_fixed, haptic_fixed = check_source_state(repo_root)
-    print(f"Source inspection: portal_cancel_fixed={portal_fixed}, dtcg_overflow_fixed={tokens_fixed}, haptic_staged_guard={haptic_fixed}")
+    tracks_disabled_down, cancel_clr, tokens_fixed, haptic_fixed, timer_id_guard = check_source_state(repo_root)
+    print(
+        f"Source inspection: portal_tracks_disabled_down={tracks_disabled_down}, portal_cancel_clears={cancel_clr}, "
+        f"dtcg_overflow_fixed={tokens_fixed}, haptic_staged_guard={haptic_fixed}, timer_id_guard={timer_id_guard}"
+    )
 
     all_ok = True
-    ok, _, msg = verify_portal_input_bfs(reset_pointer_down_on_cancel=portal_fixed)
+    ok, _, msg = verify_portal_input_bfs(
+        track_pointer_down_while_disabled=tracks_disabled_down,
+        clear_pointer_down_on_cancel=cancel_clr,
+    )
     print(f"[1] Portal input BFS:     {'PASS' if ok else 'FAIL'} ({msg})")
     all_ok &= ok
 
@@ -215,7 +250,7 @@ def main() -> int:
     print(f"[2] DTCG path overflow:   {'PASS' if ok else 'FAIL'} ({msg})")
     all_ok &= ok
 
-    ok, _, msg = verify_timer_slot_aba_bfs(check_id_on_dispatch=True)
+    ok, _, msg = verify_timer_slot_aba_bfs(check_id_on_dispatch=timer_id_guard)
     print(f"[3] Timer slot ABA BFS:   {'PASS' if ok else 'FAIL'} ({msg})")
     all_ok &= ok
 

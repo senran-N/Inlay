@@ -59,8 +59,11 @@ bool check_markdown_streaming_and_details(EtchContext* ctx) noexcept {
         const uint32_t bc = inlay_doc_block_count(doc);
         const InlayBlock* b0 = bc > 0u ? inlay_doc_block(doc, 0u) : nullptr;
         const InlayBlock* b1 = bc > 1u ? inlay_doc_block(doc, 1u) : nullptr;
+        char dhtml[512] = {};
+        const uint32_t dhl = inlay_doc_export_html(doc, dhtml, sizeof(dhtml));
+        const bool has_body_b = dhl < sizeof(dhtml) && std::strstr(dhtml, "<summary>A</summary>B</details>") != nullptr;
         if (!loaded || bc != 2u || !b0 || b0->kind != INLAY_DETAILS || !b0->complete ||
-            !b1 || b1->kind != INLAY_PARAGRAPH) {
+            !b1 || b1->kind != INLAY_PARAGRAPH || !has_body_b) {
             fail("single_line_details_close", bc);
         }
         inlay_doc_destroy(doc);
@@ -113,7 +116,8 @@ bool check_markdown_streaming_and_details(EtchContext* ctx) noexcept {
             char st_html[8192] = {};
             const uint32_t st_html_len = inlay_doc_export_html(st_doc, st_html, sizeof(st_html));
             const uint32_t st_blocks = inlay_doc_block_count(st_doc);
-            if (!app_ok || st_blocks != ref_blocks || st_html_len != ref_html_len ||
+            if (!app_ok || st_blocks != ref_blocks || ref_html_len >= sizeof(ref_html) ||
+                st_html_len >= sizeof(st_html) || st_html_len != ref_html_len ||
                 std::memcmp(st_html, ref_html, ref_html_len) != 0) {
                 fail("md_streaming_chunk_equivalence", step);
             }
@@ -135,8 +139,9 @@ bool check_markdown_streaming_and_details(EtchContext* ctx) noexcept {
             }
             char st_html[8192] = {};
             const uint32_t st_html_len = inlay_doc_export_html(st_doc, st_html, sizeof(st_html));
-            if (!app_ok || inlay_doc_block_count(st_doc) != ref_blocks ||
-                st_html_len != ref_html_len || std::memcmp(st_html, ref_html, ref_html_len) != 0) {
+            if (!app_ok || inlay_doc_block_count(st_doc) != ref_blocks || ref_html_len >= sizeof(ref_html) ||
+                st_html_len >= sizeof(st_html) || st_html_len != ref_html_len ||
+                std::memcmp(st_html, ref_html, ref_html_len) != 0) {
                 fail("md_random_chunk_equivalence", trial);
             }
             inlay_doc_destroy(st_doc);
@@ -165,24 +170,13 @@ bool check_markdown_streaming_and_details(EtchContext* ctx) noexcept {
             etch_begin_frame(ctx, &fd);
             (void)inlay_doc_view(doc, &vd);
             etch_end_frame(ctx);
-            inlay_doc_view_select_all(doc, vid);
-            char plain[4096] = {};
-            const uint32_t plen = inlay_doc_view_copy_plain_text(doc, vid, plain, sizeof(plain));
-            uint32_t naive_count = 0u;
-            const char* needle = "alpha";
-            for (uint32_t i = 0u; i + 5u <= plen; ++i) {
-                bool match = true;
-                for (uint32_t k = 0u; k < 5u; ++k) {
-                    char c = plain[i + k];
-                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                    if (c != needle[k]) { match = false; break; }
-                }
-                if (match) { ++naive_count; i += 4u; }
-            }
+            // Independent ground-truth count: initial text has 4 occurrences ("Alpha alpha ALPHA" + "alpha"),
+            // each appended chunk adds exactly 2 ("AlPhA" + "alpha").
+            const uint32_t expected_count = 4u + step * 2u;
             InlayDocSelection matches[64] = {};
             const uint32_t got = inlay_doc_view_find_all(doc, vid, ETCH_STR_LIT("alpha"), matches, 64u);
-            if (got != naive_count) {
-                fail("doc_live_search_equivalence", step);
+            if (got != expected_count) {
+                fail("doc_live_search_equivalence", step * 100u + got);
             }
         }
         inlay_doc_destroy(doc);
@@ -264,10 +258,18 @@ bool check_portal_invariants(EtchContext* ctx) noexcept {
         (void)inlay_portal_end_frame_sync(p, enabled);
     };
 
-    // 1. Formal BFS counterexample: press inside -> disable(modal) -> release while disabled -> enable -> fresh press.
+    // 1. Formal BFS P1 + P2:
+    //    P1: press inside -> disable(modal) -> release while disabled -> enable -> fresh press MUST succeed.
+    //    P2: press inside -> disable(modal) -> stay held -> enable -> motion with down=true MUST NOT spuriously capture.
     sync_frame(true);
     const bool p1 = inlay_portal_inject_pointer(p, {40.0f, 40.0f}, true);
     if (!p1 || !inlay_portal_has_focus(p)) fail("portal_initial_click");
+    inlay_portal_set_input_enabled(p, false);
+    inlay_portal_set_input_enabled(p, true);
+    const bool p_held = inlay_portal_inject_pointer(p, {45.0f, 45.0f}, true);
+    if (p_held || inlay_portal_has_focus(p)) {
+        fail("portal_spurious_capture_while_held");
+    }
     inlay_portal_set_input_enabled(p, false);
     (void)inlay_portal_inject_pointer(p, {40.0f, 40.0f}, false);
     inlay_portal_set_input_enabled(p, true);
@@ -360,7 +362,7 @@ bool check_tokens_math_diagram_stream_invariants(EtchContext* ctx) noexcept {
         etch_begin_frame(ctx, &fd);
         const InlayMathResult mr = inlay_measure_math(ETCH_STR_LIT("\\!\\!\\!\\!"), 20.0f);
         etch_end_frame(ctx);
-        if (mr.valid && mr.width < 0.0f) {
+        if (!mr.valid || mr.width < 0.0f) {
             fail("math_negative_width");
         }
     }
@@ -402,7 +404,9 @@ bool check_tokens_math_diagram_stream_invariants(EtchContext* ctx) noexcept {
             }
         }
         const InlayDiagramResult tr = inlay_diagram_layout({tl, pos, false}, &dd);
-        if (tr.valid) {
+        if (!tr.valid) {
+            fail("mermaid_timeline_rejected_valid_fixture");
+        } else {
             for (uint32_t i = 0u; i < tr.node_count; ++i) {
                 if (tr.nodes[i].label.length == 12u &&
                     std::memcmp(tr.nodes[i].label.chars, "ORPHAN_EVENT", 12u) == 0) {
@@ -520,30 +524,34 @@ bool check_surface_hmr_timers_bubbling_invariants(EtchContext* ctx) noexcept {
             nullptr, &rec);
 
         const EtchStr good_v1 = ETCH_STR_LIT(
-            "globalThis.localStorage.setItem('k', 'v1');\n"
+            "localStorage.setItem('k', 'v1');\n"
+            "action('ping', {ok: 1});\n"
             "function render() { return h('box', {width: 200, height: 80}, h('text', {text: 'ok'})); }\n");
-        if (!inlay_surface_set_script(s, good_v1)) {
-            fail("hmr_v1_load");
+        if (!inlay_surface_set_script(s, good_v1) || rec.action_calls != 1u || rec.ls_sets == 0u) {
+            fail("hmr_v1_load", rec.action_calls);
         }
         const uint32_t actions_after_v1 = rec.action_calls;
         const uint32_t ls_after_v1 = rec.ls_sets;
 
-        // Failed HMR candidate mutates localStorage, queues action, then throws during render!
+        // Failed HMR candidate mutates localStorage, queues real action(), then throws during render!
         const EtchStr bad_v2 = ETCH_STR_LIT(
-            "globalThis.localStorage.setItem('k', 'corrupted');\n"
-            "globalThis.invoke('ping', {bad: true});\n"
+            "localStorage.setItem('k', 'corrupted');\n"
+            "action('ping', {bad: true});\n"
             "function render() { throw new Error('boom'); }\n");
         const bool bad_ok = inlay_surface_set_script(s, bad_v2);
         if (bad_ok || rec.action_calls != actions_after_v1 || rec.ls_sets != ls_after_v1) {
             fail("hmr_failed_candidate_leaked_effects", rec.action_calls + rec.ls_sets);
         }
 
-        // Timer slot ABA: t1 cancels t2 and schedules t3 (reusing t2's slot) with 0ms delay.
+        // Timer slot ABA: t1 occupies slot 0, t2 occupies slot 1.
+        // Inside t1: schedule filler (reuses freed slot 0), cancel t2 (frees slot 1),
+        // then schedule t3 (reuses t2's EXACT slot 1 in due_snapshot with a new id!).
         const EtchStr timer_script = ETCH_STR_LIT(
             "let log = [];\n"
             "let t2 = 0;\n"
             "setTimeout(() => {\n"
             "  log.push('t1');\n"
+            "  setTimeout(() => { log.push('fill'); }, 50);\n"
             "  clearTimeout(t2);\n"
             "  setTimeout(() => { log.push('t3'); }, 0);\n"
             "}, 0);\n"

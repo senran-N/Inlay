@@ -1760,10 +1760,12 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
     if (!key) return JS_EXCEPTION;
     const char* val = JS_ToCStringLen(js, &vlen, argv[1]);
     if (!val) { JS_FreeCString(js, key); return JS_EXCEPTION; }
-    if (klen > kLocalStorageMaxKeyBytes || vlen > kLocalStorageMaxValueBytes) {
+    if (klen > kLocalStorageMaxKeyBytes || vlen > kLocalStorageMaxValueBytes ||
+        (klen > 0u && std::memchr(key, '\0', klen) != nullptr) ||
+        (vlen > 0u && std::memchr(val, '\0', vlen) != nullptr)) {
         JS_FreeCString(js, key);
         JS_FreeCString(js, val);
-        return JS_ThrowRangeError(js, "localStorage entry exceeds limit");
+        return JS_ThrowRangeError(js, "localStorage entry exceeds limit or contains NUL");
     }
     auto* owner = ls_owner(stg);
     if (!ls_prepare_mirror(js, stg, owner)) {
@@ -1783,31 +1785,31 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
         JS_FreeCString(js, val);
         return JS_ThrowRangeError(js, "localStorage quota exceeded");
     }
+    // Pre-allocate local mirror memory BEFORE mutating host hooks so OOM never splits host vs mirror state.
+    char* nk = (existing_idx == UINT32_MAX) ? SDL_strdup(key) : nullptr;
+    char* nv = SDL_strdup(val);
+    const bool cap_ok = (existing_idx != UINT32_MAX) ||
+        inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, kLocalStorageInitCap, kLocalStorageHardCap);
+    if (!nv || (existing_idx == UINT32_MAX && !nk) || !cap_ok) {
+        SDL_free(nk);
+        SDL_free(nv);
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_ThrowOutOfMemory(js);
+    }
     if (!ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {val, uint32_t(vlen), false})) {
+        SDL_free(nk);
+        SDL_free(nv);
         JS_FreeCString(js, key);
         JS_FreeCString(js, val);
         return JS_EXCEPTION;
     }
-    // Always mirror in local table too so `length` and `key(i)` work consistently.
+    // Commit local mirror entry (allocations already succeeded above).
     if (existing_idx != UINT32_MAX) {
-        char* nv = SDL_strdup(val);
-        if (nv) {
-            SDL_free(stg->ls_entries[existing_idx].value);
-            stg->ls_entries[existing_idx].value = nv;
-        }
-        JS_FreeCString(js, key);
-        JS_FreeCString(js, val);
-        return JS_UNDEFINED;
-    }
-    if (inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, kLocalStorageInitCap, kLocalStorageHardCap)) {
-        char* nk = SDL_strdup(key);
-        char* nv = SDL_strdup(val);
-        if (nk && nv) {
-            stg->ls_entries[stg->ls_count++] = {nk, nv};
-        } else {
-            SDL_free(nk);
-            SDL_free(nv);
-        }
+        SDL_free(stg->ls_entries[existing_idx].value);
+        stg->ls_entries[existing_idx].value = nv;
+    } else {
+        stg->ls_entries[stg->ls_count++] = {nk, nv};
     }
     JS_FreeCString(js, key);
     JS_FreeCString(js, val);

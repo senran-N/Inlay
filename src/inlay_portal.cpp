@@ -225,7 +225,6 @@ bool valid_size(uint32_t w, uint32_t h) noexcept {
 void cancel_portal_input(InlayPortal *p) noexcept {
   if (p->captured && p->api.inject_pointer)
     p->api.inject_pointer(p->backend, {-1, -1}, false);
-  p->pointer_down = false;
   p->captured = false;
   p->focused = false;
 }
@@ -779,8 +778,13 @@ INLAY_API bool inlay_portal_load_url(InlayPortal *p, EtchStr s) {
 INLAY_API bool inlay_portal_load_html(InlayPortal *p, EtchStr s) {
   if (!p || !s.chars || !p->api.load_html || !p->api.load_html(p->backend, s))
     return false;
-  set_owned_str(&p->title, &p->title_len, {});
-  set_owned_str(&p->favicon_url, &p->favicon_url_len, {});
+  // Defer freeing prior title/favicon until after s is parsed in case s aliases p->title/favicon_url.
+  char *old_title = p->title;
+  char *old_favicon = p->favicon_url;
+  p->title = nullptr;
+  p->title_len = 0u;
+  p->favicon_url = nullptr;
+  p->favicon_url_len = 0u;
   extract_html_title(p, s);
   // Extract visible body text (stripping <title>/<script>/<style> blocks and tags) for mock find-in-page.
   {
@@ -825,6 +829,8 @@ INLAY_API bool inlay_portal_load_html(InlayPortal *p, EtchStr s) {
       std::free(plain);
     }
   }
+  std::free(old_title);
+  std::free(old_favicon);
   p->is_loading = p->is_webview2 || p->is_ios || p->is_android;
   notify_state_change(p);
   return true;
@@ -947,8 +953,10 @@ INLAY_API bool inlay_portal_inject_pointer(InlayPortal *p, EtchVec2 screen, bool
   if (!p || !p->api.inject_pointer || !std::isfinite(screen.x) ||
       !std::isfinite(screen.y))
     return false;
-  if (!portal_accepts_input(p))
+  if (!portal_accepts_input(p)) {
+    p->pointer_down = down;
     return false;
+  }
   const bool pressed = down && !p->pointer_down;
   p->pointer_down = down;
   const auto &g = p->geometry;
@@ -1127,15 +1135,20 @@ INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
     notify_state_change(p);
     return true;
   }
-  const char *url = p->history[target];
-  const EtchStr s = {url, static_cast<uint32_t>(std::strlen(url)), false};
-  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW)
+  char *url_copy = SDL_strdup(p->history[target]);
+  if (!url_copy)
     return false;
-  if (!p->api.load_url || !p->api.load_url(p->backend, s))
+  const EtchStr s = {url_copy, static_cast<uint32_t>(std::strlen(url_copy)), false};
+  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW ||
+      !p->api.load_url || !p->api.load_url(p->backend, s)) {
+    SDL_free(url_copy);
     return false;
-  p->history_index = target;
+  }
+  if (target >= 0 && static_cast<uint32_t>(target) < p->history_count)
+    p->history_index = target;
   derive_favicon_from_url(p, s);
   set_owned_str(&p->title, &p->title_len, s);
+  SDL_free(url_copy);
   notify_state_change(p);
   return true;
 }
@@ -1152,15 +1165,20 @@ INLAY_API bool inlay_portal_go_forward(InlayPortal *p) {
     notify_state_change(p);
     return true;
   }
-  const char *url = p->history[target];
-  const EtchStr s = {url, static_cast<uint32_t>(std::strlen(url)), false};
-  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW)
+  char *url_copy = SDL_strdup(p->history[target]);
+  if (!url_copy)
     return false;
-  if (!p->api.load_url || !p->api.load_url(p->backend, s))
+  const EtchStr s = {url_copy, static_cast<uint32_t>(std::strlen(url_copy)), false};
+  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW ||
+      !p->api.load_url || !p->api.load_url(p->backend, s)) {
+    SDL_free(url_copy);
     return false;
-  p->history_index = target;
+  }
+  if (target >= 0 && static_cast<uint32_t>(target) < p->history_count)
+    p->history_index = target;
   derive_favicon_from_url(p, s);
   set_owned_str(&p->title, &p->title_len, s);
+  SDL_free(url_copy);
   notify_state_change(p);
   return true;
 }

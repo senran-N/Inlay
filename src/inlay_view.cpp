@@ -376,8 +376,10 @@ void details_range(EtchStr source, const InlayBlock& b, uint32_t* summary, uint3
  *summary_end = *summary;
  while (*summary_end < *end && source.chars[*summary_end] != '<') ++*summary_end;
  *body = *summary_end;
- while (*body < *end && source.chars[*body] != '\n') ++*body;
+ while (*body < *end && source.chars[*body] != '>' && source.chars[*body] != '\n') ++*body;
  if (*body < *end) ++*body;
+ if (*body < *end && source.chars[*body] == '\r') ++*body;
+ if (*body < *end && source.chars[*body] == '\n') ++*body;
  for (uint32_t pos = *body; pos + 10u <= *end; ++pos) {
   if (!std::memcmp(source.chars + pos, "</details>", 10)) { *end = pos; break; }
  }

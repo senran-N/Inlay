@@ -2034,7 +2034,15 @@ restart_parse_tail:
    uint32_t block_end = after;
    bool closed = false;
    bool close_on_open = false;
-   for (uint32_t ci = 8u; ci + 10u <= n; ++ci) {
+   uint32_t open_gt = 8u;
+   char in_quote = '\0';
+   while (open_gt < n) {
+    const char ch = s[open_gt++];
+    if (in_quote) { if (ch == in_quote) in_quote = '\0'; }
+    else if (ch == '"' || ch == '\'') in_quote = ch;
+    else if (ch == '>') break;
+   }
+   for (uint32_t ci = open_gt; ci + 10u <= n; ++ci) {
     if (std::memcmp(s + ci, "</details>", 10u) == 0) {
      close_on_open = true;
      break;
@@ -3317,8 +3325,10 @@ INLAY_API uint32_t inlay_doc_export_html(const InlayDoc* doc, char* out_buf, uin
      sum_b = sum_a;
      while (sum_b < body_len && body_ptr[sum_b] != '<') ++sum_b;
      det_body = sum_b;
-     while (det_body < body_len && body_ptr[det_body] != '\n') ++det_body;
+     while (det_body < body_len && body_ptr[det_body] != '>' && body_ptr[det_body] != '\n') ++det_body;
      if (det_body < body_len) ++det_body;
+     if (det_body < body_len && body_ptr[det_body] == '\r') ++det_body;
+     if (det_body < body_len && body_ptr[det_body] == '\n') ++det_body;
     }
     for (uint32_t k = det_body; k + 10u <= body_len; ++k) {
      if (std::memcmp(body_ptr + k, "</details>", 10u) == 0) { det_end = k; break; }

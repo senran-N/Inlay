@@ -1002,6 +1002,10 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             };
             const int32_t y = rd(0u, 4u), m = rd(5u, 2u), d = rd(8u, 2u);
             if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+            const bool leap = (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+            const int32_t mdays = (m == 2) ? (leap ? 29 : 28)
+                : ((m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31);
+            if (d > mdays) return false;
             const int32_t y_adj = y - (m <= 2 ? 1 : 0);
             const int32_t era = (y_adj >= 0 ? y_adj : y_adj - 399) / 400;
             const uint32_t yoe = static_cast<uint32_t>(y_adj - era * 400);
