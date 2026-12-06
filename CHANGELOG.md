@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
+Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).
+
 ### Fixed
 
 - Keep the static Inlay package linkable in Windows applications that set `BUILD_SHARED_LIBS=ON`.

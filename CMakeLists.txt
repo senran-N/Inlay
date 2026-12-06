@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(inlay VERSION 0.1.0 LANGUAGES C CXX)
+project(inlay VERSION 0.1.1 LANGUAGES C CXX)
 include(GNUInstallDirs)
 option(INLAY_COMPILE_SHADERS "Regenerate workbench shader assets" OFF)
 option(INLAY_BUILD_TESTS "Build Inlay checks" ${PROJECT_IS_TOP_LEVEL})

@@ -1,6 +1,6 @@
 # Inlay Consumer-Grade Composable UI & Authoring Specification
 
-> **Status**: Implemented in Inlay `0.1.0` (`INLAY_ABI_VERSION = 1`, on Etch `0.1.0`) — Normative Architecture, JSX/TSX & C++ Runtime Contract  
+> **Status**: Implemented since Inlay `0.1.0` (`INLAY_ABI_VERSION = 1`, on Etch `0.1`) — Normative Architecture, JSX/TSX & C++ Runtime Contract  
 > **Scope**: `Inlay` (`src/inlay_ui*.cpp`, `src/inlay_ui_internal.h`, `include/inlay/inlay_c.h`, `tools/inlay_dev.cpp`, `examples/`, `tests/ui_tests.cpp`)  
 > **Companion Kernel Spec**: `../../Etch/docs/CONSUMER_UI_SPEC.md`
 
