@@ -475,7 +475,7 @@ JSValue js_canvas_ctx_record(JSContext* js, JSValueConst, int argc, JSValueConst
     }
     const auto kind = static_cast<CanvasCmdKind>(magic);
     CanvasCmd cmd = {};
-    const bool single_obj = (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsArray(argv[0]) && !JS_IsNull(argv[0]));
+    const bool single_obj = (argc == 1 && JS_IsObject(argv[0]) && !JS_IsArray(argv[0]) && !JS_IsNull(argv[0]));
     if (single_obj) {
         if (!parse_canvas_cmd_props(s, kind, argv[0], true, cmd)) return JS_EXCEPTION;
     } else {

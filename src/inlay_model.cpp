@@ -58,6 +58,10 @@ bool inlay_ui_model_replay_scroll_delta(const InlayModel* model, uint64_t since_
     }
     const uint32_t oldest =
         (model->history_head + kModelChangeHistoryCap - model->history_count) % kModelChangeHistoryCap;
+    if (since_rev > 0u && model->history[oldest].revision > since_rev + 1u) {
+        *out_row_delta = 0;
+        return false;
+    }
     int64_t cur_vis = static_cast<int64_t>(first_visible);
     int64_t delta = 0;
     for (uint32_t i = 0u; i < model->history_count; ++i) {
@@ -81,6 +85,21 @@ bool inlay_ui_model_replay_scroll_delta(const InlayModel* model, uint64_t since_
                     : avail_above;
                 delta -= sub;
                 cur_vis -= sub;
+            }
+        } else if (ch.kind == INLAY_MODEL_CHANGE_MOVE) {
+            const int64_t from = static_cast<int64_t>(ch.first_row);
+            const int64_t cnt = static_cast<int64_t>(ch.count);
+            const int64_t to = static_cast<int64_t>(ch.dst_row);
+            if (cnt > 0 && from != to) {
+                int64_t next_vis = cur_vis;
+                if (cur_vis >= from && cur_vis < from + cnt) {
+                    next_vis = to + (cur_vis - from);
+                } else {
+                    const int64_t after_rem = (from < cur_vis) ? (cur_vis - cnt) : cur_vis;
+                    next_vis = (to <= after_rem) ? (after_rem + cnt) : after_rem;
+                }
+                delta += (next_vis - cur_vis);
+                cur_vis = next_vis;
             }
         }
     }

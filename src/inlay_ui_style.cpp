@@ -2081,13 +2081,22 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
                 if (!cold) return;
                 cold->focus_ring_color = inlay_color_ref_token(TokFocusRing);
+                cold->focus_ring_width = 2.0f;
             } else if (starts_with(tok, len, "ring-")) {
                 if (state == ClsFocus) {
-                    const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
-                    if (c.set) {
+                    uint32_t rw = 0u;
+                    if (parse_uint_slice(tok + 5u, len - 5u, 16u, &rw)) {
                         ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
                         if (!cold) return;
-                        cold->focus_ring_color = c;
+                        if (!cold->focus_ring_color.set) cold->focus_ring_color = inlay_color_ref_token(TokFocusRing);
+                        cold->focus_ring_width = float(rw);
+                    } else {
+                        const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
+                        if (c.set) {
+                            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                            if (!cold) return;
+                            cold->focus_ring_color = c;
+                        }
                     }
                 }
             } else if (starts_with(tok, len, "scale-")) {
@@ -2655,19 +2664,31 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             continue;
         }
 
-        // ---- Focus Ring (`ring`, `ring-*`) ----
+        // ---- Static / Focus Ring (`ring`, `ring-*`) ----
         if (inlay_ui_str_eq(tok, len, "ring")) {
             ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
             if (!cold) return;
-            cold->focus_ring_color = inlay_color_ref_token(TokFocusRing);
+            cold->cflags2 |= Cf2StaticRing;
+            cold->static_ring_color = inlay_color_ref_token(TokFocusRing);
+            cold->static_ring_width = 2.0f;
             continue;
         }
         if (starts_with(tok, len, "ring-")) {
-            const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
-            if (c.set) {
+            uint32_t rw = 0u;
+            if (parse_uint_slice(tok + 5u, len - 5u, 16u, &rw)) {
                 ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
                 if (!cold) return;
-                cold->focus_ring_color = c;
+                cold->cflags2 |= Cf2StaticRing;
+                if (!cold->static_ring_color.set) cold->static_ring_color = inlay_color_ref_token(TokFocusRing);
+                cold->static_ring_width = float(rw);
+            } else {
+                const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
+                if (c.set) {
+                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    if (!cold) return;
+                    cold->cflags2 |= Cf2StaticRing;
+                    cold->static_ring_color = c;
+                }
             }
             continue;
         }

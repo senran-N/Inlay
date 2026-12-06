@@ -1385,7 +1385,9 @@ void parse_clickable_events(InlaySurface* s, JSValueConst props, NodeStyle& st, 
     }
     TextSlice rc_act = {};
     uint32_t rc_h = INLAY_UI_NONE;
-    if (!JS_HasException(s->js) && inlay_ui_parse_event_prop(s, props, "onRightClick", &rc_act, &rc_h)) {
+    if (!JS_HasException(s->js) &&
+        (inlay_ui_parse_event_prop(s, props, "onRightClick", &rc_act, &rc_h) ||
+         (!JS_HasException(s->js) && inlay_ui_parse_event_prop(s, props, "onContextMenu", &rc_act, &rc_h)))) {
         if (auto* cx = ensure_core_extra(s, node_index)) {
             cx->rclick_action = rc_act;
             cx->rclick_handler = rc_h;
@@ -1558,7 +1560,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 else if (std::strcmp(k, "continuousCorners") == 0) mask |= PmBorderPad;
                 else if (std::strcmp(k, "consumeKeys") == 0) mask |= PmDndKeys;
                 else if (std::strcmp(k, "colSpan") == 0 || std::strcmp(k, "clipChildren") == 0 ||
-                         std::strcmp(k, "clampToViewport") == 0) mask |= PmVisualCraft;
+                         std::strcmp(k, "clip") == 0 || std::strcmp(k, "clampToViewport") == 0) mask |= PmVisualCraft;
                 break;
             case 'd':
                 if (std::strcmp(k, "disabled") == 0) mask |= PmDisabled;
@@ -1596,7 +1598,6 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
             case 'l':
                 if (std::strcmp(k, "lineHeight") == 0 || std::strcmp(k, "letterSpacing") == 0) mask |= PmTextExtras;
                 else if (std::strcmp(k, "left") == 0) mask |= PmVisualCraft;
-                else if (std::strcmp(k, "lang") == 0) mask |= PmA11y;
                 break;
             case 'm':
                 if (sw(k, "margin")) mask |= PmSizing | PmTextExtras;
@@ -1615,8 +1616,8 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                          std::strcmp(k, "onDrop") == 0 || std::strcmp(k, "onFileDrop") == 0 ||
                          std::strcmp(k, "onDragHover") == 0) mask |= PmDndKeys;
                 else if (std::strcmp(k, "onClick") == 0 || std::strcmp(k, "onDoubleClick") == 0 ||
-                         std::strcmp(k, "onRightClick") == 0 || std::strcmp(k, "onHover") == 0 ||
-                         std::strcmp(k, "onFocus") == 0) mask |= PmClick;
+                         std::strcmp(k, "onRightClick") == 0 || std::strcmp(k, "onContextMenu") == 0 ||
+                         std::strcmp(k, "onHover") == 0 || std::strcmp(k, "onFocus") == 0) mask |= PmClick;
                 break;
             case 'p':
                 if (sw(k, "padding")) mask |= PmBorderPad;
@@ -1675,8 +1676,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     // Pre-apply explicit `axis` and `dir` before `cls` so axis/direction utilities resolve accurately.
     if (pm & PmAxis) {
         peek_str_prop(s, props, "axis", [&](const char* c, size_t n) noexcept {
-            if (inlay_ui_str_eq(c, n, "row")) st.flags &= ~NfColumn;
-            else if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col")) st.flags |= NfColumn;
+            if (inlay_ui_str_eq(c, n, "row") || inlay_ui_str_eq(c, n, "horizontal")) st.flags &= ~NfColumn;
+            else if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col") || inlay_ui_str_eq(c, n, "vertical")) st.flags |= NfColumn;
             return true;
         });
         inlay_ui_parse_dir_prop(s, props, st);
@@ -1719,6 +1720,9 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     if (JS_HasException(s->js)) return;
 
     if (kind == INLAY_UI_TEXT) {
+        if (pm & PmClick) {
+            parse_clickable_events(s, props, st, node_index);
+        }
         if ((pm & PmTextExtras) == 0u) return;
         float fs = st.font_size;
         if (inlay_ui_opt_number_prop(s, props, "fontSize", &fs)) {
@@ -1847,8 +1851,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     if (kind == INLAY_UI_DIVIDER) {
         if (pm & PmAxis) {
             peek_str_prop(s, props, "axis", [&](const char* c, size_t n) noexcept {
-                if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col")) st.flags |= NfColumn;
-                else if (inlay_ui_str_eq(c, n, "row")) st.flags &= ~NfColumn;
+                if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col") || inlay_ui_str_eq(c, n, "vertical")) st.flags |= NfColumn;
+                else if (inlay_ui_str_eq(c, n, "row") || inlay_ui_str_eq(c, n, "horizontal")) st.flags &= ~NfColumn;
                 return true;
             });
         }
@@ -1949,8 +1953,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     }
 
     peek_str_prop(s, props, "axis", [&](const char* c, size_t n) noexcept {
-        if (inlay_ui_str_eq(c, n, "row")) st.flags &= ~NfColumn;
-        else if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col")) st.flags |= NfColumn;
+        if (inlay_ui_str_eq(c, n, "row") || inlay_ui_str_eq(c, n, "horizontal")) st.flags &= ~NfColumn;
+        else if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col") || inlay_ui_str_eq(c, n, "vertical")) st.flags |= NfColumn;
         return true;
     });
     } // end PmBorderPad
@@ -2339,7 +2343,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                 c->cflags |= CfHasZIndex;
             }
         }
-        if (inlay_ui_opt_bool_prop(s, props, "clipChildren", &btmp)) {
+        if (inlay_ui_opt_bool_prop(s, props, "clipChildren", &btmp) ||
+            (!JS_HasException(s->js) && inlay_ui_opt_bool_prop(s, props, "clip", &btmp))) {
             st.flags |= NfHasClipChildren;
             if (btmp) st.flags |= NfClipChildren;
             else st.flags &= ~NfClipChildren;
@@ -3394,8 +3399,10 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                 if (has_grip && !show_grip) cx->flags |= CefSplitHideGrip;
             }
         }
-        if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
-            inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
+        if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler) && !JS_HasException(s->js)) {
+            if (!inlay_ui_parse_event_prop(s, props, "onRatioChange", &st.action, &st.handler) && !JS_HasException(s->js)) {
+                inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
+            }
         }
     } else if (kind == INLAY_UI_MATH) {
         bool dm = true;
@@ -3902,7 +3909,6 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
         cx.slot_props_json = memo_abs_slice(cx.slot_props_json, base_text);
         cx.a11y_label = memo_abs_slice(cx.a11y_label, base_text);
         cx.a11y_description = memo_abs_slice(cx.a11y_description, base_text);
-        cx.a11y_lang = memo_abs_slice(cx.a11y_lang, base_text);
         s->tree.core_extras[base_extra + i] = cx;
     }
 
@@ -3962,6 +3968,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         const auto& nd = s->tree.nodes[ni];
         const auto& st = s->tree.styles[ni];
         if (inlay_ui_is_ext_widget(nd.kind) || nd.kind == INLAY_UI_FORM) return;
+        if (st.boundary_slot != 0u) return;
         if ((st.flags2 & kNf2Container) != 0u) return;
         if (st.ext_idx != INLAY_UI_NONE || st.handler != INLAY_UI_NONE) return;
         if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
@@ -4015,8 +4022,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
                 !memo_slice_in_range(cx.default_val_str, text_start, text_end) ||
                 !memo_slice_in_range(cx.slot_props_json, text_start, text_end) ||
                 !memo_slice_in_range(cx.a11y_label, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_description, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_lang, text_start, text_end)) {
+                !memo_slice_in_range(cx.a11y_description, text_start, text_end)) {
                 return;
             }
         }
@@ -4064,7 +4070,6 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         cx.slot_props_json = memo_rel_slice(cx.slot_props_json, text_start);
         cx.a11y_label = memo_rel_slice(cx.a11y_label, text_start);
         cx.a11y_description = memo_rel_slice(cx.a11y_description, text_start);
-        cx.a11y_lang = memo_rel_slice(cx.a11y_lang, text_start);
         dst_extras[i] = cx;
     }
     for (uint32_t i = 0u; i < node_count; ++i) {
@@ -4484,7 +4489,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
         if (auto* c = inlay_ui_ensure_cold(s, mobile_st)) c->cflags3 |= Cf3SafePadBottom;
     }
-    if (!props_empty && (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON)) {
+    if (!props_empty && (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON || kind == INLAY_UI_TEXT)) {
         TextSlice action{};
         uint32_t handler = INLAY_UI_NONE;
         if (inlay_ui_parse_event_prop(s, props, "onLongPress", &action, &handler)) {

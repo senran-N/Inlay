@@ -7432,7 +7432,7 @@ export function render() {
         <Box id="wrap_sans"><Text wrap={false} fontFamily="sans">iiiiii</Text></Box>
         <Box id="wrap_brand"><Text wrap={false} fontFamily="BrandMono">iiiiii</Text></Box>
       </Row>
-      <Box id="nav_region" role="navigation" ariaLabel="Primary Navigation" ariaDescription="Top links" lang="fr" width={200} height={32}>
+      <Box id="nav_region" role="navigation" ariaLabel="Primary Navigation" ariaDescription="Top links" width={200} height={32}>
         <Button id="btn_close" aria-label="Close panel">X</Button>
       </Box>
       <Select id="loc_sel" width={160}>
@@ -9239,6 +9239,368 @@ export function render() {
     return ok;
 }
 
+bool test_wave4_p1_behavioral_parity(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    bool ok = true;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("w4_p1_view");
+    view.width_px = 640.f;
+    view.height_px = 480.f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 640u;
+    frame.viewport_h = 480u;
+    frame.dt_seconds = 1.f / 60.f;
+
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto click_pt = [&](InlaySurface *s, float x, float y) {
+        frame.pointer_pos = {x, y};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_down = false; step(s);
+        step(s);
+    };
+
+    // 1. focusRingColor + static ring-* + <Text onClick> + axis="vertical" + TreeItem expanded + ColorPicker swatches + .d.ts honesty
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kP1Ui[] = R"TSX(
+export function render() {
+  return (
+    <Col padding={8} gap={8} width={600} height={440}>
+      <Box id="ring_static" cls="ring-2 ring-red-500" width={80} height={24} />
+      <Box id="ring_foc" focusable={true} focusRingColor="#22c55e" width={80} height={24} />
+      <Text id="click_txt" onClick={() => { state.txtClicked = (state.txtClicked || 0) + 1; }}>Clickable Text</Text>
+      <Box id="v_box" axis="vertical" clip={true} width={120} height={60}>
+        <Box id="v_a" width={40} height={20} />
+        <Box id="v_b" width={40} height={20} />
+      </Box>
+      <Tree id="tr_root" width={160} height={60}>
+        <TreeItem id="ti_exp" label="Parent" expanded={true}>
+          <Box id="ti_ch" width={60} height={16}><Text>Expanded Child</Text></Box>
+        </TreeItem>
+      </Tree>
+      <ColorPicker id="cp_sw" swatches={['#112233', '#445566']} />
+      <Canvas id="cv_pos" width={120} height={60} onPaint={(c) => {
+        c.line({x: 6, y: 6}, {x: 100, y: 48}, {color: '#ff2244', thickness: 2});
+        c.ring({x: 60, y: 30}, 16, {color: '#22ff66', thickness: 2});
+      }} />
+    </Col>
+  );
+}
+)TSX";
+        ok &= check(inlay_surface_set_script(s, {kP1Ui, uint32_t(sizeof(kP1Ui) - 1u), true}),
+                    "W4P1-1 UI parity script loads");
+        // Verify .d.ts honesty: dead props removed, wired aliases & timeZone union present
+        const uint32_t dts_len = inlay_surface_export_dts(s, nullptr, 0u);
+        char *dts = dts_len ? static_cast<char *>(std::malloc(size_t(dts_len) + 1u)) : nullptr;
+        if (dts) {
+            inlay_surface_export_dts(s, dts, dts_len + 1u);
+            ok &= check(std::strstr(dts, "lang?:") == nullptr &&
+                        std::strstr(dts, "overflow?:") == nullptr &&
+                        std::strstr(dts, "tabIndex?:") == nullptr &&
+                        std::strstr(dts, "onBlur?:") == nullptr &&
+                        std::strstr(dts, "dismissOnOutside?:") == nullptr &&
+                        std::strstr(dts, "showAlpha?:") == nullptr &&
+                        std::strstr(dts, "focusRingColor?:") != nullptr &&
+                        std::strstr(dts, "onRightClick?:") != nullptr &&
+                        std::strstr(dts, "timeZone?:'UTC'|'GMT'|'local'") != nullptr,
+                        "W4P1-1 inlay-env.d.ts removes dead props and documents real runtime props");
+            std::free(dts);
+        }
+
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+
+        // focusRingColor renders a shadow prim when focused (compare prim count focused vs unfocused)
+        const uint32_t prims_unfoc = etch_frame_prim_count(ctx);
+        const uint32_t rf_eid = find_surface_eid(nodes, cnt, view.id, "ring_foc");
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_request_focus(rf_eid);
+        etch_end_frame(ctx);
+        step(s);
+        const uint32_t prims_foc = etch_frame_prim_count(ctx);
+        ok &= check(prims_foc > prims_unfoc,
+                    "W4P1-1 focusRingColor emits focus ring GPU primitive when focused");
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_request_focus(0u);
+        etch_end_frame(ctx);
+        step(s);
+
+        // <Text onClick> fires handler on real pointer click
+        const auto tb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "click_txt"));
+        click_pt(s, tb.x + tb.w * 0.5f, tb.y + tb.h * 0.5f);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"txtClicked\":1") != nullptr,
+                    "W4P1-1 <Text onClick> fires click handler");
+
+        // axis="vertical" stacks children vertically
+        const auto va = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "v_a"));
+        const auto vb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "v_b"));
+        ok &= check(vb.y >= va.y + va.h - 1.f,
+                    "W4P1-1 axis='vertical' stacks children vertically");
+
+        // TreeItem expanded={true} reveals child
+        const auto chb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "ti_ch"));
+        ok &= check(chb.w > 0.f && chb.h > 0.f,
+                    "W4P1-1 TreeItem expanded={true} renders child");
+
+        // Canvas positional {x, y} arguments emit non-empty geometry
+        const auto cvb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "cv_pos"));
+        ok &= check(cvb.w >= 119.f && cvb.h >= 59.f && etch_frame_prim_count(ctx) > 0u,
+                    "W4P1-1 Canvas onPaint positional {x,y} arguments record cleanly");
+        inlay_surface_destroy(s);
+    }
+
+    // 2. TextEncoder.encodeInto exact read/written, TextDecoder UTF-8 validation/fatal, formatDate timeZone, memo + local Provider
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kWebPoly[] = R"JS(
+const enc = new TextEncoder();
+const b4 = new Uint8Array(4);
+const r4 = enc.encodeInto('a\uD83D\uDE00b', b4);
+const b5 = new Uint8Array(5);
+const r5 = enc.encodeInto('a\uD83D\uDE00b', b5);
+const dec = new TextDecoder('utf-8');
+const decFatal = new TextDecoder('utf-8', { fatal: true });
+let overlongThrew = false;
+try { decFatal.decode(new Uint8Array([0xC0, 0xAF])); } catch (e) { overlongThrew = true; }
+const repl = dec.decode(new Uint8Array([0xC0, 0xAF, 0x41]));
+let badTzThrew = false;
+try { formatDate(0, { timeZone: 'Asia/Tokyo' }); } catch (e) { badTzThrew = true; }
+const utcOk = formatDate(0, { dateStyle: 'short', timeZone: 'UTC' }).length > 0;
+state.polyOk = (r4.read === 1 && r4.written === 1 &&
+                r5.read === 3 && r5.written === 5 &&
+                overlongThrew && repl === '\uFFFD\uFFFDA' &&
+                badTzThrew && utcOk);
+
+const LocalCtx = createContext('outer');
+let outerMemoRuns = 0;
+function CtxReader() { return <Text id="ctx_val">{useContext(LocalCtx)}</Text>; }
+const OuterMemo = memo(function OuterMemo({ tick }) {
+  outerMemoRuns++;
+  return <LocalCtx.Provider value="local"><CtxReader /></LocalCtx.Provider>;
+});
+function RunCount() { return <Text id="om_runs">{String(outerMemoRuns)}</Text>; }
+export function onEvent(name) {
+  if (name === 'rerender') state.unrelated = (state.unrelated || 0) + 1;
+}
+export function render(st) {
+  return (
+    <Col>
+      <LocalCtx.Provider value={st.unrelated ? 'outer2' : 'outer'}>
+        <OuterMemo tick={1} />
+      </LocalCtx.Provider>
+      <RunCount />
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kWebPoly, uint32_t(sizeof(kWebPoly) - 1u), true}),
+                    "W4P1-2 web polyfills + memo/local-Provider script loads");
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"polyOk\":true") != nullptr,
+                    "W4P1-2 TextEncoder.encodeInto, TextDecoder fatal/replacement, formatDate timeZone verified");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("rerender"), ETCH_STR_LIT("null")),
+                    "W4P1-2 rerender unrelated state & outer context");
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto *om = find_node_by_id(nodes, cnt, "om_runs");
+        const auto *cv = find_node_by_id(nodes, cnt, "ctx_val");
+        ok &= check(om && str_eq(om->text, "1") && cv && str_eq(cv->text, "local"),
+                    "W4P1-2 memo() wrapping local Ctx.Provider hits memo cleanly without thrashing");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. <Portal onMessage> invalid JSON string delivered safely + inlay_doc_view_copy_plain_text UTF-8 boundary truncation
+    {
+        auto *doc = inlay_doc_create(ctx, nullptr);
+        if (doc) {
+            inlay_doc_set_utf8(doc, ETCH_STR_LIT("\xC3\xA9\xE6\xB1\x89"));
+            auto dvd = inlay_doc_view_desc_default();
+            dvd.id = etch_id("w4_p1_utf8_copy");
+            dvd.width_px = 300.f;
+            dvd.height_px = 100.f;
+            etch_begin_frame(ctx, &frame);
+            inlay_doc_view(doc, &dvd);
+            etch_end_frame(ctx);
+            inlay_doc_view_select_all(doc, dvd.id);
+            char b4[4] = {};
+            const uint32_t tot = inlay_doc_view_copy_plain_text(doc, dvd.id, b4, sizeof(b4));
+            ok &= check(tot == 5u && std::strcmp(b4, "\xC3\xA9") == 0,
+                        "W4P1-3 inlay_doc_view_copy_plain_text truncates cleanly on UTF-8 codepoint boundary (cap=4)");
+            char b2[2] = {};
+            (void)inlay_doc_view_copy_plain_text(doc, dvd.id, b2, sizeof(b2));
+            ok &= check(b2[0] == '\0',
+                        "W4P1-3 inlay_doc_view_copy_plain_text never splits 2-byte UTF-8 sequence (cap=2)");
+            inlay_doc_destroy(doc);
+        }
+
+        auto pdesc = inlay_portal_desc_default();
+        pdesc.width = 200u;
+        pdesc.height = 120u;
+        InlayPortal *portal = inlay_portal_create(ctx, &pdesc);
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (portal && s) {
+            ok &= check(inlay_surface_bind_portal(s, ETCH_STR_LIT("p1_p"), portal), "W4P1-3 bind portal");
+            static const char kPortalMsg[] = R"JS(
+export function render() {
+  return <Portal name="p1_p" width={200} height={120} onMessage={(m) => { state.lastMsg = String(m); }} />;
+}
+)JS";
+            ok &= check(inlay_surface_set_script(s, {kPortalMsg, uint32_t(sizeof(kPortalMsg) - 1u), true}),
+                        "W4P1-3 portal onMessage script loads");
+            step(s);
+            // Send malformed JSON starting with '{' — must be quoted as string rather than failing JSON parse!
+            ok &= check(inlay_portal_post_message(portal, ETCH_STR_LIT("{broken json")),
+                        "W4P1-3 post malformed JSON to mock portal");
+            step(s); step(s);
+            const EtchStr js = inlay_surface_state_json(s);
+            ok &= check(!inlay_surface_stats(s).has_error && js.chars &&
+                        std::strstr(js.chars, "\"lastMsg\":\"{broken json\"") != nullptr,
+                        "W4P1-3 <Portal onMessage> quotes invalid JSON starting with '{' cleanly");
+        }
+        inlay_surface_destroy(s);
+        inlay_portal_destroy(portal);
+    }
+
+    // 4. <ErrorBoundary> inside memo() + InlayModel MOVE scroll replay + ring wrap-around guard
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kEbMemo[] = R"JS(
+function Inner({ bad }) {
+  if (bad) throw new Error('inner_eb_boom');
+  return <Text id="eb_in">OK</Text>;
+}
+const MemoEb = memo(function MemoEb({ bad }) {
+  return <ErrorBoundary fallback={() => <Text id="eb_caught">CAUGHT_IN_MEMO</Text>}><Inner bad={bad} /></ErrorBoundary>;
+});
+export function onEvent(name) {
+  if (name === 'noop') state.n = (state.n || 0) + 1;
+  if (name === 'boom') state.bad = true;
+}
+export function render(st) {
+  return <Col><MemoEb bad={!!st.bad} /><Text>{String(st.n || 0)}</Text></Col>;
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kEbMemo, uint32_t(sizeof(kEbMemo) - 1u), true}),
+                    "W4P1-4 ErrorBoundary inside memo script loads");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("noop"), ETCH_STR_LIT("null")), "W4P1-4 memo hit noop");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("boom"), ETCH_STR_LIT("null")), "W4P1-4 trigger error inside memo");
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto *caught = find_node_by_id(nodes, cnt, "eb_caught");
+        ok &= check(caught && str_eq(caught->text, "CAUGHT_IN_MEMO"),
+                    "W4P1-4 ErrorBoundary inside memo() survives memo cache hits");
+        inlay_surface_destroy(s);
+
+        // InlayModel MOVE scroll anchor replay + >16 ring wrap-around safety
+        auto read_row = [](uint32_t idx, InlayModelRow *out, void *) -> bool {
+            static char labels[64][16];
+            std::snprintf(labels[idx % 64u], 16u, "Row %u", idx);
+            out->row_id = idx + 1u;
+            out->label = {labels[idx % 64u], uint32_t(std::strlen(labels[idx % 64u])), false};
+            return true;
+        };
+        InlayModel *model = inlay_model_create(read_row, nullptr);
+        auto *ms = inlay_surface_create(ctx, &desc);
+        if (model && ms) {
+            inlay_model_set_count(model, 50u);
+            ok &= check(inlay_surface_bind_model(ms, ETCH_STR_LIT("m_move"), model), "W4P1-4 bind model");
+            static const char kModelList[] = R"JS(
+export function render() {
+  return <VirtualList id="vl_move" model="m_move" itemHeight={24} width={240} height={120} />;
+}
+)JS";
+            ok &= check(inlay_surface_set_script(ms, {kModelList, uint32_t(sizeof(kModelList) - 1u), true}),
+                        "W4P1-4 VirtualList model script loads");
+            step(ms); step(ms);
+            uint32_t mcnt = 0u;
+            const auto *mnodes = inlay_surface_nodes(ms, &mcnt);
+            const uint32_t vl_eid = find_surface_eid(mnodes, mcnt, view.id, "vl_move");
+            etch_set_virtual_list_scroll_offset(vl_eid, 240.0, true); // row 10 visible
+            step(ms);
+            // Move 3 rows from index 20 (below row 10) to index 2 (above row 10) -> anchor shifts +3 rows (+72px)!
+            inlay_model_notify_move(model, 20u, 2u, 3u);
+            step(ms);
+            const double after_move_y = etch_virtual_list_scroll_offset(vl_eid);
+            ok &= check(std::fabs(after_move_y - 312.0) < 2.0,
+                        "W4P1-4 InlayModel MOVE below->above anchor shifts scroll offset by +3 rows");
+            // Ring wrap-around: >16 inserts before next frame must NOT blindly apply truncated delta!
+            for (int ri = 0; ri < 20; ++ri) inlay_model_notify_insert(model, 0u, 1u);
+            step(ms);
+            const double after_wrap_y = etch_virtual_list_scroll_offset(vl_eid);
+            ok &= check(std::fabs(after_wrap_y - 312.0) < 2.0,
+                        "W4P1-4 InlayModel ring wrap-around (>16 changes) suppresses partial blind delta");
+        }
+        inlay_surface_destroy(ms);
+        inlay_model_destroy(model);
+    }
+
+    // 5. Packaged .inlaybundle v2 PNG rendered by both <Avatar> and <Doc> without host image_resolver_fn
+    {
+        // Minimal valid 1x1 red RGBA PNG (69 bytes)
+        static const uint8_t kTinyPng[] = {
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A, 0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01, 0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+            0x89,0x00,0x00,0x00,0x0D,0x49,0x44,0x41, 0x54,0x78,0x9C,0x63,0xF8,0xCF,0xC0,0xF0,
+            0x1F,0x00,0x05,0x00,0x01,0xFF,0x89,0x99, 0x3D,0x1D,0x00,0x00,0x00,0x00,0x49,0x45,
+            0x4E,0x44,0xAE,0x42,0x60,0x82
+        };
+        static const char kPkgImgApp[] =
+            "export function render(){return <Col width={240} height={160}>"
+            "<Avatar id=\"av_pkg\" src=\"assets/red.png\" size={32} />"
+            "<Doc id=\"doc_pkg\" width={200} height={80} markdown=\"![pic](assets/red.png)\" />"
+            "</Col>;}";
+        const uint32_t elen = 7u, slen = uint32_t(sizeof(kPkgImgApp) - 1u);
+        const uint32_t ilen = 14u, plen = uint32_t(sizeof(kTinyPng));
+        const size_t tot = inlay_bundle::header_bytes +
+                           inlay_bundle::record_bytes + elen + slen +
+                           inlay_bundle::record_bytes + ilen + plen;
+        auto *buf = static_cast<unsigned char *>(std::malloc(tot));
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (buf && s) {
+            size_t p = 0u;
+            auto put32 = [&](uint32_t v) {
+                buf[p++] = uint8_t(v); buf[p++] = uint8_t(v >> 8);
+                buf[p++] = uint8_t(v >> 16); buf[p++] = uint8_t(v >> 24);
+            };
+            std::memcpy(buf, inlay_bundle::magic, 4u); p = 4u;
+            put32(inlay_bundle::version); put32(0u); put32(2u); put32(0u);
+            std::memset(buf + p, 0, inlay_bundle::digest_bytes); p += inlay_bundle::digest_bytes;
+            put32(elen); put32(slen); put32(inlay_bundle::RecordModule);
+            std::memcpy(buf + p, "app.tsx", elen); p += elen;
+            std::memcpy(buf + p, kPkgImgApp, slen); p += slen;
+            put32(ilen); put32(plen); put32(inlay_bundle::RecordImage);
+            std::memcpy(buf + p, "assets/red.png", ilen); p += ilen;
+            std::memcpy(buf + p, kTinyPng, plen); p += plen;
+            uint8_t digest[inlay_bundle::digest_bytes] = {};
+            inlay_bundle::compute_bundle_digest(buf, p, digest);
+            std::memcpy(buf + inlay_bundle::digest_offset, digest, sizeof(digest));
+            ok &= check(inlay_surface_load_bundle(s, buf, p), "W4P1-5 load v2 bundle with PNG for Avatar & Doc");
+            step(s); step(s);
+            uint32_t img_prims = 0u;
+            const uint32_t pcnt = etch_frame_prim_count(ctx);
+            for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                EtchPrim prim = {};
+                if (etch_get_frame_prim(ctx, pi, &prim) && (prim.style.x & 15u) == uint32_t(ETCH_PRIM_TEXTURE)) ++img_prims;
+            }
+            ok &= check(img_prims >= 2u,
+                        "W4P1-5 packaged .inlaybundle v2 image renders in BOTH <Avatar> and <Doc> without host resolver");
+        }
+        inlay_surface_destroy(s);
+        std::free(buf);
+    }
+
+    etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -9564,6 +9926,7 @@ int main(int argc, char **argv) {
     ok &= test_i18n_rtl_json_fonts_a11y(context);
     ok &= test_tier2b_production_hardening(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= test_wave4_p0_logic_hardening(context, functional_desc);
+    ok &= test_wave4_p1_behavioral_parity(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

@@ -772,7 +772,8 @@ bool parse_tree_item_widget(InlaySurface* s, JSValueConst props, bool has_props,
     }
 
     inlay_ui_opt_bool_prop(s, props, "defaultOpen", &spec.default_open);
-    if (inlay_ui_opt_bool_prop(s, props, "open", &spec.open)) {
+    if (inlay_ui_opt_bool_prop(s, props, "open", &spec.open) ||
+        (!JS_HasException(s->js) && inlay_ui_opt_bool_prop(s, props, "expanded", &spec.open))) {
         spec.controlled_open = true;
     }
     inlay_ui_opt_bool_prop(s, props, "selected", &spec.selected);

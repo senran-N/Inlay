@@ -1627,8 +1627,12 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
     vd.show_code_line_numbers = spec.show_line_numbers;
     vd.hide_code_copy_button = spec.hide_copy_button;
     vd.streaming_repair = spec.streaming_repair;
-    vd.image_resolver_fn = s->image_resolver_fn;
-    vd.image_resolver_user_data = s->image_resolver_user_data;
+    if (s->image_resolver_fn || inlay_ui_ext(s)->bundle_assets.count > 0u) {
+        vd.image_resolver_fn = [](EtchStr alt, EtchStr src, InlayImageResult* out, void* user) -> bool {
+            return inlay_ui_resolve_image(static_cast<InlaySurface*>(user), alt, src, out);
+        };
+        vd.image_resolver_user_data = s;
+    }
     vd.code_highlight_fn = s->doc_hl_fn;
     vd.code_highlight_user_data = s->doc_hl_user_data;
     vd.custom_fence_estimate_fn = s->doc_fence_est;
@@ -1679,13 +1683,15 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
     if (res.clicked_link.length > 0u && has_event(spec.on_link_action, spec.on_link_handler)) {
         const char* kind_str = (res.clicked_kind == INLAY_INLINE_LINK) ? "link"
                              : (res.clicked_kind == INLAY_INLINE_CODE) ? "code"
-                                                                       : "text";
-        const uint32_t cap = frame_json_cap(res.clicked_link.length * 2u, 96u);
+                             : (res.clicked_kind == INLAY_INLINE_IMAGE) ? "image"
+                                                                        : "text";
+        const EtchStr link_text = interaction.clicked_text.length > 0u ? interaction.clicked_text : res.clicked_link;
+        const uint32_t cap = frame_json_cap(res.clicked_link.length + link_text.length, 96u);
         auto jb = frame_json_begin(s->etch, cap);
         frame_json_lit(jb, "{\"url\":");
         frame_json_quoted(jb, res.clicked_link);
         frame_json_lit(jb, ",\"text\":");
-        frame_json_quoted(jb, res.clicked_link);
+        frame_json_quoted(jb, link_text);
         frame_json_lit(jb, ",\"kind\":\"");
         frame_json_lit(jb, kind_str);
         frame_json_lit(jb, "\"}");
@@ -2104,9 +2110,8 @@ void inlay_ui_draw_avatar_widget(InlaySurface* s, uint32_t index, const InlayUiN
                                                        : 1.f;
 
     InlayImageResult resolved_img = {};
-    const bool has_resolved_src = !spec.has_sprite && s->image_resolver_fn && spec.src.len > 0u &&
-        s->image_resolver_fn(node.text, inlay_ui_slice(s, spec.src), &resolved_img, s->image_resolver_user_data) &&
-        resolved_img.texture != nullptr;
+    const bool has_resolved_src = !spec.has_sprite && spec.src.len > 0u &&
+        inlay_ui_resolve_image(s, node.text, inlay_ui_slice(s, spec.src), &resolved_img);
 
     if ((spec.has_sprite && spec.sprite_id != ETCH_INVALID_SPRITE) || has_resolved_src) {
         auto img = etch_image_desc_default();
@@ -2563,7 +2568,11 @@ bool inlay_ui_parse_color_picker_widget(InlaySurface* s, JSValueConst props, boo
             spec.default_value = dcr.rgba;
             spec.has_default_value = true;
         }
-        const JSValue pre_v = JS_GetPropertyStr(s->js, props, "presets");
+        JSValue pre_v = JS_GetPropertyStr(s->js, props, "presets");
+        if (JS_IsUndefined(pre_v) && !JS_HasException(s->js)) {
+            JS_FreeValue(s->js, pre_v);
+            pre_v = JS_GetPropertyStr(s->js, props, "swatches");
+        }
         if (JS_IsArray(pre_v)) {
             uint32_t plen = 0u;
             if (read_array_length(s, pre_v, &plen)) {
@@ -2789,7 +2798,13 @@ void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uin
             if (is_activated(tid) && has_event(spec.on_change_action, spec.on_change_handler)) {
                 if (spec.multiple) {
                     const uint32_t next_mask = (i < 32u) ? (spec.selected_mask ^ (1u << i)) : spec.selected_mask;
-                    auto jb = frame_json_begin(s->etch, 512u);
+                    uint32_t raw_bytes = 0u, sel_cnt = 0u;
+                    for (uint32_t j = 0u; j < spec.item_cnt && j < 32u; ++j) {
+                        if ((next_mask & (1u << j)) == 0u) continue;
+                        raw_bytes += s->tree.choice_items[spec.item_off + j].value.len;
+                        ++sel_cnt;
+                    }
+                    auto jb = frame_json_begin(s->etch, frame_json_cap(raw_bytes, sel_cnt * 3u + 8u));
                     frame_json_lit(jb, "[");
                     bool first = true;
                     for (uint32_t j = 0u; j < spec.item_cnt && j < 32u; ++j) {
@@ -2817,21 +2832,17 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     const ColorPickerSpec& spec = s->tree.color_picker_specs[st.ext_idx];
     auto rgb_eq = [](EtchColor a, EtchColor b) noexcept { return a.r == b.r && a.g == b.g && a.b == b.b; };
 
-    ColorPickerSlot* cslot = nullptr;
-    for (uint32_t i = 0u; i < s->color_picker_state_count; ++i) {
-        if (s->color_picker_states[i].element_id == id) { cslot = &s->color_picker_states[i]; break; }
-    }
-    if (!cslot && inlay_grow_pod(s->color_picker_states, s->color_picker_state_cap, s->color_picker_state_count + 1u, 4u, 32u)) {
-        cslot = &s->color_picker_states[s->color_picker_state_count++];
-        *cslot = {};
-        cslot->element_id = id;
+    bool cslot_created = false;
+    const uint32_t cslot_idx = inlay_ui_lru_acquire_slot(
+        s->color_picker_states, s->color_picker_state_count, s->color_picker_state_cap,
+        4u, 32u, id, s->frame_counter, &cslot_created);
+    ColorPickerSlot* cslot = (cslot_idx != INLAY_UI_NONE) ? &s->color_picker_states[cslot_idx] : nullptr;
+    if (cslot && cslot_created) {
         cslot->h = 217.f;
         cslot->s = 0.76f;
         cslot->v = 0.96f;
-        cslot->last_used_frame = s->frame_counter;
     }
     if (cslot) {
-        cslot->last_used_frame = s->frame_counter;
         const bool need_init = !cslot->initialized;
         const bool prop_changed = spec.has_value && (!cslot->has_last_prop || !rgb_eq(spec.value, cslot->last_prop_rgb));
         if (need_init || prop_changed) {
@@ -3211,10 +3222,12 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
     const EtchStr old_s = inlay_ui_slice(s, spec.old_text);
     const EtchStr new_s = inlay_ui_slice(s, spec.new_text);
 
+    const bool dark = inlay_is_dark_theme(theme);
     uint64_t dh = inlay_fnv1a_64(old_s.chars, old_s.length);
     dh ^= inlay_fnv1a_64(new_s.chars, new_s.length) * 1099511628211ull;
     dh ^= uint64_t(spec.mode) | (uint64_t(spec.collapse_unchanged ? 1u : 0u) << 2) |
-          (uint64_t(spec.word_diff ? 1u : 0u) << 3) | (uint64_t(spec.context_lines) << 4);
+          (uint64_t(spec.word_diff ? 1u : 0u) << 3) | (uint64_t(spec.context_lines) << 4) |
+          (uint64_t(dark ? 1u : 0u) << 12);
 
     DiffViewCacheEntry* ce = nullptr;
     for (uint32_t i = 0u; i < s->diff_cache_count; ++i) {
@@ -3238,7 +3251,6 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
     }
     if (!ce) return;
     ce->last_used_frame = s->frame_counter;
-    const bool dark = inlay_is_dark_theme(theme);
     if (!ce->left_buf || ce->diff_hash != dh || ce->mode != spec.mode ||
         ce->collapse_unchanged != spec.collapse_unchanged || ce->word_diff != spec.word_diff ||
         ce->context_lines != spec.context_lines) {
@@ -3666,28 +3678,56 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             const uint32_t lc = etch_text_buffer_line_count(ce->right_buf);
             char* flat = nullptr;
             uint32_t flen = 0u, fcap = 0u;
+            char* lbuf = nullptr;
+            uint32_t lcap = 0u;
             bool first_out = true;
+            bool flat_ok = true;
             for (uint32_t li = 0u; li < lc; ++li) {
                 if (ce->right_meta && li < ce->split_line_count && ce->right_meta[li].kind == 2) continue;
-                char lbuf[4096];
                 const uint32_t ls = etch_text_buffer_line_start(ce->right_buf, li);
                 const uint32_t le = etch_text_buffer_line_end(ce->right_buf, li);
-                const uint32_t got = etch_text_buffer_copy_range(ce->right_buf, ls, le, lbuf, sizeof(lbuf));
+                const uint32_t line_bytes = le > ls ? (le - ls) : 0u;
+                uint32_t got = 0u;
+                if (line_bytes > 0u) {
+                    if (!inlay_grow_pod(lbuf, lcap, line_bytes + 1u, 4096u, 2u * 1024u * 1024u)) {
+                        flat_ok = false;
+                        break;
+                    }
+                    got = etch_text_buffer_copy_range(ce->right_buf, ls, le, lbuf, lcap);
+                }
                 const uint32_t need = flen + (first_out ? 0u : 1u) + got + 1u;
-                if (!inlay_grow_pod(flat, fcap, need, 256u, 512u * 1024u)) break;
+                if (!inlay_grow_pod(flat, fcap, need, 256u, 2u * 1024u * 1024u)) {
+                    flat_ok = false;
+                    break;
+                }
                 if (!first_out) flat[flen++] = '\n';
                 if (got > 0u) { std::memcpy(flat + flen, lbuf, got); flen += got; }
                 flat[flen] = '\0';
                 first_out = false;
             }
-            const EtchStr edited = {flat ? flat : "", flen, false};
-            auto jb = frame_json_begin(s->etch, frame_json_cap(edited.length, 32u));
-            frame_json_quoted(jb, edited);
-            const EtchStr payload = frame_json_finish(jb);
-            SDL_free(flat);
-            if (payload.length > 0u) {
-                queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, payload);
+            SDL_free(lbuf);
+            if (flat_ok) {
+                const EtchStr edited = {flat ? flat : "", flen, false};
+                uint32_t exact_cap = 2u;
+                for (uint32_t ei = 0u; ei < edited.length; ++ei) {
+                    const unsigned char c = static_cast<unsigned char>(edited.chars[ei]);
+                    if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f') exact_cap += 2u;
+                    else if (c < 0x20u) exact_cap += 6u;
+                    else exact_cap += 1u;
+                }
+                if (exact_cap <= 4u * 1024u * 1024u) {
+                    char* jmem = static_cast<char*>(etch_frame_arena_alloc(s->etch, size_t(exact_cap) + 1u, 1u));
+                    if (jmem) {
+                        FrameJsonBuf jb = {jmem, 0u, exact_cap, false};
+                        frame_json_quoted(jb, edited);
+                        const EtchStr payload = frame_json_finish(jb);
+                        if (payload.length > 0u) {
+                            queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, payload);
+                        }
+                    }
+                }
             }
+            SDL_free(flat);
         }
 
         etch_end_box();

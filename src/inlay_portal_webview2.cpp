@@ -1339,7 +1339,6 @@ void inject_wheel(void *b, EtchVec2 delta) {
 }
 
 void inject_key(void *b, uint32_t key, bool down, uint16_t mods) {
-  (void)mods;
   auto *p = static_cast<WebPortal *>(b);
   if (!p || p->closed || !p->controller) return;
   if (down) (void)p->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -1351,7 +1350,29 @@ void inject_key(void *b, uint32_t key, bool down, uint16_t mods) {
     else if (key == 27u) vk = VK_ESCAPE;
     else if (key == 8u) vk = VK_BACK;
     else if (key == 9u) vk = VK_TAB;
-    PostMessageW(child, down ? WM_KEYDOWN : WM_KEYUP, vk, 0);
+    auto make_lparam = [&](WPARAM k, bool is_down, bool alt_ctx) noexcept -> LPARAM {
+      const UINT sc = MapVirtualKeyW(static_cast<UINT>(k), MAPVK_VK_TO_VSC);
+      LPARAM lp = static_cast<LPARAM>(1u | ((sc & 0xFFu) << 16u));
+      if (alt_ctx) lp |= static_cast<LPARAM>(1u << 29u);
+      if (!is_down) lp |= static_cast<LPARAM>((1u << 30u) | (1u << 31u));
+      return lp;
+    };
+    const bool has_ctrl = (mods & ETCH_MOD_CTRL) != 0u;
+    const bool has_shift = (mods & ETCH_MOD_SHIFT) != 0u;
+    const bool has_alt = (mods & ETCH_MOD_ALT) != 0u;
+    if (down) {
+      if (has_ctrl && vk != VK_CONTROL) PostMessageW(child, WM_KEYDOWN, VK_CONTROL, make_lparam(VK_CONTROL, true, has_alt));
+      if (has_shift && vk != VK_SHIFT) PostMessageW(child, WM_KEYDOWN, VK_SHIFT, make_lparam(VK_SHIFT, true, has_alt));
+      if (has_alt && vk != VK_MENU) PostMessageW(child, WM_SYSKEYDOWN, VK_MENU, make_lparam(VK_MENU, true, true));
+    }
+    const UINT msg = has_alt ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP)
+                             : (down ? WM_KEYDOWN : WM_KEYUP);
+    PostMessageW(child, msg, vk, make_lparam(vk, down, has_alt));
+    if (!down) {
+      if (has_alt && vk != VK_MENU) PostMessageW(child, WM_SYSKEYUP, VK_MENU, make_lparam(VK_MENU, false, false));
+      if (has_shift && vk != VK_SHIFT) PostMessageW(child, WM_KEYUP, VK_SHIFT, make_lparam(VK_SHIFT, false, false));
+      if (has_ctrl && vk != VK_CONTROL) PostMessageW(child, WM_KEYUP, VK_CONTROL, make_lparam(VK_CONTROL, false, false));
+    }
   }
 }
 
@@ -1424,6 +1445,15 @@ bool inlay_portal_webview2_post_message(void *backend, EtchStr msg) noexcept {
   const HRESULT hr = p->web->PostWebMessageAsJson(wmsg);
   std::free(wmsg);
   return SUCCEEDED(hr);
+}
+
+bool inlay_portal_webview2_can_navigate(void *backend, bool forward) noexcept {
+  if (!backend) return false;
+  auto *p = static_cast<WebPortal *>(backend);
+  if (p->closed || !p->web) return false;
+  BOOL can = FALSE;
+  const HRESULT hr = forward ? p->web->get_CanGoForward(&can) : p->web->get_CanGoBack(&can);
+  return SUCCEEDED(hr) && can != FALSE;
 }
 
 bool inlay_portal_webview2_nav_action(void *backend, int action) noexcept {
@@ -1521,6 +1551,10 @@ inlay_portal_webview2_backend(void) {
 }
 #else
 bool inlay_portal_webview2_post_message(void *, EtchStr) noexcept {
+  return false;
+}
+
+bool inlay_portal_webview2_can_navigate(void *, bool) noexcept {
   return false;
 }
 

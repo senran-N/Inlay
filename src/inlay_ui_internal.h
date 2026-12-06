@@ -380,7 +380,8 @@ enum ColdFlags2 : uint32_t {
     Cf2PresenceHasExit    = 1u << 26,
     Cf2HasValueStr        = 1u << 27,
     Cf2HasLabelStr        = 1u << 28,
-    Cf2HoverHighlight     = 1u << 29
+    Cf2HoverHighlight     = 1u << 29,
+    Cf2StaticRing         = 1u << 30
 };
 
 enum ColdFlags3 : uint32_t {
@@ -462,6 +463,7 @@ struct ColdVisualStyle {
     ColorRef press_border_color;
     ColorRef focus_border_color;
     ColorRef focus_ring_color;
+    ColorRef static_ring_color;
     ColorRef dark_bg;
     ColorRef dark_border_color;
     ColorRef dark_text_color;
@@ -488,6 +490,8 @@ struct ColdVisualStyle {
     float ga_ty;
     float fw_border_width;
     float fw_ring_width;
+    float focus_ring_width;
+    float static_ring_width;
     // 2D affine transform
     TransformSpec transform;
     // Compositing, motion & OpenType features
@@ -1637,7 +1641,6 @@ struct CoreNodeExtra {
     uint32_t navigation_actions;
     TextSlice a11y_label;
     TextSlice a11y_description;
-    TextSlice a11y_lang;
     uint8_t a11y_role;
     bool has_a11y_role;
 };
@@ -2503,6 +2506,8 @@ inline void inlay_ui_init_cold_visual(ColdVisualStyle& c) noexcept {
     c.ga_scale = 1.f;
     c.fw_border_width = 1.f;
     c.fw_ring_width = 2.f;
+    c.focus_ring_width = 2.f;
+    c.static_ring_width = 2.f;
     c.transform = {0.f, 0.f, 1.f, 1.f, 0.f};
     c.svg_vb[0] = 0.f; c.svg_vb[1] = 0.f; c.svg_vb[2] = 24.f; c.svg_vb[3] = 24.f;
     c.svg_stroke_width = 2.f;
@@ -2664,6 +2669,53 @@ bool inlay_ui_isolate_timer_exception(InlaySurface* s);
 void inlay_ui_free_bundle_assets(EtchContext* ctx, BundleAssetSet& set) noexcept;
 void inlay_ui_trim_bundle_textures(InlaySurface* s) noexcept;
 bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResult* out) noexcept;
+
+inline bool inlay_ui_resolve_image(InlaySurface* s, EtchStr alt, EtchStr src, InlayImageResult* out) noexcept {
+    if (!s || !out || !src.chars || src.length == 0u) return false;
+    *out = {};
+    if (s->image_resolver_fn &&
+        s->image_resolver_fn(alt, src, out, s->image_resolver_user_data) &&
+        out->texture != nullptr) {
+        return true;
+    }
+    *out = {};
+    return inlay_ui_resolve_bundle_image(s, src, out) && out->texture != nullptr;
+}
+
+template <typename SlotT>
+inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t& cap,
+                                          uint32_t init_cap, uint32_t hard_cap,
+                                          uint32_t element_id, uint64_t frame_counter,
+                                          bool* out_created = nullptr) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (arr[i].element_id == element_id) {
+            arr[i].last_used_frame = frame_counter;
+            if (out_created) *out_created = false;
+            return i;
+        }
+    }
+    if (inlay_grow_pod(arr, cap, count + 1u, init_cap, hard_cap)) {
+        const uint32_t idx = count++;
+        arr[idx] = {};
+        arr[idx].element_id = element_id;
+        arr[idx].last_used_frame = frame_counter;
+        if (out_created) *out_created = true;
+        return idx;
+    }
+    if (count == 0u) {
+        if (out_created) *out_created = false;
+        return INLAY_UI_NONE;
+    }
+    uint32_t victim = 0u;
+    for (uint32_t i = 1u; i < count; ++i) {
+        if (arr[i].last_used_frame < arr[victim].last_used_frame) victim = i;
+    }
+    arr[victim] = {};
+    arr[victim].element_id = element_id;
+    arr[victim].last_used_frame = frame_counter;
+    if (out_created) *out_created = true;
+    return victim;
+}
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)
 bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,

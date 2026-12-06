@@ -602,6 +602,26 @@ int main(int argc, char **argv) {
           if (cp) {
             policy_ok &= !inlay_portal_post_message(cp, ETCH_STR_LIT("{\"ping\":1}"));
             policy_ok &= inlay_portal_peek_message_size(cp) == 0u;
+            // Non-WebView2/non-mock backend must return false for unsupported right/middle mouse injection.
+            etch_begin_frame(ctx, &fd);
+            {
+              auto box = etch_box_desc_default();
+              box.width = etch_sizing_fixed(200);
+              box.height = etch_sizing_fixed(120);
+              etch_begin_box(&box);
+              InlayPortalViewDesc cv = inlay_portal_view_desc_default();
+              cv.id = etch_id("portal-custom-mouse");
+              cv.width = 128;
+              cv.height = 64;
+              inlay_portal_view(cp, &cv);
+              etch_end_box();
+            }
+            etch_end_frame(ctx);
+            policy_ok &= inlay_portal_end_frame_sync(cp, true);
+            const auto cb = etch_element_bounds(etch_id("portal-custom-mouse"));
+            const EtchVec2 cmid = {cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f};
+            policy_ok &= !inlay_portal_inject_mouse_button(cp, cmid, 3u, true);
+            policy_ok &= !inlay_portal_inject_mouse_button(cp, cmid, 2u, true);
             policy_ok &= inlay_portal_destroy(cp);
           }
         }

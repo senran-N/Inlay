@@ -13,6 +13,7 @@
 #endif
 
 bool inlay_portal_webview2_post_message(void *backend, EtchStr msg) noexcept;
+bool inlay_portal_webview2_can_navigate(void *backend, bool forward) noexcept;
 bool inlay_portal_webview2_nav_action(void *backend, int action) noexcept;
 bool inlay_portal_webview2_eval_script(void *backend, EtchStr script) noexcept;
 bool inlay_portal_webview2_add_init_script(void *backend, EtchStr script) noexcept;
@@ -1146,6 +1147,7 @@ INLAY_API uint32_t inlay_portal_poll_message(InlayPortal *p, char *out_buf,
   return full_len;
 }
 INLAY_API bool inlay_portal_can_go_back(const InlayPortal *p) {
+  if (p && p->is_webview2) return inlay_portal_webview2_can_navigate(p->backend, false);
   if (p && p->is_macos) return inlay_portal_macos_can_navigate(p->backend, false);
   if (p && p->is_gtk) return inlay_portal_gtk_can_navigate(p->backend, false);
   if (p && p->is_android) return inlay_portal_android_can_navigate(p->backend, false);
@@ -1153,6 +1155,7 @@ INLAY_API bool inlay_portal_can_go_back(const InlayPortal *p) {
   return p && p->history_index > 0;
 }
 INLAY_API bool inlay_portal_can_go_forward(const InlayPortal *p) {
+  if (p && p->is_webview2) return inlay_portal_webview2_can_navigate(p->backend, true);
   if (p && p->is_macos) return inlay_portal_macos_can_navigate(p->backend, true);
   if (p && p->is_gtk) return inlay_portal_gtk_can_navigate(p->backend, true);
   if (p && p->is_android) return inlay_portal_android_can_navigate(p->backend, true);
@@ -1164,18 +1167,12 @@ static bool portal_step_history(InlayPortal *p, bool forward) noexcept {
   if (!(forward ? inlay_portal_can_go_forward(p) : inlay_portal_can_go_back(p)))
     return false;
   const int action = forward ? 1 : 0;
+  if (p->is_webview2) return inlay_portal_webview2_nav_action(p->backend, action);
   if (p->is_macos) return inlay_portal_macos_nav_action(p->backend, action);
   if (p->is_gtk) return inlay_portal_gtk_nav_action(p->backend, action);
   if (p->is_android) return inlay_portal_android_nav_action(p->backend, action);
   if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, action);
   const int32_t target = p->history_index + (forward ? 1 : -1);
-  if (p->is_webview2) {
-    if (!inlay_portal_webview2_nav_action(p->backend, action))
-      return false;
-    p->history_index = target;
-    notify_state_change(p);
-    return true;
-  }
   char *url_copy = SDL_strdup(p->history[target]);
   if (!url_copy)
     return false;
@@ -1358,7 +1355,8 @@ INLAY_API bool inlay_portal_find_in_page(InlayPortal *p, EtchStr query,
         "window.__inlayFindIdx=tot?(((window.__inlayFindIdx||0)+(fwd?1:-1)+tot)%tot):0;"
         "if(window.find)window.find(q,mc,!fwd,true,false,false,false);"
         "const msg='__inlay_find__:'+(tot?(window.__inlayFindIdx+1):0)+'/'+tot;"
-        "if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(msg);"
+        "if(typeof window.__inlayPostMessage==='function')window.__inlayPostMessage(msg);"
+        "else if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(msg);"
         "else if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.inlay)"
         "window.webkit.messageHandlers.inlay.postMessage(msg);})();");
     script[wp] = '\0';
@@ -1446,7 +1444,8 @@ INLAY_API bool inlay_portal_inject_mouse_button(InlayPortal *p, EtchVec2 screen_
   if (down) p->focused = true;
   if (p->is_webview2)
     return inlay_portal_webview2_inject_mouse_button(p->backend, scaled, button, down);
-  return true;
+  if (p->api.create == mock_create) return true;
+  return false;
 }
 INLAY_API const InlayPortalBackendVTable *inlay_portal_native_backend(void) {
 #if defined(_WIN32)

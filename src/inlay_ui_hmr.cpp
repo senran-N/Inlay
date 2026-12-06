@@ -694,9 +694,14 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                     const s = String(str), out = [];
                     for (let i = 0; i < s.length; ++i) {
                         let cp = s.charCodeAt(i);
-                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
-                            const lo = s.charCodeAt(i + 1);
-                            if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); ++i; }
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (i + 1 < s.length) {
+                                const lo = s.charCodeAt(i + 1);
+                                if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); ++i; }
+                                else cp = 0xFFFD;
+                            } else cp = 0xFFFD;
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
                         }
                         if (cp < 0x80) out.push(cp);
                         else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
@@ -706,37 +711,89 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                     return new Uint8Array(out);
                 }
                 encodeInto(str, dest) {
-                    const bytes = this.encode(str);
-                    const n = Math.min(bytes.length, dest.length);
-                    dest.set(bytes.subarray(0, n));
-                    return { read: str.length, written: n };
+                    const s = String(str);
+                    const cap = dest ? dest.length : 0;
+                    let read = 0, written = 0;
+                    for (let i = 0; i < s.length; ) {
+                        let cp = s.charCodeAt(i), units = 1;
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (i + 1 < s.length) {
+                                const lo = s.charCodeAt(i + 1);
+                                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    units = 2;
+                                } else cp = 0xFFFD;
+                            } else cp = 0xFFFD;
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
+                        }
+                        const need = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+                        if (written + need > cap) break;
+                        if (need === 1) dest[written++] = cp;
+                        else if (need === 2) { dest[written++] = 0xC0 | (cp >> 6); dest[written++] = 0x80 | (cp & 0x3F); }
+                        else if (need === 3) { dest[written++] = 0xE0 | (cp >> 12); dest[written++] = 0x80 | ((cp >> 6) & 0x3F); dest[written++] = 0x80 | (cp & 0x3F); }
+                        else { dest[written++] = 0xF0 | (cp >> 18); dest[written++] = 0x80 | ((cp >> 12) & 0x3F); dest[written++] = 0x80 | ((cp >> 6) & 0x3F); dest[written++] = 0x80 | (cp & 0x3F); }
+                        i += units;
+                        read += units;
+                    }
+                    return { read, written };
                 }
             };
         }
         if (typeof G.TextDecoder !== 'function') {
             G.TextDecoder = class TextDecoder {
-                constructor(enc = 'utf-8') { this.encoding = String(enc).toLowerCase(); }
+                constructor(enc = 'utf-8', opts = {}) {
+                    this.encoding = String(enc).toLowerCase();
+                    this.fatal = !!(opts && opts.fatal);
+                    this.ignoreBOM = !!(opts && opts.ignoreBOM);
+                }
                 decode(input) {
                     if (!input) return '';
                     const b = input instanceof Uint8Array ? input
                         : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
                         : new Uint8Array(input);
+                    let i = 0;
+                    if (!this.ignoreBOM && b.length >= 3 && b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF) i = 3;
+                    const bad = () => { if (this.fatal) throw new TypeError('Invalid UTF-8 sequence'); return '\uFFFD'; };
                     let res = '';
-                    for (let i = 0; i < b.length; ) {
-                        const c0 = b[i++];
-                        if (c0 < 0x80) { res += String.fromCharCode(c0); continue; }
-                        if ((c0 & 0xE0) === 0xC0 && i < b.length) {
-                            const cp = ((c0 & 0x1F) << 6) | (b[i++] & 0x3F);
-                            res += String.fromCharCode(cp);
-                        } else if ((c0 & 0xF0) === 0xE0 && i + 1 < b.length) {
-                            const cp = ((c0 & 0x0F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
-                            res += String.fromCharCode(cp);
-                        } else if ((c0 & 0xF8) === 0xF0 && i + 2 < b.length) {
-                            let cp = ((c0 & 0x07) << 18) | ((b[i++] & 0x3F) << 12) | ((b[i++] & 0x3F) << 6) | (b[i++] & 0x3F);
-                            cp -= 0x10000;
-                            res += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+                    while (i < b.length) {
+                        const c0 = b[i];
+                        if (c0 < 0x80) { res += String.fromCharCode(c0); ++i; continue; }
+                        if (c0 >= 0xC2 && c0 <= 0xDF) {
+                            if (i + 1 < b.length && (b[i + 1] & 0xC0) === 0x80) {
+                                res += String.fromCharCode(((c0 & 0x1F) << 6) | (b[i + 1] & 0x3F));
+                                i += 2;
+                            } else { res += bad(); ++i; }
+                        } else if (c0 >= 0xE0 && c0 <= 0xEF) {
+                            const c1 = i + 1 < b.length ? b[i + 1] : -1;
+                            const lo1 = c0 === 0xE0 ? 0xA0 : 0x80;
+                            const hi1 = c0 === 0xED ? 0x9F : 0xBF;
+                            if (c1 >= lo1 && c1 <= hi1) {
+                                const c2 = i + 2 < b.length ? b[i + 2] : -1;
+                                if (c2 >= 0x80 && c2 <= 0xBF) {
+                                    res += String.fromCharCode(((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F));
+                                    i += 3;
+                                } else { res += bad(); i += 2; }
+                            } else { res += bad(); ++i; }
+                        } else if (c0 >= 0xF0 && c0 <= 0xF4) {
+                            const c1 = i + 1 < b.length ? b[i + 1] : -1;
+                            const lo1 = c0 === 0xF0 ? 0x90 : 0x80;
+                            const hi1 = c0 === 0xF4 ? 0x8F : 0xBF;
+                            if (c1 >= lo1 && c1 <= hi1) {
+                                const c2 = i + 2 < b.length ? b[i + 2] : -1;
+                                if (c2 >= 0x80 && c2 <= 0xBF) {
+                                    const c3 = i + 3 < b.length ? b[i + 3] : -1;
+                                    if (c3 >= 0x80 && c3 <= 0xBF) {
+                                        let cp = ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+                                        cp -= 0x10000;
+                                        res += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+                                        i += 4;
+                                    } else { res += bad(); i += 3; }
+                                } else { res += bad(); i += 2; }
+                            } else { res += bad(); ++i; }
                         } else {
-                            res += '\uFFFD';
+                            res += bad();
+                            ++i;
                         }
                     }
                     return res;
@@ -1038,7 +1095,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_stk=[];globalThis.__inlay_has_hm=false;"
         "globalThis.__inlay_seen=Object.create(null);globalThis.__inlay_fx=[];globalThis.__inlay_dirty=false;globalThis.__inlay_fx_err=null;"
         "globalThis.__inlay_begin=()=>{globalThis.__inlay_dirty=false;globalThis.__inlay_seen=Object.create(null);"
-        "globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null}];"
+        "globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null,ctxSrc:null}];"
         "globalThis.__inlay_seen.__root=globalThis.__inlay_visit=1;};"
         "globalThis.__inlay_take_fx_err=()=>{const e=globalThis.__inlay_fx_err;globalThis.__inlay_fx_err=null;return e;};"
         "globalThis.__inlay_commit_unmount=()=>{const cls=[];if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
@@ -1059,11 +1116,11 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "if(Array.isArray(v)){if(v.__resolved)return v;if(v.length>262144)throw new RangeError('UI children array exceeds limit');let chg=false;"
         "for(let i=0;i<v.length;++i){const r=resolve(v[i]);if(r!==v[i]){if(!chg){v=v.slice();chg=true;}v[i]=r;}}return v;}"
         "if(typeof v.__fn==='function'){const tag=v.__fn,stk=globalThis.__inlay_stk,"
-        "pf=stk.length?stk[stk.length-1]:{k:'__root',i:0,c:0,eb:'',ctx:null};"
+        "pf=stk.length?stk[stk.length-1]:{k:'__root',i:0,c:0,eb:'',ctx:null,ctxSrc:null};"
         "let nm=tag.name;if(!nm){nm=globalThis.__inlay_anon.get(tag);if(!nm){nm='Anon'+(++globalThis.__inlay_anon_id);globalThis.__inlay_anon.set(tag,nm);}}"
         "const sk=pf.k+'/'+(v.key!==undefined?(nm+'#'+String(v.key)):(nm+'@'+(pf.c++)));"
         "globalThis.__inlay_seen[sk]=++globalThis.__inlay_visit;"
-        "stk.push({k:sk,i:0,c:0,memo:pf.memo,eb:pf.eb||'',ctx:pf.ctx||null});"
+        "stk.push({k:sk,i:0,c:0,memo:pf.memo,eb:pf.eb||'',ctx:pf.ctx||null,ctxSrc:pf.ctxSrc||null});"
         "try{return resolve(tag(v.props));}finally{stk.pop();}}"
         "const stk=globalThis.__inlay_stk,pf=stk.length?stk[stk.length-1]:null;"
         "const eb=pf&&pf.eb&&typeof v.tag==='string'?pf.eb:'';"
@@ -1184,12 +1241,13 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "let nextCtxId=1;"
         "G.provideContext=(ctx,value)=>{const stk=G.__inlay_stk,f=stk.length?stk[stk.length-1]:null;"
         "if(!f||!ctx||!ctx.__ctxId)return;"
-        "if(!f.ctxOwn){f.ctx=Object.create(f.ctx||null);f.ctxOwn=true;}"
-        "f.ctx[ctx.__ctxId]=value;};"
+        "if(!f.ctxOwn){f.ctx=Object.create(f.ctx||null);f.ctxSrc=Object.create(f.ctxSrc||null);f.ctxOwn=true;}"
+        "f.ctx[ctx.__ctxId]=value;f.ctxSrc[ctx.__ctxId]=f.memo||null;};"
         "G.useContext=ctx=>{const stk=G.__inlay_stk,f=stk.length?stk[stk.length-1]:null;"
         "if(!ctx||!ctx.__ctxId)return undefined;"
         "const v=(f&&f.ctx&&(ctx.__ctxId in f.ctx))?f.ctx[ctx.__ctxId]:ctx.defaultValue;"
-        "for(let m=f&&f.memo;m;m=m.parent){if(!m.ctxs)m.ctxs=[];m.ctxs.push({c:ctx,v});}"
+        "const src=(f&&f.ctxSrc&&(ctx.__ctxId in f.ctxSrc))?f.ctxSrc[ctx.__ctxId]:null;"
+        "for(let m=f&&f.memo;m&&m!==src;m=m.parent){if(!m.ctxs)m.ctxs=[];m.ctxs.push({c:ctx,v});}"
         "return v;};"
         "G.createContext=defaultValue=>{const id=nextCtxId++;"
         "const ctx={__ctxId:id,defaultValue,Provider:null};"
@@ -1248,9 +1306,12 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                             if (collect) collect.push(key);
                         }
                         if (cache.ctxs) {
-                            for (let m = cache.parent; m; m = m.parent) {
-                                if (!m.ctxs) m.ctxs = [];
-                                for (const e of cache.ctxs) m.ctxs.push(e);
+                            for (const e of cache.ctxs) {
+                                const src = (frame.ctxSrc && (e.c.__ctxId in frame.ctxSrc)) ? frame.ctxSrc[e.c.__ctxId] : null;
+                                for (let m = cache.parent; m && m !== src; m = m.parent) {
+                                    if (!m.ctxs) m.ctxs = [];
+                                    m.ctxs.push(e);
+                                }
                             }
                         }
                         return cache.tree;

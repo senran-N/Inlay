@@ -263,6 +263,23 @@ Java_org_inlay_InlayPortalHost_nativeOnNavCheck(JNIEnv *env, jclass, jlong handl
   return static_cast<jint>(decision);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_inlay_InlayPortalHost_nativeOnPermCheck(JNIEnv *env, jclass, jlong handle, jbyteArray origin, jbyteArray kind) {
+  auto *p = portal_from_handle(handle);
+  if (!p) return JNI_FALSE;
+  SDL_LockMutex(p->hooks_mutex);
+  bool allow = false;
+  if (!p->hooks_cleared && p->hooks.on_perm_check) {
+    with_utf8(env, origin, [&](EtchStr orig_s) {
+      with_utf8(env, kind, [&](EtchStr kind_s) {
+        allow = p->hooks.on_perm_check(p->hooks.ctx, orig_s, kind_s);
+      });
+    });
+  }
+  SDL_UnlockMutex(p->hooks_mutex);
+  return allow ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnWebMessage(JNIEnv *env, jclass, jlong handle, jbyteArray msg) {
   auto *p = portal_from_handle(handle);

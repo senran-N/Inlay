@@ -537,6 +537,7 @@ struct InlayDocViewInteraction {
  bool selection_changed;
  uint32_t find_count;
  InlayDocSelection selection;
+ EtchStr clicked_text;
 };
 
 struct InlayFindProgress {
@@ -588,6 +589,7 @@ struct InlayMeasure {
  uint32_t vis_row_count,vis_row_cap;
  uint32_t* vis_ctrl_ids;
  uint32_t vis_ctrl_count,vis_ctrl_cap;
+ EtchStr last_clicked_text;
  uint32_t* vis_span_ids;
  uint32_t vis_span_count,vis_span_cap;
  InlayFindState find;

@@ -11,6 +11,7 @@
 
 struct GtkPortal {
   GtkWidget *parent;
+  GtkWidget *clip_box;
   WebKitWebView *webview;
   InlayPortalHostHooks hooks;
   bool closed;
@@ -95,9 +96,30 @@ void *gtk_create(void *ud, uint32_t w, uint32_t h) {
   auto *p = static_cast<GtkPortal *>(std::calloc(1u, sizeof(GtkPortal)));
   if (!p) return nullptr;
   p->parent = static_cast<GtkWidget *>(opts.parent_gtk_widget);
-  p->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
+  if (opts.user_data_path.chars && opts.user_data_path.length > 0u) {
+    char *base = static_cast<char *>(std::malloc(size_t(opts.user_data_path.length) + 1u));
+    char *cache = static_cast<char *>(std::malloc(size_t(opts.user_data_path.length) + 8u));
+    if (base && cache) {
+      std::memcpy(base, opts.user_data_path.chars, opts.user_data_path.length);
+      base[opts.user_data_path.length] = '\0';
+      std::memcpy(cache, opts.user_data_path.chars, opts.user_data_path.length);
+      std::memcpy(cache + opts.user_data_path.length, "/cache", 7u);
+      WebKitNetworkSession *sess = webkit_network_session_new(base, cache);
+      if (sess) {
+        p->webview = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session", sess, nullptr));
+        g_object_unref(sess);
+      }
+    }
+    std::free(base);
+    std::free(cache);
+  }
+  if (!p->webview) p->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
   if (!p->webview) { std::free(p); return nullptr; }
   g_object_ref_sink(p->webview);
+  if (opts.transparent_background) {
+    const GdkRGBA clear = {0.0, 0.0, 0.0, 0.0};
+    webkit_web_view_set_background_color(p->webview, &clear);
+  }
   gtk_widget_set_size_request(GTK_WIDGET(p->webview), static_cast<int>(w), static_cast<int>(h));
   g_signal_connect(p->webview, "decide-policy", G_CALLBACK(on_decide_policy), p);
   g_signal_connect(p->webview, "load-changed", G_CALLBACK(on_load_changed), p);
@@ -113,7 +135,11 @@ void *gtk_create(void *ud, uint32_t w, uint32_t h) {
     }
   }
   if (GTK_IS_FIXED(p->parent)) {
-    gtk_fixed_put(GTK_FIXED(p->parent), GTK_WIDGET(p->webview), 0, 0);
+    p->clip_box = gtk_fixed_new();
+    g_object_ref_sink(p->clip_box);
+    gtk_widget_set_overflow(p->clip_box, GTK_OVERFLOW_HIDDEN);
+    gtk_fixed_put(GTK_FIXED(p->clip_box), GTK_WIDGET(p->webview), 0.0, 0.0);
+    gtk_fixed_put(GTK_FIXED(p->parent), p->clip_box, 0.0, 0.0);
   }
   return p;
 }
@@ -127,7 +153,14 @@ void gtk_destroy(void *b) {
       webkit_user_content_manager_unregister_script_message_handler(ucm, "inlay", nullptr);
     }
     g_signal_handlers_disconnect_by_data(p->webview, p);
-    if (p->parent && GTK_IS_FIXED(p->parent)) {
+    if (p->clip_box) {
+      gtk_fixed_remove(GTK_FIXED(p->clip_box), GTK_WIDGET(p->webview));
+      if (p->parent && GTK_IS_FIXED(p->parent)) {
+        gtk_fixed_remove(GTK_FIXED(p->parent), p->clip_box);
+      }
+      g_object_unref(p->clip_box);
+      p->clip_box = nullptr;
+    } else if (p->parent && GTK_IS_FIXED(p->parent)) {
       gtk_fixed_remove(GTK_FIXED(p->parent), GTK_WIDGET(p->webview));
     }
     g_object_unref(p->webview);
@@ -161,11 +194,23 @@ void gtk_ack(void *, bool) {}
 void gtk_bounds(void *b, EtchRect r, EtchRect clip) {
   auto *p = static_cast<GtkPortal *>(b);
   if (!p || !p->webview) return;
-  const bool vis = clip.w > 0.f && clip.h > 0.f && r.w > 0.f && r.h > 0.f;
-  gtk_widget_set_visible(GTK_WIDGET(p->webview), vis ? TRUE : FALSE);
-  if (vis && p->parent && GTK_IS_FIXED(p->parent)) {
-    gtk_fixed_move(GTK_FIXED(p->parent), GTK_WIDGET(p->webview), r.x, r.y);
-    gtk_widget_set_size_request(GTK_WIDGET(p->webview), static_cast<int>(r.w), static_cast<int>(r.h));
+  const float ix0 = r.x > clip.x ? r.x : clip.x;
+  const float iy0 = r.y > clip.y ? r.y : clip.y;
+  const float ix1 = (r.x + r.w) < (clip.x + clip.w) ? (r.x + r.w) : (clip.x + clip.w);
+  const float iy1 = (r.y + r.h) < (clip.y + clip.h) ? (r.y + r.h) : (clip.y + clip.h);
+  const float iw = ix1 - ix0;
+  const float ih = iy1 - iy0;
+  const bool vis = iw > 0.f && ih > 0.f && r.w > 0.f && r.h > 0.f;
+  if (p->clip_box) {
+    gtk_widget_set_visible(p->clip_box, vis ? TRUE : FALSE);
+    if (vis && p->parent && GTK_IS_FIXED(p->parent)) {
+      gtk_fixed_move(GTK_FIXED(p->parent), p->clip_box, ix0, iy0);
+      gtk_widget_set_size_request(p->clip_box, static_cast<int>(iw), static_cast<int>(ih));
+      gtk_fixed_move(GTK_FIXED(p->clip_box), GTK_WIDGET(p->webview), r.x - ix0, r.y - iy0);
+      gtk_widget_set_size_request(GTK_WIDGET(p->webview), static_cast<int>(r.w), static_cast<int>(r.h));
+    }
+  } else {
+    gtk_widget_set_visible(GTK_WIDGET(p->webview), vis ? TRUE : FALSE);
   }
 }
 const InlayPortalBackendVTable gtk_api = {

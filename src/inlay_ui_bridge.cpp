@@ -2205,8 +2205,6 @@ void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t nod
     if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "ariaDescribedBy");
     if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "aria-describedby");
 
-    TextSlice lang = inlay_ui_string_slice_prop(s, props, "lang");
-
     EtchA11yRole role = ETCH_A11Y_NONE;
     bool has_role = false;
     if (!JS_HasException(s->js)) {
@@ -2215,12 +2213,11 @@ void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t nod
         });
     }
     if (JS_HasException(s->js)) return;
-    if (lbl.len > 0u || desc.len > 0u || lang.len > 0u || has_role) {
+    if (lbl.len > 0u || desc.len > 0u || has_role) {
         if (auto* cx = inlay_ui_ensure_core_extra(s, node_index)) {
             cx->flags2 |= Cef2HasA11y;
             if (lbl.len > 0u) cx->a11y_label = lbl;
             if (desc.len > 0u) cx->a11y_description = desc;
-            if (lang.len > 0u) cx->a11y_lang = lang;
             if (has_role) {
                 cx->a11y_role = static_cast<uint8_t>(role);
                 cx->has_a11y_role = true;
@@ -2642,13 +2639,22 @@ static JSValue js_format_date(JSContext* js, JSValueConst, int argc, JSValueCons
         if (has_time && !has_date) d.date_style = INLAY_DATE_NONE;
         bool utc = false;
         if (inlay_ui_opt_bool_prop(s, argv[1], "utc", &utc)) d.utc = utc;
+        bool bad_tz = false;
         peek_str_prop(s, argv[1], "timeZone", [&](const char* c, size_t n) noexcept {
-            if (inlay_ui_str_eq(c, n, "UTC") || inlay_ui_str_eq(c, n, "utc") || inlay_ui_str_eq(c, n, "GMT")) {
+            if (n == 0u || inlay_ui_str_eq(c, n, "local")) {
+                d.utc = false;
+            } else if (inlay_ui_str_eq(c, n, "UTC") || inlay_ui_str_eq(c, n, "utc") ||
+                       inlay_ui_str_eq(c, n, "GMT") || inlay_ui_str_eq(c, n, "gmt")) {
                 d.utc = true;
+            } else {
+                bad_tz = true;
             }
             return true;
         });
         if (JS_HasException(js)) return JS_EXCEPTION;
+        if (bad_tz) {
+            return JS_ThrowRangeError(js, "Unsupported timeZone; expected 'UTC', 'GMT', or 'local'");
+        }
     }
     if (used_default_locale) {
         char snap_lbuf[32] = {};
@@ -3310,21 +3316,21 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "type _Ch = _S|{value?:_S;label?:_S;disabled?:_B};\n"
         "export interface CommonProps {\n"
         "  id?:_S;key?:_SN;cls?:_S;className?:_S;children?:InlayNode;text?:_S;label?:_S;title?:_S;\n"
-        "  width?:_SN;height?:_SN;minWidth?:_N0;maxWidth?:_N0;minHeight?:_N0;maxHeight?:_N0;flex?:_N0;flexGrow?:_N0;flexShrink?:_N0;\n"
+        "  width?:_SN;height?:_SN;minWidth?:_N0;maxWidth?:_N0;minHeight?:_N0;maxHeight?:_N0;flexGrow?:_N0;flexShrink?:_N0;\n"
         "  gap?:_N0;padding?:_N0|[_N0,_N0]|[_N0,_N0,_N0,_N0];paddingX?:_N0;paddingY?:_N0;margin?:_N0;axis?:'row'|'col'|'column'|'horizontal'|'vertical';\n"
-        "  justify?:_Jst;align?:_Al;alignItems?:_Al;alignSelf?:'auto'|'start'|'center'|'end'|'stretch'|'baseline';wrap?:_B;clip?:_B;overflow?:'visible'|'hidden'|'scroll'|'auto';\n"
+        "  justify?:_Jst;align?:_Al;alignItems?:_Al;alignSelf?:'auto'|'start'|'center'|'end'|'stretch'|'baseline';wrap?:_B;clip?:_B;clipChildren?:_B;\n"
         "  position?:'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow';scrollWithParent?: boolean;selectionGroup?: boolean|string|number;\n"
         "  inset?:_N0;top?:_N0;right?:_N0;bottom?:_N0;left?:_N0;zIndex?:_N0;\n"
         "  heroId?:_SN;animateLayout?: boolean;animateChildren?: boolean;group?:_B|_S;gridCols?:_SN;gridRows?:_SN;colSpan?:_N0;rowSpan?:_N0;\n"
-        "  bg?:_S;background?:_S;hoverBg?:_S;activeBg?:_S;color?:_S;border?:_SN;borderColor?:_S;borderWidth?:_N0;\n"
+        "  bg?:_S;background?:_S;hoverBg?:_S;activeBg?:_S;pressBg?:_S;color?:_S;borderColor?:_S;borderWidth?:_N0;focusRingColor?:_S;\n"
         "  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:_N0;\n"
         "  fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;\n"
-        "  transition?:_S;transform?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:_B;stopPropagation?:_B;focusable?:_B;tabIndex?:_N0;\n"
+        "  transition?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:_B;stopPropagation?:_B;focusable?:_B;\n"
         "  draggable?:_B;dragKind?:_S;dragLabel?:_S;dragData?:unknown;dropAccept?:_S;globalKeys?:_B;consumeKeys?:_B;\n"
-        "  onClick?:ActionName|((s:unknown)=>void);onDoubleClick?:Ev<null>;onContextMenu?:Ev<null>;onLongPress?:Ev<null>;onHover?:Ev<_B>;onFocus?:Ev<_B>;onBlur?:Ev<_B>;\n"
+        "  onClick?:ActionName|((s:unknown)=>void);onDoubleClick?:Ev<null>;onRightClick?:Ev<null>;onContextMenu?:Ev<null>;onLongPress?:Ev<null>;onHover?:Ev<_B>;onFocus?:Ev<_B>;\n"
         "  onDrop?:Ev<{kindHash:_N0;label:_S;data:_S}>;onFileDrop?:Ev<{files:_S[];texts:_S[]}>;onDragHover?:Ev<_B>;\n"
         "  onKeyDown?:Ev<{key:_S;keyCode:_N0;ctrl:_B;shift:_B;alt:_B;meta:_B;repeat:_B}>;onTextInput?:Ev<_S>;\n"
-        "  dir?:'ltr'|'rtl'|'auto';ariaLabel?: string;'aria-label'?:_S;ariaDescribedBy?:_S;'aria-describedby'?:_S;ariaDescription?:_S;'aria-description'?:_S;role?:_S;lang?:_S;\n"
+        "  dir?:'ltr'|'rtl'|'auto';ariaLabel?: string;'aria-label'?:_S;ariaDescribedBy?:_S;'aria-describedby'?:_S;ariaDescription?:_S;'aria-description'?:_S;role?:_S;\n"
         "}\n"
         "export interface ButtonProps extends CommonProps { variant?:'default'|'primary'|'ghost'|'danger';type?:'button'|'submit';icon?:IconName;iconId?:_N0; }\n"
         "export interface ToggleProps extends CommonProps { checked?:_B;defaultChecked?:_B;name?:_S;required?:_B;size?:'sm'|'md'|'lg';onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }\n"
@@ -3333,23 +3339,23 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }\n"
         "export interface BadgeProps extends CommonProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }\n"
         "export interface ImageProps extends CommonProps { src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }\n"
-        "export interface PopoverProps extends CommonProps { open?:_B;placement?:_Side|'auto';offset?:_N0;dismissOnOutside?:_B;dismissOnEscape?:_B;onClose?:Ev<_B>; }\n"
-        "export interface TooltipProps extends CommonProps { tip?:_S;placement?:_Side;delayMs?:_N0; }\n"
-        "export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onRatioChange?:Ev<_N0>; }\n"
-        "export interface ScrollProps extends CommonProps { scrollX?:_B;scrollY?:_B;showScrollbar?:_B;stickToBottom?:_B;onScroll?:Ev<{x:_N0;y:_N0}>; }\n"
+        "export interface PopoverProps extends CommonProps { open?:_B;onClose?:Ev<_B>; }\n"
+        "export interface TooltipProps extends CommonProps { tip?:_S; }\n"
+        "export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onChange?:Ev<_N0>;onRatioChange?:Ev<_N0>; }\n"
+        "export interface ScrollProps extends CommonProps { scrollX?:_B;scrollY?:_B; }\n"
         "export interface MenuProps extends CommonProps { open?:_B;items?:(_S|{value?:_S;label?:_S;shortcut?:_S;disabled?:_B;danger?:_B;separator?:_B})[];onSelect?:Ev<{index:_N0;value:_S;label:_S}>;onClose?:Ev<_B>; }\n"
         "export interface ToastProps extends CommonProps { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }\n"
         "export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;onToggle?:Ev<_B>; }\n"
         "export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }\n"
         "export interface RadioGroupProps extends CommonProps { items?:_Ch[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }\n"
         "export interface ToggleGroupProps extends CommonProps { items?:_Ch[];value?:_SN|_S[];multiple?:_B;onChange?:Ev<any>; }\n"
-        "export interface ColorPickerProps extends CommonProps { value?:_S;defaultValue?:_S;showAlpha?:_B;showHex?:_B;presets?:_S[];swatches?:_S[];onChange?:Ev<_S>; }\n"
-        "export interface HoverCardProps extends CommonProps { openDelayMs?:_N0;closeDelayMs?:_N0;placement?:_Side; }\n"
+        "export interface ColorPickerProps extends CommonProps { value?:_S;defaultValue?:_S;presets?:_S[];swatches?:_S[];onChange?:Ev<_S>; }\n"
+        "export interface HoverCardProps extends CommonProps { openDelayMs?:_N0;closeDelayMs?:_N0; }\n"
         "export interface DockSpaceProps extends CommonProps { tabBarHeight?:_N0;dividerSize?:_N0;layoutJson?:_S;onActiveChange?:Ev<_S>;onLayoutChange?:Ev<_S>;onTearOff?:Ev<_S>; }\n"
         "export interface DockPaneProps extends CommonProps { paneId?:_SN;closable?:_B;pinned?:_B;dirty?:_B;splitSecond?:_B;badgeColor?:_S;iconId?:_N0;onClose?:Ev<_S>; }\n"
         "export interface MathProps extends CommonProps { tex?:_S;display?:_B; }\n"
         "export interface DiagramProps extends CommonProps { source?:_S; }\n"
-        "export interface TreeItemProps extends CommonProps { expanded?:_B;selected?:_B;depth?:_N0;icon?:IconName;onToggle?:Ev<_B>; }\n"
+        "export interface TreeItemProps extends CommonProps { open?:_B;defaultOpen?:_B;expanded?:_B;selected?:_B;icon?:IconName;onToggle?:Ev<_B>; }\n"
         "export interface IconProps extends CommonProps { name?:IconName;iconId?:_N0;path?:_S;d?:_S;viewBox?:_S|[_N0,_N0,_N0,_N0];strokeWidth?:_N0;filled?:_B;size?:_N0;secondaryColor?:_S; }\n"
         "export interface SvgProps extends IconProps {}\n"
         "export interface KbdProps extends CommonProps {}\n"
@@ -3406,7 +3412,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  onCompletionAccept?:Ev<_S>;onCompletionDismiss?:Ev<_B>;onGutterClick?:Ev<{line:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B}>;\n"
         "}\n"
         "export interface DiffViewProps extends CommonProps {\n"
-        "  oldText:_S;newText:_S;language?:_S;filePath?:_S;mode?:'split'|'unified';contextLines?:_N0;collapseUnchanged?:_B;wordDiff?:_B;showOverviewRuler?:_B;showMinimap?:_B;showLineNumbers?:_B;editable?:_B;\n"
+        "  oldText:_S;newText:_S;language?:_S;filePath?:_S;mode?:'split'|'unified';contextLines?:_N0;collapseUnchanged?:_B;wordDiff?:_B;showOverviewRuler?:_B;showLineNumbers?:_B;editable?:_B;\n"
         "  hunkActions?:{id:_S;label:_S}[];annotations?:{line:_N0;side?:'old'|'new';height?:_N0;author?:_S;body:_S;color?:_S}[];\n"
         "  onGutterClick?:Ev<{line:_N0;side:_S;origLine:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B;side:_S}>;\n"
         "  onChange?:Ev<_S>;onHunkAction?:Ev<{hunkIndex:_N0;actionId:_S;oldStart:_N0;oldCount:_N0;newStart:_N0;newCount:_N0}>;\n"
@@ -3539,7 +3545,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function useBackHandler(h:()=>_B|void):void;\n"
         "  interface SystemPreferences {darkMode:_B;reducedMotion:_B;highContrast:_B;textScale:_N0;layoutDirection:'ltr'|'rtl';locale:_S;}\n"
         "  interface NumberFormatOptions {locale?:_S;style?:'decimal'|'currency'|'percent';currency?:_S;minimumFractionDigits?:_N0;maximumFractionDigits?:_N0;useGrouping?:_B;}\n"
-        "  interface DateFormatOptions {locale?:_S;dateStyle?:'none'|'short'|'medium'|'long';timeStyle?:'none'|'short'|'medium'|'long';utc?:_B;timeZone?:_S;}\n"
+        "  interface DateFormatOptions {locale?:_S;dateStyle?:'none'|'short'|'medium'|'long';timeStyle?:'none'|'short'|'medium'|'long';utc?:_B;timeZone?:'UTC'|'GMT'|'local';}\n"
         "  interface UiStringsDesc {copy?:_S;copied?:_S;selectPlaceholder?:_S;menuLabel?:_S;backLabel?:_S;prevLabel?:_S;nextLabel?:_S;fieldRequired?:_S;fieldTooShort?:_S;fieldTooLong?:_S;formValidationFailed?:_S;noResults?:_S;searchPlaceholder?:_S;closeLabel?:_S;cut?:_S;paste?:_S;selectAll?:_S;undo?:_S;redo?:_S;on?:_S;off?:_S;increase?:_S;decrease?:_S;}\n"
         "  function getSystemPreferences():SystemPreferences;function useSystemPreferences():SystemPreferences;\n"
         "  function getLocale():_S;function useLocale():_S;function setLocale(t:_S):_B;\n"

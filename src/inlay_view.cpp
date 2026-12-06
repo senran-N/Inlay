@@ -1984,6 +1984,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
     if (etch_hovered(span.id)) etch_set_cursor(ETCH_CURSOR_HAND);
     if (etch_clicked(span.id)) {
      result->clicked_link = slice(source, t.url_offset, t.url_length);
+     m->last_clicked_text = span.text;
      result->clicked_kind = INLAY_INLINE_LINK;
      result->clicked_bounds = etch_element_bounds(span.id);
      result->clicked_block_index = block_index;
@@ -2031,6 +2032,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
     if (link && url.length) etch_set_tooltip_text(span.id, url);
     if (etch_clicked(span.id)) {
      result->clicked_link = link ? url : clicked_text;
+     m->last_clicked_text = link ? slice(source, t.offset, t.length) : clicked_text;
      result->clicked_kind = link ? INLAY_INLINE_LINK : INLAY_INLINE_CODE;
      result->clicked_bounds = etch_element_bounds(span.id);
      result->clicked_block_index = block_index;
@@ -2133,6 +2135,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
      if (etch_hovered(idesc.id)) etch_set_cursor(ETCH_CURSOR_HAND);
      if (result && etch_clicked(idesc.id)) {
       result->clicked_link = src;
+      m->last_clicked_text = alt;
       result->clicked_kind = INLAY_INLINE_IMAGE;
       result->clicked_bounds = etch_element_bounds(idesc.id);
       result->clicked_block_index = block_index;
@@ -4269,7 +4272,8 @@ INLAY_API uint32_t inlay_doc_view_copy_plain_text(const InlayDoc* doc, uint32_t 
  const uint32_t hi = utf8_clamp(m->plain_text, m->plain_len, m->doc_sel_anchor > m->doc_sel_focus ? m->doc_sel_anchor : m->doc_sel_focus);
  const uint32_t n = hi > lo ? (hi - lo) : 0u;
  if (out_buf && cap > 0u) {
-  const uint32_t cp = n < cap - 1u ? n : (cap - 1u);
+  uint32_t cp = n < cap - 1u ? n : (cap - 1u);
+  if (cp < n) cp = utf8_clamp(m->plain_text + lo, n, cp);
   if (cp > 0u) std::memcpy(out_buf, m->plain_text + lo, cp);
   out_buf[cp] = 0;
  }
@@ -4564,6 +4568,7 @@ InlayDocResult inlay_doc_view_interactive(
  inlay_doc_parse_pending(doc);
  InlayMeasure* measure = find_or_add_view(doc, view.id);
  if (!measure) return result;
+ measure->last_clicked_text = {};
  const bool flow = view.height_px == 0;
  const float row_width = !flow && view.width_px > 48 ? view.width_px - 12 : view.width_px;
  const auto& old = measure->view;
@@ -5490,6 +5495,7 @@ InlayDocResult inlay_doc_view_interactive(
    view.task_toggle_fn(pending_toggle.block_index, pending_toggle.item_index, pending_toggle.checked, view.task_toggle_user_data);
   }
  }
+ if (interaction) interaction->clicked_text = measure->last_clicked_text;
  return result;
 }
 

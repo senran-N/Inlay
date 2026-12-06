@@ -4,6 +4,120 @@
 
 namespace {
 
+struct JsonCheckCursor {
+    const char* p;
+    const char* end;
+};
+
+void json_chk_ws(JsonCheckCursor& c) noexcept {
+    while (c.p < c.end && (*c.p == ' ' || *c.p == '\t' || *c.p == '\r' || *c.p == '\n')) ++c.p;
+}
+
+bool json_chk_hex(char ch) noexcept {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+bool json_chk_str(JsonCheckCursor& c) noexcept {
+    if (c.p >= c.end || *c.p != '"') return false;
+    ++c.p;
+    while (c.p < c.end) {
+        const unsigned char ch = static_cast<unsigned char>(*c.p++);
+        if (ch == '"') return true;
+        if (ch < 0x20u) return false;
+        if (ch == '\\') {
+            if (c.p >= c.end) return false;
+            const char esc = *c.p++;
+            if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') continue;
+            if (esc == 'u') {
+                if (c.end - c.p < 4) return false;
+                for (int i = 0; i < 4; ++i) if (!json_chk_hex(*c.p++)) return false;
+                continue;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+bool json_chk_val(JsonCheckCursor& c, uint32_t depth) noexcept {
+    if (depth > 64u) return false;
+    json_chk_ws(c);
+    if (c.p >= c.end) return false;
+    const char ch = *c.p;
+    if (ch == '"') return json_chk_str(c);
+    if (ch == '{') {
+        ++c.p;
+        json_chk_ws(c);
+        if (c.p < c.end && *c.p == '}') { ++c.p; return true; }
+        for (;;) {
+            json_chk_ws(c);
+            if (!json_chk_str(c)) return false;
+            json_chk_ws(c);
+            if (c.p >= c.end || *c.p != ':') return false;
+            ++c.p;
+            if (!json_chk_val(c, depth + 1u)) return false;
+            json_chk_ws(c);
+            if (c.p >= c.end) return false;
+            if (*c.p == '}') { ++c.p; return true; }
+            if (*c.p != ',') return false;
+            ++c.p;
+        }
+    }
+    if (ch == '[') {
+        ++c.p;
+        json_chk_ws(c);
+        if (c.p < c.end && *c.p == ']') { ++c.p; return true; }
+        for (;;) {
+            if (!json_chk_val(c, depth + 1u)) return false;
+            json_chk_ws(c);
+            if (c.p >= c.end) return false;
+            if (*c.p == ']') { ++c.p; return true; }
+            if (*c.p != ',') return false;
+            ++c.p;
+        }
+    }
+    if (ch == 't') {
+        if (c.end - c.p >= 4 && std::memcmp(c.p, "true", 4u) == 0) { c.p += 4; return true; }
+        return false;
+    }
+    if (ch == 'f') {
+        if (c.end - c.p >= 5 && std::memcmp(c.p, "false", 5u) == 0) { c.p += 5; return true; }
+        return false;
+    }
+    if (ch == 'n') {
+        if (c.end - c.p >= 4 && std::memcmp(c.p, "null", 4u) == 0) { c.p += 4; return true; }
+        return false;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (*c.p == '-') ++c.p;
+        if (c.p >= c.end) return false;
+        if (*c.p == '0') { ++c.p; }
+        else if (*c.p >= '1' && *c.p <= '9') { while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p; }
+        else return false;
+        if (c.p < c.end && *c.p == '.') {
+            ++c.p;
+            if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
+            while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
+        }
+        if (c.p < c.end && (*c.p == 'e' || *c.p == 'E')) {
+            ++c.p;
+            if (c.p < c.end && (*c.p == '+' || *c.p == '-')) ++c.p;
+            if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
+            while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool is_valid_json_str(EtchStr s) noexcept {
+    if (!s.chars || s.length == 0u) return false;
+    JsonCheckCursor c = {s.chars, s.chars + s.length};
+    if (!json_chk_val(c, 0u)) return false;
+    json_chk_ws(c);
+    return c.p == c.end;
+}
+
 EtchStr build_menu_select_json(EtchContext* ctx, int32_t index, EtchStr val, EtchStr lbl) noexcept {
     auto jb = frame_json_begin(ctx, frame_json_cap(val.length + lbl.length, 64u));
     frame_json_lit(jb, "{\"index\":");
@@ -818,16 +932,11 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     inlay_ui_stamp_drawn(s, index, id);
 
     if (spec.open && spec.duration_ms > 0u) {
-        ToastTimerSlot* tslot = nullptr;
-        for (uint32_t ti = 0u; ti < s->toast_timer_count; ++ti) {
-            if (s->toast_timers[ti].element_id == id) { tslot = &s->toast_timers[ti]; break; }
-        }
-        if (!tslot && inlay_grow_pod(s->toast_timers, s->toast_timer_cap, s->toast_timer_count + 1u, 8u, 64u)) {
-            tslot = &s->toast_timers[s->toast_timer_count++];
-            *tslot = {id, 0.0, false, s->frame_counter};
-        }
+        const uint32_t tslot_idx = inlay_ui_lru_acquire_slot(
+            s->toast_timers, s->toast_timer_count, s->toast_timer_cap,
+            8u, 64u, id, s->frame_counter);
+        ToastTimerSlot* tslot = (tslot_idx != INLAY_UI_NONE) ? &s->toast_timers[tslot_idx] : nullptr;
         if (tslot) {
-            tslot->last_used_frame = s->frame_counter;
             const double now = inlay_ui_now_ms(s);
             if (tslot->opened_ms <= 0.0) {
                 tslot->opened_ms = now;
@@ -1306,17 +1415,9 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
         if (s->tree.dock_pane_specs[px].split_second) any_split_second = true;
     }
 
-    uint32_t sync_idx = INLAY_UI_NONE;
-    for (uint32_t i = 0u; i < s->dock_sync_cache_count; ++i) {
-        if (s->dock_sync_cache[i].element_id == id) { sync_idx = i; break; }
-    }
-    if (sync_idx == INLAY_UI_NONE &&
-        inlay_grow_pod(s->dock_sync_cache, s->dock_sync_cache_cap, s->dock_sync_cache_count + 1u, 8u, 32u)) {
-        sync_idx = s->dock_sync_cache_count++;
-        s->dock_sync_cache[sync_idx] = {};
-        s->dock_sync_cache[sync_idx].element_id = id;
-        s->dock_sync_cache[sync_idx].last_used_frame = s->frame_counter;
-    }
+    uint32_t sync_idx = inlay_ui_lru_acquire_slot(
+        s->dock_sync_cache, s->dock_sync_cache_count, s->dock_sync_cache_cap,
+        8u, 32u, id, s->frame_counter);
     const auto get_sync = [&]() noexcept -> DockSyncEntry* {
         if (sync_idx < s->dock_sync_cache_count && s->dock_sync_cache[sync_idx].element_id == id) {
             return &s->dock_sync_cache[sync_idx];
@@ -1679,17 +1780,12 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
     inlay_ui_draw_node(s, trigger_node, id, theme, events);
     etch_end_box();
 
-    HoverCardStateSlot* hslot = nullptr;
-    for (uint32_t i = 0u; i < s->hover_card_state_count; ++i) {
-        if (s->hover_card_states[i].element_id == id) { hslot = &s->hover_card_states[i]; break; }
-    }
-    if (!hslot && inlay_grow_pod(s->hover_card_states, s->hover_card_state_cap, s->hover_card_state_count + 1u, 8u, 64u)) {
-        hslot = &s->hover_card_states[s->hover_card_state_count++];
-        *hslot = {id, false, 0.0, 0.0, s->frame_counter};
-    }
+    const uint32_t hslot_idx = inlay_ui_lru_acquire_slot(
+        s->hover_card_states, s->hover_card_state_count, s->hover_card_state_cap,
+        8u, 64u, id, s->frame_counter);
+    HoverCardStateSlot* hslot = (hslot_idx != INLAY_UI_NONE) ? &s->hover_card_states[hslot_idx] : nullptr;
     bool open = false;
     if (hslot) {
-        hslot->last_used_frame = s->frame_counter;
         const bool hov = etch_hovered(trig_id) || (hslot->open && etch_hovered(card_id));
         const double now = inlay_ui_now_ms(s);
         if (hov) {
@@ -1827,18 +1923,13 @@ void inlay_ui_draw_portal_widget(InlaySurface* s, const InlayUiNode& node, const
         ? &s->tree.portal_specs[st.ext_idx] : nullptr;
 
     if (portal && spec) {
-        PortalSyncSlot* slot = nullptr;
-        for (uint32_t si = 0u; si < s->portal_sync_slot_count; ++si) {
-            if (s->portal_sync_slots[si].element_id == id) { slot = &s->portal_sync_slots[si]; break; }
-        }
-        if (!slot && inlay_grow_pod(s->portal_sync_slots, s->portal_sync_slot_cap, s->portal_sync_slot_count + 1u, 4u, 32u)) {
-            slot = &s->portal_sync_slots[s->portal_sync_slot_count++];
-            *slot = {};
-            slot->element_id = id;
-            slot->applied_zoom = 1.f;
-        }
+        bool pslot_created = false;
+        const uint32_t pslot_idx = inlay_ui_lru_acquire_slot(
+            s->portal_sync_slots, s->portal_sync_slot_count, s->portal_sync_slot_cap,
+            4u, 32u, id, s->frame_counter, &pslot_created);
+        PortalSyncSlot* slot = (pslot_idx != INLAY_UI_NONE) ? &s->portal_sync_slots[pslot_idx] : nullptr;
+        if (slot && pslot_created) slot->applied_zoom = 1.f;
         if (slot) {
-            slot->last_used_frame = s->frame_counter;
             const EtchStr init_s = inlay_ui_slice(s, spec->init_script);
             if (init_s.length > 0u) {
                 const uint64_t h = inlay_fnv1a_64(init_s.chars, init_s.length);
@@ -1927,10 +2018,7 @@ void inlay_ui_draw_portal_widget(InlaySurface* s, const InlayUiNode& node, const
                     const uint32_t got = inlay_portal_poll_message(portal, mbuf, sz + 1u);
                     if (got == 0u) break;
                     const EtchStr raw = {mbuf, got < sz ? got : sz, false};
-                    const char c0 = raw.length > 0u ? raw.chars[0] : '\0';
-                    const bool looks_json = (c0 == '{' || c0 == '[' || c0 == '"' || c0 == '-' || (c0 >= '0' && c0 <= '9') ||
-                                             inlay_ui_equal(raw, "true") || inlay_ui_equal(raw, "false") || inlay_ui_equal(raw, "null"));
-                    if (looks_json) {
+                    if (is_valid_json_str(raw)) {
                         queue_slice_event(s, events, spec->on_msg_action, spec->on_msg_handler, raw);
                     } else {
                         auto jb = frame_json_begin(s->etch, frame_json_cap(raw.length, 8u));

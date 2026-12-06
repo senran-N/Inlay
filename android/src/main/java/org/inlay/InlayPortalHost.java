@@ -6,10 +6,12 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Message;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -161,6 +163,7 @@ public final class InlayPortalHost {
         web.getSettings().setDomStorageEnabled(domStorage);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(false);
+        web.getSettings().setSupportMultipleWindows(true);
         if (transparent) web.setBackgroundColor(Color.TRANSPARENT);
         web.addJavascriptInterface(new MessageBridge(), "inlay");
         documentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
@@ -210,6 +213,77 @@ public final class InlayPortalHost {
             @Override
             public void onReceivedTitle(WebView view, String title) {
                 enqueue(TITLE, title, false);
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (request == null) return;
+                Uri originUri = request.getOrigin();
+                String origin = originUri != null ? originUri.toString() : "";
+                String[] res = request.getResources();
+                String kind = "unknown";
+                if (res != null) {
+                    boolean cam = false, mic = false;
+                    for (String r : res) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) cam = true;
+                        else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) mic = true;
+                    }
+                    if (cam && mic) kind = "camera+microphone";
+                    else if (cam) kind = "camera";
+                    else if (mic) kind = "microphone";
+                    else if (res.length > 0 && res[0] != null) kind = res[0];
+                }
+                byte[] origBytes = origin.getBytes(StandardCharsets.UTF_8);
+                byte[] kindBytes = kind.getBytes(StandardCharsets.UTF_8);
+                boolean allow = false;
+                synchronized (handleLock) {
+                    if (!closed && nativeHandle != 0L && origBytes.length <= MAX_TEXT && kindBytes.length <= 256) {
+                        allow = nativeOnPermCheck(nativeHandle, origBytes, kindBytes);
+                    }
+                }
+                if (allow) request.grant(res != null ? res : new String[0]);
+                else request.deny();
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                if (closed || resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) return false;
+                WebView.HitTestResult hit = view.getHitTestResult();
+                String extra = hit != null ? hit.getExtra() : null;
+                if (extra != null && !extra.isEmpty()) {
+                    if (!evaluateNavigation(extra, true)) {
+                        view.loadUrl(extra);
+                    }
+                    return false;
+                }
+                WebView popupProxy = new WebView(activity);
+                popupProxy.setWebViewClient(new WebViewClient() {
+                    private boolean handled = false;
+                    private boolean handleUrl(String target) {
+                        if (handled) return true;
+                        handled = true;
+                        if (target != null && !evaluateNavigation(target, true) && !closed && web != null) {
+                            web.loadUrl(target);
+                        }
+                        popupProxy.stopLoading();
+                        popupProxy.destroy();
+                        return true;
+                    }
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        Uri u = req != null ? req.getUrl() : null;
+                        return handleUrl(u != null ? u.toString() : null);
+                    }
+                    @SuppressWarnings("deprecation")
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                        return handleUrl(url);
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(popupProxy);
+                resultMsg.sendToTarget();
+                return true;
             }
         });
         web.setOutlineProvider(new ViewOutlineProvider() {
@@ -373,6 +447,7 @@ public final class InlayPortalHost {
     }
 
     private static native int nativeOnNavCheck(long handle, byte[] url, boolean popup);
+    private static native boolean nativeOnPermCheck(long handle, byte[] origin, byte[] kind);
     private static native void nativeOnWebMessage(long handle, byte[] message);
     private static native void nativeOnTitleChanged(long handle, byte[] title);
     private static native void nativeOnLoadingChanged(long handle, boolean loading);

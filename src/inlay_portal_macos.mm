@@ -29,6 +29,7 @@ EtchStr mac_utf8(NSString *text) {
   bool closed;
 }
 @property(nonatomic, weak) NSView *parentView;
+@property(nonatomic, strong) NSView *clipView;
 @property(nonatomic, strong) WKWebView *webView;
 @end
 
@@ -148,6 +149,26 @@ void *mac_create(void *ud, uint32_t w, uint32_t h) {
   p->closed = false;
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+  if (opts.user_data_path.chars && opts.user_data_path.length > 0u) {
+    if (@available(macOS 14.0, *)) {
+      uint8_t digest[16] = {};
+      uint64_t h1 = 14695981039346656037ull;
+      uint64_t h2 = 0x9E3779B97F4A7C15ull;
+      for (uint32_t i = 0u; i < opts.user_data_path.length; ++i) {
+        const uint8_t b = static_cast<uint8_t>(opts.user_data_path.chars[i]);
+        h1 = (h1 ^ b) * 1099511628211ull;
+        h2 = (h2 ^ static_cast<uint64_t>(b + i)) * 0xBF58476D1CE4E5B9ull;
+      }
+      std::memcpy(digest, &h1, 8u);
+      std::memcpy(digest + 8u, &h2, 8u);
+      digest[6] = static_cast<uint8_t>((digest[6] & 0x0Fu) | 0x50u);
+      digest[8] = static_cast<uint8_t>((digest[8] & 0x3Fu) | 0x80u);
+      NSUUID *storeId = [[NSUUID alloc] initWithUUIDBytes:digest];
+      cfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:storeId];
+    } else {
+      cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    }
+  }
   [cfg.userContentController addScriptMessageHandler:p name:@"inlay"];
   WKUserScript *bridge = [[WKUserScript alloc]
       initWithSource:@"window.__inlayPostMessage=function(m){var s=typeof m==='string'?m:JSON.stringify(m);window.webkit.messageHandlers.inlay.postMessage(s);};"
@@ -157,12 +178,16 @@ void *mac_create(void *ud, uint32_t w, uint32_t h) {
   if (@available(macOS 10.11, *)) {
     [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
   }
+  p.clipView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+  p.clipView.wantsLayer = YES;
+  if (p.clipView.layer) p.clipView.layer.masksToBounds = YES;
   p.webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h) configuration:cfg];
   p.webView.navigationDelegate = p;
   p.webView.UIDelegate = p;
   p.webView.wantsLayer = YES;
   if (opts.transparent_background) [p.webView setValue:@NO forKey:@"drawsBackground"];
-  [parent addSubview:p.webView positioned:NSWindowBelow relativeTo:nil];
+  [p.clipView addSubview:p.webView];
+  [parent addSubview:p.clipView positioned:NSWindowBelow relativeTo:nil];
   return (__bridge_retained void *)p;
 }
 
@@ -177,6 +202,10 @@ void mac_destroy(void *b) {
     [p.webView stopLoading];
     [p.webView removeFromSuperview];
     p.webView = nil;
+  }
+  if (p.clipView) {
+    [p.clipView removeFromSuperview];
+    p.clipView = nil;
   }
 }
 
@@ -206,13 +235,24 @@ void mac_ack(void *, bool) {}
 void mac_bounds(void *b, EtchRect r, EtchRect clip) {
   InlayMacPortal *p = mac_portal(b);
   NSView *parent = p ? p.parentView : nil;
-  if (!p || !p.webView || !parent) return;
-  const BOOL vis = (clip.w > 0.f && clip.h > 0.f && r.w > 0.f && r.h > 0.f);
+  if (!p || !p.webView || !p.clipView || !parent) return;
+  const float ix0 = r.x > clip.x ? r.x : clip.x;
+  const float iy0 = r.y > clip.y ? r.y : clip.y;
+  const float ix1 = (r.x + r.w) < (clip.x + clip.w) ? (r.x + r.w) : (clip.x + clip.w);
+  const float iy1 = (r.y + r.h) < (clip.y + clip.h) ? (r.y + r.h) : (clip.y + clip.h);
+  const float iw = ix1 - ix0;
+  const float ih = iy1 - iy0;
+  const BOOL vis = (iw > 0.f && ih > 0.f && r.w > 0.f && r.h > 0.f);
+  p.clipView.hidden = !vis;
   p.webView.hidden = !vis;
   if (!vis) return;
   const CGFloat ph = parent.bounds.size.height;
-  const CGFloat y = parent.isFlipped ? r.y : (ph - r.y - r.h);
-  p.webView.frame = NSMakeRect(r.x, y, r.w, r.h);
+  const CGFloat clipY = parent.isFlipped ? iy0 : (ph - iy0 - ih);
+  p.clipView.frame = NSMakeRect(ix0, clipY, iw, ih);
+  if (p.clipView.layer) p.clipView.layer.masksToBounds = YES;
+  const CGFloat localX = r.x - ix0;
+  const CGFloat localY = p.clipView.isFlipped ? (r.y - iy0) : (ih - (r.y - iy0) - r.h);
+  p.webView.frame = NSMakeRect(localX, localY, r.w, r.h);
   if (p.webView.layer) {
     p.webView.layer.cornerRadius = p->radius_logical;
     p.webView.layer.masksToBounds = (p->radius_logical > 0.f);
