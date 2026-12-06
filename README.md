@@ -79,12 +79,12 @@ flowchart TB
 
 1. **Declarative TSX & Transactional HMR (`inlay_ui` + `inlay-dev`)**:
    - Built-in zero-dependency TypeScript/TSX transpiler and sandboxed QuickJS-NG VM (no filesystem or network globals) with automatic `.inlay/inlay-env.d.ts` IntelliSense generation and staged HMR that preserves live state on syntax/runtime errors.
-   - Composable headless controls (`<Tabs>`, `<Select>`, `<DropdownMenu>`, `<Table>`, `<InputGroup>`, `<Dialog>`, `<Sheet>`, `<Swipeable>`, `<VirtualList>`, `<Presence>`, `<SelectionGroup>`), utility-class cascades (`hover:`, `dark:`, `group-hover:`, `focus-within:`, `@container`), and a dual-mode 2D GPU `<Canvas>` escape hatch.
+   - Composable headless controls (`<Tabs>`, `<Select>`, `<DropdownMenu>`, `<Table>`, `<InputGroup>`, `<Dialog>`, `<Sheet>`, `<Swipeable>`, `<VirtualList>`, `<Presence>`, `<SelectionGroup>`, `<SafeArea>`, `<PullToRefresh>`, `<BottomTabBar>`, `<NavigationStack>`), utility-class cascades (`hover:`, `dark:`, `group-hover:`, `focus-within:`, `@container`, `p-safe`/`pt-safe`/`pb-safe`, `pb-keyboard`, `touch-target`), and a dual-mode 2D GPU `<Canvas>` escape hatch.
    - Typed C/C++ interop via synchronous `action(name, payload)`, cancellable async `request(name, payload)`, million-row `InlayModel` bindings, `EtchTextBuffer` `<CodeEditor>`, zero-copy `<Terminal>`, and custom native `<Slot>` views.
 2. **Zero-Browser Rich Content (`inlay_doc`, `inlay_math`, `inlay_diagram`, `inlay_portal`)**:
    - **Streaming Markdown & GFM (`InlayDoc`)**: Incremental CommonMark/GFM parser (`md4c`) with UTF-8 boundary carry, prefix freezing, sticky-bottom LLM streaming, virtualized long documents, cross-block selection, and HTML5 clipboard/export.
    - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters, SVG/MathML export) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline).
-   - **Windowless Portals (`InlayPortal`)**: C99 backend vtable with optional Windows DirectComposition WebView2 underlay support when full web pages are needed.
+   - **Windowless Portals (`InlayPortal`)**: C99 backend vtable with native underlay support on Windows (WebView2), macOS (`WKWebView`), iOS/iPadOS (`WKWebView`), Android (`android.webkit.WebView`), and Linux (`WebKitGTK`).
 
 ---
 
@@ -99,9 +99,14 @@ ctest --test-dir build --output-on-failure
 ```
 
 Useful binaries built in `build/`:
-- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), and showcase (`--demo`).
+- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), mobile `.inlaybundle` packer (`bundle`), wireless mobile HMR server (`serve`), and showcase (`--demo`).
 - `cromma_workbench_demo`: Integrated C++ workbench combining streaming docs, math, diagrams, terminal, shader surface, and portal.
 - `inlay_document`: Standalone headless Markdown, TeX math, and Mermaid renderer.
+
+### Mobile Templates (Android & Apple iOS/iPadOS)
+
+- **Android (Vulkan + Gradle + NDK r29)**: See [platforms/android/README.md](platforms/android/README.md) (`InlayMobileActivity`, `EtchBridge`, `InlayPortalHost`, edge-to-edge safe areas, `.inlaybundle` asset loading, and `adb reverse` wireless HMR).
+- **Apple iOS / iPadOS (Metal + Xcode/CMake)**: See [platforms/ios/README.md](platforms/ios/README.md) (120Hz ProMotion `Info.plist`, QuickJS-NG zero-JIT App Store runtime, CoreText, VoiceOver, and `WKWebView` underlay portal).
 
 ---
 

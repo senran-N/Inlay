@@ -1,21 +1,11 @@
 #include "inlay_internal.h"
+#include "inlay_portal_mobile.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
-#ifndef INLAY_PORTAL_HOST_HOOKS_DEFINED
-#define INLAY_PORTAL_HOST_HOOKS_DEFINED
-struct InlayPortalHostHooks {
-  InlayPortalNavDecision (*on_nav_check)(void *ctx, EtchStr url,
-                                         bool is_new_window) noexcept;
-  void (*on_web_message)(void *ctx, EtchStr msg) noexcept;
-  bool (*on_perm_check)(void *ctx, EtchStr origin, EtchStr perm_kind) noexcept;
-  void (*on_title_changed)(void *ctx, EtchStr title) noexcept;
-  void (*on_loading_changed)(void *ctx, bool is_loading) noexcept;
-  void (*on_source_changed)(void *ctx, EtchStr url) noexcept;
-  void (*on_favicon_changed)(void *ctx, EtchStr favicon_url) noexcept;
-  void *ctx;
-};
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
 #endif
 
 bool inlay_portal_webview2_post_message(void *backend, EtchStr msg) noexcept;
@@ -61,7 +51,8 @@ struct InlayPortal {
   bool has_geometry;
   bool pending_draw;
   bool host_input_enabled, geom_visible, focused, captured, pointer_down;
-  bool is_webview2, is_macos, is_gtk, dispatching_message, is_loading, dispatching_state;
+  bool is_webview2, is_macos, is_gtk, is_ios, is_android, dispatching_message, is_loading, dispatching_state;
+  bool dispatching_policy;
   float zoom_factor;
   bool find_active;
   uint32_t find_active_match, find_total_matches;
@@ -466,8 +457,10 @@ InlayPortalNavDecision evaluate_navigation_policy(InlayPortal *p, EtchStr url,
   const InlayPortalNavFn nav_fn = p->policy.on_navigate;
   void *const user_data = p->policy.user_data;
   if (nav_fn) {
-    const InlayPortalNavDecision decision =
-        nav_fn(p, url, is_new_window, user_data);
+    const bool was_dispatching = p->dispatching_policy;
+    p->dispatching_policy = true;
+    const InlayPortalNavDecision decision = nav_fn(p, url, is_new_window, user_data);
+    p->dispatching_policy = was_dispatching;
     if (is_new_window && !p->policy.allow_new_windows &&
         decision == INLAY_PORTAL_NAV_ALLOW)
       return INLAY_PORTAL_NAV_BLOCK;
@@ -496,8 +489,8 @@ bool deliver_incoming_message(InlayPortal *p, EtchStr msg) noexcept {
 }
 InlayPortalNavDecision portal_hook_nav_check(void *ctx, EtchStr url,
                                              bool is_new_window) noexcept {
-  return evaluate_navigation_policy(static_cast<InlayPortal *>(ctx), url,
-                                    is_new_window);
+  if (!valid_portal_str(url)) return INLAY_PORTAL_NAV_BLOCK;
+  return evaluate_navigation_policy(static_cast<InlayPortal *>(ctx), url, is_new_window);
 }
 void portal_hook_web_message(void *ctx, EtchStr msg) noexcept {
   auto *p = static_cast<InlayPortal *>(ctx);
@@ -511,7 +504,11 @@ bool portal_hook_perm_check(void *ctx, EtchStr origin,
   const InlayPortalPermissionFn perm_fn = p->policy.on_permission;
   if (!perm_fn)
     return false;
-  return perm_fn(p, origin, perm_kind, p->policy.user_data);
+  const bool was_dispatching = p->dispatching_policy;
+  p->dispatching_policy = true;
+  const bool allow = perm_fn(p, origin, perm_kind, p->policy.user_data);
+  p->dispatching_policy = was_dispatching;
+  return allow;
 }
 void set_owned_str(char **dst, uint32_t *dst_len, EtchStr src) noexcept {
   if (!src.chars || src.length == 0u) {
@@ -582,9 +579,8 @@ void fill_portal_state(const InlayPortal *p, InlayPortalState *out) noexcept {
   if (!p)
     return;
   out->is_loading = p->is_loading;
-  out->can_go_back = p->history_index > 0;
-  out->can_go_forward = p->history_index >= 0 &&
-                        static_cast<uint32_t>(p->history_index) + 1u < p->history_count;
+  out->can_go_back = inlay_portal_can_go_back(p);
+  out->can_go_forward = inlay_portal_can_go_forward(p);
   out->zoom_factor = p->zoom_factor > 0.f ? p->zoom_factor : 1.0f;
   out->title = p->title ? EtchStr{p->title, p->title_len, false} : EtchStr{};
   out->url = inlay_portal_current_url(p);
@@ -666,12 +662,14 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
   const bool is_wv2 = wv2 != nullptr && api == wv2;
   const bool is_mac = macb != nullptr && api == macb;
   const bool is_gtk = gtkb != nullptr && api == gtkb;
+  const bool is_ios = api == inlay_portal_ios_backend();
+  const bool is_android = api == inlay_portal_android_backend();
   if (!ctx || !valid_size(d.width, d.height) ||
       (d.mode != INLAY_PORTAL_MODE_TEXTURE &&
        d.mode != INLAY_PORTAL_MODE_UNDERLAY) ||
       !api->create || !api->destroy || !api->resize || !api->poll_dirty_rects ||
       !api->ack_dirty_rects ||
-      ((is_wv2 || is_mac || is_gtk) && d.mode != INLAY_PORTAL_MODE_UNDERLAY))
+      ((is_wv2 || is_mac || is_gtk || is_ios || is_android) && d.mode != INLAY_PORTAL_MODE_UNDERLAY))
     return nullptr;
   auto *p = static_cast<InlayPortal *>(std::calloc(1, sizeof(InlayPortal)));
   if (!p)
@@ -681,6 +679,8 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
   p->is_webview2 = is_wv2;
   p->is_macos = is_mac;
   p->is_gtk = is_gtk;
+  p->is_ios = is_ios;
+  p->is_android = is_android;
   p->zoom_factor = 1.0f;
   p->policy = inlay_portal_policy_default();
   p->history_index = -1;
@@ -701,7 +701,7 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
       return nullptr;
     }
   }
-  if (p->is_webview2 || p->is_macos || p->is_gtk) {
+  if (p->is_webview2 || p->is_macos || p->is_gtk || p->is_ios || p->is_android) {
     const InlayPortalHostHooks hooks = {
         portal_hook_nav_check,
         portal_hook_web_message_dispatch,
@@ -715,13 +715,15 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
     if (p->is_webview2) inlay_portal_webview2_set_hooks(p->backend, &hooks);
     else if (p->is_macos) inlay_portal_macos_set_hooks(p->backend, &hooks);
     else if (p->is_gtk) inlay_portal_gtk_set_hooks(p->backend, &hooks);
+    else if (p->is_ios) inlay_portal_ios_set_hooks(p->backend, &hooks);
+    else if (p->is_android) inlay_portal_android_set_hooks(p->backend, &hooks);
   }
   return p;
 }
 INLAY_API bool inlay_portal_destroy(InlayPortal *p) {
   if (!p)
     return true;
-  if (p->pending_draw)
+  if (p->pending_draw || p->dispatching_state || p->dispatching_message || p->dispatching_policy)
     return false;
   if (p->is_webview2)
     inlay_portal_webview2_set_hooks(p->backend, nullptr);
@@ -729,6 +731,10 @@ INLAY_API bool inlay_portal_destroy(InlayPortal *p) {
     inlay_portal_macos_set_hooks(p->backend, nullptr);
   else if (p->is_gtk)
     inlay_portal_gtk_set_hooks(p->backend, nullptr);
+  else if (p->is_ios)
+    inlay_portal_ios_set_hooks(p->backend, nullptr);
+  else if (p->is_android)
+    inlay_portal_android_set_hooks(p->backend, nullptr);
   p->api.destroy(p->backend);
   etch_destroy_loaded_texture(p->context, &p->texture);
   std::free(p->allowed_origins);
@@ -760,7 +766,7 @@ INLAY_API bool inlay_portal_load_url(InlayPortal *p, EtchStr s) {
   push_history(p, s);
   derive_favicon_from_url(p, s);
   set_owned_str(&p->html_body, &p->html_body_len, {});
-  if (!p->is_webview2) {
+  if (!p->is_webview2 && !p->is_ios && !p->is_android) {
     set_owned_str(&p->title, &p->title_len, s);
     p->is_loading = false;
   } else {
@@ -816,7 +822,7 @@ INLAY_API bool inlay_portal_load_html(InlayPortal *p, EtchStr s) {
       std::free(plain);
     }
   }
-  p->is_loading = p->is_webview2;
+  p->is_loading = p->is_webview2 || p->is_ios || p->is_android;
   notify_state_change(p);
   return true;
 }
@@ -1055,6 +1061,8 @@ INLAY_API bool inlay_portal_post_message(InlayPortal *p, EtchStr message_json) {
     return false;
   if (p->is_webview2)
     return inlay_portal_webview2_post_message(p->backend, message_json);
+  if (p->is_ios) return inlay_portal_ios_post_message(p->backend, message_json);
+  if (p->is_android) return inlay_portal_android_post_message(p->backend, message_json);
   return deliver_incoming_message(p, message_json);
 }
 INLAY_API uint32_t inlay_portal_peek_message_size(const InlayPortal *p) {
@@ -1090,15 +1098,21 @@ INLAY_API uint32_t inlay_portal_poll_message(InlayPortal *p, char *out_buf,
   return full_len;
 }
 INLAY_API bool inlay_portal_can_go_back(const InlayPortal *p) {
+  if (p && p->is_android) return inlay_portal_android_can_navigate(p->backend, false);
+  if (p && p->is_ios) return inlay_portal_ios_can_navigate(p->backend, false);
   return p && p->history_index > 0;
 }
 INLAY_API bool inlay_portal_can_go_forward(const InlayPortal *p) {
+  if (p && p->is_android) return inlay_portal_android_can_navigate(p->backend, true);
+  if (p && p->is_ios) return inlay_portal_ios_can_navigate(p->backend, true);
   return p && p->history_index >= 0 &&
          static_cast<uint32_t>(p->history_index) + 1u < p->history_count;
 }
 INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
   if (!inlay_portal_can_go_back(p))
     return false;
+  if (p->is_android) return inlay_portal_android_nav_action(p->backend, 0);
+  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, 0);
   const int32_t target = p->history_index - 1;
   if (p->is_webview2) {
     if (!inlay_portal_webview2_nav_action(p->backend, 0))
@@ -1120,6 +1134,8 @@ INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
 INLAY_API bool inlay_portal_go_forward(InlayPortal *p) {
   if (!inlay_portal_can_go_forward(p))
     return false;
+  if (p->is_android) return inlay_portal_android_nav_action(p->backend, 1);
+  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, 1);
   const int32_t target = p->history_index + 1;
   if (p->is_webview2) {
     if (!inlay_portal_webview2_nav_action(p->backend, 1))
@@ -1143,6 +1159,8 @@ INLAY_API bool inlay_portal_reload(InlayPortal *p) {
     return false;
   if (p->is_webview2)
     return inlay_portal_webview2_nav_action(p->backend, 2);
+  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, 2);
+  if (p->is_android) return inlay_portal_android_nav_action(p->backend, 2);
   if (p->history_index < 0 ||
       static_cast<uint32_t>(p->history_index) >= p->history_count ||
       !p->api.load_url)
@@ -1176,6 +1194,8 @@ INLAY_API bool inlay_portal_eval_script(InlayPortal *p, EtchStr script_utf8) {
     return inlay_portal_macos_eval_script(p->backend, script_utf8);
   if (p->is_gtk)
     return inlay_portal_gtk_eval_script(p->backend, script_utf8);
+  if (p->is_ios) return inlay_portal_ios_eval_script(p->backend, script_utf8);
+  if (p->is_android) return inlay_portal_android_eval_script(p->backend, script_utf8);
   if (p->api.create == mock_create) {
     auto *m = static_cast<MockPortal *>(p->backend);
     ++m->eval_count;
@@ -1192,6 +1212,8 @@ INLAY_API bool inlay_portal_add_init_script(InlayPortal *p, EtchStr script_utf8)
     return inlay_portal_macos_add_init_script(p->backend, script_utf8);
   if (p->is_gtk)
     return inlay_portal_gtk_add_init_script(p->backend, script_utf8);
+  if (p->is_ios) return inlay_portal_ios_add_init_script(p->backend, script_utf8);
+  if (p->is_android) return inlay_portal_android_add_init_script(p->backend, script_utf8);
   if (p->api.create == mock_create) {
     auto *m = static_cast<MockPortal *>(p->backend);
     ++m->init_script_count;
@@ -1251,6 +1273,10 @@ INLAY_API bool inlay_portal_set_zoom(InlayPortal *p, float zoom_factor) {
     return false;
   if (p->is_gtk && !inlay_portal_gtk_set_zoom(p->backend, clamped))
     return false;
+  if (p->is_ios && !inlay_portal_ios_set_zoom(p->backend, clamped))
+    return false;
+  if (p->is_android && !inlay_portal_android_set_zoom(p->backend, clamped))
+    return false;
   p->zoom_factor = clamped;
   notify_state_change(p);
   return true;
@@ -1262,7 +1288,7 @@ INLAY_API bool inlay_portal_find_in_page(InlayPortal *p, EtchStr query,
   const bool same_q = p->find_query && p->find_query_len == query.length &&
       std::memcmp(p->find_query, query.chars, query.length) == 0;
   set_owned_str(&p->find_query, &p->find_query_len, query);
-  if (p->is_webview2 || p->is_macos || p->is_gtk) {
+  if (p->is_webview2 || p->is_macos || p->is_gtk || p->is_ios || p->is_android) {
     char script[4096];
     uint32_t wp = 0u;
     auto put = [&](const char *lit) {
@@ -1334,7 +1360,7 @@ INLAY_API bool inlay_portal_stop_find(InlayPortal *p) {
   p->find_active = false;
   p->find_active_match = 0u;
   p->find_total_matches = 0u;
-  if (p->is_webview2 || p->is_macos || p->is_gtk) {
+  if (p->is_webview2 || p->is_macos || p->is_gtk || p->is_ios || p->is_android) {
     return inlay_portal_eval_script(
         p, ETCH_STR_LIT("window.__inlayFindIdx=0;if(window.getSelection)window.getSelection().removeAllRanges();"));
   }
@@ -1376,10 +1402,19 @@ INLAY_API bool inlay_portal_inject_mouse_button(InlayPortal *p, EtchVec2 screen_
   return true;
 }
 INLAY_API const InlayPortalBackendVTable *inlay_portal_native_backend(void) {
-  if (const auto *wv2 = inlay_portal_webview2_backend()) return wv2;
-  if (const auto *mac = inlay_portal_macos_backend()) return mac;
-  if (const auto *gtk = inlay_portal_gtk_backend()) return gtk;
+#if defined(_WIN32)
+  return inlay_portal_webview2_backend();
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  return inlay_portal_ios_backend();
+#elif defined(__APPLE__) && TARGET_OS_OSX
+  return inlay_portal_macos_backend();
+#elif defined(__ANDROID__)
+  return inlay_portal_android_backend();
+#elif defined(__linux__)
+  return inlay_portal_gtk_backend();
+#else
   return nullptr;
+#endif
 }
 }
 EtchContext *inlay_portal_context(const InlayPortal *p) noexcept {

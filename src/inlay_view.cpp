@@ -3370,7 +3370,8 @@ bool prepare_view(InlayDoc* doc, InlayMeasure* measure, const InlayDocViewDesc& 
     if (block == open_code && stop == end) {
      // Keep the last row mutable. Appending can extend its final line and change its lexer state.
      measure->code_tail = {.source_end = doc->source_size, .block = block, .row = row, .first_row = header,
-                           .longest_offset = max_line_off, .longest_length = max_line_len};
+                           .longest_offset = max_line_off, .longest_length = max_line_len,
+                           .plain_len = 0u, .plain_block = 0u, .height = 0.0};
     }
     uint32_t lp = pos >= code_base ? (pos - code_base) : 0u;
     const uint32_t le = stop >= code_base ? (stop - code_base) : 0u;

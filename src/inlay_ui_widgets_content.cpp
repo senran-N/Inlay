@@ -2,6 +2,58 @@
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 
+void inlay_ui_parse_widget_icon(InlaySurface* s, JSValueConst props, NodeStyle& st) {
+    const TextSlice icon = inlay_ui_string_slice_prop(s, props, "icon");
+    if (icon.len) {
+        if (auto* c = inlay_ui_ensure_cold(s, st)) {
+            c->icon_name = icon;
+            c->cflags2 |= Cf2HasIconName;
+        }
+    }
+    uint32_t icon_id = 0u;
+    if (inlay_ui_opt_uint_prop(s, props, "iconId", uint32_t(ETCH_INVALID_ICON - 1u), &icon_id)) {
+        st.icon_id = static_cast<uint16_t>(icon_id);
+        st.flags2 |= Nf2HasIcon;
+    }
+}
+
+MobileInputProps inlay_ui_parse_mobile_input(InlaySurface* s, JSValueConst props) {
+    MobileInputProps input{};
+    constexpr const char* kind_names[] = {"text", "email", "number", "phone", "url", "search", "password"};
+    constexpr const char* cap_names[] = {"none", "sentences", "words", "letters"};
+    const auto parse_choice = [&](const char* prop, const char* const* names, size_t count) {
+        const JSValue value = JS_GetPropertyStr(s->js, props, prop);
+        int choice = -1;
+        if (JS_IsString(value)) {
+            size_t length = 0u;
+            const char* chars = JS_ToCStringLen(s->js, &length, value);
+            if (chars) {
+                for (size_t i = 0u; i < count; ++i) {
+                    if (inlay_ui_str_eq(chars, length, names[i])) {
+                        choice = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (names == kind_names && inlay_ui_str_eq(chars, length, "tel")) choice = ETCH_TEXT_INPUT_KIND_PHONE;
+                JS_FreeCString(s->js, chars);
+            }
+        }
+        JS_FreeValue(s->js, value);
+        return choice;
+    };
+    int kind = parse_choice("inputKind", kind_names, SDL_arraysize(kind_names));
+    if (kind < 0) kind = parse_choice("type", kind_names, SDL_arraysize(kind_names));
+    if (kind >= 0) input.kind = static_cast<EtchTextInputKind>(kind);
+    if (inlay_ui_bool_prop(s, props, "password")) input.kind = ETCH_TEXT_INPUT_KIND_PASSWORD;
+    const int capitalization = parse_choice("capitalization", cap_names, SDL_arraysize(cap_names));
+    if (capitalization >= 0) input.capitalization = static_cast<EtchTextCapitalization>(capitalization);
+    bool autocorrect = true;
+    inlay_ui_opt_bool_prop(s, props, "autocorrect", &autocorrect);
+    input.disable_autocorrect = !autocorrect;
+    input.hide_touch_handles = inlay_ui_bool_prop(s, props, "hideTouchHandles");
+    return input;
+}
+
 #include <algorithm>
 
 namespace {
@@ -1599,11 +1651,10 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
     }
 
     etch_begin_box(&box);
-    InlayDocViewInteraction interaction = {
-        .find_query = inlay_ui_slice(s, spec.find_query),
-        .find_hash = spec.find_hash,
-        .track_selection = events && has_event(spec.on_sel_action, spec.on_sel_handler)
-    };
+    InlayDocViewInteraction interaction = {};
+    interaction.find_query = inlay_ui_slice(s, spec.find_query);
+    interaction.find_hash = spec.find_hash;
+    interaction.track_selection = events && has_event(spec.on_sel_action, spec.on_sel_handler);
     const InlayDocResult res = inlay_doc_view_interactive(document, &vd, &interaction);
     etch_end_box();
 

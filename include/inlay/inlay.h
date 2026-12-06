@@ -13,6 +13,8 @@ using PortalBackendVTable=InlayPortalBackendVTable;
 using PortalStats=InlayPortalStats;
 using PortalWebView2Options=InlayPortalWebView2Options;
 using PortalMacOSOptions=InlayPortalMacOSOptions;
+using PortalIosOptions=InlayPortalIosOptions;
+using PortalAndroidOptions=InlayPortalAndroidOptions;
 using PortalGtkOptions=InlayPortalGtkOptions;
 using PortalFindResult=InlayPortalFindResult;
 using Surface=InlaySurface;
@@ -274,7 +276,24 @@ inline bool portal_inject_mouse_button(Portal* p,EtchVec2 screen_pos,uint8_t but
 }
 inline PortalMacOSOptions portal_macos_options_default() noexcept { return inlay_portal_macos_options_default(); }
 inline PortalGtkOptions portal_gtk_options_default() noexcept { return inlay_portal_gtk_options_default(); }
+inline PortalIosOptions portal_ios_options_default() noexcept { return inlay_portal_ios_options_default(); }
+inline PortalAndroidOptions portal_android_options_default() noexcept { return inlay_portal_android_options_default(); }
+inline const PortalBackendVTable* portal_ios_backend() noexcept { return inlay_portal_ios_backend(); }
+inline const PortalBackendVTable* portal_android_backend() noexcept { return inlay_portal_android_backend(); }
 inline const PortalBackendVTable* portal_native_backend() noexcept { return inlay_portal_native_backend(); }
+inline bool surface_load_bundle(Surface* s, const void* bytes, size_t size_bytes) noexcept {
+ return inlay_surface_load_bundle(s, bytes, size_bytes);
+}
+inline bool surface_load_bundle_file(Surface* s, const char* path) noexcept {
+ return inlay_surface_load_bundle_file(s, path);
+}
+inline void surface_trim_memory(Surface* s, bool aggressive=false) noexcept {
+ inlay_surface_trim_memory(s, aggressive);
+}
+inline uint32_t transpile_tsx(EtchStr source, EtchStr filename, char* out_buf, uint32_t cap,
+                              char* err_buf=nullptr, uint32_t err_cap=0) noexcept {
+ return inlay_transpile_tsx(source, filename, out_buf, cap, err_buf, err_cap);
+}
 inline bool surface_set_image_resolver(Surface* s, ImageResolverFn fn, void* user_data=nullptr) noexcept {
  return inlay_surface_set_image_resolver(s, fn, user_data);
 }
@@ -306,6 +325,9 @@ inline void surface_inspector_overlay(Surface* s, float panel_width_px=340.f) no
 inline ActionPolicy action_policy_default() noexcept { return inlay_action_policy_default(); }
 inline PortalPolicy portal_policy_default() noexcept { return inlay_portal_policy_default(); }
 inline ImageLoaderDesc image_loader_desc_default() noexcept { return inlay_image_loader_desc_default(); }
+inline void image_loader_trim_memory(ImageLoader* loader, size_t target_vram_bytes) noexcept {
+ inlay_image_loader_trim_memory(loader, target_vram_bytes);
+}
 inline ImageLoader* create_image_loader(etch::Context* ctx, const ImageLoaderDesc* desc=nullptr) noexcept {
  return inlay_image_loader_create(to_c_context(ctx), desc);
 }

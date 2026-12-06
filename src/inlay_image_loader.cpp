@@ -397,6 +397,45 @@ INLAY_API void inlay_image_loader_cancel(InlayImageLoader* loader, EtchStr key) 
  SDL_UnlockMutex(loader->mutex);
 }
 
+static void trim_ready_textures(InlayImageLoader* loader, size_t target_vram_bytes,
+                                uint32_t keep_slot) noexcept {
+ bool more = true;
+ while (more) {
+  EtchLoadedTexture evict_stack[32] = {};
+  uint32_t evict_count = 0u;
+  SDL_LockMutex(loader->mutex);
+  while (loader->current_vram_bytes > target_vram_bytes && evict_count < 32u) {
+   uint32_t victim = UINT32_MAX;
+   uint64_t oldest = UINT64_MAX;
+   for (uint32_t i = 0u; i < loader->max_entries; ++i) {
+    if (i == keep_slot) continue;
+    const auto& cand = loader->entries[i];
+    if (cand.occupied && cand.status == INLAY_IMAGE_STATUS_READY && cand.tex.texture && cand.lru_clock < oldest) {
+     oldest = cand.lru_clock;
+     victim = i;
+    }
+   }
+   if (victim == UINT32_MAX) break;
+   auto& ve = loader->entries[victim];
+   evict_stack[evict_count++] = ve.tex;
+   if (loader->current_vram_bytes >= ve.vram_bytes) loader->current_vram_bytes -= ve.vram_bytes;
+   else loader->current_vram_bytes = 0u;
+   SDL_free(ve.key_str);
+   ve = {};
+   ++loader->epoch;
+  }
+  more = (evict_count == 32u && loader->current_vram_bytes > target_vram_bytes);
+  SDL_UnlockMutex(loader->mutex);
+  for (uint32_t i = 0u; i < evict_count; ++i) {
+   etch_destroy_loaded_texture(loader->ctx, &evict_stack[i]);
+  }
+ }
+}
+
+INLAY_API void inlay_image_loader_trim_memory(InlayImageLoader* loader, size_t target_vram_bytes) {
+ if (loader) trim_ready_textures(loader, target_vram_bytes, UINT32_MAX);
+}
+
 INLAY_API uint32_t inlay_image_loader_poll(InlayImageLoader* loader, uint32_t max_uploads) {
  if (!loader) return 0u;
  const uint32_t budget = max_uploads ? max_uploads : 4u;
@@ -475,35 +514,7 @@ INLAY_API uint32_t inlay_image_loader_poll(InlayImageLoader* loader, uint32_t ma
 
   if (discard_new && tex.texture) etch_destroy_loaded_texture(loader->ctx, &tex);
 
-  while (need_vram_evict) {
-   EtchLoadedTexture evict_stack[32] = {};
-   uint32_t evict_count = 0u;
-   SDL_LockMutex(loader->mutex);
-   while (loader->current_vram_bytes > loader->max_vram_bytes && evict_count < 32u) {
-    uint32_t victim = UINT32_MAX;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0u; i < loader->max_entries; ++i) {
-     if (i == slot_index) continue;
-     const auto& cand = loader->entries[i];
-     if (cand.occupied && cand.status == INLAY_IMAGE_STATUS_READY && cand.tex.texture && cand.lru_clock < oldest) {
-      oldest = cand.lru_clock;
-      victim = i;
-     }
-    }
-    if (victim == UINT32_MAX) break;
-    auto& ve = loader->entries[victim];
-    evict_stack[evict_count++] = ve.tex;
-    if (loader->current_vram_bytes >= ve.vram_bytes) loader->current_vram_bytes -= ve.vram_bytes;
-    else loader->current_vram_bytes = 0u;
-    SDL_free(ve.key_str);
-    ve = {};
-   }
-   need_vram_evict = (evict_count == 32u && loader->current_vram_bytes > loader->max_vram_bytes);
-   SDL_UnlockMutex(loader->mutex);
-   for (uint32_t i = 0u; i < evict_count; ++i) {
-    etch_destroy_loaded_texture(loader->ctx, &evict_stack[i]);
-   }
-  }
+  if (need_vram_evict) trim_ready_textures(loader, loader->max_vram_bytes, slot_index);
  }
 
  return uploaded;

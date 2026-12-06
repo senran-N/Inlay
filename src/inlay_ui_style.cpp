@@ -1783,6 +1783,27 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             if (eff_w < min_req_w || len == 0u) continue;
         }
 
+        const struct { const char* name; uint32_t flags; } mobile_utilities[] = {
+            {"p-safe", Cf3SafePadding}, {"px-safe", Cf3SafePadLeft | Cf3SafePadRight},
+            {"py-safe", Cf3SafePadTop | Cf3SafePadBottom}, {"pt-safe", Cf3SafePadTop},
+            {"pr-safe", Cf3SafePadRight}, {"pb-safe", Cf3SafePadBottom}, {"pl-safe", Cf3SafePadLeft},
+            {"pb-keyboard", Cf3KeyboardPadBottom}, {"mb-keyboard", Cf3KeyboardMarginBottom},
+            {"touch-target", Cf3TouchMinTarget}
+        };
+        uint32_t mobile_flags = 0u;
+        for (const auto& utility : mobile_utilities) {
+            if (inlay_ui_str_eq(tok, len, utility.name)) {
+                mobile_flags = utility.flags;
+                break;
+            }
+        }
+        if (mobile_flags) {
+            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            if (!cold) return;
+            cold->cflags3 |= mobile_flags;
+            continue;
+        }
+
         // Parse optional `dark:` theme modifier (`dark:bg-*`, `dark:border-*`, `dark:text-*`).
         if (starts_with(tok, len, "dark:")) {
             tok += 5u;

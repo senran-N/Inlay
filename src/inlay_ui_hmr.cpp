@@ -8,7 +8,6 @@
 namespace {
 
 inline SurfaceStorage* ext(InlaySurface* s) noexcept { return inlay_ui_ext(s); }
-inline const SurfaceStorage* ext(const InlaySurface* s) noexcept { return inlay_ui_ext(s); }
 
 } // namespace
 
@@ -140,7 +139,7 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
     size_t src_len = mod->length;
     char* jsx_tmp = nullptr;
     size_t jsx_cap = 0u;
-    if (!s->desc.disable_jsx && src_len > 0u) {
+    if (!mod->pretranspiled && !s->desc.disable_jsx && src_len > 0u) {
         char jsx_err[512] = {};
         size_t jsx_len = 0u;
         if (!inlay_jsx_transpile(src, src_len, module_name, &jsx_tmp, &jsx_cap, &jsx_len,
@@ -977,6 +976,9 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     static constexpr char bootstrap[] =
         "globalThis.__frag=Symbol('frag');"
         "globalThis.__inlay_hm=Object.create(null);globalThis.__inlay_eb_map=Object.create(null);"
+        "const hmrState=Object.create(null);"
+        "Object.defineProperty(globalThis,'__inlay_hmr_state',{value:hmrState});"
+        "globalThis.__inlay_hmr_seed=null;"
         "globalThis.__inlay_anon=new WeakMap();globalThis.__inlay_anon_id=0;"
         "globalThis.__inlay_stk=[];globalThis.__inlay_has_hm=false;"
         "globalThis.__inlay_seen=Object.create(null);globalThis.__inlay_fx=[];globalThis.__inlay_dirty=false;"
@@ -985,7 +987,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_seen.__root=globalThis.__inlay_visit=1;};"
         "globalThis.__inlay_commit=()=>{if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
         "let any=false;for(const k in hm){if(!seen[k]){const a=hm[k];for(let j=0;j<a.length;++j){"
-        "const sl=a[j];if(sl&&sl.__fx&&typeof sl.cl==='function'){try{sl.cl();}catch(_){}}}delete hm[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
+        "const sl=a[j];if(sl&&sl.__fx&&typeof sl.cl==='function'){try{sl.cl();}catch(_){}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
         "globalThis.__inlay_has_hm=any;}const fx=globalThis.__inlay_fx;if(!fx.length)return;"
         "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j){const r=fx[j];if(typeof r.cl==='function')r.cl();"
         "const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}};"
@@ -1022,7 +1024,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "progress:1,slider:1,divider:1,image:1,modal:1,popover:1,tooltip:1,split:1,virtualList:1,table:1,tree:1,"
         "menu:1,contextMenu:1,skeleton:1,dockSpace:1,dockPane:1,sheet:1,hoverCard:1,radioGroup:1,toggleGroup:1,"
         "colorPicker:1,viewZone:1,diffView:1,presence:1,tab:1,select:1,selectTrigger:1,option:1,menuItem:1,"
-        "menuSeparator:1,tableHeader:1,tableRow:1,tableCell:1,inputGroup:1,swipeable:1,selectionGroup:1};"
+        "menuSeparator:1,tableHeader:1,tableRow:1,tableCell:1,inputGroup:1,swipeable:1,selectionGroup:1,"
+        "safeArea:1,pullToRefresh:1,bottomTabBar:1,navigationStack:1};"
         "const G=globalThis;"
         "let cvCache=null;"
         "const getCv=()=>{if(cvCache)return cvCache;const cv=m('canvas');"
@@ -1045,6 +1048,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "return undefined;}});"
         "Object.defineProperty(G,'Canvas',{configurable:true,enumerable:true,get:getCv,set(v){Object.defineProperty(G,'Canvas',{value:v,writable:true,configurable:true,enumerable:true});}});"
         "G.Swipeable='swipeable';G.SelectionGroup='selectionGroup';"
+        "G.SafeArea='safeArea';G.PullToRefresh='pullToRefresh';"
+        "G.BottomTabBar='bottomTabBar';G.NavigationStack='navigationStack';"
         "G.CanvasLine='canvas-line';G.CanvasPolyline='canvas-polyline';G.CanvasArea='canvas-area';"
         "G.CanvasBezier='canvas-bezier';G.CanvasPath='canvas-path';G.CanvasPolygon='canvas-polygon';"
         "G.CanvasRing='canvas-ring';G.CanvasRect='canvas-rect';G.CanvasCircle='canvas-circle';"
@@ -1072,10 +1077,13 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "const hm=G.__inlay_hm;let a=hm[f.k];if(!a){a=hm[f.k]=[];G.__inlay_has_hm=true;}return[a,f.i++];};"
         "const same=(a,b)=>{if(!a||!b||a.length!==b.length)return false;"
         "for(let j=0;j<a.length;++j)if(!Object.is(a[j],b[j]))return false;return true;};"
-        "G.useState=init=>{const[a,i]=slot();if(i>=a.length)a[i]=typeof init==='function'?init():init;"
-        "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo;"
+        "G.useState=init=>{const[a,i]=slot();"
+        "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo,k=frame?frame.k:'__root';"
+        "let saved=hmrState[k];if(!saved)saved=hmrState[k]=Object.create(null);"
+        "if(i>=a.length){const seed=G.__inlay_hmr_seed&&G.__inlay_hmr_seed[k];"
+        "saved[i]=a[i]=seed&&i in seed?seed[i]:(typeof init==='function'?init():init);}"
         "return[a[i],v=>{const n=typeof v==='function'?v(a[i]):v;"
-        "if(!Object.is(a[i],n)){a[i]=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}}];};"
+        "if(!Object.is(a[i],n)){saved[i]=a[i]=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}}];};"
         "G.useReducer=(reducer,initArg,init)=>{const[a,i]=slot();"
         "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo;"
         "if(i>=a.length){const st=typeof init==='function'?init(initArg):initArg;"
@@ -1111,6 +1119,16 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         R"JS(
         (() => {
             const G = globalThis;
+            // These helpers must run on each render that visits a memoized component.
+            for (const name of ['getSafeArea', 'useSafeArea', 'getKeyboardInset', 'useKeyboardInset', 'useBackHandler']) {
+                const helper = G[name];
+                G[name] = (...args) => {
+                    const stack = G.__inlay_stk;
+                    const frame = stack[stack.length - 1];
+                    for (let m = frame && frame.memo; m; m = m.parent) m.usesMobileHooks = true;
+                    return helper(...args);
+                };
+            }
             const readCtxVal = (map, c) => (map && (c.__ctxId in map)) ? map[c.__ctxId] : c.defaultValue;
             function equalProps(a, b) {
                 const keys = Object.keys(a);
@@ -1134,7 +1152,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     const collect = G.__inlay_collect;
                     cache.parent = frame.memo;
                     const ctxMatch = !cache.ctxs || cache.ctxs.every(e => Object.is(readCtxVal(frame.ctx, e.c), e.v));
-                    if (cache.component === component && !cache.dirty && ctxMatch && equal(cache.props, props)) {
+                    if (cache.component === component && !cache.dirty && !cache.usesMobileHooks &&
+                        ctxMatch && equal(cache.props, props)) {
                         for (const key of cache.scopes) {
                             G.__inlay_seen[key] = ++G.__inlay_visit;
                             if (collect) collect.push(key);
@@ -1150,6 +1169,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     cache.component = null;
                     cache.dirty = false;
                     cache.ctxs = null;
+                    cache.usesMobileHooks = false;
                     frame.memo = cache;
                     const scopes = [];
                     G.__inlay_collect = scopes;
@@ -1286,7 +1306,93 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     return !JS_HasException(s->js);
 }
 
-static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr) {
+static JSAtom transfer_hook_key(JSContext* from, JSContext* to, JSAtom atom) {
+    size_t length = 0u;
+    const char* text = JS_AtomToCStringLen(from, &length, atom);
+    if (!text) return JS_ATOM_NULL;
+    const JSAtom key = JS_NewAtomLen(to, text, length);
+    JS_FreeCString(from, text);
+    return key;
+}
+
+static bool copy_hook_slots(InlaySurface* live, InlaySurface* staged, JSValueConst from, JSValueConst to,
+                            size_t& remaining) {
+    JSPropertyEnum* props = nullptr;
+    uint32_t count = 0u;
+    if (JS_GetOwnPropertyNames(live->js, &props, &count, from, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+        return false;
+    bool ok = true;
+    for (uint32_t i = 0u; i < count && ok; ++i) {
+        if (inlay_ui_interrupt(live->js, live)) { ok = false; break; }
+        const JSValue value = JS_GetProperty(live->js, from, props[i].atom);
+        size_t size = 0u;
+        uint8_t* bytes = JS_IsException(value) ? nullptr :
+            JS_WriteObject(live->js, &size, value, JS_WRITE_OBJ_REFERENCE);
+        JS_FreeValue(live->js, value);
+        if (!bytes) {
+            // Functions and other VM-local values are initialized by the candidate.
+            JS_FreeValue(live->js, JS_GetException(live->js));
+            continue;
+        }
+        const JSAtom key = size <= remaining ? transfer_hook_key(live->js, staged->js, props[i].atom) : JS_ATOM_NULL;
+        if (key != JS_ATOM_NULL) {
+            const JSValue copy = JS_ReadObject(staged->js, bytes, size, JS_READ_OBJ_REFERENCE);
+            ok = !JS_IsException(copy) && JS_DefinePropertyValue(staged->js, to, key, copy, JS_PROP_C_W_E) >= 0;
+            JS_FreeAtom(staged->js, key);
+            remaining -= size;
+        } else {
+            ok = false;
+        }
+        js_free(live->js, bytes);
+    }
+    JS_FreePropertyEnum(live->js, props, count);
+    return ok;
+}
+
+static bool seed_hmr_hooks(InlaySurface* live, InlaySurface* staged) {
+    const bool was_timed_out = live->timed_out;
+    live->deadline = staged->deadline;
+    const JSValue global = JS_GetGlobalObject(live->js);
+    const JSValue state = JS_GetPropertyStr(live->js, global, "__inlay_hmr_state");
+    JS_FreeValue(live->js, global);
+    const JSValue seed = JS_NewObjectProto(staged->js, JS_NULL);
+    JSPropertyEnum* components = nullptr;
+    uint32_t count = 0u;
+    bool ok = !JS_IsException(seed) && !JS_IsException(state);
+    if (ok && JS_IsObject(state)) {
+        ok = JS_GetOwnPropertyNames(live->js, &components, &count, state,
+                                    JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) >= 0;
+    }
+    size_t remaining = live->desc.max_state_bytes;
+    for (uint32_t i = 0u; i < count && ok; ++i) {
+        const JSValue slots = JS_GetProperty(live->js, state, components[i].atom);
+        const JSValue dest = JS_NewObjectProto(staged->js, JS_NULL);
+        const JSAtom key = transfer_hook_key(live->js, staged->js, components[i].atom);
+        ok = key != JS_ATOM_NULL && !JS_IsException(dest) && JS_IsObject(slots) &&
+            copy_hook_slots(live, staged, slots, dest, remaining) &&
+            JS_DefinePropertyValue(staged->js, seed, key, JS_DupValue(staged->js, dest), JS_PROP_C_W_E) >= 0;
+        JS_FreeAtom(staged->js, key);
+        JS_FreeValue(staged->js, dest);
+        JS_FreeValue(live->js, slots);
+    }
+    if (components) JS_FreePropertyEnum(live->js, components, count);
+    JS_FreeValue(live->js, state);
+    if (JS_HasException(live->js)) JS_FreeValue(live->js, JS_GetException(live->js));
+    ok = ok && !live->timed_out;
+    live->timed_out = was_timed_out;
+    live->deadline = 0u;
+    if (ok) {
+        const JSValue target = JS_GetGlobalObject(staged->js);
+        ok = JS_SetPropertyStr(staged->js, target, "__inlay_hmr_seed", JS_DupValue(staged->js, seed)) >= 0;
+        JS_FreeValue(staged->js, target);
+    }
+    JS_FreeValue(staged->js, seed);
+    if (!ok && !JS_HasException(staged->js)) JS_ThrowInternalError(staged->js, "Unable to migrate useState during reload");
+    return ok;
+}
+
+static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr,
+                        RegisteredModuleSet* bundle) {
     static constexpr char prefix[] = "(function(){";
     static constexpr char suffix[] =
         "\n;return {render:typeof render==='function'?render:undefined,onEvent:typeof "
@@ -1352,9 +1458,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     st->streams = s->streams;
     st->stream_count = s->stream_count;
     st->stream_cap = s->stream_cap;
-    staged->modules = live_ext->modules;
-    staged->module_count = live_ext->module_count;
-    staged->module_cap = live_ext->module_cap;
+    staged->modules = bundle ? bundle->modules : live_ext->modules;
+    staged->module_count = bundle ? bundle->count : live_ext->module_count;
+    staged->module_cap = bundle ? bundle->cap : live_ext->module_cap;
     st->vlist_cache = s->vlist_cache;
     st->vlist_cache_count = s->vlist_cache_count;
     st->vlist_cache_cap = s->vlist_cache_cap;
@@ -1517,8 +1623,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     live_ext->validating_candidate = true;
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(st, 4.0);
+    bool ok = !is_hmr || !s->loaded || seed_hmr_hooks(s, st);
     const JSValue global = JS_GetGlobalObject(st->js);
-    bool ok = !JS_HasException(st->js) && inlay_ui_install_state(st, global);
+    ok = ok && !JS_HasException(st->js) && inlay_ui_install_state(st, global);
     JS_FreeValue(st->js, global);
     if (ok) {
         if (is_module) {
@@ -1537,6 +1644,11 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         }
     }
     if (ok && !JS_HasException(st->js)) ok = inlay_ui_rebuild(st, true);
+    if (ok && is_hmr) {
+        const JSValue target = JS_GetGlobalObject(st->js);
+        ok = JS_SetPropertyStr(st->js, target, "__inlay_hmr_seed", JS_NULL) >= 0;
+        JS_FreeValue(st->js, target);
+    }
     const bool completed = inlay_ui_finish_tick(st, start) && ok && !st->stats.has_error && !st->timed_out;
     live_ext->validating_candidate = false;
     s->running = false;
@@ -1604,6 +1716,12 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     // Move validated VM, atoms, and atomically commit RebuildTreePools + timers/memo/source/state.
     s->runtime = st->runtime;           st->runtime = nullptr;
     s->js = st->js;                     st->js = nullptr;
+    s->back_handlers = st->back_handlers;
+    s->back_handler_count = st->back_handler_count;
+    st->back_handler_count = 0u;
+    s->reads_mobile_insets = st->reads_mobile_insets;
+    s->last_safe_area = st->last_safe_area;
+    s->last_keyboard_inset = st->last_keyboard_inset;
     live_ext->atom_memo_key = staged->atom_memo_key; staged->atom_memo_key = JS_ATOM_NULL;
     live_ext->atom_memo_rev = staged->atom_memo_rev; staged->atom_memo_rev = JS_ATOM_NULL;
     live_ext->atom_eb_key = staged->atom_eb_key;     staged->atom_eb_key = JS_ATOM_NULL;
@@ -1665,6 +1783,14 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     s->state_dirty = false;
     live_ext->reload_error = false;
 
+    if (bundle) {
+        RegisteredModuleSet old = {live_ext->modules, live_ext->module_count, live_ext->module_cap};
+        live_ext->modules = bundle->modules;
+        live_ext->module_count = bundle->count;
+        live_ext->module_cap = bundle->cap;
+        *bundle = {};
+        inlay_ui_free_modules(old);
+    }
     inlay_ui_commit_storage_stage(s, st);
     inlay_ui_commit_host_effects(s, st);
     destroy_staged();
@@ -1672,8 +1798,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     return true;
 }
 
-bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
-    const char* filename = s->path[0] ? s->path : "<surface>";
+static bool load_script(InlaySurface* s, EtchStr script, const char* filename, bool is_hmr,
+                        bool pretranspiled, RegisteredModuleSet* bundle) {
     EtchStr effective = script;
 
     if (s->state_dirty && s->js && s->loaded && !s->stats.has_error && !s->pending_state) {
@@ -1681,7 +1807,7 @@ bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
     }
 
     // Transpile JSX cleanly when enabled (zero-copy fast-path if no JSX candidate).
-    if (!s->desc.disable_jsx && script.length > 0u) {
+    if (!pretranspiled && !s->desc.disable_jsx && script.length > 0u) {
         char jsx_err[1024] = {};
         size_t jsx_len = 0u;
         if (!inlay_jsx_transpile(script.chars, script.length, filename,
@@ -1697,11 +1823,156 @@ bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
         }
     }
 
-    return load_staged(s, effective, filename, is_hmr);
+    return load_staged(s, effective, filename, is_hmr, bundle);
+}
+
+bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
+    return load_script(s, script, s->path[0] ? s->path : "<surface>", is_hmr, false, nullptr);
 }
 
 
+static uint32_t bundle_u32(const unsigned char* bytes) noexcept {
+    return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8u) |
+           (uint32_t(bytes[2]) << 16u) | (uint32_t(bytes[3]) << 24u);
+}
+
+static bool bundle_utf8(EtchStr text) noexcept {
+    if (std::memchr(text.chars, '\0', text.length)) return false;
+    const char* p = text.chars;
+    size_t left = text.length;
+    while (left) {
+        const char* start = p;
+        if (SDL_StepUTF8(&p, &left) == SDL_INVALID_UNICODE_CODEPOINT &&
+            (p - start != 3 || std::memcmp(start, "\xef\xbf\xbd", 3u) != 0)) return false;
+    }
+    return true;
+}
+
+static bool bundle_name(EtchStr name) noexcept {
+    if (!name.length || name.length > inlay_bundle::max_name_bytes || !bundle_utf8(name)) return false;
+    uint32_t start = 0u;
+    for (uint32_t i = 0u; i <= name.length; ++i) {
+        if (i < name.length && name.chars[i] != '/') {
+            if (name.chars[i] == '\\' || name.chars[i] == ':' ||
+                static_cast<unsigned char>(name.chars[i]) < 0x20u) return false;
+            continue;
+        }
+        const uint32_t len = i - start;
+        if (!len || (len == 1u && name.chars[start] == '.') ||
+            (len == 2u && std::memcmp(name.chars + start, "..", 2u) == 0)) return false;
+        start = i + 1u;
+    }
+    return true;
+}
+
+static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModuleSet& modules,
+                         EtchStr& entry, char* entry_name, bool& pretranspiled) {
+    using namespace inlay_bundle;
+    if (size < header_bytes || size > max_bundle_bytes || std::memcmp(bytes, "INLB", 4u) != 0 ||
+        bundle_u32(bytes + 4u) != version) return false;
+    const uint32_t flags = bundle_u32(bytes + 8u);
+    const uint32_t count = bundle_u32(bytes + 12u);
+    const uint32_t entry_index = bundle_u32(bytes + 16u);
+    if ((flags & ~inlay_bundle::pretranspiled) || count > max_modules || entry_index >= count) return false;
+    pretranspiled = (flags & inlay_bundle::pretranspiled) != 0u;
+    size_t offset = header_bytes;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (size - offset < record_bytes) return false;
+        const uint32_t name_len = bundle_u32(bytes + offset);
+        const uint32_t source_len = bundle_u32(bytes + offset + 4u);
+        const uint32_t mod_flags = bundle_u32(bytes + offset + 8u);
+        offset += record_bytes;
+        if (mod_flags || name_len > size - offset || source_len > max_source_bytes ||
+            source_len > size - offset - name_len) return false;
+        const EtchStr name = {reinterpret_cast<const char*>(bytes + offset), name_len, false};
+        offset += name_len;
+        const EtchStr source = {reinterpret_cast<const char*>(bytes + offset), source_len, false};
+        offset += source_len;
+        if (!bundle_name(name) || !bundle_utf8(source) || inlay_ui_equal(name, entry_name)) return false;
+        if (i == entry_index) {
+            for (uint32_t j = 0u; j < modules.count; ++j) {
+                if (inlay_ui_equal(name, modules.modules[j].name)) return false;
+            }
+            std::memcpy(entry_name, name.chars, name.length);
+            entry = source;
+        } else {
+            const uint32_t before = modules.count;
+            if (!inlay_ui_register_module(modules, name, source, pretranspiled) || modules.count == before)
+                return false;
+        }
+    }
+    return offset == size;
+}
+
 extern "C" {
+
+INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, size_t size_bytes) {
+    if (!s || s->running || s->drawing || !bytes) return false;
+    RegisteredModuleSet modules = {};
+    EtchStr entry = {};
+    char name[inlay_bundle::max_name_bytes + 1u] = {};
+    bool pretranspiled = false;
+    if (!parse_bundle(static_cast<const unsigned char*>(bytes), size_bytes, modules, entry, name, pretranspiled)) {
+        inlay_ui_free_modules(modules);
+        inlay_ui_record_reload_error(s, "Invalid Inlay bundle");
+        return false;
+    }
+    const uint64_t start = SDL_GetPerformanceCounter();
+    const bool reloading = s->loaded;
+    const bool ok = load_script(s, entry, name, reloading, pretranspiled, &modules);
+    inlay_ui_free_modules(modules);
+    if (reloading) {
+        ++s->stats.reloads;
+        s->stats.last_reload_ms = double(SDL_GetPerformanceCounter() - start) * 1000.0 / s->frequency;
+        s->stats.last_reload_total_ms = s->stats.last_reload_ms;
+    }
+    return ok;
+}
+
+INLAY_API bool inlay_surface_load_bundle_file(InlaySurface* s, const char* path) {
+    if (!s || s->running || s->drawing || !path || !path[0]) return false;
+    SDL_IOStream* io = SDL_IOFromFile(path, "rb");
+    if (!io) {
+        inlay_ui_record_reload_error(s, "Inlay bundle could not be opened");
+        return false;
+    }
+    const Sint64 size = SDL_GetIOSize(io);
+    void* bytes = size >= Sint64(inlay_bundle::header_bytes) && size <= Sint64(inlay_bundle::max_bundle_bytes)
+        ? SDL_malloc(static_cast<size_t>(size)) : nullptr;
+    const bool read = bytes && SDL_ReadIO(io, bytes, static_cast<size_t>(size)) == static_cast<size_t>(size);
+    SDL_CloseIO(io);
+    if (!read) inlay_ui_record_reload_error(s, "Inlay bundle could not be read");
+    const bool ok = read && inlay_surface_load_bundle(s, bytes, static_cast<size_t>(size));
+    SDL_free(bytes);
+    return ok;
+}
+
+INLAY_API uint32_t inlay_transpile_tsx(EtchStr source, EtchStr filename, char* out_buf, uint32_t cap,
+                                     char* err_buf, uint32_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if ((source.length && !source.chars) || source.length > kMaxScriptBytes ||
+        (filename.length && !filename.chars) || filename.length > 1023u || (!out_buf && cap)) {
+        if (err_buf && err_cap) SDL_strlcpy(err_buf, "Invalid transpiler arguments", err_cap);
+        return UINT32_MAX;
+    }
+    char name[1024] = {};
+    if (filename.length) std::memcpy(name, filename.chars, filename.length);
+    char* transformed = nullptr;
+    size_t transformed_cap = 0u;
+    size_t length = 0u;
+    const bool ok = inlay_jsx_transpile(source.chars, source.length, name, &transformed, &transformed_cap,
+                                        &length, err_buf, err_cap);
+    if (!transformed) length = source.length;
+    if (ok && out_buf && cap > length) {
+        if (length) std::memmove(out_buf, transformed ? transformed : source.chars, length);
+        out_buf[length] = '\0';
+    } else if (out_buf && cap) {
+        out_buf[0] = '\0';
+    }
+    SDL_free(transformed);
+    return ok ? static_cast<uint32_t>(length) : UINT32_MAX;
+}
+
 INLAY_API bool inlay_surface_enable_hmr(InlaySurface* s, const char* path) {
     if (!s || s->running || s->drawing || !path || std::strlen(path) >= sizeof(s->path)) return false;
     std::memcpy(s->path, path, std::strlen(path) + 1u);

@@ -1,0 +1,128 @@
+name: Inlay Mobile & Desktop CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    name: Apple iOS Simulator (arm64, Metal, WKWebView Portal)
+    runs-on: macos-14
+    env:
+      SDL_RELEASE: release-3.4.22
+      HB_RELEASE: "10.4.0"
+    steps:
+      - name: Checkout Inlay
+        uses: actions/checkout@v4
+        with:
+          path: Inlay
+
+      - name: Checkout Etch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Etch
+          path: Etch
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Build SDL3 & HarfBuzz for iOS Simulator (arm64)
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          PREFIX="${{ runner.temp }}/ios-sim-deps"
+          git clone --depth 1 --branch "$SDL_RELEASE" https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DSDL_STATIC=ON -DSDL_SHARED=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "${{ runner.temp }}/sdl3-ios" --parallel
+          cmake --install "${{ runner.temp }}/sdl3-ios"
+
+          git clone --depth 1 --branch "$HB_RELEASE" https://github.com/harfbuzz/harfbuzz.git "${{ runner.temp }}/hb-src"
+          cmake -S "${{ runner.temp }}/hb-src" -B "${{ runner.temp }}/hb-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
+            -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
+          cmake --build "${{ runner.temp }}/hb-ios" --parallel
+          cmake --install "${{ runner.temp }}/hb-ios"
+
+      - name: Build Inlay + iOS App Bundle (Simulator arm64)
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          cmake -S Inlay/platforms/ios -B build-inlay-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/ios-sim-deps"
+          cmake --build build-inlay-ios --parallel
+
+  android:
+    name: Android NDK (${{ matrix.abi }}, Inlay + Etch + WebView Portal)
+    runs-on: ubuntu-24.04
+    env:
+      SDL_RELEASE: release-3.4.22
+      HB_RELEASE: "10.4.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - name: Checkout Inlay
+        uses: actions/checkout@v4
+        with:
+          path: Inlay
+
+      - name: Checkout Etch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Etch
+          path: Etch
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Setup Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+          add-to-path: false
+
+      - name: Build SDL3 & HarfBuzz + Inlay + Etch for Android (${{ matrix.abi }})
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake"
+          PREFIX="${{ runner.temp }}/android-deps-${{ matrix.abi }}"
+          git clone --depth 1 --branch "$SDL_RELEASE" https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "${{ runner.temp }}/sdl3-build" --parallel
+          cmake --install "${{ runner.temp }}/sdl3-build"
+
+          git clone --depth 1 --branch "$HB_RELEASE" https://github.com/harfbuzz/harfbuzz.git "${{ runner.temp }}/hb-src"
+          cmake -S "${{ runner.temp }}/hb-src" -B "${{ runner.temp }}/hb-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
+            -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
+          cmake --build "${{ runner.temp }}/hb-build" --parallel
+          cmake --install "${{ runner.temp }}/hb-build"
+
+          cmake -S Inlay -B build-inlay-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PREFIX}" \
+            -DINLAY_BUILD_TESTS=OFF -DINLAY_BUILD_EXAMPLES=OFF -DINLAY_BUILD_TOOLS=OFF \
+            -DINLAY_INSTALL=OFF -DETCH_COMPILE_SHADERS=OFF
+          cmake --build build-inlay-android --parallel

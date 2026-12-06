@@ -366,7 +366,8 @@ typedef enum InlayUiKind {
  INLAY_UI_CANVAS, INLAY_UI_CANVAS_LINE, INLAY_UI_CANVAS_POLYLINE, INLAY_UI_CANVAS_AREA,
  INLAY_UI_CANVAS_BEZIER, INLAY_UI_CANVAS_PATH, INLAY_UI_CANVAS_POLYGON, INLAY_UI_CANVAS_RING,
  INLAY_UI_CANVAS_RECT, INLAY_UI_CANVAS_CIRCLE, INLAY_UI_CANVAS_TEXT, INLAY_UI_CANVAS_ICON,
- INLAY_UI_SWIPEABLE, INLAY_UI_SELECTION_GROUP
+ INLAY_UI_SWIPEABLE, INLAY_UI_SELECTION_GROUP,
+ INLAY_UI_SAFE_AREA, INLAY_UI_PULL_TO_REFRESH, INLAY_UI_BOTTOM_TAB_BAR, INLAY_UI_NAVIGATION_STACK
 } InlayUiKind;
 typedef struct InlayUiNode {InlayUiKind kind;uint32_t id,first_child,next_sibling;EtchStr text;} InlayUiNode;
 typedef struct InlaySurfaceViewDesc {
@@ -458,6 +459,15 @@ INLAY_API InlaySurfaceViewDesc inlay_surface_view_desc_default(void);
 INLAY_API InlaySurface* inlay_surface_create(EtchContext*,const InlaySurfaceDesc*);
 INLAY_API void inlay_surface_destroy(InlaySurface*);
 INLAY_API bool inlay_surface_set_script(InlaySurface*,EtchStr script);
+/* Load a complete bundle on the surface thread. Failed loads preserve the active VM and module catalog. */
+INLAY_API bool inlay_surface_load_bundle(InlaySurface*,const void* bytes,size_t size_bytes);
+INLAY_API bool inlay_surface_load_bundle_file(InlaySurface*,const char* path);
+/* Call between frames. Aggressive trim drops derived caches while preserving script state. */
+INLAY_API void inlay_surface_trim_memory(InlaySurface*,bool aggressive);
+/* Returns bytes excluding NUL, or UINT32_MAX on error. Use NULL/0 to query the required length.
+   Output is written only if cap exceeds the returned length. */
+INLAY_API uint32_t inlay_transpile_tsx(EtchStr source,EtchStr filename,char* out_buf,uint32_t cap,
+                                     char* err_buf,uint32_t err_cap);
 INLAY_API bool inlay_surface_set_state_json(InlaySurface*,EtchStr json);
 INLAY_API EtchStr inlay_surface_state_json(const InlaySurface*);
 INLAY_API bool inlay_surface_bind_action(InlaySurface*,EtchStr name,InlayActionFn,void* user_data);
@@ -674,6 +684,8 @@ INLAY_API bool inlay_image_loader_request_file(InlayImageLoader*,EtchStr key,con
 INLAY_API bool inlay_image_loader_request_memory(InlayImageLoader*,EtchStr key,const void* data,size_t size_bytes,bool srgb);
 INLAY_API void inlay_image_loader_cancel(InlayImageLoader*,EtchStr key);
 INLAY_API uint32_t inlay_image_loader_poll(InlayImageLoader*,uint32_t max_uploads);
+/* Evicts ready textures on the UI thread between frames. */
+INLAY_API void inlay_image_loader_trim_memory(InlayImageLoader*,size_t target_vram_bytes);
 INLAY_API InlayImageLoadStatus inlay_image_loader_status(const InlayImageLoader*,EtchStr key);
 INLAY_API uint32_t inlay_image_loader_epoch(const InlayImageLoader*);
 INLAY_API bool inlay_image_loader_resolve(EtchStr src,InlayImageResult* out,void* loader_user_data);
@@ -841,6 +853,26 @@ typedef struct InlayPortalMacOSOptions {
 } InlayPortalMacOSOptions;
 INLAY_API InlayPortalMacOSOptions inlay_portal_macos_options_default(void);
 INLAY_API const InlayPortalBackendVTable* inlay_portal_macos_backend(void);
+
+typedef struct InlayPortalIosOptions {
+ uint32_t struct_size;
+ void* parent_uiview; /* UIView or UIWindow. NULL uses the key window. */
+ const char* user_data_path; /* Reserved. WKWebView uses its default website data store. */
+ bool transparent_background;
+ bool allows_inline_media_playback;
+} InlayPortalIosOptions;
+INLAY_API InlayPortalIosOptions inlay_portal_ios_options_default(void);
+INLAY_API const InlayPortalBackendVTable* inlay_portal_ios_backend(void);
+
+typedef struct InlayPortalAndroidOptions {
+ uint32_t struct_size;
+ void* android_activity_jobject; /* Activity reference. NULL uses SDL's Activity. */
+ const char* user_data_path; /* Optional Android WebView data-directory suffix on API 28+. */
+ bool transparent_background;
+ bool enable_dom_storage;
+} InlayPortalAndroidOptions;
+INLAY_API InlayPortalAndroidOptions inlay_portal_android_options_default(void);
+INLAY_API const InlayPortalBackendVTable* inlay_portal_android_backend(void);
 typedef struct InlayPortalGtkOptions {
  uint32_t struct_size;
  void* parent_gtk_widget;

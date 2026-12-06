@@ -534,6 +534,130 @@ bool str_eq(EtchStr s, const char *lit) {
     return s.chars && s.length == n && !std::memcmp(s.chars, lit, n);
 }
 
+bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    auto* surface = inlay_surface_create(ctx, &desc);
+    if (!check(surface != nullptr, "bundle surface")) return false;
+    const auto module = ETCH_STR_LIT("export const label: string = 'Bundle';");
+    const auto first = ETCH_STR_LIT(
+        "import {label} from '../value';\n"
+        "export function render(){const [n]=useState(7);return <Text>{label+':'+n}</Text>;}");
+    const auto next = ETCH_STR_LIT(
+        "import {label} from '../value';\n"
+        "export function render(){const [n]=useState(99);return <Text>{label+' updated:'+n}</Text>;}");
+    unsigned char bytes[2048] = {};
+    size_t used = 0u;
+    const auto put_u32 = [&](uint32_t val) {
+        for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+            bytes[used++] = static_cast<unsigned char>(val >> shift);
+        }
+    };
+    const auto put_module = [&](const char* name, EtchStr script) {
+        const auto n = static_cast<uint32_t>(std::strlen(name));
+        put_u32(n);
+        put_u32(script.length);
+        put_u32(0u);
+        std::memcpy(bytes + used, name, n);
+        used += n;
+        std::memcpy(bytes + used, script.chars, script.length);
+        used += script.length;
+    };
+    const auto pack = [&](bool compiled, EtchStr helper, EtchStr app) {
+        std::memcpy(bytes, "INLB", 4u);
+        used = 4u;
+        put_u32(1u);
+        put_u32(compiled ? 1u : 0u);
+        put_u32(2u);
+        put_u32(1u);
+        put_module("value.ts", helper);
+        put_module("src/app.tsx", app);
+    };
+    const auto rendered = [&](const char* expect) {
+        uint32_t count = 0u;
+        const auto* nodes = inlay_surface_nodes(surface, &count);
+        return count == 1u && str_eq(nodes[0].text, expect);
+    };
+
+    char js[512] = {}, helper[128] = {}, error[256] = {};
+    const auto filename = ETCH_STR_LIT("src/app.tsx");
+    const auto js_size = inlay_transpile_tsx(next, filename, js, sizeof(js), error, sizeof(error));
+    const auto helper_size = inlay_transpile_tsx(module, ETCH_STR_LIT("value.ts"), helper, sizeof(helper), error, sizeof(error));
+    bool ok = check(js_size < sizeof(js) && helper_size < sizeof(helper) &&
+                    js_size == inlay_transpile_tsx(next, filename, nullptr, 0u, nullptr, 0u) &&
+                    std::strstr(js, "<Text>") == nullptr && std::strstr(helper, ": string") == nullptr,
+                    "public transpiler lowers JSX and TypeScript and reports size");
+    ok &= check(inlay_transpile_tsx(ETCH_STR_LIT("<Text>"), filename, js + 400u, 32u, error, sizeof(error)) ==
+                UINT32_MAX && error[0], "public transpiler diagnoses malformed JSX");
+    pack(false, module, first);
+    ok &= check(inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle:7"),
+                "raw bundle resolves parent-relative import and renders");
+    const auto ticks_before_trim = inlay_surface_stats(surface).js_ticks;
+    inlay_surface_trim_memory(surface, false);
+    inlay_surface_trim_memory(surface, true);
+    ok &= check(rendered("Bundle:7") && inlay_surface_stats(surface).js_ticks == ticks_before_trim,
+                "trim retains the active tree without a JS render tick");
+
+    if (js_size < sizeof(js) && helper_size < sizeof(helper)) {
+        pack(true, {helper, helper_size, true}, {js, js_size, true});
+        ok &= check(inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle updated:7"),
+                    "pretranspiled bundle reload retains existing useState");
+        ok &= check(!inlay_surface_load_bundle(surface, bytes, used - 1u) && rendered("Bundle updated:7"),
+                    "truncated bundle preserves the live surface");
+        bytes[16] = 2u;
+        ok &= check(!inlay_surface_load_bundle(surface, bytes, used), "bundle rejects invalid entry index");
+        bytes[16] = 1u;
+        bytes[20] = 255u;
+        ok &= check(!inlay_surface_load_bundle(surface, bytes, used), "bundle rejects oversized module name");
+        pack(false, ETCH_STR_LIT("export const label = 'Rejected';"),
+             ETCH_STR_LIT("export function render() { throw Error('reject candidate'); }"));
+        ok &= check(!inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle updated:7"),
+                    "failed evaluation preserves the live bundle");
+        ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "import {label} from './value'; export function render(){return ui.text(label);}")) &&
+                    rendered("Bundle"), "failed bundle leaves previous module catalog available");
+    }
+    inlay_surface_destroy(surface);
+    return ok;
+}
+
+bool test_image_loader_trim(EtchContext* ctx) {
+    constexpr unsigned char image[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+        0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const auto a = ETCH_STR_LIT("a");
+    const auto b = ETCH_STR_LIT("b");
+    auto* loader = inlay_image_loader_create(ctx, nullptr);
+    if (!check(loader != nullptr, "image loader for trim")) return false;
+    bool ok = check(inlay_image_loader_request_memory(loader, a, image, sizeof(image), false) &&
+                    inlay_image_loader_request_memory(loader, b, image, sizeof(image), false),
+                    "queue textures for trim");
+    const uint64_t deadline = SDL_GetTicks() + 2000u;
+    while ((inlay_image_loader_status(loader, a) == INLAY_IMAGE_STATUS_LOADING ||
+            inlay_image_loader_status(loader, b) == INLAY_IMAGE_STATUS_LOADING) &&
+           SDL_GetTicks() < deadline) {
+        inlay_image_loader_poll(loader, 2u);
+        SDL_Delay(1u);
+    }
+
+    InlayImageResult image_result = {};
+    ok &= check(inlay_image_loader_status(loader, b) == INLAY_IMAGE_STATUS_READY &&
+                inlay_image_loader_resolve(a, &image_result, loader), "two ready textures and one recent hit");
+    const auto before = inlay_image_loader_epoch(loader);
+    inlay_image_loader_trim_memory(loader, 4u);
+    ok &= check(inlay_image_loader_status(loader, a) == INLAY_IMAGE_STATUS_READY &&
+                inlay_image_loader_status(loader, b) == INLAY_IMAGE_STATUS_IDLE &&
+                inlay_image_loader_epoch(loader) != before, "trim evicts least-recently-used ready texture");
+    inlay_image_loader_trim_memory(loader, 0u);
+    ok &= check(inlay_image_loader_status(loader, a) == INLAY_IMAGE_STATUS_IDLE,
+                "zero VRAM target drops remaining ready texture");
+    inlay_image_loader_destroy(loader);
+    return ok;
+}
+
 bool test_hmr_storage(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* path) {
     struct HostStorage {
         InlaySurface* surface;
@@ -6606,6 +6730,256 @@ bool test_passive_children_icons_and_bubbling(EtchContext *ctx, const InlaySurfa
     inlay_surface_destroy(s);
     return ok;
 }
+bool test_mobile_declarative_ui(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    auto* surface = inlay_surface_create(ctx, &desc);
+    if (!surface) return false;
+    bool ok = true;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("mobile-wave3");
+    view.width_px = 390.f;
+    view.height_px = 500.f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 390u;
+    frame.viewport_h = 500u;
+    const auto step = [&](float dt = 0.016f) {
+        frame.dt_seconds = dt;
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(surface, &view);
+        const bool consumed = !etch_back_button_pressed(ctx);
+        etch_end_frame(ctx);
+        return consumed;
+    };
+    const auto load = [&](EtchStr script) {
+        const bool loaded = inlay_surface_set_script(surface, script);
+        if (!loaded) {
+            const auto err = inlay_surface_error(surface);
+            std::printf("Mobile script error: %.*s\n", int(err.length), err.chars);
+        }
+        return loaded;
+    };
+    const auto ticks = [&] { return inlay_surface_stats(surface).js_ticks; };
+    const auto eid = [&](const char* name) {
+        uint32_t count = 0u;
+        const auto* nodes = inlay_surface_nodes(surface, &count);
+        return find_surface_eid(nodes, count, view.id, name);
+    };
+    const auto bounds = [&](const char* name) { return etch_element_bounds(eid(name)); };
+    const auto state_has = [&](const char* fragment) {
+        const auto state = inlay_surface_state_json(surface);
+        return state.chars && std::strstr(state.chars, fragment);
+    };
+    const auto touch = [&](Uint32 type, float x, float y) {
+        SDL_Event event{};
+        event.type = type;
+        event.tfinger.touchID = 3u;
+        event.tfinger.fingerID = 4u;
+        event.tfinger.x = x / static_cast<float>(frame.viewport_w);
+        event.tfinger.y = y / static_cast<float>(frame.viewport_h);
+        event.tfinger.pressure = 1.f;
+        etch_process_event(ctx, &event);
+    };
+    const auto back = [&] {
+        SDL_Event event{};
+        event.type = SDL_EVENT_KEY_DOWN;
+        event.key.key = SDLK_AC_BACK;
+        etch_process_event(ctx, &event);
+        return step();
+    };
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_DESKTOP);
+    ok &= check(load(ETCH_STR_LIT(R"JS(
+export function render(s) {
+  return <Col cls="w-full">
+    <Col id="top" cls="pt-safe"><Box id="topChild" width={10} height={10}/></Col>
+    <Col id="bottom" cls="pb-safe"><Box width={10} height={10}/></Col>
+    <Col id="all" cls="p-safe"><Box id="allChild" width={10} height={10}/></Col>
+    <Col id="keyboard" cls="pb-keyboard"><Box width={10} height={10}/></Col>
+    <Box id="margin" cls="mb-keyboard" width={10} height={10}/>
+    <SafeArea id="safe" edges="top bottom" keyboard><Box id="safeChild" width={10} height={10}/></SafeArea>
+    <Button id="target" cls="touch-target w-[20px] h-[20px]">A</Button>
+    <Button id="fixed" height={28}>B</Button>
+    <Input id="email" type="email" capitalization="words" autocorrect={false} hideTouchHandles/>
+    <Button id="hold" width={120} height={44}
+      cls="bg-[#26364a] hover:bg-[#cc5522] hover:opacity-70 hover:scale-105"
+      onLongPress={() => { s.hold = (s.hold || 0) + 1; haptic('medium'); }}>Hold</Button>
+  </Col>;
+}
+)JS")), "mobile layout JSX");
+    step();
+    const auto before = ticks();
+    const auto hold = bounds("hold");
+    ok &= check(bounds("target").h < 44.f, "touch-target leaves desktop sizing alone");
+    frame.pointer_pos = {hold.x + 15.f, hold.y + 14.f};
+    for (int i = 0; i < 16; ++i) step();
+    ok &= check(!has_rect_prim(ctx, {0.f, 0.f, 390.f, 500.f}, 0xff4a3626u, 0u, false),
+                "mouse activates hover color and opacity");
+    frame.pointer_pos = etch_frame_desc_default().pointer_pos;
+    touch(SDL_EVENT_FINGER_DOWN, hold.x + 15.f, hold.y + 14.f);
+    step();
+    ok &= check(etch_pointer_state(ctx).kind == ETCH_POINTER_TOUCH, "touch pointer modality");
+    for (int i = 0; i < 4; ++i) step(0.09f);
+    ok &= check(ticks() == before, "touch hover and short hold stay native");
+    ok &= check(has_rect_prim(ctx, {0.f, 0.f, 390.f, 500.f}, 0xff4a3626u, 0u, false),
+                "hover color and opacity remain inactive during the touch hold");
+    step(0.10f);
+    ok &= check(state_has("\"hold\":1") && ticks() == before + 1u, "onLongPress fires once with haptic");
+    touch(SDL_EVENT_FINGER_UP, hold.x + 15.f, hold.y + 14.f);
+    step();
+    for (int i = 0; i < 16; ++i) step();
+    ok &= check(has_rect_prim(ctx, {0.f, 0.f, 390.f, 500.f}, 0xff4a3626u, 0u, false),
+                "touch suppresses hover, opacity and scale");
+    const auto before_insets = ticks();
+    const EtchSafeAreaInsets safe{21.f, 9.f, 16.f, 7.f};
+    etch_set_window_safe_area_override(ctx, &safe, nullptr);
+    etch_set_window_keyboard_insets(ctx, {0.f, 0.f, 43.f, 0.f}, nullptr);
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_TOUCH);
+    step();
+    step();
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1.f; };
+    ok &= check(near(bounds("topChild").y - bounds("top").y, safe.top) &&
+                near(bounds("bottom").h, 10.f + safe.bottom), "pt-safe and pb-safe use live insets");
+    ok &= check(near(bounds("all").h, 10.f + safe.top + safe.bottom) &&
+                near(bounds("allChild").x - bounds("all").x, safe.left) &&
+                near(bounds("all").w, 10.f + safe.left + safe.right), "p-safe applies four edges");
+    ok &= check(near(bounds("keyboard").h, 53.f) &&
+                near(bounds("safe").y - bounds("margin").y - bounds("margin").h, 43.f), "keyboard padding and margin");
+    ok &= check(near(bounds("safeChild").y - bounds("safe").y, safe.top) &&
+                near(bounds("safeChild").x, bounds("safe").x) && near(bounds("safe").h, 90.f),
+                "SafeArea selects edges and adds keyboard inset");
+    ok &= check(bounds("target").w >= 43.9f && bounds("target").h >= 43.9f &&
+                near(bounds("fixed").h, 28.f) && bounds("email").h >= 43.9f,
+                "touch target and Input minima preserve explicit fixed height");
+    ok &= check(ticks() == before_insets, "native layout changes run zero JS ticks");
+
+    ok &= check(load(ETCH_STR_LIT(R"JS(
+const Insets = memo(function Insets() {
+  const insets = getSafeArea();
+  const keyboard = getKeyboardInset();
+  if (useSafeArea().top !== insets.top || useKeyboardInset().bottom !== keyboard.bottom ||
+      typeof isMobile() !== 'boolean' || !isTouchDensity()) throw Error('mobile helper');
+  useBackHandler(() => { state.hook = (state.hook || 0) + 1; return state.hook < 2; });
+  return <Text id="insets">{insets.top + ':' + keyboard.bottom}</Text>;
+});
+export function render(s) {
+  return <Col cls="w-full h-full">
+    <Insets/>
+    <NavigationStack id="nav" title="Test" activeIndex={s.index ?? 1}
+      cls="w-full h-[100px]" onBack={() => { s.index = 0; s.navBack = (s.navBack || 0) + 1; }}>
+      <Box id="screen0" cls="w-full h-full"/>
+      <Box id="screen1" cls="w-full h-full"/>
+    </NavigationStack>
+    <BottomTabBar id="bar" value={s.tab || 'one'} onChange={v => { s.tab = v; }}>
+      <Tab id="one" value="one" icon="home" badge={2}>First</Tab>
+      <Tab id="two" value="two">Second</Tab>
+    </BottomTabBar>
+    <PullToRefresh id="pull" cls="w-full h-[180px]" threshold={14}
+      onRefresh={() => { s.refresh = (s.refresh || 0) + 1; }}>
+      <Box cls="w-full h-[400px]"/>
+    </PullToRefresh>
+    <Sheet open={!s.sheetClosed} side="bottom" onClose={() => { s.sheetClosed = true; }}>
+      <Text>Sheet</Text>
+    </Sheet>
+  </Col>;
+}
+)JS")), "mobile widgets and hooks JSX");
+    step();
+    const auto helper_ticks = ticks();
+    etch_set_window_keyboard_insets(ctx, {0.f, 0.f, 17.f, 0.f}, nullptr);
+    step(); step();
+    const auto next_ticks = ticks();
+    ok &= check(next_ticks == helper_ticks + 1u, "inset subscription causes exactly one JS tick");
+    uint32_t n = 0u;
+    const auto* nodes = inlay_surface_nodes(surface, &n);
+    const auto* inset_text = find_node_by_id(nodes, n, "insets");
+    ok &= check(inset_text && inset_text->text.length == 5u &&
+                std::memcmp(inset_text->text.chars, "21:17", 5u) == 0, "mobile inset helpers update values");
+    ok &= check(back() && state_has("\"sheetClosed\":true") && !state_has("\"navBack\""),
+                "sheet handles back ahead of NavigationStack and hook");
+    step();
+    ok &= check(back() && state_has("\"navBack\":1") && !state_has("\"hook\""),
+                "NavigationStack handles back ahead of hook");
+    ok &= check(inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"index\":1,\"navBack\":1,\"sheetClosed\":true}")),
+                "reopen navigation screen for edge swipe");
+    for (int i = 0; i < 32; ++i) step();
+    const auto nav = bounds("nav");
+    touch(SDL_EVENT_FINGER_DOWN, nav.x + 8.f, nav.y + nav.h - 12.f);
+    step();
+    touch(SDL_EVENT_FINGER_MOTION, nav.x + 112.f, nav.y + nav.h - 12.f);
+    step();
+    touch(SDL_EVENT_FINGER_UP, nav.x + 112.f, nav.y + nav.h - 12.f);
+    step();
+    ok &= check(state_has("\"navBack\":2"), "NavigationStack handles right swipe from the screen edge");
+    ok &= check(back() && state_has("\"hook\":1"), "useBackHandler consumes a handled back press");
+    ok &= check(!back() && state_has("\"hook\":2"), "useBackHandler can leave back unconsumed");
+
+    for (int i = 0; i < 30; ++i) step();
+    const auto tab = bounds("two");
+    const auto bar = bounds("bar");
+    ok &= check(tab.w >= 47.9f && tab.h >= 47.9f && bar.y + bar.h - tab.y - tab.h >= safe.bottom,
+                "BottomTabBar has safe bottom spacing and 48 px targets");
+    touch(SDL_EVENT_FINGER_DOWN, tab.x + tab.w * 0.5f, tab.y + tab.h * 0.5f);
+    step();
+    touch(SDL_EVENT_FINGER_UP, tab.x + tab.w * 0.5f, tab.y + tab.h * 0.5f);
+    step();
+    ok &= check(state_has("\"tab\":\"two\""), "BottomTabBar selects the tab value on touch release");
+
+    const auto pull = bounds("pull");
+    const auto pull_ticks = ticks();
+    touch(SDL_EVENT_FINGER_DOWN, pull.x + 40.f, pull.y + 25.f);
+    step();
+    touch(SDL_EVENT_FINGER_MOTION, pull.x + 40.f, pull.y + 105.f);
+    step();
+    ok &= check(ticks() == pull_ticks, "overscroll progress stays native");
+    touch(SDL_EVENT_FINGER_UP, pull.x + 40.f, pull.y + 105.f);
+    step();
+    for (int i = 0; i < 20; ++i) step();
+    ok &= check(ticks() == pull_ticks + 1u && state_has("\"refresh\":1"),
+                "PullToRefresh dispatches once on release and settles natively");
+
+    ok &= check(load(ETCH_STR_LIT(R"JS(
+export function render(s) {
+  useBackHandler(() => { s.fallback = true; });
+  return <Col cls="w-full h-full">
+    <Select open={!!s.dialogClosed && !s.selectClosed} onOpenChange={v => { s.selectClosed = !v; }}>
+      <Option value="one">First</Option>
+    </Select>
+    <Popover open={!!s.selectClosed && !s.popoverClosed} onClose={() => { s.popoverClosed = true; }}>
+      <Text>Popover</Text>
+    </Popover>
+    <Dialog headless open={!s.dialogClosed} onClose={() => { s.dialogClosed = true; }} width={200}>
+      <Text>Dialog</Text>
+    </Dialog>
+  </Col>;
+}
+)JS")), "controlled overlay back routing");
+    step(); step();
+    ok &= check(back() && state_has("\"dialogClosed\":true") && !state_has("\"fallback\""),
+                "headless Dialog consumes system back");
+    for (int i = 0; i < 32; ++i) step();
+    ok &= check(back() && state_has("\"selectClosed\":true") && !state_has("\"fallback\""),
+                "controlled Select consumes system back");
+    step(); step();
+    ok &= check(back() && state_has("\"popoverClosed\":true") && !state_has("\"fallback\""),
+                "Popover consumes system back");
+
+    const uint32_t dts_size = inlay_surface_export_dts(surface, nullptr, 0u);
+    auto* dts = static_cast<char*>(std::malloc(size_t(dts_size) + 1u));
+    ok &= check(dts && inlay_surface_export_dts(surface, dts, dts_size + 1u) == dts_size &&
+                std::strstr(dts, "function useBackHandler") && std::strstr(dts, "function useKeyboardInset") &&
+                std::strstr(dts, "SafeArea: SafeAreaProps") && std::strstr(dts, "BottomTabBar: BottomTabBarProps") &&
+                std::strstr(dts, "inputKind?: InputKind"), "mobile types are exported");
+    std::free(dts);
+
+    etch_set_window_safe_area_override(ctx, nullptr, nullptr);
+    etch_set_window_keyboard_insets(ctx, {}, nullptr);
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_AUTO);
+    SDL_Event mouse{};
+    mouse.type = SDL_EVENT_MOUSE_MOTION;
+    mouse.motion.x = -1.f;
+    mouse.motion.y = -1.f;
+    etch_process_event(ctx, &mouse);
+    inlay_surface_destroy(surface);
+    return ok;
+}
 } // namespace
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
@@ -6622,6 +6996,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     bool ok = reactive_controls(context, functional_desc);
+    ok &= test_mobile_bundle(context, functional_desc);
+    ok &= test_mobile_declarative_ui(context, functional_desc);
+    ok &= test_image_loader_trim(context);
     if (argc > 1) ok &= test_hmr_storage(context, functional_desc, argv[1]);
     ok &= test_candidate_host_effects(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= async_action_lifecycle(context, functional_desc, argc > 1 ? argv[1] : nullptr);

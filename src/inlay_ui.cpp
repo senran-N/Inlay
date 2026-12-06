@@ -35,6 +35,8 @@ CoreNodeExtra* ensure_core_extra(InlaySurface* s, uint32_t node_index) {
     cx = {};
     cx.dbl_handler = INLAY_UI_NONE;
     cx.rclick_handler = INLAY_UI_NONE;
+    cx.long_press_handler = INLAY_UI_NONE;
+    cx.navigation_actions = INLAY_UI_NONE;
     cx.submit_handler = INLAY_UI_NONE;
     cx.invalid_handler = INLAY_UI_NONE;
     s->tree.node_extra_idx[node_index] = idx;
@@ -92,6 +94,10 @@ bool is_container_kind(InlayUiKind kind) noexcept {
         case INLAY_UI_INPUT_GROUP:
         case INLAY_UI_CANVAS:
         case INLAY_UI_SWIPEABLE:
+        case INLAY_UI_SAFE_AREA:
+        case INLAY_UI_PULL_TO_REFRESH:
+        case INLAY_UI_BOTTOM_TAB_BAR:
+        case INLAY_UI_NAVIGATION_STACK:
         case INLAY_UI_SELECTION_GROUP:
             return true;
         default:
@@ -1721,7 +1727,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     const bool default_col = default_col_hint ||
         kind == INLAY_UI_SCROLL || kind == INLAY_UI_CARD || kind == INLAY_UI_FORM ||
         kind == INLAY_UI_POPOVER || kind == INLAY_UI_TREE || kind == INLAY_UI_ACCORDION ||
-        kind == INLAY_UI_DOC || kind == INLAY_UI_TERMINAL;
+        kind == INLAY_UI_DOC || kind == INLAY_UI_TERMINAL ||
+        kind == INLAY_UI_SAFE_AREA || kind == INLAY_UI_PULL_TO_REFRESH || kind == INLAY_UI_NAVIGATION_STACK;
     if (default_col) st.flags |= NfColumn;
     if (pm == PmNone && (kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL)) return;
 
@@ -2478,20 +2485,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             }
             return false;
         });
-        {
-            const TextSlice ic_nm = inlay_ui_string_slice_prop(s, props, "icon");
-            if (ic_nm.len > 0u) {
-                if (auto* c = inlay_ui_ensure_cold(s, st)) {
-                    c->icon_name = ic_nm;
-                    c->cflags2 |= Cf2HasIconName;
-                }
-            }
-            uint32_t ic_u = 0u;
-            if (inlay_ui_opt_uint_prop(s, props, "iconId", uint32_t(ETCH_INVALID_ICON - 1u), &ic_u)) {
-                st.icon_id = static_cast<uint16_t>(ic_u);
-                st.flags2 |= Nf2HasIcon;
-            }
-        }
+        inlay_ui_parse_widget_icon(s, props, st);
         if (pm & PmClick) parse_clickable_events(s, props, st, node_index);
         else if (has_event(st.action, st.handler)) st.flags |= NfClickable;
     } else if (kind == INLAY_UI_FORM) {
@@ -2825,11 +2819,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             }
             JS_FreeValue(s->js, ti);
         }
-        bool password = inlay_ui_bool_prop(s, props, "password");
-        peek_str_prop(s, props, "type", [&](const char* c, size_t n) noexcept {
-            password |= inlay_ui_str_eq(c, n, "password");
-            return true;
-        });
+        const MobileInputProps mobile_input = inlay_ui_parse_mobile_input(s, props);
+        const bool password = mobile_input.kind == ETCH_TEXT_INPUT_KIND_PASSWORD;
         uint32_t flags = password ? CefInputPassword : CefNone;
         if (inlay_ui_bool_prop(s, props, "multiline") && !password) flags |= CefInputMultiline;
         if (inlay_ui_bool_prop(s, props, "readOnly")) flags |= CefInputReadOnly;
@@ -2861,8 +2852,12 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (!JS_HasException(s->js) && inlay_ui_opt_uint_prop(s, props, "maxLength", kInputBufHardCap, &max_len)) {
             flags |= CefInputHasMaxLen;
         }
-        if (flags || has_event(submit_action, submit_handler) || fname.len > 0u || ferr.len > 0u) {
+        if (flags || has_event(submit_action, submit_handler) || fname.len > 0u || ferr.len > 0u ||
+            mobile_input.kind != ETCH_TEXT_INPUT_KIND_TEXT ||
+            mobile_input.capitalization != ETCH_TEXT_CAPITALIZATION_NONE ||
+            mobile_input.disable_autocorrect || mobile_input.hide_touch_handles) {
             if (auto* cx = ensure_core_extra(s, node_index)) {
+                cx->mobile_input = mobile_input;
                 cx->flags |= flags;
                 cx->submit_action = submit_action;
                 cx->submit_handler = submit_handler;
@@ -3110,7 +3105,23 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
         }
-    } else if (kind == INLAY_UI_TAB) {
+    } else if (kind == INLAY_UI_PULL_TO_REFRESH) {
+        float threshold = 64.f;
+        inlay_ui_opt_number_prop(s, props, "threshold", &threshold, false, 1.0, 4096.0);
+        st.value = threshold;
+        if (inlay_ui_bool_prop(s, props, "refreshing")) st.flags |= NfChecked;
+        inlay_ui_parse_event_prop(s, props, "onRefresh", &st.action, &st.handler);
+    } else if (kind == INLAY_UI_NAVIGATION_STACK) {
+        uint32_t active = 0u;
+        inlay_ui_opt_uint_prop(s, props, "activeIndex", s->desc.max_nodes, &active);
+        st.int_value = static_cast<int32_t>(active);
+        bool show_back = true;
+        if (inlay_ui_opt_bool_prop(s, props, "showBack", &show_back)) {
+            st.flags2 |= Nf2HasOpen;
+            if (show_back) st.flags |= NfOpen;
+        }
+        inlay_ui_parse_event_prop(s, props, "onBack", &st.action, &st.handler);
+    } else if (kind == INLAY_UI_TAB || kind == INLAY_UI_BOTTOM_TAB_BAR) {
         const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
         if (JS_IsString(vv)) {
             const TextSlice sl = inlay_ui_copy_text_slice(s, vv);
@@ -3126,8 +3137,19 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             }
         }
         JS_FreeValue(s->js, vv);
-        if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
-        if (pm & PmClick) parse_clickable_events(s, props, st, node_index);
+        if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
+            inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler);
+        } else {
+            inlay_ui_parse_widget_icon(s, props, st);
+            const JSValue badge = JS_GetPropertyStr(s->js, props, "badge");
+            if (JS_IsString(badge) || JS_IsNumber(badge)) {
+                const TextSlice label = inlay_ui_copy_text_slice(s, badge);
+                if (auto* cx = ensure_core_extra(s, node_index)) cx->tab_badge = label;
+            }
+            JS_FreeValue(s->js, badge);
+            if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
+            if (pm & PmClick) parse_clickable_events(s, props, st, node_index);
+        }
     } else if (kind == INLAY_UI_COMBOBOX || kind == INLAY_UI_SELECT) {
         parse_items_prop(s, props, 65536u, st, node_index, false);
         bool open_v = false;
@@ -3613,6 +3635,10 @@ bool parse_tag_kind(const char* chars, size_t len, InlayUiKind* out,
     if (inlay_ui_str_eq(chars, len, "canvas-icon") || inlay_ui_str_eq(chars, len, "canvasIcon")) {
         *out = INLAY_UI_CANVAS_ICON; return true;
     }
+    if (inlay_ui_str_eq(chars, len, "safeArea")) { *out = INLAY_UI_SAFE_AREA; return true; }
+    if (inlay_ui_str_eq(chars, len, "pullToRefresh")) { *out = INLAY_UI_PULL_TO_REFRESH; return true; }
+    if (inlay_ui_str_eq(chars, len, "bottomTabBar")) { *out = INLAY_UI_BOTTOM_TAB_BAR; return true; }
+    if (inlay_ui_str_eq(chars, len, "navigationStack")) { *out = INLAY_UI_NAVIGATION_STACK; return true; }
     if (inlay_ui_str_eq(chars, len, "swipeable")) { *out = INLAY_UI_SWIPEABLE; return true; }
     if (inlay_ui_str_eq(chars, len, "selection-group") || inlay_ui_str_eq(chars, len, "selection_group") ||
         inlay_ui_str_eq(chars, len, "selectionGroup") || inlay_ui_str_eq(chars, len, "SelectionGroup") ||
@@ -4026,7 +4052,9 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
             if (xi < extra_start || xi >= s->tree.core_extra_count) return;
             const auto& cx = s->tree.core_extras[xi];
             if (cx.dbl_handler != INLAY_UI_NONE || cx.rclick_handler != INLAY_UI_NONE ||
-                cx.submit_handler != INLAY_UI_NONE || cx.invalid_handler != INLAY_UI_NONE) {
+                cx.submit_handler != INLAY_UI_NONE || cx.invalid_handler != INLAY_UI_NONE ||
+                cx.long_press_handler != INLAY_UI_NONE || cx.long_press_action.len > 0u ||
+                cx.tab_badge.len > 0u || cx.navigation_actions != INLAY_UI_NONE) {
                 return;
             }
             if (!memo_slice_in_range(cx.dbl_action, text_start, text_end) ||
@@ -4482,12 +4510,29 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             kind == INLAY_UI_RADIO_GROUP || kind == INLAY_UI_COLOR_PICKER ||
             kind == INLAY_UI_VIEW_ZONE || kind == INLAY_UI_DIFF_VIEW ||
             kind == INLAY_UI_PRESENCE || kind == INLAY_UI_SELECT ||
-            kind == INLAY_UI_SWIPEABLE || kind == INLAY_UI_SELECTION_GROUP;
+            kind == INLAY_UI_SWIPEABLE || kind == INLAY_UI_SELECTION_GROUP ||
+            kind == INLAY_UI_SAFE_AREA || kind == INLAY_UI_PULL_TO_REFRESH || kind == INLAY_UI_NAVIGATION_STACK;
         if (default_col) st.flags |= NfColumn;
         if (kind == INLAY_UI_MATH) st.flags |= NfDisplayMath;
         if (kind == INLAY_UI_POPOVER) st.flags |= NfOpen;
     } else {
         parse_style(s, props, kind, s->tree.styles[index], index, default_col_hint, ps.pm);
+    }
+    auto& mobile_st = s->tree.styles[index];
+    if (kind == INLAY_UI_SAFE_AREA) inlay_ui_parse_safe_area(s, props, props_empty, mobile_st);
+    if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
+        if (auto* c = inlay_ui_ensure_cold(s, mobile_st)) c->cflags3 |= Cf3SafePadBottom;
+    }
+    if (!props_empty && (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON)) {
+        TextSlice action{};
+        uint32_t handler = INLAY_UI_NONE;
+        if (inlay_ui_parse_event_prop(s, props, "onLongPress", &action, &handler)) {
+            if (auto* cx = ensure_core_extra(s, index)) {
+                cx->long_press_action = action;
+                cx->long_press_handler = handler;
+                mobile_st.flags |= NfClickable;
+            }
+        }
     }
     s->tree.styles[index].boundary_slot = boundary_slot;
     if (inline_cf2_hint != 0u && !JS_HasException(s->js)) {
@@ -4671,6 +4716,17 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             JS_FreeValue(s->js, render_fn);
         }
     }
+    if (kind == INLAY_UI_NAVIGATION_STACK && !props_empty && !JS_HasException(s->js)) {
+        s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "title");
+        const JSValue actions = JS_GetPropertyStr(s->js, props, "actions");
+        if (!JS_IsUndefined(actions)) {
+            const uint32_t slot = build_node(s, actions, depth + 1u, s->desc.max_nodes, path_id);
+            if (slot != INLAY_UI_NONE) {
+                if (auto* cx = ensure_core_extra(s, index)) cx->navigation_actions = slot;
+            }
+        }
+        JS_FreeValue(s->js, actions);
+    }
     if (props_owned) JS_FreeValue(s->js, props);
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
@@ -4748,6 +4804,13 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             }
         }
         if (children_owned) JS_FreeValue(s->js, children);
+        if (kind == INLAY_UI_NAVIGATION_STACK) {
+            const auto* cx = get_core_extra(s, index);
+            if (cx && cx->navigation_actions != INLAY_UI_NONE) {
+                s->tree.nodes[cx->navigation_actions].next_sibling = s->tree.nodes[index].first_child;
+                s->tree.nodes[index].first_child = cx->navigation_actions;
+            }
+        }
     }
     s->current_container_width_px = prev_container_w;
     s->tree.cur_eb_key = prev_eb_key;
@@ -4892,7 +4955,7 @@ static void tag_static_cache_subtrees(InlaySurface* s) noexcept {
                               CfHasTransition | CfHasCursor)) != 0u) return false;
             if ((c->cflags2 & (Cf2HasHeroId | Cf2Group | Cf2HasGroupHover |
                                Cf2HasGroupActive | Cf2HasFocusWithin | Cf2HoverHighlight)) != 0u) return false;
-            if ((c->cflags3 & Cf3SelectionGroup) != 0u) return false;
+            if ((c->cflags3 & (Cf3SelectionGroup | Cf3MobileLayout)) != 0u) return false;
             if ((c->cflags3 & Cf3HasPositionMode) != 0u &&
                 c->position_mode != uint8_t(ETCH_POSITION_FLOW)) return false;
         }
@@ -4950,12 +5013,18 @@ bool rebuild(InlaySurface* s, bool eager_state) {
         if (!JS_IsFunction(s->js, render)) {
             JS_ThrowTypeError(s->js, "Script must define render(state)");
         }
+        if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
+        s->back_handler_count = 0u;
+        s->back_handlers = JS_UNDEFINED;
+        s->reads_mobile_insets = 0u;
+        s->rendering_script = true;
         const JSValue tree =
             JS_HasException(s->js) ? JS_EXCEPTION : JS_Call(s->js, render, global, 1, &state);
         clear_handlers(s);
         inlay_ui_reset_rebuild_pools(s->tree);
         s->current_container_width_px = s->last_view_width_px;
         if (!JS_IsException(tree)) build_node(s, tree, 0u, 0u, 0u);
+        s->rendering_script = false;
         JS_FreeValue(s->js, tree);
         JS_FreeValue(s->js, render);
         JS_FreeValue(s->js, state);
@@ -5122,7 +5191,7 @@ bool dispatch_one_event(InlaySurface* s, JSValueConst global, const WidgetEvent&
     return true;
 }
 
-bool run_batch(InlaySurface* s, const WidgetEvent* first) {
+bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = false) {
     const uint64_t start = SDL_GetPerformanceCounter();
     begin_tick(s);
     s->stats.has_error = false;
@@ -5136,6 +5205,20 @@ bool run_batch(InlaySurface* s, const WidgetEvent* first) {
     }
     for (const auto* ev = first; ok && ev && !JS_HasException(s->js); ev = ev->next) {
         ok = dispatch_one_event(s, global, *ev) && ok;
+    }
+    if (dispatch_back && !JS_HasException(s->js) && etch_back_button_pressed(s->etch)) {
+        for (uint32_t i = s->back_handler_count; i > 0u; --i) {
+            const JSValue handler = JS_GetPropertyUint32(s->js, s->back_handlers, i - 1u);
+            const JSValue result = JS_Call(s->js, handler, JS_UNDEFINED, 0, nullptr);
+            JS_FreeValue(s->js, handler);
+            const bool pass = JS_IsBool(result) && !JS_ToBool(s->js, result);
+            JS_FreeValue(s->js, result);
+            if (JS_HasException(s->js)) break;
+            if (!pass) {
+                (void)etch_consume_back_button(s->etch);
+                break;
+            }
+        }
     }
     if (!JS_HasException(s->js)) ok = rebuild(s, false) && ok;
     JS_FreeValue(s->js, global);
@@ -5153,6 +5236,9 @@ void clear_context(InlaySurface* s) {
     clear_memo_cache(s);
     if (s->js) {
         inlay_ui_retire_async_actions(s);
+        if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
+        s->back_handler_count = 0u;
+        s->reads_mobile_insets = 0u;
         clear_handlers(s);
         for (uint32_t i = 0u; i < s->rejection_count; ++i) {
             JS_FreeValue(s->js, s->rejections[i]);
@@ -5639,6 +5725,26 @@ INLAY_API bool inlay_surface_set_script(InlaySurface* s, EtchStr script) {
     return inlay_ui_load_script(s, script, false);
 }
 
+INLAY_API void inlay_surface_trim_memory(InlaySurface* s, bool aggressive) {
+    if (!s || s->running || s->drawing) return;
+    if (aggressive) {
+        clear_memo_cache(s);
+        auto* storage = ext(s);
+        SDL_free(storage->memo_cache);
+        storage->memo_cache = nullptr;
+        storage->memo_cache_cap = 0u;
+        inlay_ui_free_content_widget_caches(s);
+        inlay_ui_free_svg_icon_cache(s);
+        SDL_free(s->jsx_buf);
+        s->jsx_buf = nullptr;
+        s->jsx_cap = 0u;
+        etch_request_redraw(s->etch);
+    } else {
+        inlay_ui_trim_document_cache(s);
+    }
+    if (s->runtime) JS_RunGC(s->runtime);
+}
+
 INLAY_API bool inlay_surface_set_state_json(InlaySurface* s, EtchStr json) {
     if (!s || !json.chars || !json.length) return false;
     const uint32_t limit = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
@@ -5896,6 +6002,17 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         }
     }
 
+    const auto changed = [](EtchSafeAreaInsets a, EtchSafeAreaInsets b) noexcept {
+        return a.top != b.top || a.right != b.right || a.bottom != b.bottom || a.left != b.left;
+    };
+    if (s->loaded && !s->stats.has_error &&
+        (((s->reads_mobile_insets & kReadsSafeArea) &&
+          changed(s->last_safe_area, etch_window_safe_area_insets(s->etch, nullptr))) ||
+         ((s->reads_mobile_insets & kReadsKeyboardInset) &&
+          changed(s->last_keyboard_inset, etch_window_keyboard_insets(s->etch, nullptr))))) {
+        run_update(s, {}, {});
+    }
+
     const EtchTheme theme = etch_get_theme(s->etch);
     auto box = etch_box_desc_default();
     box.id = input.id;
@@ -5939,12 +6056,28 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     }
     etch_end_box();
 
+    if (!ext(s)->inspector_pick_mode && etch_back_button_pressed(s->etch)) {
+        if (events.has_overlay_back && etch_consume_back_button(s->etch)) {
+            if (events.overlay_select_id) {
+                auto* select = inlay_ui_find_or_add_select_state(s, events.overlay_select_id);
+                if (select) select->open = false;
+                etch_request_redraw(s->etch);
+            }
+            const auto& back = events.overlay_back;
+            inlay_ui_queue_event(s, &events, back.name, back.handler, back.payload);
+        } else if (events.has_navigation_back && etch_consume_back_button(s->etch)) {
+            const auto& back = events.navigation_back;
+            inlay_ui_queue_event(s, &events, back.name, back.handler, back.payload);
+        }
+    }
+    const bool dispatch_back = !ext(s)->inspector_pick_mode && s->back_handler_count &&
+        !s->stats.has_error && etch_back_button_pressed(s->etch);
     inlay_ui_trim_document_cache(s);
     const WidgetEvent* dispatch_first = ext(s)->inspector_pick_mode ? nullptr : events.first;
-    if ((dispatch_first || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
+    if ((dispatch_first || dispatch_back || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
         s->js && s->loaded && !s->running) {
         ext(s)->needs_container_rebuild = false;
-        run_batch(s, dispatch_first);
+        run_batch(s, dispatch_first, dispatch_back);
     }
 }
 
@@ -5992,6 +6125,18 @@ extern "C" {
 INLAY_API InlaySurface* inlay_surface_create(EtchContext*, const InlaySurfaceDesc*) { return nullptr; }
 INLAY_API void inlay_surface_destroy(InlaySurface*) {}
 INLAY_API bool inlay_surface_set_script(InlaySurface*, EtchStr) { return false; }
+INLAY_API bool inlay_surface_load_bundle(InlaySurface*, const void*, size_t) { return false; }
+INLAY_API bool inlay_surface_load_bundle_file(InlaySurface*, const char*) { return false; }
+INLAY_API void inlay_surface_trim_memory(InlaySurface*, bool) {}
+INLAY_API uint32_t inlay_transpile_tsx(EtchStr, EtchStr, char*, uint32_t, char* err, uint32_t cap) {
+    if (err && cap) {
+        constexpr char msg[] = "Script support is disabled";
+        const size_t n = cap < sizeof(msg) ? cap - 1u : sizeof(msg) - 1u;
+        std::memcpy(err, msg, n);
+        err[n] = '\0';
+    }
+    return UINT32_MAX;
+}
 INLAY_API bool inlay_surface_set_state_json(InlaySurface*, EtchStr) { return false; }
 INLAY_API EtchStr inlay_surface_state_json(const InlaySurface*) { return {}; }
 INLAY_API bool inlay_surface_bind_action(InlaySurface*, EtchStr, InlayActionFn, void*) { return false; }

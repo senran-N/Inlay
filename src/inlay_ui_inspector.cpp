@@ -98,6 +98,10 @@ const char* node_tag_name(InlayUiKind kind, const NodeStyle& st) noexcept {
         case INLAY_UI_CANVAS_TEXT:     return "CanvasText";
         case INLAY_UI_CANVAS_ICON:     return "CanvasIcon";
         case INLAY_UI_SWIPEABLE:       return "Swipeable";
+        case INLAY_UI_SAFE_AREA: return "SafeArea";
+        case INLAY_UI_PULL_TO_REFRESH: return "PullToRefresh";
+        case INLAY_UI_BOTTOM_TAB_BAR: return "BottomTabBar";
+        case INLAY_UI_NAVIGATION_STACK: return "NavigationStack";
         case INLAY_UI_SELECTION_GROUP: return "SelectionGroup";
         default:                       return "Node";
     }
@@ -181,6 +185,10 @@ const char* node_kind_enum_name(InlayUiKind kind) noexcept {
         case INLAY_UI_CANVAS_TEXT:     return "CANVAS_TEXT";
         case INLAY_UI_CANVAS_ICON:     return "CANVAS_ICON";
         case INLAY_UI_SWIPEABLE:       return "SWIPEABLE";
+        case INLAY_UI_SAFE_AREA: return "SAFE_AREA";
+        case INLAY_UI_PULL_TO_REFRESH: return "PULL_TO_REFRESH";
+        case INLAY_UI_BOTTOM_TAB_BAR: return "BOTTOM_TAB_BAR";
+        case INLAY_UI_NAVIGATION_STACK: return "NAVIGATION_STACK";
         case INLAY_UI_SELECTION_GROUP: return "SELECTION_GROUP";
         default:                       return "UNKNOWN";
     }

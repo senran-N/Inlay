@@ -169,6 +169,12 @@ INLAY_API InlayPortalMacOSOptions inlay_portal_macos_options_default(void) {
  return o;
 }
 
+INLAY_API InlayPortalIosOptions inlay_portal_ios_options_default(void) {
+ return {sizeof(InlayPortalIosOptions), nullptr, nullptr, false, true};
+}
+INLAY_API InlayPortalAndroidOptions inlay_portal_android_options_default(void) {
+ return {sizeof(InlayPortalAndroidOptions), nullptr, nullptr, false, true};
+}
 INLAY_API InlayPortalGtkOptions inlay_portal_gtk_options_default(void) {
  InlayPortalGtkOptions o = {};
  o.struct_size = uint32_t(sizeof(InlayPortalGtkOptions));

@@ -64,9 +64,30 @@ int main(void) {
 #if INLAY_ABI_VERSION != 1u || ETCH_ABI_VERSION != 1u
 #error "Unexpected ABI version"
 #endif
+ {
+  InlayPortalIosOptions ios = inlay_portal_ios_options_default();
+  InlayPortalAndroidOptions android = inlay_portal_android_options_default();
+  if (ios.struct_size != sizeof(ios) || android.struct_size != sizeof(android)) return 1;
+  (void)inlay_portal_ios_backend();
+  (void)inlay_portal_android_backend();
+  (void)inlay_portal_native_backend();
+  if (inlay_surface_load_bundle(NULL,NULL,0u) || inlay_surface_load_bundle_file(NULL,NULL)) return 1;
+  inlay_surface_trim_memory(NULL,true);
+  inlay_image_loader_trim_memory(NULL,0u);
+  {
+   char js[8];
+   const uint32_t n = inlay_transpile_tsx(ETCH_STR_LIT("1"),ETCH_STR_LIT("test.tsx"),
+                                          js,(uint32_t)sizeof(js),NULL,0u);
+#if INLAY_EXPECT_SCRIPT
+   if (n != 1u || js[0] != '1' || js[1] != '\0') return 1;
+#else
+   if (n != UINT32_MAX) return 1;
+#endif
+  }
+ }
  /* Verify all InlayUiKind enum values compile & remain distinct even with INLAY_ENABLE_SCRIPT=OFF */
  {
-  const InlayUiKind ui_kinds[54]={
+  const InlayUiKind ui_kinds[]={
    INLAY_UI_DOC, INLAY_UI_TERMINAL, INLAY_UI_VIRTUAL_LIST, INLAY_UI_TABLE,
    INLAY_UI_TREE, INLAY_UI_TREE_ITEM, INLAY_UI_MENU, INLAY_UI_CONTEXT_MENU,
    INLAY_UI_AVATAR, INLAY_UI_TOAST, INLAY_UI_ACCORDION, INLAY_UI_SKELETON,
@@ -82,11 +103,13 @@ int main(void) {
    INLAY_UI_CANVAS, INLAY_UI_CANVAS_LINE, INLAY_UI_CANVAS_POLYLINE, INLAY_UI_CANVAS_AREA,
    INLAY_UI_CANVAS_BEZIER, INLAY_UI_CANVAS_PATH, INLAY_UI_CANVAS_POLYGON, INLAY_UI_CANVAS_RING,
    INLAY_UI_CANVAS_RECT, INLAY_UI_CANVAS_CIRCLE, INLAY_UI_CANVAS_TEXT, INLAY_UI_CANVAS_ICON,
-   INLAY_UI_SWIPEABLE, INLAY_UI_SELECTION_GROUP
+   INLAY_UI_SWIPEABLE, INLAY_UI_SELECTION_GROUP,
+   INLAY_UI_SAFE_AREA, INLAY_UI_PULL_TO_REFRESH, INLAY_UI_BOTTOM_TAB_BAR, INLAY_UI_NAVIGATION_STACK
   };
-  for(size_t i=0;i<54u;++i) {
+  const size_t count=sizeof(ui_kinds)/sizeof(ui_kinds[0]);
+  for(size_t i=0;i<count;++i) {
    if(ui_kinds[i]<=INLAY_UI_SLOT)return 1;
-   for(size_t j=i+1u;j<54u;++j)if(ui_kinds[i]==ui_kinds[j])return 1;
+   for(size_t j=i+1u;j<count;++j)if(ui_kinds[i]==ui_kinds[j])return 1;
   }
   const InlayTerminalSnapshot tsnap=inlay_terminal_snapshot_default();
   if(tsnap.struct_size!=(uint32_t)sizeof(InlayTerminalSnapshot) || !tsnap.cursor_visible)return 1;

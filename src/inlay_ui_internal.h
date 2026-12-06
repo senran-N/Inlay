@@ -1,4 +1,5 @@
 #pragma once
+#include "inlay_bundle_format.h"
 #include "inlay_internal.h"
 #include <SDL3/SDL_stdinc.h>
 #include <cstddef>
@@ -35,7 +36,7 @@ inline constexpr uint32_t kHardMaxTextBytes = 16u * 1024u * 1024u;
 inline constexpr uint32_t kInitTextBytes = 8192u;
 inline constexpr uint32_t kDefaultMaxStateBytes = 256u * 1024u;
 inline constexpr uint32_t kHardMaxStateBytes = 16u * 1024u * 1024u;
-inline constexpr uint32_t kMaxScriptBytes = 4u * 1024u * 1024u;
+inline constexpr uint32_t kMaxScriptBytes = inlay_bundle::max_source_bytes;
 inline constexpr uint32_t kInputBufInitCap = 512u;
 inline constexpr uint32_t kInputBufHardCap = 1024u * 1024u;
 inline constexpr double kHmrViewPollIntervalMs = 80.0;
@@ -387,7 +388,16 @@ enum ColdFlags3 : uint32_t {
     Cf3HasPositionMode    = 1u << 0,
     Cf3ScrollWithParent   = 1u << 1,
     Cf3SelectionGroup     = 1u << 2,
-    Cf3HasItemCount       = 1u << 3
+    Cf3HasItemCount       = 1u << 3,
+    Cf3SafePadTop         = 1u << 4,
+    Cf3SafePadRight       = 1u << 5,
+    Cf3SafePadBottom      = 1u << 6,
+    Cf3SafePadLeft        = 1u << 7,
+    Cf3KeyboardPadBottom  = 1u << 8,
+    Cf3KeyboardMarginBottom = 1u << 9,
+    Cf3TouchMinTarget     = 1u << 10,
+    Cf3SafePadding = Cf3SafePadTop | Cf3SafePadRight | Cf3SafePadBottom | Cf3SafePadLeft,
+    Cf3MobileLayout = Cf3SafePadding | Cf3KeyboardPadBottom | Cf3KeyboardMarginBottom | Cf3TouchMinTarget
 };
 
 enum GridAutoMode : uint8_t {
@@ -1494,10 +1504,26 @@ struct WidgetEvent {
     bool is_click;
 };
 
+struct MobileWidgetState {
+    uint32_t id;
+    uint64_t frame;
+    uint32_t screen;
+    EtchVec2 origin;
+    bool tracking;
+    bool touch_down;
+    bool threshold_crossed;
+};
+
 struct WidgetEvents {
     WidgetEvent* first;
     WidgetEvent* last;
     bool vlist_refill;
+    WidgetEvent overlay_back;
+    int32_t overlay_back_z;
+    bool has_overlay_back;
+    uint32_t overlay_select_id;
+    WidgetEvent navigation_back;
+    bool has_navigation_back;
 };
 
 enum BadgeVariant : uint8_t {
@@ -1556,6 +1582,13 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2MenuItemDanger = 1u << 3
 };
 
+struct MobileInputProps {
+    EtchTextInputKind kind;
+    EtchTextCapitalization capitalization;
+    bool disable_autocorrect;
+    bool hide_touch_handles;
+};
+
 struct CoreNodeExtra {
     uint32_t flags;         // CoreExtraFlags
     uint16_t flags2;        // CoreExtraFlags2
@@ -1581,6 +1614,11 @@ struct CoreNodeExtra {
     float aux_f2;              // Switch track_radius
     float aux_f3;              // Switch thumb_radius
     float aux_f4;              // Switch thumb_padding_px
+    TextSlice long_press_action;
+    uint32_t long_press_handler;
+    MobileInputProps mobile_input;
+    TextSlice tab_badge;
+    uint32_t navigation_actions;
 };
 
 #define INLAY_FOR_EACH_REBUILD_AUX_POOL(X) \
@@ -1657,6 +1695,13 @@ struct InlaySurface {
     JSRuntime* runtime;
     JSContext* js;
     RebuildTreePools tree;
+    MobileWidgetState* mobile_states;
+    uint32_t mobile_state_count, mobile_state_cap;
+    EtchSafeAreaInsets last_safe_area, last_keyboard_inset;
+    JSValue back_handlers;
+    uint32_t back_handler_count;
+    uint8_t reads_mobile_insets;
+    bool rendering_script;
     // Persistent widget & style caches
     DocCacheEntry* doc_cache;
     uint32_t doc_cache_count, doc_cache_cap;
@@ -1850,10 +1895,21 @@ struct AsyncActionName {
 };
 
 struct RegisteredModule {
-    char name[128];
+    char name[inlay_bundle::max_name_bytes + 1u];
     char* source;
     uint32_t length;
+    bool pretranspiled;
 };
+
+struct RegisteredModuleSet {
+    RegisteredModule* modules;
+    uint32_t count;
+    uint32_t cap;
+};
+
+bool inlay_ui_register_module(RegisteredModuleSet& set, EtchStr name, EtchStr source,
+                              bool pretranspiled) noexcept;
+void inlay_ui_free_modules(RegisteredModuleSet& set) noexcept;
 
 struct PendingDialogSlot {
     uint32_t tag;
@@ -2384,6 +2440,20 @@ bool inlay_ui_rebuild(InlaySurface* s, bool eager_state);
 void inlay_ui_clear_context(InlaySurface* s);
 void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
 void inlay_ui_discard_storage_stage(InlaySurface* stage);
+inline constexpr uint8_t kReadsSafeArea = 1u;
+inline constexpr uint8_t kReadsKeyboardInset = 2u;
+
+MobileInputProps inlay_ui_parse_mobile_input(InlaySurface* s, JSValueConst props);
+void inlay_ui_parse_widget_icon(InlaySurface* s, JSValueConst props, NodeStyle& st);
+void inlay_ui_parse_safe_area(InlaySurface* s, JSValueConst props, bool empty, NodeStyle& st);
+void inlay_ui_apply_mobile_insets(const InlaySurface* s, uint32_t flags,
+                                  EtchPadding& padding, EtchPadding& margin) noexcept;
+void inlay_ui_set_overlay_back(WidgetEvents* events, EtchStr action, uint32_t handler, int32_t z, uint32_t select_id = 0u) noexcept;
+void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host,
+                                   const NodeStyle* item, int32_t fallback);
+void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,
+                                  bool use_layer, WidgetEvents* events);
+
 void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
 void inlay_ui_record_container_width(InlaySurface* s, uint32_t path_id, float width_px) noexcept;
 TextSlice inlay_ui_copy_text_slice(InlaySurface* s, JSValueConst value);
@@ -2469,6 +2539,7 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
                                uint32_t path_id);
 void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint32_t parent_id,
                               const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+void inlay_ui_free_content_widget_caches(InlaySurface* s) noexcept;
 void inlay_ui_free_widget_caches(InlaySurface* s) noexcept;
 void inlay_ui_prepare_vlist_cache(InlaySurface* s) noexcept;
 void inlay_ui_trim_document_cache(InlaySurface* s) noexcept;

@@ -1905,7 +1905,79 @@ bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr pay
     return check_action_authorized_impl(s, name, payload);
 }
 
+enum MobileHelper {
+    MobileHaptic, MobileSafeArea, MobileKeyboardInset, MobilePlatform, MobileDensity, MobileBackHandler
+};
+
+static JSValue js_mobile_helper(JSContext* js, JSValueConst, int argc, JSValueConst* argv, int magic) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (magic == MobilePlatform) return JS_NewBool(js, etch_is_mobile_platform());
+    if (magic == MobileDensity) return JS_NewBool(js, etch_is_touch_density(s->etch));
+    if (magic == MobileHaptic) {
+        EtchHapticStyle style = ETCH_HAPTIC_LIGHT;
+        if (argc && !JS_IsUndefined(argv[0])) {
+            if (!JS_IsString(argv[0])) return JS_ThrowTypeError(js, "Expected a haptic style");
+            size_t len = 0u;
+            const char* name = JS_ToCStringLen(js, &len, argv[0]);
+            if (!name) return JS_EXCEPTION;
+            constexpr const char* names[] = {"light", "medium", "heavy", "selection", "success", "warning", "error"};
+            size_t i = 0u;
+            while (i < SDL_arraysize(names) && !inlay_ui_str_eq(name, len, names[i])) ++i;
+            JS_FreeCString(js, name);
+            if (i == SDL_arraysize(names)) return JS_ThrowRangeError(js, "Unknown haptic style");
+            style = static_cast<EtchHapticStyle>(i);
+        }
+        etch_trigger_haptic(style);
+        return JS_UNDEFINED;
+    }
+    if (magic == MobileBackHandler) {
+        if (!s->rendering_script || !argc || !JS_IsFunction(js, argv[0])) {
+            return JS_ThrowTypeError(js, "useBackHandler requires a function during render");
+        }
+        if (!s->back_handler_count) {
+            s->back_handlers = JS_NewArray(js);
+            if (JS_IsException(s->back_handlers)) return JS_EXCEPTION;
+        }
+        if (JS_SetPropertyUint32(js, s->back_handlers, s->back_handler_count, JS_DupValue(js, argv[0])) < 0) {
+            if (!s->back_handler_count) JS_FreeValue(js, s->back_handlers);
+            return JS_EXCEPTION;
+        }
+        ++s->back_handler_count;
+        return JS_UNDEFINED;
+    }
+
+    const bool safe = magic == MobileSafeArea;
+    const auto inset = safe ? etch_window_safe_area_insets(s->etch, nullptr)
+                            : etch_window_keyboard_insets(s->etch, nullptr);
+    if (s->rendering_script) {
+        s->reads_mobile_insets |= safe ? kReadsSafeArea : kReadsKeyboardInset;
+        if (safe) s->last_safe_area = inset;
+        else s->last_keyboard_inset = inset;
+    }
+    const JSValue object = JS_NewObject(js);
+    if (JS_IsException(object)) return object;
+    if (JS_SetPropertyStr(js, object, "top", JS_NewFloat64(js, inset.top)) < 0 ||
+        JS_SetPropertyStr(js, object, "right", JS_NewFloat64(js, inset.right)) < 0 ||
+        JS_SetPropertyStr(js, object, "bottom", JS_NewFloat64(js, inset.bottom)) < 0 ||
+        JS_SetPropertyStr(js, object, "left", JS_NewFloat64(js, inset.left)) < 0) {
+        JS_FreeValue(js, object);
+        return JS_EXCEPTION;
+    }
+    return object;
+}
+
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
+    const struct { const char* name; int magic; int argc; } mobile_helpers[] = {
+        {"haptic", MobileHaptic, 1}, {"getSafeArea", MobileSafeArea, 0}, {"useSafeArea", MobileSafeArea, 0},
+        {"getKeyboardInset", MobileKeyboardInset, 0}, {"useKeyboardInset", MobileKeyboardInset, 0},
+        {"isMobile", MobilePlatform, 0}, {"isTouchDensity", MobileDensity, 0},
+        {"useBackHandler", MobileBackHandler, 1}
+    };
+    for (const auto& helper : mobile_helpers) {
+        JS_SetPropertyStr(s->js, global, helper.name,
+                          JS_NewCFunctionMagic(s->js, js_mobile_helper, helper.name, helper.argc,
+                                               JS_CFUNC_generic_magic, helper.magic));
+    }
     JS_SetPropertyStr(s->js, global, "action", JS_NewCFunction(s->js, js_action, "action", 2));
     JS_SetPropertyStr(s->js, global, "request", JS_NewCFunction(s->js, js_request_async_action, "request", 2));
     JS_SetPropertyStr(s->js, global, "setTimeout",
@@ -2371,7 +2443,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  alignItems?: 'top' | 'start' | 'center' | 'bottom' | 'end' | 'baseline'; alignSelf?: 'auto' | 'start' | 'center' | 'end' | 'stretch' | 'baseline';\n"
         "  bg?: string; color?: string; opacity?: number; disabled?: boolean; stopPropagation?: boolean;\n"
         "  draggable?: boolean; dragKind?: string; dragLabel?: string; dragData?: unknown; dropAccept?: string; globalKeys?: boolean; consumeKeys?: boolean;\n"
-        "  onClick?: ActionName | ((state: unknown) => void);\n"
+        "  onClick?: ActionName | ((state: unknown) => void); onLongPress?: Ev<null>;\n"
         "  onDrop?: Ev<{ kindHash: number; label: string; data: string }>;\n"
         "  onFileDrop?: Ev<{ files: string[]; texts: string[] }>;\n"
         "  onDragHover?: Ev<boolean>;\n"
@@ -2385,7 +2457,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "export interface KbdProps extends CommonProps { text?: string; }\n"
         "export interface PresenceProps extends CommonProps { open?: boolean; show?: boolean; mounted?: boolean; exitScale?: number; exitY?: number; }\n"
         "export interface TabsProps extends CommonProps { variant?: 'pill'|'underline'; value?: string|number; active?: string|number; selected?: string|number; items?: (string|{ label: string; disabled?: boolean })[]; onChange?: Ev<any>; }\n"
-        "export interface TabProps extends CommonProps { value?: string|number; label?: string; disabled?: boolean; }\n"
+        "export interface TabProps extends CommonProps { value?: string|number; label?: string; icon?: IconName; iconId?: number; badge?: string|number; disabled?: boolean; }\n"
         "export interface SelectProps extends CommonProps { value?: string|number; selected?: string|number; placeholder?: string; open?: boolean; items?: string[]; onChange?: Ev<any>; onOpenChange?: Ev<boolean>; }\n"
         "export interface OptionProps extends CommonProps { value?: string|number; label?: string; disabled?: boolean; }\n"
         "export interface MenuItemProps extends CommonProps { value?: string; label?: string; shortcut?: string; icon?: IconName; iconId?: number; checked?: boolean; danger?: boolean; destructive?: boolean; onSelect?: Ev<{ index: number; value: string; label: string }>; }\n"
@@ -2397,7 +2469,9 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "export interface SpanProps extends CommonProps { bold?: boolean; italic?: boolean; underline?: boolean; strikethrough?: boolean; code?: boolean; }\n"
         "export interface LinkProps extends SpanProps { href?: string; onClick?: Ev<string | null>; }\n"
         "export interface FormProps extends CommonProps { resetKey?: string; onSubmit?: Ev<Record<string, string>>; onInvalid?: Ev<string[]>; }\n"
+        "export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';\n"
         "export interface InputProps extends CommonProps {\n"
+        "  type?: InputKind; inputKind?: InputKind; capitalization?: 'none'|'sentences'|'words'|'letters'; autocorrect?: boolean; hideTouchHandles?: boolean;\n"
         "  name?: string; value?: string; placeholder?: string; variant?: 'default'|'bare'|'unstyled'|'ghost'; bare?: boolean;\n"
         "  leadingIcon?: IconName|number; trailingIcon?: IconName|number; required?: boolean; minLength?: number; maxLength?: number; error?: string;\n"
         "  password?: boolean; multiline?: boolean; autoGrow?: boolean; minHeight?: number; maxHeight?: number; readOnly?: boolean;\n"
@@ -2413,7 +2487,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  onMessage?: Ev<unknown>; onNavigate?: Ev<{ url: string }>;\n"
         "}\n"
         "export interface DocProps extends CommonProps {\n"
-        "  document?: DocumentName; markdown?: string; streamingRepair?: boolean; findQuery?: string;\n"
+        "  document?: DocumentName; markdown?: string; streamingRepair?: boolean; findQuery?: string; autoHeight?: boolean; blockPadding?: number; blockGap?: number;\n"
         "  onLinkClick?: Ev<{ url: string; text: string; kind: string }>;\n"
         "  onSelectionChange?: Ev<{ active: boolean; text: string; markdown: string; rect: { x: number; y: number; w: number; h: number } }>;\n"
         "  onFindResult?: Ev<{ count: number; activeIndex: number }>; onTaskToggle?: Ev<{ blockIndex: number; checked: boolean }>; onDiagramNodeClick?: Ev<{ nodeId: string; blockIndex: number }>;\n"
@@ -2551,6 +2625,8 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function menuSeparator(p?: _C): _N; function tableHeader(p?: _C, ...c: _N[]): _N; function tableRow(p?: TableRowProps, ...c: _N[]): _N;\n"
         "  function tableCell(p?: TableCellProps, ...c: _N[]): _N; function inputGroup(p?: _C|_N, ...c: _N[]): _N; function dialog(p?: ModalProps|_N, ...c: _N[]): _N;\n"
         "  function span(p?: string|SpanProps, ...c: _N[]): _N; function link(p?: string|LinkProps, ...c: _N[]): _N;\n"
+        "  function safeArea(p?: SafeAreaProps, ...c: _N[]): _N; function pullToRefresh(p?: PullToRefreshProps, ...c: _N[]): _N;\n"
+        "  function bottomTabBar(p?: BottomTabBarProps, ...c: _N[]): _N; function navigationStack(p?: NavigationStackProps, ...c: _N[]): _N;\n"
         "  function canvas(p?: CanvasProps|_N, ...c: _N[]): _N; function swipeable(p?: SwipeableProps|_N, ...c: _N[]): _N; function selectionGroup(p?: _C|_N, ...c: _N[]): _N;\n"
         "  function errorBoundary(p: { resetKey?: unknown; render: () => _N; fallback?: (err: unknown, retry: () => void) => _N }): _N;\n"
         "  function h(tag: string|((p: Record<string,unknown>) => _N), p?: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
@@ -2589,6 +2665,12 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  icon(x: number|CanvasIconProps, y?: number, name?: IconName, opts?: CanvasIconProps): void;\n"
         "}\n"
         "export interface CanvasProps extends CommonProps { viewBox?: string|[number,number,number,number]; clip?: boolean; foreground?: boolean; onPaint?: (ctx: CanvasPaintContext, view: { width: number; height: number; dark: boolean }) => void; onClick?: Ev<CanvasPointerEv>; onHover?: Ev<CanvasPointerEv>; }\n"
+        "export type HapticStyle = 'light'|'medium'|'heavy'|'selection'|'success'|'warning'|'error';\n"
+        "export interface MobileInsets { top: number; right: number; bottom: number; left: number; }\n"
+        "export interface SafeAreaProps extends CommonProps { edges?: string; keyboard?: boolean; }\n"
+        "export interface PullToRefreshProps extends CommonProps { refreshing?: boolean; threshold?: number; onRefresh?: Ev<null>; }\n"
+        "export interface BottomTabBarProps extends CommonProps { value?: string|number; onChange?: Ev<string|number>; }\n"
+        "export interface NavigationStackProps extends CommonProps { activeIndex?: number; title?: string; showBack?: boolean; actions?: InlayNode; onBack?: Ev<null>; }\n"
         "export interface SwipeableProps extends CommonProps {\n"
         "  axis?: 'x'|'y'|'both'; threshold?: number; velocityThreshold?: number; maxLeft?: number; maxRight?: number;\n"
         "  minX?: number; maxX?: number; minY?: number; maxY?: number; snapPoints?: number[]; snapIndex?: number;\n"
@@ -2611,6 +2693,7 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "    Slot: SlotProps; Portal: PortalProps; Doc: DocProps; CodeEditor: CodeEditorProps; Terminal: TerminalProps; VirtualList: VirtualListProps;\n"
         "    Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: _C;\n"
         "    Menu: _C; DropdownMenu: _C; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: _C; Avatar: AvatarProps; Toast: _C; Accordion: _C; Skeleton: _C;\n"
+        "    SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps;\n"
         "    DockSpace: _C; DockPane: _C; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: _C; RadioGroup: _C; ToggleGroup: _C; ColorPicker: _C; ViewZone: _C; DiffView: DiffViewProps;\n"
         "    Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;\n"
         "    CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;\n"
@@ -2639,6 +2722,11 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function __jsx(t: unknown, p: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
         "  function __frag(p?: { children?: unknown }, ...c: unknown[]): _N[];\n"
         "  const state: Record<string, any>;\n"
+        "  function haptic(style?: HapticStyle): void;\n"
+        "  function getSafeArea(): MobileInsets; function useSafeArea(): MobileInsets;\n"
+        "  function getKeyboardInset(): MobileInsets; function useKeyboardInset(): MobileInsets;\n"
+        "  function isMobile(): boolean; function isTouchDensity(): boolean;\n"
+        "  function useBackHandler(handler: () => boolean | void): void;\n"
         "  function useState<T>(init: T|(() => T)): [T, (next: T|((prev: T) => T)) => void];\n"
         "  function useReducer<S, A>(r: (s: S, a: A) => S, init: S): [S, (a: A) => void];\n"
         "  function useReducer<S, I, A>(r: (s: S, a: A) => S, arg: I, init: (a: I) => S): [S, (a: A) => void];\n"
@@ -2796,6 +2884,47 @@ INLAY_API void inlay_surface_set_doc_hooks(InlaySurface* s, InlayCodeHighlightFn
     etch_request_redraw(s->etch);
 }
 
+} // extern "C"
+
+bool inlay_ui_register_module(RegisteredModuleSet& set, EtchStr name, EtchStr source,
+                              bool pretranspiled) noexcept {
+    uint32_t found = set.count;
+    for (uint32_t i = 0u; i < set.count; ++i) {
+        if (inlay_ui_equal(name, set.modules[i].name)) {
+            found = i;
+            break;
+        }
+    }
+    auto* copy = static_cast<char*>(SDL_malloc(size_t(source.length) + 1u));
+    if (!copy) return false;
+    if (source.length) std::memcpy(copy, source.chars, source.length);
+    copy[source.length] = '\0';
+    if (found == set.count) {
+        if (!inlay_grow_pod(set.modules, set.cap, set.count + 1u, 8u, inlay_bundle::max_modules - 1u)) {
+            SDL_free(copy);
+            return false;
+        }
+        auto& dst = set.modules[set.count++];
+        dst = {};
+        std::memcpy(dst.name, name.chars, name.length);
+    } else {
+        SDL_free(set.modules[found].source);
+    }
+    auto& dst = set.modules[found];
+    dst.source = copy;
+    dst.length = source.length;
+    dst.pretranspiled = pretranspiled;
+    return true;
+}
+
+void inlay_ui_free_modules(RegisteredModuleSet& set) noexcept {
+    for (uint32_t i = 0u; i < set.count; ++i) SDL_free(set.modules[i].source);
+    SDL_free(set.modules);
+    set = {};
+}
+
+extern "C" {
+
 INLAY_API bool inlay_surface_register_module(InlaySurface* s, EtchStr module_name, EtchStr source_utf8) {
     if (!s || s->running || s->drawing || !module_name.chars || !module_name.length ||
         module_name.length >= sizeof(RegisteredModule::name) ||
@@ -2806,36 +2935,11 @@ INLAY_API bool inlay_surface_register_module(InlaySurface* s, EtchStr module_nam
         return false;
     }
     auto* stg = ext(s);
-    uint32_t found = stg->module_count;
-    for (uint32_t i = 0u; i < stg->module_count; ++i) {
-        if (inlay_ui_equal(module_name, stg->modules[i].name)) {
-            found = i;
-            break;
-        }
-    }
-    char* copy = static_cast<char*>(SDL_malloc(size_t(source_utf8.length) + 1u));
-    if (!copy) return false;
-    if (source_utf8.length > 0u) {
-        std::memcpy(copy, source_utf8.chars, source_utf8.length);
-    }
-    copy[source_utf8.length] = '\0';
-    if (found == stg->module_count) {
-        if (!inlay_grow_pod(stg->modules, stg->module_cap, stg->module_count + 1u, 8u, 256u)) {
-            SDL_free(copy);
-            return false;
-        }
-        ++stg->module_count;
-        auto& dst = stg->modules[found];
-        dst = {};
-        std::memcpy(dst.name, module_name.chars, module_name.length);
-        dst.name[module_name.length] = '\0';
-        dst.source = copy;
-        dst.length = source_utf8.length;
-    } else {
-        SDL_free(stg->modules[found].source);
-        stg->modules[found].source = copy;
-        stg->modules[found].length = source_utf8.length;
-    }
+    RegisteredModuleSet set = {stg->modules, stg->module_count, stg->module_cap};
+    if (!inlay_ui_register_module(set, module_name, source_utf8, false)) return false;
+    stg->modules = set.modules;
+    stg->module_count = set.count;
+    stg->module_cap = set.cap;
     return true;
 }
 

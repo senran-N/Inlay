@@ -1536,6 +1536,10 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     if (spec.has_z_index) sd.z_index = spec.z_index;
     else if (cold && (cold->cflags & CfHasZIndex)) sd.z_index = cold->z_index;
     if (spec.backdrop_color.set) sd.backdrop_color = inlay_ui_resolve_color(spec.backdrop_color, theme, sd.backdrop_color);
+    if (open_val && spec.dismiss_on_escape && etch_back_button_pressed(s->etch)) {
+        inlay_ui_set_overlay_back(events, inlay_ui_slice(s, spec.on_close_action),
+                                  spec.on_close_handler, sd.z_index);
+    }
     if (etch_begin_sheet(&sd)) {
         inlay_ui_stamp_drawn(s, index, id);
         auto body = etch_box_desc_default();
@@ -1556,6 +1560,7 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             body.margin.left = std::fmax(0.f, spec.extent_px * (1.f - active_frac));
         }
         if (st.flags & NfHasPadding) body.padding = st.padding;
+        if (cold) inlay_ui_apply_mobile_insets(s, cold->cflags3, body.padding, body.margin);
         if (st.flags & NfHasGap) body.gap = st.gap;
         etch_begin_box(&body);
         const bool prev_col = s->draw_parent_col;
@@ -1928,7 +1933,388 @@ void inlay_ui_draw_portal_widget(InlaySurface* s, const InlayUiNode& node, const
     etch_end_box();
 }
 
+void inlay_ui_parse_safe_area(InlaySurface* s, JSValueConst props, bool empty, NodeStyle& st) {
+    uint32_t flags = Cf3SafePadding;
+    const JSValue value = empty ? JS_UNDEFINED : JS_GetPropertyStr(s->js, props, "edges");
+    if (JS_IsString(value)) {
+        size_t length = 0u;
+        const char* chars = JS_ToCStringLen(s->js, &length, value);
+        if (chars) {
+            flags = 0u;
+            for (size_t pos = 0u; pos < length;) {
+                while (pos < length && (chars[pos] == ' ' || chars[pos] == '\t')) ++pos;
+                const size_t start = pos;
+                while (pos < length && chars[pos] != ' ' && chars[pos] != '\t') ++pos;
+                const EtchStr edge{chars + start, static_cast<uint32_t>(pos - start), false};
+                if (inlay_ui_equal(edge, "all")) flags |= Cf3SafePadding;
+                if (inlay_ui_equal(edge, "top")) flags |= Cf3SafePadTop;
+                if (inlay_ui_equal(edge, "right")) flags |= Cf3SafePadRight;
+                if (inlay_ui_equal(edge, "bottom")) flags |= Cf3SafePadBottom;
+                if (inlay_ui_equal(edge, "left")) flags |= Cf3SafePadLeft;
+            }
+            JS_FreeCString(s->js, chars);
+        }
+    }
+    JS_FreeValue(s->js, value);
+    if (!empty && inlay_ui_bool_prop(s, props, "keyboard")) flags |= Cf3KeyboardPadBottom;
+    if (flags) {
+        if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->cflags3 |= flags;
+    }
+}
+
+void inlay_ui_set_overlay_back(WidgetEvents* events, EtchStr action, uint32_t handler, int32_t z,
+                               uint32_t select_id) noexcept {
+    if (!events || (action.length == 0u && handler == INLAY_UI_NONE && !select_id)) return;
+    if (events->has_overlay_back && z < events->overlay_back_z) return;
+    events->overlay_back = {nullptr, action, ETCH_STR_LIT("false"), handler, false};
+    events->overlay_back_z = z;
+    events->has_overlay_back = true;
+    events->overlay_select_id = select_id;
+}
+
+namespace {
+
+MobileWidgetState* mobile_state(InlaySurface* s, uint32_t id) {
+    MobileWidgetState* reusable = nullptr;
+    for (uint32_t i = 0u; i < s->mobile_state_count; ++i) {
+        auto& state = s->mobile_states[i];
+        if (state.id == id) {
+            if (state.frame + 1u < s->frame_counter) state = {id, s->frame_counter, INLAY_UI_NONE, {}, false, false, false};
+            state.frame = s->frame_counter;
+            return &state;
+        }
+        if (state.frame + 120u < s->frame_counter) reusable = &state;
+    }
+    if (!reusable) {
+        if (!inlay_grow_pod(s->mobile_states, s->mobile_state_cap, s->mobile_state_count + 1u,
+                            4u, s->desc.max_nodes)) return nullptr;
+        reusable = &s->mobile_states[s->mobile_state_count++];
+    }
+    *reusable = {id, s->frame_counter, INLAY_UI_NONE, {}, false, false, false};
+    return reusable;
+}
+
+void draw_mobile_text(InlaySurface* s, EtchStr label, float size, EtchColor color) {
+    auto desc = etch_text_desc_default();
+    desc.font_size_px = size;
+    desc.color = color;
+    desc.wrap = false;
+    etch_text(inlay_ui_frame_text(s, label), &desc);
+}
+
+void draw_pull_to_refresh(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
+                          EtchBoxDesc box, const EtchTheme& theme, WidgetEvents* events) {
+    const uint32_t id = box.id;
+    const bool refreshing = (st.flags & NfChecked) != 0u;
+    const float threshold = st.value > 0.f ? st.value : 64.f;
+    const float pull = std::fmax(0.f, -etch_scroll_overscroll(id).y);
+    const auto phase = etch_pointer_gesture_phase(s->etch);
+    const auto pointer = etch_pointer_state(s->etch);
+    if (auto* state = mobile_state(s, id)) {
+        const bool down = pointer.kind == ETCH_POINTER_TOUCH && pointer.active_touches == 1u;
+        const bool released = state->touch_down && pointer.kind == ETCH_POINTER_TOUCH &&
+                              pointer.active_touches == 0u && phase != ETCH_GESTURE_CANCEL;
+        if (!state->touch_down || phase == ETCH_GESTURE_CANCEL || refreshing) state->threshold_crossed = false;
+        if (!refreshing && (down || released) && pull >= threshold && !state->threshold_crossed) {
+            state->threshold_crossed = true;
+            etch_trigger_haptic(ETCH_HAPTIC_MEDIUM);
+        }
+        if (released && !refreshing && state->threshold_crossed && pull >= threshold) {
+            queue_slice_event(s, events, st.action, st.handler, ETCH_STR_LIT("null"), false);
+        }
+        state->touch_down = down;
+    }
+
+    box.scroll_y = true;
+    box.clip_children = true;
+    box.show_scrollbar = true;
+    etch_begin_box(&box);
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        inlay_ui_draw_node(s, at, id, theme, events);
+    }
+    etch_end_box();
+
+    if (pull > 0.2f || refreshing) {
+        const EtchRect bounds = etch_element_bounds(id);
+        const float progress = std::fmin(1.f, pull / threshold);
+        auto indicator = etch_box_desc_default();
+        indicator.attach_to = ETCH_ATTACH_ELEMENT;
+        indicator.attach_element_id = id;
+        indicator.anchor_parent = ETCH_ANCHOR_TOP_CENTER;
+        indicator.anchor_element = ETCH_ANCHOR_TOP_CENTER;
+        indicator.floating_offset = {0.f, refreshing ? 12.f : std::fmin(22.f, pull * 0.25f)};
+        indicator.width = etch_sizing_fixed(32.f);
+        indicator.height = etch_sizing_fixed(32.f);
+        indicator.radius = etch_corners_all(16.f);
+        indicator.background = theme.bg_elevated;
+        indicator.elevation = ETCH_ELEVATION_SM;
+        indicator.pointer_passthrough = true;
+        indicator.opacity = refreshing ? 1.f : progress;
+        if (bounds.w > 0.f && bounds.h >= 44.f) {
+            etch_begin_box(&indicator);
+            auto ring = etch_ring_desc_default();
+            ring.center = {16.f, 16.f};
+            ring.radius = 9.f;
+            ring.thickness = 2.5f;
+            ring.color = theme.accent;
+            ring.round_caps = true;
+            ring.start_angle_rad = refreshing ? static_cast<float>(SDL_GetTicks() % 900u) * (6.283185f / 900.f) : -1.570796f;
+            ring.sweep_angle_rad = refreshing ? 4.2f : 6.283185f * progress;
+            etch_draw_ring(&ring);
+            etch_end_box();
+        }
+        if (refreshing) etch_request_redraw(s->etch);
+    }
+}
+
+bool mobile_tab_selected(const InlaySurface* s, const NodeStyle& host, const NodeStyle& tab, int32_t index) {
+    const auto* hc = inlay_ui_get_cold(s, host);
+    const auto* tc = inlay_ui_get_cold(s, tab);
+    if (hc && (hc->cflags2 & Cf2HasValueStr)) {
+        if (!tc || (tc->cflags2 & Cf2HasValueStr) == 0u) return false;
+        const auto left = inlay_ui_slice(s, hc->value_str);
+        const auto right = inlay_ui_slice(s, tc->value_str);
+        return left.length == right.length && (left.length == 0u || std::memcmp(left.chars, right.chars, left.length) == 0);
+    }
+    if ((host.flags2 & Nf2HasValue) == 0u) return index == 0;
+    if (tc && (tc->cflags2 & Cf2HasValueStr)) return false;
+    return host.int_value == ((tab.flags2 & Nf2HasValue) ? tab.int_value : index);
+}
+
+void draw_bottom_tabs(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
+                      EtchBoxDesc box, const EtchTheme& theme, WidgetEvents* events) {
+    box.axis = ETCH_AXIS_ROW;
+    etch_begin_box(&box);
+    int32_t index = 0;
+    for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        const auto& item = s->tree.nodes[at];
+        if (item.kind != INLAY_UI_TAB) continue;
+        const auto& ts = s->tree.styles[at];
+        const auto* cold = inlay_ui_get_cold(s, ts);
+        const auto* extra = inlay_ui_get_core_extra(s, at);
+        const bool selected = mobile_tab_selected(s, st, ts, index);
+        const bool disabled = (ts.flags & NfDisabled) != 0u;
+        const auto color = disabled ? theme.text_disabled : selected ? theme.accent : theme.text_secondary;
+        const uint32_t tab_id = etch_id_index(box.id, item.id);
+        auto tab = etch_box_desc_default();
+        tab.width = etch_sizing_grow(48.f, 0.f);
+        tab.height = etch_sizing_fit(48.f, 0.f);
+        tab.gap = 3.f;
+        tab.padding = etch_padding_xy(4.f, 5.f);
+        tab.radius = etch_corners_all(10.f);
+        if (selected) tab.background = etch_color_blend_over(theme.bg_elevated, {color.r, color.g, color.b, 24u});
+        inlay_ui_populate_box_desc(s, ts, theme, tab_id, tab, false);
+        tab.axis = ETCH_AXIS_COL;
+        if (tab.width.kind == ETCH_SIZING_FIXED) tab.width = etch_sizing_fixed(std::fmax(48.f, tab.width.value));
+        else {
+            tab.width.min = std::fmax(48.f, tab.width.min);
+            if (tab.width.max > 0.f) tab.width.max = std::fmax(tab.width.min, tab.width.max);
+        }
+        if (tab.height.kind == ETCH_SIZING_FIXED) tab.height = etch_sizing_fixed(std::fmax(48.f, tab.height.value));
+        else {
+            tab.height.min = std::fmax(48.f, tab.height.min);
+            if (tab.height.max > 0.f) tab.height.max = std::fmax(tab.height.min, tab.height.max);
+        }
+        tab.align_x = ETCH_ALIGN_X_CENTER;
+        tab.align_y = ETCH_ALIGN_Y_CENTER;
+        tab.focusable = !disabled;
+        etch_begin_box(&tab);
+        inlay_ui_stamp_drawn(s, at, tab_id);
+        EtchStr label = item.text;
+        if (label.length == 0u && item.first_child != INLAY_UI_NONE) label = s->tree.nodes[item.first_child].text;
+        const uint16_t icon = inlay_ui_resolve_icon_id(s, ts, cold);
+        if (icon != ETCH_INVALID_ICON) {
+            auto glyph = etch_icon_desc_default();
+            glyph.icon_id = icon;
+            glyph.size_px = 18.f;
+            glyph.color = color;
+            etch_icon(&glyph);
+        }
+        draw_mobile_text(s, label, 12.f, color);
+        if (extra && extra->tab_badge.len) {
+            auto pill = etch_box_desc_default();
+            pill.attach_to = ETCH_ATTACH_PARENT;
+            pill.anchor_parent = ETCH_ANCHOR_TOP_CENTER;
+            pill.anchor_element = ETCH_ANCHOR_TOP_LEFT;
+            pill.floating_offset = {9.f, 2.f};
+            pill.width = etch_sizing_fit(14.f, 0.f);
+            pill.height = etch_sizing_fit(14.f, 0.f);
+            pill.padding = etch_padding_xy(4.f, 0.f);
+            pill.align_x = ETCH_ALIGN_X_CENTER;
+            pill.align_y = ETCH_ALIGN_Y_CENTER;
+            pill.background = theme.accent;
+            pill.radius = etch_corners_all(8.f);
+            pill.pointer_passthrough = true;
+            etch_begin_box(&pill);
+            draw_mobile_text(s, inlay_ui_slice(s, extra->tab_badge), 10.f, theme.on_primary);
+            etch_end_box();
+        }
+        EtchA11yOverrideDesc a11y{};
+        a11y.element_id = tab_id;
+        a11y.has_role = true;
+        a11y.role = ETCH_A11Y_TAB;
+        a11y.has_label = true;
+        a11y.label = inlay_ui_frame_text(s, label);
+        a11y.add_states = (selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |
+                          (disabled ? uint32_t(ETCH_A11Y_STATE_DISABLED) : 0u);
+        etch_set_a11y_override(&a11y);
+        etch_end_box();
+        if (!disabled && !selected && is_activated(tab_id)) {
+            etch_trigger_haptic(ETCH_HAPTIC_SELECTION);
+            inlay_ui_emit_selection_value(s, events, st, &ts, index);
+        }
+        ++index;
+    }
+    etch_end_box();
+}
+
+void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
+                           const EtchTheme& theme, WidgetEvents* events) {
+    const auto& node = s->tree.nodes[index];
+    const auto& st = s->tree.styles[index];
+    const auto* extra = inlay_ui_get_core_extra(s, index);
+    const uint32_t id = box.id;
+    const uint32_t actions = extra ? extra->navigation_actions : INLAY_UI_NONE;
+    uint32_t screen = node.first_child;
+    if (screen != INLAY_UI_NONE && screen == actions) screen = s->tree.nodes[screen].next_sibling;
+    uint32_t active = 0u;
+    while (screen != INLAY_UI_NONE && active < static_cast<uint32_t>(st.int_value)) {
+        const uint32_t next = s->tree.nodes[screen].next_sibling;
+        if (next == INLAY_UI_NONE) break;
+        screen = next;
+        ++active;
+    }
+
+    const bool can_go_back = has_event(st.action, st.handler) &&
+        (active > 0u || ((st.flags2 & Nf2HasOpen) && (st.flags & NfOpen)));
+    const bool show_back = can_go_back && ((st.flags2 & Nf2HasOpen) == 0u || (st.flags & NfOpen));
+    const auto back_action = inlay_ui_slice(s, st.action);
+    if (events && can_go_back && etch_back_button_pressed(s->etch)) {
+        events->navigation_back = {nullptr, back_action, ETCH_STR_LIT("null"), st.handler, false};
+        events->has_navigation_back = true;
+    }
+
+    box.axis = ETCH_AXIS_COL;
+    etch_begin_box(&box);
+    const auto safe = etch_window_safe_area_insets(s->etch, nullptr);
+    auto header = etch_box_desc_default();
+    header.id = etch_id_index(id, etch_id("mobile-header"));
+    header.width = etch_sizing_grow(0.f, 0.f);
+    header.height = etch_sizing_fit(48.f + safe.top, 0.f);
+    header.padding = {12.f, 12.f, safe.top, 0.f};
+    header.gap = 8.f;
+    header.align_y = ETCH_ALIGN_Y_CENTER;
+    etch_begin_box(&header);
+    bool go_back = false;
+    if (show_back) {
+        auto back = etch_button_desc_default();
+        back.id = etch_id_index(id, etch_id("mobile-back"));
+        back.width = etch_sizing_fixed(44.f);
+        back.height = etch_sizing_fixed(44.f);
+        back.variant = ETCH_BUTTON_GHOST;
+        back.label = ETCH_STR_LIT("Back");
+        go_back = etch_button(&back);
+    }
+    draw_mobile_text(s, node.text, 19.f, theme.text_primary);
+    if (actions != INLAY_UI_NONE) {
+        auto spacer = etch_box_desc_default();
+        spacer.width = etch_sizing_grow(0.f, 0.f);
+        etch_box(&spacer);
+        s->draw_parent_col = false;
+        inlay_ui_draw_node(s, actions, id, theme, events);
+        s->draw_parent_col = true;
+    }
+    etch_end_box();
+
+    const uint32_t content_id = etch_id_index(id, etch_id("mobile-screen"));
+    const uint32_t anim_id = etch_id_index(id, etch_id("mobile-slide"));
+    const EtchRect bounds = etch_element_bounds(content_id);
+    float offset = 0.f;
+    if (auto* state = mobile_state(s, id)) {
+        if (state->screen != INLAY_UI_NONE && state->screen != active) {
+            etch_spring_handoff(anim_id, state->screen < active ? bounds.w : -bounds.w * 0.24f, 0.f);
+            state->tracking = false;
+        }
+        state->screen = active;
+        const auto phase = etch_pointer_gesture_phase(s->etch);
+        const EtchVec2 pointer = etch_pointer_pos();
+        const auto pointer_state = etch_pointer_state(s->etch);
+        const bool down = pointer_state.kind == ETCH_POINTER_TOUCH && pointer_state.active_touches == 1u;
+        if (down && !state->touch_down) {
+            state->origin = pointer;
+            state->tracking = can_go_back && pointer.x >= bounds.x && pointer.x < bounds.x + 24.f &&
+                              pointer.y >= bounds.y && pointer.y < bounds.y + bounds.h;
+        }
+        if (state->tracking) {
+            const float dx = pointer.x - state->origin.x;
+            const float dy = std::fabs(pointer.y - state->origin.y);
+            if (!can_go_back || phase == ETCH_GESTURE_CANCEL || pointer_state.active_touches > 1u ||
+                pointer_state.kind != ETCH_POINTER_TOUCH || (dy > 12.f && dy > dx)) {
+                state->tracking = false;
+            } else if (!down) {
+                go_back |= dx >= std::fmin(90.f, bounds.w * 0.28f) && dx > dy * 1.4f;
+                state->tracking = false;
+            } else {
+                etch_spring_handoff(anim_id, std::fmax(0.f, dx), 0.f);
+            }
+        }
+        state->touch_down = down;
+        offset = state->tracking ? std::fmax(0.f, pointer.x - state->origin.x)
+                                 : etch_spring(anim_id, 0.f, etch_spring_spec_snappy());
+    }
+    if (go_back && can_go_back) queue_slice_event(s, events, st.action, st.handler, ETCH_STR_LIT("null"), false);
+
+    auto body = etch_box_desc_default();
+    body.id = content_id;
+    body.axis = ETCH_AXIS_COL;
+    body.width = etch_sizing_grow(0.f, 0.f);
+    body.height = etch_sizing_grow(0.f, 0.f);
+    body.clip_children = true;
+    etch_begin_box(&body);
+    const bool sliding = std::fabs(offset) > 0.1f;
+    if (sliding) {
+        auto layer = etch_layer_desc_default();
+        layer.translate.x = offset;
+        layer.animating = true;
+        etch_push_layer(&layer);
+    }
+    if (screen != INLAY_UI_NONE) inlay_ui_draw_node(s, screen, id, theme, events);
+    if (sliding) etch_pop_layer();
+    etch_end_box();
+    etch_end_box();
+}
+
+} // namespace
+
+void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,
+                                  bool use_layer, WidgetEvents* events) {
+    const auto& node = s->tree.nodes[index];
+    const auto& st = s->tree.styles[index];
+    auto box = etch_box_desc_default();
+    box.width = etch_sizing_grow(0.f, 0.f);
+    if (node.kind == INLAY_UI_BOTTOM_TAB_BAR) {
+        box.height = etch_sizing_fit(0.f, 0.f);
+        box.padding = etch_padding_xy(10.f, 5.f);
+        box.gap = 6.f;
+        box.background = theme.bg_elevated;
+    } else {
+        box.height = etch_sizing_grow(0.f, 0.f);
+        if (node.kind == INLAY_UI_NAVIGATION_STACK) box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
+    }
+    inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+    const bool previous_column = s->draw_parent_col;
+    s->draw_parent_col = box.axis == ETCH_AXIS_COL;
+    if (node.kind == INLAY_UI_PULL_TO_REFRESH) draw_pull_to_refresh(s, node, st, box, theme, events);
+    else if (node.kind == INLAY_UI_BOTTOM_TAB_BAR) draw_bottom_tabs(s, node, st, box, theme, events);
+    else draw_navigation_stack(s, index, box, theme, events);
+    s->draw_parent_col = previous_column;
+}
+
 void inlay_ui_free_overlay_widget_caches(InlaySurface* s) noexcept {
+    SDL_free(s->mobile_states);
+    s->mobile_states = nullptr;
+    s->mobile_state_count = 0u;
+    s->mobile_state_cap = 0u;
     SDL_free(s->portal_sync_slots); s->portal_sync_slots = nullptr; s->portal_sync_slot_count = 0u; s->portal_sync_slot_cap = 0u;
     SDL_free(s->dock_sync_cache);   s->dock_sync_cache = nullptr;   s->dock_sync_cache_count = 0u;  s->dock_sync_cache_cap = 0u;
     SDL_free(s->hover_card_states); s->hover_card_states = nullptr; s->hover_card_state_count = 0u; s->hover_card_state_cap = 0u;

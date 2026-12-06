@@ -9,6 +9,22 @@ namespace {
 
 inline SurfaceStorage* ext(InlaySurface* s) noexcept { return inlay_ui_ext(s); }
 inline const SurfaceStorage* ext(const InlaySurface* s) noexcept { return inlay_ui_ext(s); }
+bool allows_hover(const InlaySurface* s) noexcept {
+    return etch_pointer_state(s->etch).kind != ETCH_POINTER_TOUCH;
+}
+
+EtchSizing min_touch_size(EtchSizing size, float minimum) noexcept {
+    if (size.kind == ETCH_SIZING_FIXED) return etch_sizing_fixed(std::fmax(size.value, minimum));
+    size.min = std::fmax(size.min, minimum);
+    if (size.max > 0.f) size.max = std::fmax(size.max, size.min);
+    return size;
+}
+
+bool use_default_touch_height(const InlaySurface* s, const NodeStyle& st) noexcept {
+    return etch_is_touch_density(s->etch) &&
+        ((st.flags2 & Nf2HExplicit) == 0u || st.h_kind != uint8_t(ETCH_SIZING_FIXED));
+}
+
 inline bool has_event(TextSlice action, uint32_t handler) noexcept {
     return action.len > 0u || handler != INLAY_UI_NONE;
 }
@@ -683,7 +699,7 @@ EtchColor resolve_live_text_color(InlaySurface* s, const NodeStyle& st, const Co
         if (g_prs && cold->ga_text.set) {
             target = inlay_ui_resolve_color(cold->ga_text, theme, target);
         }
-        if (cold->hover_text_color.set && etch_hovered(id)) {
+        if (cold->hover_text_color.set && allows_hover(s) && etch_hovered(id)) {
             target = inlay_ui_resolve_color(cold->hover_text_color, theme, target);
         }
     }
@@ -1013,6 +1029,10 @@ bool box_handles_opacity(InlayUiKind kind) noexcept {
         case INLAY_UI_SLOT:
         case INLAY_UI_PORTAL:
         case INLAY_UI_TABS:
+        case INLAY_UI_SAFE_AREA:
+        case INLAY_UI_PULL_TO_REFRESH:
+        case INLAY_UI_BOTTOM_TAB_BAR:
+        case INLAY_UI_NAVIGATION_STACK:
         case INLAY_UI_SELECTION_GROUP:
             return true;
         default:
@@ -1639,6 +1659,7 @@ bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,
     if (has_event(st.action, st.handler)) return true;
     if (extra) {
         if ((extra->flags & CefStopPropagation) != 0u) return true;
+        if (has_event(extra->long_press_action, extra->long_press_handler)) return true;
         if (has_event(extra->dbl_action, extra->dbl_handler)) return true;
         if (has_event(extra->rclick_action, extra->rclick_handler)) return true;
     }
@@ -1757,7 +1778,7 @@ bool inlay_ui_current_group_state(const InlaySurface* s, uint32_t target_hash,
     for (uint32_t i = e->group_depth; i > 0u; --i) {
         const auto& g = e->group_stack[i - 1u];
         if (target_hash == 0u || g.name_hash == target_hash) {
-            if (out_hovered) *out_hovered = g.hovered;
+            if (out_hovered) *out_hovered = allows_hover(s) && g.hovered;
             if (out_pressed) *out_pressed = g.pressed;
             return true;
         }
@@ -1800,6 +1821,11 @@ SelectStateSlot* inlay_ui_find_or_add_select_state(InlaySurface* s, uint32_t ele
     return slot;
 }
 
+void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host,
+                                   const NodeStyle* item, int32_t fallback) {
+    emit_selection_value_event(s, events, host, item, fallback);
+}
+
 EtchSizing inlay_ui_resolve_sizing(const InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
                                    bool vertical, EtchSizing fallback) noexcept {
     const bool explicit_set = vertical ? ((st.flags2 & Nf2HExplicit) != 0u) : ((st.flags2 & Nf2WExplicit) != 0u);
@@ -1831,7 +1857,26 @@ EtchSizing inlay_ui_resolve_sizing(const InlaySurface* s, const NodeStyle& st, c
         if (min_px > 0.f) r.min = min_px;
         if (max_px > 0.f) r.max = max_px;
     }
+    if (cold && (cold->cflags3 & Cf3TouchMinTarget) && etch_is_touch_density(s->etch)) {
+        r = min_touch_size(r, 44.f);
+    }
     return r;
+}
+
+void inlay_ui_apply_mobile_insets(const InlaySurface* s, uint32_t flags,
+                                  EtchPadding& padding, EtchPadding& margin) noexcept {
+    if (flags & Cf3SafePadding) {
+        const auto safe = etch_window_safe_area_insets(s->etch, nullptr);
+        if (flags & Cf3SafePadTop) padding.top += safe.top;
+        if (flags & Cf3SafePadRight) padding.right += safe.right;
+        if (flags & Cf3SafePadBottom) padding.bottom += safe.bottom;
+        if (flags & Cf3SafePadLeft) padding.left += safe.left;
+    }
+    if (flags & (Cf3KeyboardPadBottom | Cf3KeyboardMarginBottom)) {
+        const float bottom = etch_window_keyboard_insets(s->etch, nullptr).bottom;
+        if (flags & Cf3KeyboardPadBottom) padding.bottom += bottom;
+        if (flags & Cf3KeyboardMarginBottom) margin.bottom += bottom;
+    }
 }
 
 EtchCorners inlay_ui_resolve_corners(const NodeStyle& st, const ColdVisualStyle* cold,
@@ -1867,7 +1912,10 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
     box.width = inlay_ui_resolve_sizing(s, st, cold, false, box.width);
     box.height = inlay_ui_resolve_sizing(s, st, cold, true, box.height);
     if (st.flags & NfHasPadding) box.padding = st.padding;
-    if (cold && (cold->cflags & CfHasMargin)) box.margin = cold->margin;
+    if (cold) {
+        if (cold->cflags & CfHasMargin) box.margin = cold->margin;
+        inlay_ui_apply_mobile_insets(s, cold->cflags3, box.padding, box.margin);
+    }
     if (st.flags & NfHasGap) box.gap = st.gap;
     if (cold && (cold->cflags & CfHasRowGap)) box.row_gap = cold->row_gap;
     if (st.flags & NfHasAlignX) box.align_x = static_cast<EtchAlignX>(st.align_x);
@@ -2053,7 +2101,7 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
 
     // State overrides (hover / press / focus / group-hover / group-active / focus-within) & transitions.
     const bool disabled = (st.flags & NfDisabled) != 0u;
-    const bool hov = !disabled && etch_hovered(id);
+    const bool hov = !disabled && allows_hover(s) && etch_hovered(id);
     const bool prs = !disabled && etch_pressed(id);
     const bool foc = !disabled && etch_focused(id);
     bool g_hov = false;
@@ -2199,6 +2247,11 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
         box.transition = etch_spring_spec_snappy();
     }
 
+    if (!allows_hover(s)) {
+        box.hover_background = {};
+        box.hover_border_color = {};
+        box.hover_scale = 1.f;
+    }
     if (st.flags & NfHasClipChildren) box.clip_children = (st.flags & NfClipChildren) != 0u;
     box.animate_layout = (st.flags & NfAnimateLayout) != 0u;
     box.animate_children = (st.flags3 & Nf3AnimateChildren) != 0u;
@@ -2305,6 +2358,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     const CoreNodeExtra* extra = get_core_extra(s, index);
     const bool dark = inlay_is_dark_theme(theme);
     const bool disabled = (st.flags & NfDisabled) != 0u;
+    if (!disabled && extra && has_event(extra->long_press_action, extra->long_press_handler) &&
+        etch_long_press_triggered(id)) {
+        inlay_ui_queue_event(s, events, inlay_ui_slice(s, extra->long_press_action),
+                             extra->long_press_handler, ETCH_STR_LIT("null"));
+    }
     const bool explicit_trans = cold && (cold->cflags & CfHasTransition);
     const bool has_trans = explicit_trans && cold->transition.prop_mask != TransNone;
     const uint16_t tmask = has_trans ? cold->transition.prop_mask : 0u;
@@ -2359,7 +2417,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (cur_g_prs && (cold->cflags2 & Cf2GaScale)) { sx *= cold->ga_scale; sy *= cold->ga_scale; }
     }
     if (tmask & TransTransform) {
-        const bool hov = !disabled && etch_hovered(id);
+        const bool hov = !disabled && allows_hover(s) && etch_hovered(id);
         const bool prs = !disabled && etch_pressed(id);
         float state_sc = 1.f;
         if (prs && (cold->cflags & CfHasPressScale)) state_sc = cold->press_scale;
@@ -2379,7 +2437,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     if (!disabled && cold) {
         if (cur_g_hov && (cold->cflags2 & Cf2GhOpacity)) eff_opacity = cold->gh_opacity;
         if (cur_g_prs && (cold->cflags2 & Cf2GaOpacity)) eff_opacity = cold->ga_opacity;
-        if ((cold->cflags & CfHasHoverOpacity) && etch_hovered(id)) eff_opacity = cold->hover_opacity;
+        if ((cold->cflags & CfHasHoverOpacity) && allows_hover(s) && etch_hovered(id)) eff_opacity = cold->hover_opacity;
     }
     if (tmask & TransOpacity) {
         eff_opacity = inlay_ui_tween_scalar(s, etch_id_index(id, 0x7204u), TransOpacity,
@@ -2426,7 +2484,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     if (cold && (cold->cflags2 & Cf2Group) && ext(s)->group_depth < kMaxGroupStack) {
         const uint32_t act_eid = etch_active_id();
         const bool child_active = (act_eid != 0u) && subtree_matches_eid(s, index, id, act_eid, 0u);
-        const bool g_h = !disabled && (etch_hovered(id) || child_active);
+        const bool g_h = !disabled && allows_hover(s) && (etch_hovered(id) || child_active);
         const bool g_p = !disabled && (etch_pressed(id) || child_active);
         ext(s)->group_stack[ext(s)->group_depth++] = {cold->group_name_hash, g_h, g_p};
         pushed_group = true;
@@ -2479,7 +2537,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         inlay_ui_draw_ext_widget(s, index, id, parent, theme, use_layer, events);
     } else {
         inlay_ui_stamp_drawn(s, index, id);
-    if (n.kind == INLAY_UI_PRESENCE) {
+    if (n.kind == INLAY_UI_PULL_TO_REFRESH || n.kind == INLAY_UI_BOTTOM_TAB_BAR ||
+        n.kind == INLAY_UI_NAVIGATION_STACK) {
+        inlay_ui_draw_mobile_widget(s, index, id, theme, use_layer, events);
+    } else if (n.kind == INLAY_UI_PRESENCE) {
         const bool has_live_children = (n.first_child != INLAY_UI_NONE);
         if (has_live_children && !pres.exiting && !ext(s)->in_presence_replay) {
             capture_presence_snapshot(s, id, n.first_child);
@@ -2521,7 +2582,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     } else if (n.kind == INLAY_UI_BOX || n.kind == INLAY_UI_SCROLL ||
                n.kind == INLAY_UI_CARD || n.kind == INLAY_UI_POPOVER ||
                n.kind == INLAY_UI_FORM || n.kind == INLAY_UI_INPUT_GROUP ||
-               n.kind == INLAY_UI_SELECTION_GROUP) {
+               n.kind == INLAY_UI_SELECTION_GROUP || n.kind == INLAY_UI_SAFE_AREA) {
         auto box = etch_box_desc_default();
         if (n.kind == INLAY_UI_SCROLL) {
             box.scroll_x = false;
@@ -2779,8 +2840,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 }
             }
         } else if (n.kind == INLAY_UI_POPOVER) {
+            if (!pres.exiting && etch_back_button_pressed(s->etch) && has_event(st.action, st.handler)) {
+                inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, box.z_index);
+            }
             if (!pres.exiting && (descendants_consumed & ConsumeEscape) == 0u && has_event(st.action, st.handler) &&
-                etch_should_close_popover(id, box.attach_to == ETCH_ATTACH_ROOT ? 0u : parent)) {
+                !etch_back_button_pressed(s->etch) && etch_should_close_popover(id, box.attach_to == ETCH_ATTACH_ROOT ? 0u : parent)) {
                 inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, ETCH_STR_LIT("false"));
                 ext(s)->child_consumed_mask |= ConsumeEscape;
             }
@@ -2803,7 +2867,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
         if (st.flags & NfHasFlexGrow) box.flex_grow = st.flex_grow;
         if (st.flags & NfHasFlexShrink) box.flex_shrink = st.flex_shrink;
-        if (cold && (cold->cflags & CfHasMargin)) box.margin = cold->margin;
+        if (cold) {
+            if (cold->cflags & CfHasMargin) box.margin = cold->margin;
+            inlay_ui_apply_mobile_insets(s, cold->cflags3, box.padding, box.margin);
+        }
         etch_box(&box);
     } else if (n.kind == INLAY_UI_BUTTON) {
         const bool single_plain_child =
@@ -2826,13 +2893,15 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                              CfHasMargin | CfHasCursor)) != 0u ||
             (cold->cflags2 & (Cf2HasInsets | Cf2HasHeroId |
                               Cf2HasGroupHover | Cf2HasGroupActive | Cf2HasFocusWithin)) != 0u ||
+            (cold->cflags3 & Cf3MobileLayout) != 0u ||
             ((cold->cflags3 & Cf3HasPositionMode) != 0u && cold->position_mode != uint8_t(ETCH_POSITION_FLOW)) ||
             cold->shadow_count > 0u || cold->gradient_idx != INLAY_UI_NONE ||
             cold->backdrop_blur > 0.f || cold->hover_bg.set || cold->hover_border_color.set ||
             cold->hover_text_color.set || cold->press_bg.set || cold->press_border_color.set ||
             cold->focus_border_color.set || (cold->cflags & CfHasOpenType) != 0u);
         const bool extra_rich = extra && (has_event(extra->dbl_action, extra->dbl_handler) ||
-                                          has_event(extra->rclick_action, extra->rclick_handler));
+                                          has_event(extra->rclick_action, extra->rclick_handler) ||
+                                          has_event(extra->long_press_action, extra->long_press_handler));
         const bool rich_box_btn =
             has_custom_children || border_w > 0.f || sides || cold_rich || extra_rich ||
             st.border_color.set || (st.flags & (NfHasFlexGrow | NfHasAlignSelf)) != 0u;
@@ -2876,6 +2945,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 box.hover_background = etch_color_blend_over(base_bg, {tint.r, tint.g, tint.b, 26u});
             }
             inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+            if (use_default_touch_height(s, st)) box.height = min_touch_size(box.height, 44.f);
             if (disabled) {
                 box.background = theme.surface_disabled;
                 box.border_color = etch_rgba8(0u, 0u, 0u, 0u);
@@ -3014,6 +3084,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (has_sizing_override(s, st, cold, true)) {
                 button.height = inlay_ui_resolve_sizing(s, st, cold, true, button.height);
             }
+            if (use_default_touch_height(s, st)) button.height = min_touch_size(button.height, 44.f);
             if (st.flags & NfHasPadding) button.padding = st.padding;
             if ((st.flags & NfHasSize) && st.font_size > 0.f) button.font_size_px = st.font_size;
             if (st.flags & NfHasFontId) button.font_id = st.font_id;
@@ -3425,10 +3496,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (cold && cold->placeholder.len > 0u) {
             input.placeholder = inlay_ui_frame_text(s, inlay_ui_slice(s, cold->placeholder));
         }
-        if (has_sizing_override(s, st, cold, false)) {
+        const bool explicit_touch = cold && (cold->cflags3 & Cf3TouchMinTarget);
+        if (explicit_touch || has_sizing_override(s, st, cold, false)) {
             input.width = inlay_ui_resolve_sizing(s, st, cold, false, input.width);
         }
-        if (has_sizing_override(s, st, cold, true)) {
+        if (explicit_touch || has_sizing_override(s, st, cold, true)) {
             input.height = inlay_ui_resolve_sizing(s, st, cold, true, input.height);
         }
         if (st.flags & NfHasPadding) input.padding = st.padding;
@@ -3480,6 +3552,15 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     : cold->trailing_icon_id;
             }
         }
+        EtchPadding input_margin{};
+        if (cold) inlay_ui_apply_mobile_insets(s, cold->cflags3, input.padding, input_margin);
+        if (use_default_touch_height(s, st)) input.height = min_touch_size(input.height, 44.f);
+        if (extra) {
+            input.input_kind = extra->mobile_input.kind;
+            input.capitalization = extra->mobile_input.capitalization;
+            input.disable_autocorrect = extra->mobile_input.disable_autocorrect;
+            input.hide_touch_handles = extra->mobile_input.hide_touch_handles;
+        }
         input.disabled = disabled;
         input.password = extra && (extra->flags & CefInputPassword);
         input.multiline = extra && (extra->flags & CefInputMultiline);
@@ -3489,6 +3570,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (extra && (extra->flags & CefInputHasAutoGrowRange)) {
             if (extra->aux_f0 > 0.f) input.min_height_px = extra->aux_f0;
             if (extra->aux_f1 > 0.f) input.max_height_px = extra->aux_f1;
+        }
+        if (input.auto_grow && etch_is_touch_density(s->etch) && (explicit_touch || use_default_touch_height(s, st))) {
+            input.min_height_px = std::fmax(44.f, input.min_height_px);
+            if (input.max_height_px > 0.f) input.max_height_px = std::fmax(input.min_height_px, input.max_height_px);
         }
         ActiveFormCtx* active_form = ext(s)->active_form;
         const bool has_own_submit = extra && has_event(extra->submit_action, extra->submit_handler);
@@ -3573,15 +3658,18 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
 
         const bool has_trail = (trail_icon_id != ETCH_INVALID_ICON);
-        if (has_trail) {
+        const bool wrap_input = has_trail || input_margin.bottom > 0.f;
+        if (wrap_input) {
             auto twrap = etch_box_desc_default();
             twrap.id = etch_id_index(id, 0x1E01u);
             twrap.width = input.width;
             twrap.height = input.height;
+            twrap.margin = input_margin;
             etch_begin_box(&twrap);
             input.width = etch_sizing_grow(0.f, 0.f);
-            input.padding.right = std::fmax(input.padding.right, 28.f);
+            if (has_trail) input.padding.right = std::fmax(input.padding.right, 28.f);
         }
+        if (!allows_hover(s)) input.hover_border_color = input.border_color;
         const auto edit = etch_text_input(&input);
         if (has_trail) {
             auto tbox = etch_box_desc_default();
@@ -3599,8 +3687,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             tic.color = theme.text_muted;
             etch_icon(&tic);
             etch_end_box();
-            etch_end_box();
         }
+        if (wrap_input) etch_end_box();
         if (show_field_err) {
             EtchA11yOverrideDesc inv_ov = {};
             inv_ov.element_id = id;
@@ -3705,6 +3793,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (extra->color_a.set) toggle.off_color = inlay_ui_resolve_color(extra->color_a, theme, toggle.off_color);
             if (extra->color_b.set) toggle.thumb_color = inlay_ui_resolve_color(extra->color_b, theme, toggle.thumb_color);
         }
+        if (use_default_touch_height(s, st) ||
+            (cold && (cold->cflags3 & Cf3TouchMinTarget) && etch_is_touch_density(s->etch))) {
+            toggle.track_height_px = std::fmax(toggle.track_height_px, toggle.label.length ? 36.f : 44.f);
+            toggle.track_width_px = std::fmax(toggle.track_width_px, toggle.track_height_px * 1.5f);
+        }
         if (etch_toggle_switch(&toggle)) {
             ext(s)->child_consumed_mask |= ConsumeClick;
             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
@@ -3721,6 +3814,12 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if ((st.flags & NfHasSize) && st.font_size > 0.f) cb.font_size_px = st.font_size;
         if (st.flags & NfHasFontId) cb.font_id = st.font_id;
         if (st.color.set) cb.accent = inlay_ui_resolve_color(st.color, theme, theme.accent);
+        if (etch_is_touch_density(s->etch)) {
+            const bool explicit_height = (st.flags2 & Nf2HExplicit) && st.h_kind == uint8_t(ETCH_SIZING_FIXED);
+            const bool explicit_target = cold && (cold->cflags3 & Cf3TouchMinTarget);
+            cb.box_size_px = explicit_height && !explicit_target ? std::fmax(1.f, st.h_val - 8.f)
+                : std::fmax(cb.box_size_px, explicit_target ? 44.f : 36.f);
+        }
         if (etch_checkbox(&cb)) {
             ext(s)->child_consumed_mask |= ConsumeClick;
             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
@@ -3879,13 +3978,17 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             tab.continuous_corners = cont_c;
             tab.background = etch_color_transparent();
             tab.focusable = !tdis;
-            if (!active && !tdis) {
+            if (!active && !tdis && allows_hover(s)) {
                 tab.hover_background = dark
                     ? etch_rgba8(255u, 255u, 255u, 12u)
                     : etch_rgba8(theme.text_primary.r, theme.text_primary.g, theme.text_primary.b, 12u);
             }
             if (at != INLAY_UI_NONE) {
-                inlay_ui_populate_box_desc(s, s->tree.styles[at], theme, tab_id, tab, false);
+                const auto& item_st = s->tree.styles[at];
+                inlay_ui_populate_box_desc(s, item_st, theme, tab_id, tab, false);
+                if (use_default_touch_height(s, item_st)) tab.height = min_touch_size(tab.height, 44.f);
+            } else if (etch_is_touch_density(s->etch)) {
+                tab.height = min_touch_size(tab.height, 44.f);
             }
             etch_begin_box(&tab);
 
@@ -3932,7 +4035,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 ? theme.text_disabled
                 : (active ? (st.color.set ? inlay_ui_resolve_color(st.color, theme, theme.text_primary)
                                           : theme.text_primary)
-                          : (etch_hovered(tab_id) ? theme.text_primary : theme.text_secondary));
+                          : (allows_hover(s) && etch_hovered(tab_id) ? theme.text_primary : theme.text_secondary));
             const uint16_t tab_fid = (st.flags & NfHasFontId)
                 ? st.font_id
                 : static_cast<uint16_t>(active ? ETCH_FONT_SEMIBOLD : ETCH_FONT_SANS);
@@ -4029,7 +4132,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             }
             cb.disabled = disabled;
             if (st.bg.set) cb.background = inlay_ui_resolve_color(st.bg, theme, cb.background);
-            if (cold && cold->hover_bg.set) cb.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, cb.hover_bg);
+            if (allows_hover(s) && cold && cold->hover_bg.set) cb.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, cb.hover_bg);
             if (st.color.set) cb.text_color = inlay_ui_resolve_color(st.color, theme, cb.text_color);
             if (st.border_color.set) cb.border_color = inlay_ui_resolve_color(st.border_color, theme, cb.border_color);
             if (cold && cold->focus_border_color.set) {
@@ -4327,12 +4430,18 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 etch_end_box();
                 if (anim) etch_pop_layer();
 
+                if (!spres.exiting && is_open && etch_back_button_pressed(s->etch)) {
+                    inlay_ui_set_overlay_back(events, cold ? inlay_ui_slice(s, cold->on_text_action) : EtchStr{},
+                        cold ? cold->on_text_handler : INLAY_UI_NONE, pop.z_index,
+                        !controlled_open && sslot ? id : 0u);
+                }
                 if (commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
                     const uint32_t on_idx = opt_nodes[commit_opt_idx];
                     ext(s)->child_consumed_mask |= ConsumeClick;
                     emit_selection_value_event(s, events, st, &s->tree.styles[on_idx], commit_opt_idx);
                     emit_open_change(false);
-                } else if (!spres.exiting && is_open && etch_should_close_popover(popup_id, trigger_id)) {
+                } else if (!spres.exiting && is_open && !etch_back_button_pressed(s->etch) &&
+                           etch_should_close_popover(popup_id, trigger_id)) {
                     emit_open_change(false);
                     ext(s)->child_consumed_mask |= ConsumeEscape;
                 }
@@ -4401,6 +4510,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             etch_end_box();
 
             if (!pres.exiting && has_event(st.action, st.handler)) {
+                if (etch_back_button_pressed(s->etch)) {
+                    inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, backdrop.z_index);
+                }
                 const bool esc = etch_key_pressed(SDLK_ESCAPE, false);
                 const bool outside_click = etch_clicked(backdrop_id) && !etch_hovered(card_id);
                 if (esc || outside_click) {
@@ -5158,7 +5270,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         // INLAY_UI_TEXT (plus standalone INLAY_UI_SPAN / INLAY_UI_LINK)
         const InheritedTextStyle* inh = inlay_ui_current_text_inherit(s);
         const bool need_wrapper =
-            (cold && ((cold->cflags & CfHasMargin) != 0u ||
+            (cold && ((cold->cflags3 & Cf3MobileLayout) != 0u || (cold->cflags & CfHasMargin) != 0u ||
                       (cold->cflags2 & (Cf2HasInsets | Cf2HasHeroId)) != 0u ||
                       ((cold->cflags3 & Cf3HasPositionMode) != 0u && cold->position_mode != uint8_t(ETCH_POSITION_FLOW)))) ||
             (st.flags & (NfHasFlexGrow | NfHasAlignSelf)) != 0u ||
@@ -5174,7 +5286,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const EtchSizing def_h = (fg && s->draw_parent_col) ? etch_sizing_grow(0.f, 0.f) : etch_sizing_fit(0.f, 0.f);
             wbox.width = inlay_ui_resolve_sizing(s, st, cold, false, def_w);
             wbox.height = inlay_ui_resolve_sizing(s, st, cold, true, def_h);
-            if (cold && (cold->cflags & CfHasMargin)) wbox.margin = cold->margin;
+            if (cold) {
+                if (cold->cflags & CfHasMargin) wbox.margin = cold->margin;
+                if (cold->cflags3 & (Cf3SafePadding | Cf3KeyboardPadBottom)) wbox.padding = st.padding;
+                inlay_ui_apply_mobile_insets(s, cold->cflags3, wbox.padding, wbox.margin);
+            }
             if (cold && (cold->cflags3 & Cf3HasPositionMode)) {
                 wbox.position_mode = static_cast<EtchPositionMode>(cold->position_mode);
                 if (wbox.position_mode != ETCH_POSITION_FLOW) {

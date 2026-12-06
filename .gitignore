@@ -1,3 +1,10 @@
 /build/
 /.ci/
 *.png
+platforms/android/.gradle/
+platforms/android/build/
+platforms/android/app/build/
+platforms/android/app/.cxx/
+platforms/android/local.properties
+platforms/android/app/src/main/assets/app.inlaybundle
+platforms/ios/build*/

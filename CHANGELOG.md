@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add native mobile safe-area and keyboard spacing utilities, touch targets, and touch-aware hover styling.
+- Add SafeArea, PullToRefresh, BottomTabBar, and NavigationStack, plus mobile input props, long presses, haptics, and reactive inset and back-button hooks.
+
+### Added
+
+- Native WKWebView underlays on iOS and WebView underlays on Android, with platform-specific CMake switches and desktop stubs.
+- Transactional mobile bundle loading, a public TSX transpiler, and surface and image cache trimming.
+- `inlay-dev bundle` and `inlay-dev serve` for packaging apps and serving updated bundles to mobile development hosts.
+
 ### Fixed
 
 - Mark non-interactive layout and display containers (`Box`, `Row`, `Col`, `Card`, `Badge`, `Kbd`, `Spacer`, `Divider`, `Tooltip`, `Avatar`, `Skeleton`, `Progress`, `Presence`, and text layout wrappers) with `ETCH_HITBOX_PASSIVE` so child containers and decorations inside clickable parents never steal clicks, press animations, or custom titlebar dragging.

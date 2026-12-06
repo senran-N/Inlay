@@ -200,3 +200,22 @@ int main() {
 - **Full TSX Component & Styling Reference**: [docs/CONSUMER_UI_AUTHORING_SPEC.md](CONSUMER_UI_AUTHORING_SPEC.md)
 - **Full Native Workbench Example**: [examples/cromma_workbench_demo.cpp](../examples/cromma_workbench_demo.cpp)
 - **Public C99 ABI Reference**: [include/inlay/inlay_c.h](../include/inlay/inlay_c.h)
+
+## Mobile portals and app bundles
+
+Build Inlay with a target SDL3 and Etch package or sibling Etch source. CMake enables the native portal for the target mobile platform and defaults the tests, examples, and tools to off when cross-compiling. Use a desktop build of `inlay-dev` to package and serve the app.
+
+```sh
+inlay-dev bundle ./my-app -o app.inlaybundle --transpile
+inlay-dev serve ./my-app --port 8787 --transpile
+```
+
+A bundle includes the project's script files, with paths relative to the project root. Add the file to the Android APK assets or iOS app bundle and load it using `inlay_surface_load_bundle_file`. On Android pass the asset-relative name. On iOS pass the path resolved from the app bundle.
+
+For wireless reload, have the development host poll `/manifest.json`, fetch `/bundle.inlaybundle` when the revision changes, and call `inlay_surface_load_bundle` on the surface thread between frames. The server checks source timestamps and sizes when either endpoint is requested. Apply the new revision after a successful load. The loader retains the current UI and hook state if staging fails. A successful reload migrates serializable values held by `useState`. Values tied to the previous VM, such as functions, initialize in the new VM. The development server serves source over plain HTTP, so run it on a trusted LAN.
+
+Create native portals in `INLAY_PORTAL_MODE_UNDERLAY` with the platform backend and its options as `backend_user_data`. The app's native surface must allow the portal beneath it to show through.
+
+- **iOS** uses a `UIView` or the root controller's view of a supplied `UIWindow`. Omit the view to use the key window. Create, drive, and destroy the portal on the UIKit main thread. WebKit uses the default website data store. Page zoom requires iOS 14.
+- **Android** includes the Java sources under `android/src/main/java` in the host app and adds AndroidX WebKit 1.12.0 as a Gradle dependency. CMake installs the helper sources under `share/inlay/android/java` in Android packages. Keep the `org.inlay.InlayPortalHost` class and its members when using R8 because JNI resolves them by name. The helper uses the Activity's content view, and WebView operations run on the Android UI thread. Call `inlay_portal_poll` on the native portal's owning thread to deliver callbacks and resolve page-initiated main-frame GET navigation. Document-start scripts require WebView's `DOCUMENT_START_SCRIPT` feature. A custom WebView data-directory suffix requires API 28+ and must be configured before the process creates a WebView.
+- Use `inlay_surface_trim_memory` and `inlay_image_loader_trim_memory` between frames when the mobile host receives a memory pressure notification.

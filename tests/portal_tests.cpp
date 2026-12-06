@@ -59,6 +59,22 @@ void record_ack(void *backend, bool accepted) {
 }
 } // namespace
 int main(int argc, char **argv) {
+  const auto ios = inlay_portal_ios_options_default();
+  const auto android = inlay_portal_android_options_default();
+  bool mobile_options = ios.struct_size == sizeof(ios) && ios.parent_uiview == nullptr &&
+      ios.user_data_path == nullptr && !ios.transparent_background && ios.allows_inline_media_playback &&
+      android.struct_size == sizeof(android) && android.android_activity_jobject == nullptr &&
+      android.user_data_path == nullptr && !android.transparent_background && android.enable_dom_storage;
+#if defined(_WIN32)
+  mobile_options = mobile_options && !inlay_portal_ios_backend() && !inlay_portal_android_backend() &&
+      inlay_portal_native_backend() == inlay_portal_webview2_backend();
+#elif defined(__ANDROID__)
+  mobile_options = mobile_options && inlay_portal_native_backend() == inlay_portal_android_backend();
+#endif
+  if (!mobile_options) {
+    std::puts("FAIL: mobile portal options or platform backend");
+    return 1;
+  }
   auto cd = etch_context_desc_default();
   cd.headless = true;
   auto *ctx = etch_create_context(&cd);
