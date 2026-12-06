@@ -172,6 +172,7 @@ int main(void) {
   if(legacy_s)inlay_surface_destroy(legacy_s);
  }
  InlaySurface* scripted=inlay_surface_create(ctx,NULL);
+ if((scripted!=NULL)!=(INLAY_EXPECT_SCRIPT!=0))return 1;
  if(scripted){
   if(!inlay_surface_set_state_json(scripted,ETCH_STR_LIT("{\"value\":3}")) || !inlay_surface_set_script(scripted,ETCH_STR_LIT("function render(s){return ui.scroll({},ui.input({value:String(s.value)}),ui.toggle({label:'Live',checked:true}),ui.progress({value:0.5}),ui.slider({value:0.2,min:0,max:1}),ui.badge('v" INLAY_VERSION_STRING "'),ui.divider({}),ui.image({alt:'pic'}));}")))return 1;
   uint32_t count=0;

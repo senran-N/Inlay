@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep the static Inlay package linkable in Windows applications that set `BUILD_SHARED_LIBS=ON`.
 - Refresh declarative document search results as Markdown streams in or is edited.
 - Clear a document search selection when its query is removed or has no matches.
 - Resolve long Markdown reference labels without truncating their normalized keys.
