@@ -1244,19 +1244,21 @@ void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, co
                 slot->axis_locked_out = true;
             }
             if (slot->dragging) {
-                const float dx = (spec.axis == 1u) ? 0.f : raw_dx;
-                const float dy = (spec.axis == 0u) ? 0.f : raw_dy;
                 const bool capture_ok =
                     (spec.axis == 0u) ? (std::fabs(raw_dx) > 8.f && std::fabs(raw_dx) > std::fabs(raw_dy) * 1.25f)
                   : (spec.axis == 1u) ? (std::fabs(raw_dy) > 8.f && std::fabs(raw_dy) > std::fabs(raw_dx) * 1.25f)
                                       : (std::fabs(raw_dx) > 8.f || std::fabs(raw_dy) > 8.f);
                 if (!slot->drag_moved && capture_ok) {
                     slot->drag_moved = true;
+                    slot->drag_start_offset = slot->live_offset;
+                    slot->drag_start_ptr = ptr;
                     etch_set_active(drag_id);
                 }
                 if (slot->drag_moved) {
-                    slot->live_offset.x = rubber_band_clamp(slot->drag_start_offset.x + dx, spec.min_x, spec.max_x);
-                    slot->live_offset.y = rubber_band_clamp(slot->drag_start_offset.y + dy, spec.min_y, spec.max_y);
+                    const float cur_dx = (spec.axis == 1u) ? 0.f : (ptr.x - slot->drag_start_ptr.x);
+                    const float cur_dy = (spec.axis == 0u) ? 0.f : (ptr.y - slot->drag_start_ptr.y);
+                    slot->live_offset.x = rubber_band_clamp(slot->drag_start_offset.x + cur_dx, spec.min_x, spec.max_x);
+                    slot->live_offset.y = rubber_band_clamp(slot->drag_start_offset.y + cur_dy, spec.min_y, spec.max_y);
                     etch_spring_vec2_handoff(anim_id, slot->live_offset, {0.f, 0.f});
                 }
             }

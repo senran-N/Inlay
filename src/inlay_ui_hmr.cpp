@@ -453,7 +453,11 @@ static JSValue vnode_get_children(JSContext* ctx, JSValueConst this_val) {
     JSValue arr = JS_NewArray(ctx);
     if (JS_IsException(arr)) return arr;
     if (!JS_IsUndefined(vn->children)) {
-        JS_DefinePropertyValueUint32(ctx, arr, 0u, vn->children, JS_PROP_C_W_E);
+        if (JS_DefinePropertyValueUint32(ctx, arr, 0u, JS_DupValue(ctx, vn->children), JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, arr);
+            return JS_EXCEPTION;
+        }
+        JS_FreeValue(ctx, vn->children);
     }
     vn->children = arr;
     return JS_DupValue(ctx, vn->children);
@@ -564,11 +568,29 @@ static JSValue make_native_vnode(JSContext* ctx, InlaySurface* s, SurfaceStorage
         vn.children = JS_DupValue(ctx, argv[child_start]);
     } else {
         JSValue arr = JS_NewArray(ctx);
-        if (!JS_IsException(arr)) {
+        bool arr_ok = !JS_IsException(arr);
+        if (arr_ok) {
             for (int i = child_start; i < argc; ++i) {
-                JS_DefinePropertyValueUint32(ctx, arr, static_cast<uint32_t>(i - child_start),
-                                             JS_DupValue(ctx, argv[i]), JS_PROP_C_W_E);
+                if (JS_DefinePropertyValueUint32(ctx, arr, static_cast<uint32_t>(i - child_start),
+                                                 JS_DupValue(ctx, argv[i]), JS_PROP_C_W_E) < 0) {
+                    arr_ok = false;
+                    break;
+                }
             }
+        }
+        if (!arr_ok) {
+            JS_FreeValue(ctx, arr);
+            JS_FreeValue(ctx, vn.tag);
+            JS_FreeValue(ctx, vn.props);
+            JS_FreeValue(ctx, vn.key);
+            vn.tag = JS_UNDEFINED;
+            vn.props = JS_UNDEFINED;
+            vn.key = JS_UNDEFINED;
+            vn.children = JS_UNDEFINED;
+            vn.next_free = pool->free_head;
+            pool->free_head = idx;
+            JS_FreeValue(ctx, v);
+            return JS_EXCEPTION;
         }
         vn.children = arr;
     }
@@ -1014,24 +1036,24 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_hmr_seed=null;"
         "globalThis.__inlay_anon=new WeakMap();globalThis.__inlay_anon_id=0;"
         "globalThis.__inlay_stk=[];globalThis.__inlay_has_hm=false;"
-        "globalThis.__inlay_seen=Object.create(null);globalThis.__inlay_fx=[];globalThis.__inlay_dirty=false;"
+        "globalThis.__inlay_seen=Object.create(null);globalThis.__inlay_fx=[];globalThis.__inlay_dirty=false;globalThis.__inlay_fx_err=null;"
         "globalThis.__inlay_begin=()=>{globalThis.__inlay_dirty=false;globalThis.__inlay_seen=Object.create(null);"
         "globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null}];"
         "globalThis.__inlay_seen.__root=globalThis.__inlay_visit=1;};"
+        "globalThis.__inlay_take_fx_err=()=>{const e=globalThis.__inlay_fx_err;globalThis.__inlay_fx_err=null;return e;};"
         "globalThis.__inlay_commit_unmount=()=>{const cls=[];if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
         "let any=false;for(const k in hm){if(!seen[k]){const a=hm[k];for(let j=0;j<a.length;++j){"
         "const sl=a[j];if(sl&&sl.__fx){sl.unmounted=true;sl.queued=false;if(typeof sl.cl==='function'){cls.push(sl.cl);sl.cl=undefined;}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
-        "globalThis.__inlay_has_hm=any;}let hasErr=false,firstErr;"
-        "for(let j=0;j<cls.length;++j){try{cls[j]();}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
-        "if(hasErr)throw firstErr;return globalThis.__inlay_fx.length>0;};"
+        "globalThis.__inlay_has_hm=any;}"
+        "for(let j=0;j<cls.length;++j){try{cls[j]();}catch(e){if(!globalThis.__inlay_fx_err)globalThis.__inlay_fx_err={e};}}"
+        "return globalThis.__inlay_fx.length>0;};"
         "globalThis.__inlay_flush_effects=()=>{const fx=globalThis.__inlay_fx;if(!fx.length)return;"
         "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j)fx[j].queued=false;"
-        "let hasErr=false,firstErr;for(let j=0;j<fx.length;++j){const r=fx[j];if(r.unmounted)continue;"
+        "for(let j=0;j<fx.length;++j){const r=fx[j];if(r.unmounted)continue;"
         "const prevCl=r.cl;r.cl=undefined;"
-        "if(typeof prevCl==='function'){try{prevCl();}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
-        "try{const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
-        "if(hasErr)throw firstErr;};"
-        "globalThis.__inlay_commit=()=>{globalThis.__inlay_commit_unmount();globalThis.__inlay_flush_effects();};"
+        "if(typeof prevCl==='function'){try{prevCl();}catch(e){if(!globalThis.__inlay_fx_err)globalThis.__inlay_fx_err={e};}}"
+        "try{const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}catch(e){if(!globalThis.__inlay_fx_err)globalThis.__inlay_fx_err={e};}}};"
+        "globalThis.__inlay_commit=()=>{globalThis.__inlay_commit_unmount();globalThis.__inlay_flush_effects();const er=globalThis.__inlay_take_fx_err();if(er)throw er.e;};"
         "globalThis.__inlay_resolve=function resolve(v){"
         "if(v===null||v===undefined||typeof v!=='object')return v;"
         "if(Array.isArray(v)){if(v.__resolved)return v;if(v.length>262144)throw new RangeError('UI children array exceeds limit');let chg=false;"
@@ -1252,12 +1274,23 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     cache.props = props;
                     cache.component = component;
                     cache.rev = (cache.rev + 1) >>> 0;
-                    if (cache.tree && typeof cache.tree === 'object' && Object.isExtensible(cache.tree)) {
+                    if (cache.tree && typeof cache.tree === 'object') {
                         if (!Array.isArray(cache.tree) && typeof cache.tree.tag === 'string') {
-                            Object.defineProperty(cache.tree, '__memoKey', {value: cache.id, configurable: true});
-                            Object.defineProperty(cache.tree, '__memoRev', {value: cache.rev, configurable: true});
+                            const t = cache.tree;
+                            const clone = {tag: t.tag, props: t.props, children: t.children};
+                            if (t.key !== undefined) clone.key = t.key;
+                            if (Object.hasOwn(t, '__ebKey')) Object.defineProperty(clone, '__ebKey', {value: t.__ebKey, configurable: true});
+                            Object.defineProperty(clone, '__memoKey', {value: cache.id, configurable: true});
+                            Object.defineProperty(clone, '__memoRev', {value: cache.rev, configurable: true});
+                            Object.defineProperty(clone, '__resolved', {value: true, configurable: true});
+                            cache.tree = clone;
+                        } else if (Array.isArray(cache.tree)) {
+                            const arr = cache.tree.slice();
+                            Object.defineProperty(arr, '__resolved', {value: true, configurable: true});
+                            cache.tree = arr;
+                        } else if (Object.isExtensible(cache.tree)) {
+                            Object.defineProperty(cache.tree, '__resolved', {value: true, configurable: true});
                         }
-                        Object.defineProperty(cache.tree, '__resolved', {value: true, configurable: true});
                     }
                     return cache.tree;
                 }
@@ -1477,7 +1510,9 @@ static bool seed_hmr_hooks(InlaySurface* live, InlaySurface* staged) {
 }
 
 static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr,
-                        RegisteredModuleSet* bundle) {
+                        RegisteredModuleSet* bundle,
+                        const RegisteredFontFamily* staged_bundle_fonts = nullptr,
+                        uint32_t staged_bundle_font_count = 0u) {
     static constexpr char prefix[] = "(function(){";
     static constexpr char suffix[] =
         "\n;return {render:typeof render==='function'?render:undefined,onEvent:typeof "
@@ -1562,6 +1597,13 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->registered_fonts = live_ext->registered_fonts;
     staged->registered_font_count = live_ext->registered_font_count;
     staged->registered_font_cap = live_ext->registered_font_cap;
+    staged->bundle_fonts = bundle
+        ? const_cast<RegisteredFontFamily*>(staged_bundle_fonts)
+        : live_ext->bundle_fonts;
+    staged->bundle_font_count = bundle
+        ? staged_bundle_font_count
+        : live_ext->bundle_font_count;
+    staged->bundle_font_cap = bundle ? staged_bundle_font_count : live_ext->bundle_font_cap;
     staged->i18n = live_ext->host_i18n ? inlay_i18n_clone(live_ext->host_i18n) : inlay_i18n_create();
     if (staged->i18n && live_ext->i18n) {
         const EtchStr cur_loc = inlay_i18n_locale(live_ext->i18n);
@@ -1619,6 +1661,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         staged->registered_fonts = nullptr;
         staged->registered_font_count = 0u;
         staged->registered_font_cap = 0u;
+        staged->bundle_fonts = nullptr;
+        staged->bundle_font_count = 0u;
+        staged->bundle_font_cap = 0u;
     };
 
     auto destroy_staged = [&]() noexcept {
@@ -1907,7 +1952,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
 }
 
 static bool load_script(InlaySurface* s, EtchStr script, const char* filename, bool is_hmr,
-                        bool pretranspiled, RegisteredModuleSet* bundle) {
+                        bool pretranspiled, RegisteredModuleSet* bundle,
+                        const RegisteredFontFamily* staged_bundle_fonts = nullptr,
+                        uint32_t staged_bundle_font_count = 0u) {
     EtchStr effective = script;
 
     if (s->state_dirty && s->js && s->loaded && !s->stats.has_error && !s->pending_state) {
@@ -1931,7 +1978,7 @@ static bool load_script(InlaySurface* s, EtchStr script, const char* filename, b
         }
     }
 
-    return load_staged(s, effective, filename, is_hmr, bundle);
+    return load_staged(s, effective, filename, is_hmr, bundle, staged_bundle_fonts, staged_bundle_font_count);
 }
 
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
@@ -2311,6 +2358,11 @@ bool inlay_ui_finish_tick_ex(InlaySurface* s, uint64_t start, bool allow_nonfata
             JS_FreeValue(s->js, nested);
         }
         inlay_ui_clear_rejections(s);
+        if (s->js) {
+            const JSValue g = JS_GetGlobalObject(s->js);
+            (void)JS_SetPropertyStr(s->js, g, "__inlay_fx_err", JS_NULL);
+            JS_FreeValue(s->js, g);
+        }
 
         const bool isolate_nonfatal = allow_nonfatal && s->loaded && !s->timed_out &&
                                       !is_uncatchable && !ext(s)->host_surface && !s->stats.has_error;
@@ -2359,12 +2411,29 @@ JSValue inlay_ui_resolve_vnode(InlaySurface* s, JSValue tree) {
 void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global) {
     if (!s || !s->js || !ext(s)->pending_effects || JS_HasException(s->js)) return;
     ext(s)->pending_effects = false;
+    ext(s)->effect_layout_marker_id = 0u;
     const JSValue flush_fn = JS_GetPropertyStr(s->js, global, "__inlay_flush_effects");
     if (JS_IsFunction(s->js, flush_fn)) {
         const JSValue fr = JS_Call(s->js, flush_fn, global, 0, nullptr);
         JS_FreeValue(s->js, fr);
     }
     JS_FreeValue(s->js, flush_fn);
+}
+
+void inlay_ui_rethrow_pending_effect_error(InlaySurface* s, JSValueConst global) {
+    if (!s || !s->js || JS_HasException(s->js)) return;
+    const JSValue take_fn = JS_GetPropertyStr(s->js, global, "__inlay_take_fx_err");
+    if (JS_IsFunction(s->js, take_fn)) {
+        const JSValue er = JS_Call(s->js, take_fn, global, 0, nullptr);
+        if (!JS_IsException(er) && JS_IsObject(er) && !JS_IsNull(er)) {
+            const JSValue err_val = JS_GetPropertyStr(s->js, er, "e");
+            if (!JS_IsException(err_val)) {
+                (void)JS_Throw(s->js, err_val);
+            }
+        }
+        JS_FreeValue(s->js, er);
+    }
+    JS_FreeValue(s->js, take_fn);
 }
 
 bool inlay_ui_run_post_layout_effects(InlaySurface* s) {
@@ -2376,12 +2445,13 @@ bool inlay_ui_run_post_layout_effects(InlaySurface* s) {
     inlay_ui_flush_pending_effects(s, global);
     const bool jobs = !JS_HasException(s->js) && JS_IsJobPending(s->runtime);
     const bool dirty = !JS_HasException(s->js) && inlay_ui_bool_prop(s, global, "__inlay_dirty");
-    JS_FreeValue(s->js, global);
     if (!JS_HasException(s->js) && (jobs || dirty)) {
         inlay_ui_rebuild(s, false);
     } else if (!JS_HasException(s->js)) {
         s->state_dirty = true;
     }
+    inlay_ui_rethrow_pending_effect_error(s, global);
+    JS_FreeValue(s->js, global);
     const bool ok = inlay_ui_finish_tick_ex(s, start, true);
     etch_request_redraw(s->etch);
     return ok;
@@ -2407,11 +2477,53 @@ bool inlay_ui_isolate_timer_exception(InlaySurface* s) {
         const JSValue nested = JS_GetException(s->js);
         JS_FreeValue(s->js, nested);
     }
-    inlay_ui_clear_rejections(s);
     std::snprintf(s->error, sizeof(s->error), "%s", formatted);
     ext(s)->runtime_error = true;
     inlay_ui_emit_runtime_console_error(s, s->error);
     return true;
+}
+
+static bool append_bundle_font_alias(RegisteredFontFamily*& fonts, uint32_t& count, uint32_t& cap,
+                                     const char* name, uint32_t len, uint16_t fid) noexcept {
+    if (!name || len == 0u || len >= 64u || fid == uint16_t(ETCH_INVALID_FONT)) return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (std::strlen(fonts[i].name) == len) {
+            bool eq = true;
+            for (uint32_t k = 0u; k < len; ++k) {
+                char a = fonts[i].name[k], b = name[k];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+                if (a != b) { eq = false; break; }
+            }
+            if (eq) {
+                fonts[i].font_id = fid;
+                return true;
+            }
+        }
+    }
+    if (!inlay_grow_pod(fonts, cap, count + 1u, 8u, 128u)) return false;
+    auto& dst = fonts[count++];
+    std::memcpy(dst.name, name, len);
+    dst.name[len] = '\0';
+    dst.font_id = fid;
+    return true;
+}
+
+static void recycle_bundle_font_slots(SurfaceStorage* e, const uint16_t* slots, uint32_t count) noexcept {
+    if (!e || !slots || count == 0u) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint16_t slot = slots[i];
+        if (slot == uint16_t(ETCH_INVALID_FONT)) continue;
+        bool already = false;
+        for (uint32_t j = 0u; j < e->free_bundle_font_slot_count; ++j) {
+            if (e->free_bundle_font_slots[j] == slot) { already = true; break; }
+        }
+        if (!already &&
+            inlay_grow_pod(e->free_bundle_font_slots, e->free_bundle_font_slot_cap,
+                           e->free_bundle_font_slot_count + 1u, 8u, 256u)) {
+            e->free_bundle_font_slots[e->free_bundle_font_slot_count++] = slot;
+        }
+    }
 }
 
 extern "C" {
@@ -2429,46 +2541,66 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
         inlay_ui_record_reload_error(s, "Invalid Inlay bundle");
         return false;
     }
+
+    auto* e = ext(s);
+    RegisteredFontFamily* staged_fonts = nullptr;
+    uint32_t staged_font_count = 0u, staged_font_cap = 0u;
+    uint16_t* staged_slots = nullptr;
+    uint32_t staged_slot_count = 0u, staged_slot_cap = 0u;
+
+    for (uint32_t i = 0u; i < assets.count; ++i) {
+        const auto& a = assets.items[i];
+        if (a.kind != inlay_bundle::RecordFont || !s->etch) continue;
+        uint16_t hint = uint16_t(ETCH_INVALID_FONT);
+        if (e->free_bundle_font_slot_count > 0u) {
+            hint = e->free_bundle_font_slots[--e->free_bundle_font_slot_count];
+        }
+        const uint16_t fid = etch_load_font_memory(s->etch, a.data, a.data_len, hint, 0);
+        if (fid == uint16_t(ETCH_INVALID_FONT)) {
+            if (hint != uint16_t(ETCH_INVALID_FONT)) recycle_bundle_font_slots(e, &hint, 1u);
+            continue;
+        }
+        if (inlay_grow_pod(staged_slots, staged_slot_cap, staged_slot_count + 1u, 8u, 256u)) {
+            staged_slots[staged_slot_count++] = fid;
+        }
+        (void)append_bundle_font_alias(staged_fonts, staged_font_count, staged_font_cap, a.name, a.name_len, fid);
+        // Also register filename stem (e.g. "fonts/Inter.ttf" -> "Inter").
+        uint32_t slash = 0u;
+        for (uint32_t j = 0u; j < a.name_len; ++j) {
+            if (a.name[j] == '/') slash = j + 1u;
+        }
+        uint32_t dot = a.name_len;
+        for (uint32_t j = a.name_len; j > slash; --j) {
+            if (a.name[j - 1u] == '.') { dot = j - 1u; break; }
+        }
+        if (dot > slash) {
+            (void)append_bundle_font_alias(staged_fonts, staged_font_count, staged_font_cap,
+                                           a.name + slash, dot - slash, fid);
+        }
+    }
+
     const uint64_t start = SDL_GetPerformanceCounter();
     const bool reloading = s->loaded;
-    const bool ok = load_script(s, entry, name, reloading, pretranspiled, &modules);
+    const bool ok = load_script(s, entry, name, reloading, pretranspiled, &modules,
+                                staged_fonts, staged_font_count);
     inlay_ui_free_modules(modules);
     if (ok) {
-        inlay_ui_free_bundle_assets(s->etch, ext(s)->bundle_assets);
-        ext(s)->bundle_assets = assets;
-        bool registered_any_font = false;
-        for (uint32_t i = 0u; i < ext(s)->bundle_assets.count; ++i) {
-            const auto& a = ext(s)->bundle_assets.items[i];
-            if (a.kind != inlay_bundle::RecordFont || !s->etch) continue;
-            const uint16_t fid = etch_load_font_memory(s->etch, a.data, a.data_len, uint16_t(ETCH_INVALID_FONT), 0);
-            if (fid == uint16_t(ETCH_INVALID_FONT)) continue;
-            if (inlay_surface_register_font(s, {a.name, a.name_len, false}, fid)) {
-                registered_any_font = true;
-            }
-            // Also register filename stem (e.g. "fonts/Inter.ttf" -> "Inter").
-            uint32_t slash = 0u;
-            for (uint32_t j = 0u; j < a.name_len; ++j) {
-                if (a.name[j] == '/') slash = j + 1u;
-            }
-            uint32_t dot = a.name_len;
-            for (uint32_t j = a.name_len; j > slash; --j) {
-                if (a.name[j - 1u] == '.') { dot = j - 1u; break; }
-            }
-            if (dot > slash) {
-                if (inlay_surface_register_font(s, {a.name + slash, dot - slash, false}, fid)) {
-                    registered_any_font = true;
-                }
-            }
-        }
-        if (registered_any_font && s->loaded && !s->stats.has_error) {
-            ext(s)->i18n_dirty = false;
-            const uint64_t rstart = SDL_GetPerformanceCounter();
-            inlay_ui_begin_tick(s, 1.0);
-            (void)inlay_ui_rebuild(s, false);
-            (void)inlay_ui_finish_tick_ex(s, rstart, true);
-        }
+        inlay_ui_free_bundle_assets(s->etch, e->bundle_assets);
+        e->bundle_assets = assets;
+        recycle_bundle_font_slots(e, e->active_bundle_font_slots, e->active_bundle_font_slot_count);
+        SDL_free(e->active_bundle_font_slots);
+        e->active_bundle_font_slots = staged_slots;
+        e->active_bundle_font_slot_count = staged_slot_count;
+        e->active_bundle_font_slot_cap = staged_slot_cap;
+        SDL_free(e->bundle_fonts);
+        e->bundle_fonts = staged_fonts;
+        e->bundle_font_count = staged_font_count;
+        e->bundle_font_cap = staged_font_cap;
     } else {
         inlay_ui_free_bundle_assets(s->etch, assets);
+        recycle_bundle_font_slots(e, staged_slots, staged_slot_count);
+        SDL_free(staged_slots);
+        SDL_free(staged_fonts);
     }
     if (reloading) {
         ++s->stats.reloads;

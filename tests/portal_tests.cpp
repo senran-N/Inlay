@@ -1,3 +1,4 @@
+#include <SDL3/SDL_thread.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -328,7 +329,16 @@ int main(int argc, char **argv) {
       policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.example.org/phish"));
       policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev.evil.org/"));
       policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev@evil.org/"));
+      policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\@app.inlay.dev/"));
+      policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\app.inlay.dev/"));
       policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("javascript:alert(1)"));
+      policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev:0443/canon"));
+      policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev:443/canon2"));
+      policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev:0/badport"));
+      policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev:65536/badport"));
+      policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev:9999999999/badport"));
+      policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("http://localhost:08080/mcp"));
+      policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("http://localhost:8080/mcp"));
       policy_ok &= str_eq(inlay_portal_current_url(sp), "http://localhost:8080/mcp");
 
       // on_navigate callback: BLOCK, OPEN_EXTERNAL, and ALLOW override.
@@ -594,6 +604,35 @@ int main(int argc, char **argv) {
             policy_ok &= inlay_portal_peek_message_size(cp) == 0u;
             policy_ok &= inlay_portal_destroy(cp);
           }
+        }
+
+        // Cross-thread policy replacement safety smoke.
+        {
+          struct PolicyRaceCtx {
+            InlayPortal *portal;
+            SDL_AtomicInt stop;
+          } rctx = {sp, {}};
+          SDL_SetAtomicInt(&rctx.stop, 0);
+          SDL_Thread *mut_th = SDL_CreateThread(
+              [](void *ud) -> int {
+                auto *rc = static_cast<PolicyRaceCtx *>(ud);
+                for (int i = 0; i < 400 && !SDL_GetAtomicInt(&rc->stop); ++i) {
+                  InlayPortalPolicy tp = inlay_portal_policy_default();
+                  tp.allowed_origins_csv = (i & 1)
+                                               ? ETCH_STR_LIT("https://app.inlay.dev,http://localhost:8080")
+                                               : ETCH_STR_LIT("https://app.inlay.dev:443");
+                  inlay_portal_set_policy(rc->portal, &tp);
+                }
+                return 0;
+              },
+              "portal_policy_race", &rctx);
+          for (int i = 0; i < 400; ++i) {
+            (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev/ok"));
+            (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\@app.inlay.dev/"));
+          }
+          SDL_SetAtomicInt(&rctx.stop, 1);
+          if (mut_th) SDL_WaitThread(mut_th, nullptr);
+          inlay_portal_set_policy(sp, nullptr);
         }
       }
       policy_ok &= inlay_portal_destroy(sp);

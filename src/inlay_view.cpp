@@ -4278,7 +4278,7 @@ INLAY_API uint32_t inlay_doc_view_copy_plain_text(const InlayDoc* doc, uint32_t 
 
 INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t view_id, char* out_buf, uint32_t cap) {
  const InlayMeasure* m = find_view(doc, view_id);
- if (!m || !m->doc_sel_active || m->doc_sel_anchor == m->doc_sel_focus || !m->plain_text) {
+ if (!m || m->revision != doc->revision || !m->doc_sel_active || m->doc_sel_anchor == m->doc_sel_focus || !m->plain_text) {
   if (out_buf && cap > 0u) out_buf[0] = 0;
   return 0u;
  }
@@ -4296,7 +4296,7 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
 
  for (uint32_t r = 0; r < m->count; ++r) {
   const auto& row = m->rows[r];
-  if (row.doc_text_length == 0u) continue;
+  if (row.doc_text_length == 0u || row.block >= doc->block_count) continue;
   const uint32_t r_lo = row.doc_text_offset;
   const uint32_t r_hi = r_lo + row.doc_text_length;
   if (r_hi <= lo || r_lo >= hi) continue;

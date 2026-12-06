@@ -172,14 +172,11 @@ static bool mobile_storage_save(const MobileDiskStorage* st) noexcept {
     ok = ok && buf_append(out, len, cap, "}", 1u);
     if (ok) {
         char tmp[1056] = {};
-        if (std::snprintf(tmp, sizeof(tmp), "%s.tmp", st->file_path) > 0 &&
-            SDL_SaveFile(tmp, out, len)) {
-            if (!SDL_RenamePath(tmp, st->file_path)) {
-                (void)SDL_RemovePath(tmp);
-                ok = SDL_SaveFile(st->file_path, out, len);
-            }
-        } else {
-            ok = SDL_SaveFile(st->file_path, out, len);
+        const int n = std::snprintf(tmp, sizeof(tmp), "%s.tmp", st->file_path);
+        ok = (n > 0 && static_cast<size_t>(n) < sizeof(tmp) && SDL_SaveFile(tmp, out, len));
+        if (ok && !SDL_RenamePath(tmp, st->file_path)) {
+            (void)SDL_RemovePath(tmp);
+            ok = false;
         }
     }
     SDL_free(out);
@@ -206,24 +203,52 @@ static bool parse_json_str(const char* src, size_t slen, size_t& pos, char*& out
             else if (e == 'r') ch = '\r';
             else if (e == 't') ch = '\t';
             else if (e == 'u' && pos + 4u <= slen) {
+                auto parse_hex4 = [&](uint32_t& out_cp) noexcept -> bool {
+                    uint32_t v = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        const char h = src[pos++];
+                        v <<= 4u;
+                        if (h >= '0' && h <= '9') v |= uint32_t(h - '0');
+                        else if (h >= 'a' && h <= 'f') v |= uint32_t(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') v |= uint32_t(h - 'A' + 10);
+                        else return false;
+                    }
+                    out_cp = v;
+                    return true;
+                };
                 uint32_t cp = 0u;
-                for (int k = 0; k < 4; ++k) {
-                    const char h = src[pos++];
-                    cp <<= 4u;
-                    if (h >= '0' && h <= '9') cp |= uint32_t(h - '0');
-                    else if (h >= 'a' && h <= 'f') cp |= uint32_t(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') cp |= uint32_t(h - 'A' + 10);
-                    else { SDL_free(buf); return false; }
+                if (!parse_hex4(cp)) { SDL_free(buf); return false; }
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (pos + 6u > slen || src[pos] != '\\' || src[pos + 1u] != 'u') {
+                        SDL_free(buf);
+                        return false;
+                    }
+                    pos += 2u;
+                    uint32_t low = 0u;
+                    if (!parse_hex4(low) || low < 0xDC00u || low > 0xDFFFu) {
+                        SDL_free(buf);
+                        return false;
+                    }
+                    cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    SDL_free(buf);
+                    return false;
                 }
                 char u8[4] = {};
                 size_t u8n = 0u;
                 if (cp < 0x80u) { u8[0] = char(cp); u8n = 1u; }
                 else if (cp < 0x800u) { u8[0] = char(0xC0u | (cp >> 6u)); u8[1] = char(0x80u | (cp & 0x3Fu)); u8n = 2u; }
-                else {
+                else if (cp < 0x10000u) {
                     u8[0] = char(0xE0u | (cp >> 12u));
                     u8[1] = char(0x80u | ((cp >> 6u) & 0x3Fu));
                     u8[2] = char(0x80u | (cp & 0x3Fu));
                     u8n = 3u;
+                } else {
+                    u8[0] = char(0xF0u | (cp >> 18u));
+                    u8[1] = char(0x80u | ((cp >> 12u) & 0x3Fu));
+                    u8[2] = char(0x80u | ((cp >> 6u) & 0x3Fu));
+                    u8[3] = char(0x80u | (cp & 0x3Fu));
+                    u8n = 4u;
                 }
                 if (!buf_append(buf, blen, bcap, u8, u8n)) { SDL_free(buf); return false; }
                 continue;
@@ -292,9 +317,9 @@ static bool mobile_storage_get(EtchStr key, char* out, uint32_t cap, uint32_t* o
         if (e.key_len == key.length && std::memcmp(e.key, key.chars, key.length) == 0) {
             *out_len = e.val_len;
             if (out && cap > 0u) {
-                const uint32_t take = e.val_len < (cap - 1u) ? e.val_len : (cap - 1u);
+                const uint32_t take = e.val_len < cap ? e.val_len : cap;
                 if (take > 0u) std::memcpy(out, e.val, take);
-                out[take] = '\0';
+                if (take < cap) out[take] = '\0';
             }
             return true;
         }
@@ -304,8 +329,59 @@ static bool mobile_storage_get(EtchStr key, char* out, uint32_t cap, uint32_t* o
 
 static bool mobile_storage_set(EtchStr key, EtchStr val, void* ud) noexcept {
     auto* st = static_cast<MobileDiskStorage*>(ud);
-    if (!mobile_storage_upsert_mem(st, key, val)) return false;
-    return mobile_storage_save(st);
+    if (!st || !key.chars || key.length == 0u || key.length > kMaxStorageKeyBytes ||
+        val.length > kMaxStorageValBytes) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < st->count; ++i) {
+        auto& e = st->entries[i];
+        if (e.key_len == key.length && std::memcmp(e.key, key.chars, key.length) == 0) {
+            char* nv = static_cast<char*>(SDL_malloc(size_t(val.length) + 1u));
+            if (!nv) return false;
+            if (val.length > 0u && val.chars) std::memcpy(nv, val.chars, val.length);
+            nv[val.length] = '\0';
+            char* old_val = e.val;
+            const uint32_t old_len = e.val_len;
+            e.val = nv;
+            e.val_len = val.length;
+            if (!mobile_storage_save(st)) {
+                e.val = old_val;
+                e.val_len = old_len;
+                SDL_free(nv);
+                return false;
+            }
+            SDL_free(old_val);
+            return true;
+        }
+    }
+    if (st->count >= kMaxStorageEntries) return false;
+    if (st->count == st->cap) {
+        const uint32_t ncap = st->cap ? (st->cap * 2u) : 16u;
+        auto* nb = static_cast<MobileStorageEntry*>(
+            SDL_realloc(st->entries, size_t(ncap) * sizeof(MobileStorageEntry)));
+        if (!nb) return false;
+        st->entries = nb;
+        st->cap = ncap;
+    }
+    char* nk = static_cast<char*>(SDL_malloc(size_t(key.length) + 1u));
+    char* nv = static_cast<char*>(SDL_malloc(size_t(val.length) + 1u));
+    if (!nk || !nv) {
+        SDL_free(nk);
+        SDL_free(nv);
+        return false;
+    }
+    std::memcpy(nk, key.chars, key.length);
+    nk[key.length] = '\0';
+    if (val.length > 0u && val.chars) std::memcpy(nv, val.chars, val.length);
+    nv[val.length] = '\0';
+    st->entries[st->count++] = {nk, key.length, nv, val.length};
+    if (!mobile_storage_save(st)) {
+        --st->count;
+        SDL_free(nk);
+        SDL_free(nv);
+        return false;
+    }
+    return true;
 }
 
 static bool mobile_storage_remove(EtchStr key, void* ud) noexcept {
@@ -314,11 +390,18 @@ static bool mobile_storage_remove(EtchStr key, void* ud) noexcept {
     for (uint32_t i = 0u; i < st->count; ++i) {
         if (st->entries[i].key_len == key.length &&
             std::memcmp(st->entries[i].key, key.chars, key.length) == 0) {
-            SDL_free(st->entries[i].key);
-            SDL_free(st->entries[i].val);
+            const MobileStorageEntry removed = st->entries[i];
             if (i + 1u < st->count) st->entries[i] = st->entries[st->count - 1u];
             --st->count;
-            return mobile_storage_save(st);
+            if (!mobile_storage_save(st)) {
+                if (i < st->count) st->entries[st->count] = st->entries[i];
+                st->entries[i] = removed;
+                ++st->count;
+                return false;
+            }
+            SDL_free(removed.key);
+            SDL_free(removed.val);
+            return true;
         }
     }
     return true;
@@ -353,16 +436,18 @@ static bool json_has_token(EtchStr s, const char* needle) noexcept {
 static void sync_platform_system_bars(bool dark_theme) noexcept {
 #if defined(__ANDROID__)
     auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
-    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
-    if (!env || !activity) return;
+    if (!env) return;
     if (env->PushLocalFrame(8) < 0) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return;
     }
-    jclass cls = env->GetObjectClass(activity);
-    jmethodID method = cls ? env->GetMethodID(cls, "setSystemBarsDarkTheme", "(Z)V") : nullptr;
-    if (method) {
-        env->CallVoidMethod(activity, method, dark_theme ? JNI_TRUE : JNI_FALSE);
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (activity) {
+        jclass cls = env->GetObjectClass(activity);
+        jmethodID method = cls ? env->GetMethodID(cls, "setSystemBarsDarkTheme", "(Z)V") : nullptr;
+        if (method) {
+            env->CallVoidMethod(activity, method, dark_theme ? JNI_TRUE : JNI_FALSE);
+        }
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->PopLocalFrame(nullptr);
@@ -384,30 +469,110 @@ static void on_action_toggle_theme(InlaySurface*, EtchStr payload, void* ud) noe
     etch_request_redraw(app->ctx);
 }
 
-static void on_action_open_url(InlaySurface*, EtchStr payload, void*) noexcept {
-    if (!payload.chars || payload.length == 0u) return;
-    const char* key = "\"url\"";
-    const char* p = nullptr;
-    for (uint32_t i = 0u; i + 5u <= payload.length; ++i) {
-        if (std::memcmp(payload.chars + i, key, 5u) == 0) {
-            p = payload.chars + i + 5u;
-            break;
+static bool mobile_ascii_iprefix(const char* s, size_t len, const char* prefix) noexcept {
+    const size_t plen = std::strlen(prefix);
+    if (len < plen) return false;
+    for (size_t i = 0u; i < plen; ++i) {
+        char a = s[i], b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool mobile_external_url_allowed(const char* url, size_t len) noexcept {
+    if (!url || len == 0u || len >= 2048u) return false;
+    for (size_t i = 0u; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(url[i]);
+        if (c < 0x20u || c == 0x7Fu) return false;
+    }
+    if (mobile_ascii_iprefix(url, len, "https://")) return len > 8u && url[8] != '/' && url[8] != '\\';
+    if (mobile_ascii_iprefix(url, len, "http://")) return len > 7u && url[7] != '/' && url[7] != '\\';
+    if (mobile_ascii_iprefix(url, len, "mailto:")) {
+        for (size_t i = 7u; i < len; ++i) {
+            if (url[i] != ' ' && url[i] != '\t') return true;
         }
     }
-    if (!p) return;
-    const char* end = payload.chars + payload.length;
-    while (p < end && *p != '"') ++p;
-    if (p >= end) return;
-    ++p;
-    const char* url_start = p;
-    while (p < end && *p != '"') ++p;
-    const size_t len = static_cast<size_t>(p - url_start);
-    if (len > 0u && len < 1024u) {
-        char url[1024];
-        std::memcpy(url, url_start, len);
-        url[len] = '\0';
+    return false;
+}
+
+static bool skip_json_value(const char* src, size_t slen, size_t& pos, uint32_t depth = 0u) noexcept {
+    if (depth > 16u) return false;
+    while (pos < slen && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+    if (pos >= slen) return false;
+    if (src[pos] == '"') {
+        char* tmp = nullptr;
+        uint32_t tlen = 0u;
+        const bool ok = parse_json_str(src, slen, pos, tmp, tlen);
+        SDL_free(tmp);
+        return ok;
+    }
+    if (src[pos] == '{' || src[pos] == '[') {
+        const char close = (src[pos] == '{') ? '}' : ']';
+        ++pos;
+        while (pos < slen) {
+            while (pos < slen && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+            if (pos >= slen) return false;
+            if (src[pos] == close) { ++pos; return true; }
+            if (close == '}') {
+                char* k = nullptr; uint32_t klen = 0u;
+                if (!parse_json_str(src, slen, pos, k, klen)) return false;
+                SDL_free(k);
+                while (pos < slen && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+                if (pos >= slen || src[pos] != ':') return false;
+                ++pos;
+            }
+            if (!skip_json_value(src, slen, pos, depth + 1u)) return false;
+            while (pos < slen && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+            if (pos < slen && src[pos] == ',') { ++pos; continue; }
+            if (pos < slen && src[pos] == close) { ++pos; return true; }
+            return false;
+        }
+        return false;
+    }
+    const size_t start = pos;
+    while (pos < slen && src[pos] != ',' && src[pos] != '}' && src[pos] != ']' &&
+           src[pos] != ' ' && src[pos] != '\t' && src[pos] != '\r' && src[pos] != '\n') ++pos;
+    return pos > start;
+}
+
+static void on_action_open_url(InlaySurface*, EtchStr payload, void*) noexcept {
+    if (!payload.chars || payload.length == 0u) return;
+    size_t pos = 0u;
+    const size_t slen = payload.length;
+    while (pos < slen && (payload.chars[pos] == ' ' || payload.chars[pos] == '\t' ||
+                          payload.chars[pos] == '\r' || payload.chars[pos] == '\n')) ++pos;
+    char* url = nullptr;
+    uint32_t ulen = 0u;
+    if (pos < slen && payload.chars[pos] == '"') {
+        if (!parse_json_str(payload.chars, slen, pos, url, ulen)) return;
+    } else if (pos < slen && payload.chars[pos] == '{') {
+        ++pos;
+        while (pos < slen) {
+            while (pos < slen && (payload.chars[pos] == ' ' || payload.chars[pos] == '\t' ||
+                                  payload.chars[pos] == '\r' || payload.chars[pos] == '\n' ||
+                                  payload.chars[pos] == ',')) ++pos;
+            if (pos >= slen || payload.chars[pos] == '}') break;
+            char* k = nullptr; uint32_t klen = 0u;
+            if (!parse_json_str(payload.chars, slen, pos, k, klen)) break;
+            while (pos < slen && (payload.chars[pos] == ' ' || payload.chars[pos] == '\t' ||
+                                  payload.chars[pos] == '\r' || payload.chars[pos] == '\n')) ++pos;
+            if (pos >= slen || payload.chars[pos] != ':') { SDL_free(k); break; }
+            ++pos;
+            const bool is_url = (klen == 3u && std::memcmp(k, "url", 3u) == 0);
+            SDL_free(k);
+            if (is_url) {
+                (void)parse_json_str(payload.chars, slen, pos, url, ulen);
+                break;
+            }
+            if (!skip_json_value(payload.chars, slen, pos)) break;
+        }
+    }
+    if (url && mobile_external_url_allowed(url, ulen)) {
         SDL_OpenURL(url);
     }
+    SDL_free(url);
 }
 
 static bool resolve_mobile_safe_relpath(EtchStr src, char* out, size_t cap) noexcept {
@@ -448,15 +613,26 @@ static bool on_resolve_image(EtchStr, EtchStr src, InlayImageResult* out, void* 
         if (resolve_mobile_safe_relpath(src, rel, sizeof(rel))) {
             const char* base = SDL_GetBasePath();
             char full[1024] = {};
-            const char* candidate = rel;
+            const char* chosen = nullptr;
             if (base && base[0] != '\0') {
                 const int n = std::snprintf(full, sizeof(full), "%s%s", base, rel);
-                if (n > 0 && static_cast<size_t>(n) < sizeof(full)) candidate = full;
+                if (n > 0 && static_cast<size_t>(n) < sizeof(full)) {
+                    SDL_IOStream* probe = SDL_IOFromFile(full, "rb");
+                    if (probe) {
+                        SDL_CloseIO(probe);
+                        chosen = full;
+                    }
+                }
             }
-            SDL_IOStream* probe = SDL_IOFromFile(candidate, "rb");
-            if (probe) {
-                SDL_CloseIO(probe);
-                (void)inlay_image_loader_request_file(app->image_loader, src, candidate, true);
+            if (!chosen) {
+                SDL_IOStream* probe = SDL_IOFromFile(rel, "rb");
+                if (probe) {
+                    SDL_CloseIO(probe);
+                    chosen = rel;
+                }
+            }
+            if (chosen) {
+                (void)inlay_image_loader_request_file(app->image_loader, src, chosen, true);
                 if (app->ctx && app->window) etch_request_window_redraw(app->ctx, app->window);
             }
         }
@@ -490,6 +666,66 @@ static void on_low_memory(EtchContext*, void* ud) noexcept {
 }
 
 #if !defined(NDEBUG)
+static bool decode_chunked_body(const char* src, size_t slen, size_t max_bytes,
+                                char*& out_buf, size_t& out_len) noexcept {
+    out_buf = nullptr;
+    out_len = 0u;
+    size_t out_cap = 0u;
+    size_t pos = 0u;
+    for (;;) {
+        const size_t line_start = pos;
+        while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
+        if (pos + 1u >= slen) { SDL_free(out_buf); out_buf = nullptr; return false; }
+        size_t chunk_sz = 0u;
+        size_t q = line_start;
+        bool has_digit = false;
+        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
+        while (q < pos) {
+            const char c = src[q];
+            uint32_t d = 0u;
+            if (c >= '0' && c <= '9') d = uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
+            else break;
+            has_digit = true;
+            if (chunk_sz > (max_bytes / 16u) + 16u) { SDL_free(out_buf); out_buf = nullptr; return false; }
+            chunk_sz = (chunk_sz << 4u) | d;
+            ++q;
+        }
+        if (!has_digit) { SDL_free(out_buf); out_buf = nullptr; return false; }
+        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
+        if (q < pos && src[q] != ';') { SDL_free(out_buf); out_buf = nullptr; return false; }
+        pos += 2u; // CRLF
+        if (chunk_sz == 0u) {
+            // Skip optional trailers until terminating CRLF.
+            while (pos + 1u < slen) {
+                if (src[pos] == '\r' && src[pos + 1u] == '\n') {
+                    pos += 2u;
+                    return true;
+                }
+                while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
+                if (pos + 1u >= slen) break;
+                pos += 2u;
+            }
+            SDL_free(out_buf);
+            out_buf = nullptr;
+            return false;
+        }
+        if (chunk_sz > max_bytes - out_len || pos + chunk_sz + 2u > slen ||
+            src[pos + chunk_sz] != '\r' || src[pos + chunk_sz + 1u] != '\n') {
+            SDL_free(out_buf);
+            out_buf = nullptr;
+            return false;
+        }
+        if (!buf_append(out_buf, out_len, out_cap, src + pos, chunk_sz)) {
+            SDL_free(out_buf);
+            out_buf = nullptr;
+            return false;
+        }
+        pos += chunk_sz + 2u;
+    }
+}
+
 static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
     const char* url = SDL_getenv("INLAY_DEV_SERVER_URL");
     if (!url || !url[0] || !app || !app->surface) return false;
@@ -502,18 +738,43 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
     char req_path[256] = "/app.inlaybundle";
     const char* slash = std::strchr(p, '/');
     const char* host_end = slash ? slash : (p + std::strlen(p));
-    const char* colon = nullptr;
-    for (const char* q = p; q < host_end; ++q) {
-        if (*q == ':') { colon = q; break; }
+    bool is_ipv6 = false;
+    const char* port_start = nullptr;
+    if (p < host_end && *p == '[') {
+        const char* rb = p + 1;
+        while (rb < host_end && *rb != ']') ++rb;
+        if (rb >= host_end || rb == p + 1) return false;
+        const size_t hlen = size_t(rb - (p + 1));
+        if (hlen == 0u || hlen >= sizeof(host)) return false;
+        std::memcpy(host, p + 1, hlen);
+        host[hlen] = '\0';
+        is_ipv6 = true;
+        if (rb + 1 < host_end) {
+            if (rb[1] != ':') return false;
+            port_start = rb + 2;
+        }
+    } else {
+        const char* colon = nullptr;
+        for (const char* q = p; q < host_end; ++q) {
+            if (*q == ':') { colon = q; break; }
+        }
+        const size_t hlen = size_t((colon ? colon : host_end) - p);
+        if (hlen == 0u || hlen >= sizeof(host)) return false;
+        std::memcpy(host, p, hlen);
+        host[hlen] = '\0';
+        if (colon) port_start = colon + 1;
     }
-    const size_t hlen = size_t((colon ? colon : host_end) - p);
-    if (hlen == 0u || hlen >= sizeof(host)) return false;
-    std::memcpy(host, p, hlen);
-    host[hlen] = '\0';
-    if (colon && colon + 1 < host_end) {
-        const size_t plen = size_t(host_end - (colon + 1));
+    if (port_start) {
+        const size_t plen = size_t(host_end - port_start);
         if (plen == 0u || plen >= sizeof(port)) return false;
-        std::memcpy(port, colon + 1, plen);
+        uint32_t pnum = 0u;
+        for (size_t i = 0u; i < plen; ++i) {
+            if (port_start[i] < '0' || port_start[i] > '9') return false;
+            pnum = pnum * 10u + uint32_t(port_start[i] - '0');
+            if (pnum > 65535u) return false;
+        }
+        if (pnum < 1u) return false;
+        std::memcpy(port, port_start, plen);
         port[plen] = '\0';
     }
     if (slash && slash[1] != '\0') {
@@ -562,9 +823,13 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
         freeaddrinfo(addrs);
         if (sock != kBadSock) {
             char req[640] = {};
-            const int rn = std::snprintf(req, sizeof(req),
-                "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
-                req_path, host, port);
+            const int rn = is_ipv6
+                ? std::snprintf(req, sizeof(req),
+                                "GET %s HTTP/1.1\r\nHost: [%s]:%s\r\nConnection: close\r\n\r\n",
+                                req_path, host, port)
+                : std::snprintf(req, sizeof(req),
+                                "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
+                                req_path, host, port);
             bool sent_ok = (rn > 0 && static_cast<size_t>(rn) < sizeof(req));
             size_t off = 0u;
             while (sent_ok && off < static_cast<size_t>(rn)) {
@@ -572,34 +837,137 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                 if (n <= 0) sent_ok = false;
                 else off += static_cast<size_t>(n);
             }
-            char* resp = nullptr;
-            size_t rlen = 0u, rcap = 0u;
+            constexpr size_t kMaxHttpHeaderBytes = 16u * 1024u;
+            constexpr size_t kMaxChunkedWireBytes = kMaxDevBundleBytes + (2u * 1024u * 1024u);
+            char* hdr = nullptr;
+            size_t hlen = 0u, hcap = 0u;
+            char* raw_body = nullptr;
+            size_t blen = 0u, bcap = 0u;
+            bool headers_done = false;
+            bool status_ok = false;
+            bool is_chunked = false;
+            bool has_content_length = false;
+            size_t content_length = 0u;
+
+            auto parse_headers = [&]() noexcept -> bool {
+                if (hlen < 12u) return false;
+                const bool http11 = (std::memcmp(hdr, "HTTP/1.1 200", 12u) == 0);
+                const bool http10 = (std::memcmp(hdr, "HTTP/1.0 200", 12u) == 0);
+                if ((!http11 && !http10) || (hlen > 12u && hdr[12] != ' ' && hdr[12] != '\r')) return false;
+                size_t cur = 0u;
+                while (cur + 1u < hlen && !(hdr[cur] == '\r' && hdr[cur + 1u] == '\n')) ++cur;
+                cur += 2u;
+                while (cur + 1u < hlen) {
+                    const size_t ls = cur;
+                    while (cur + 1u < hlen && !(hdr[cur] == '\r' && hdr[cur + 1u] == '\n')) ++cur;
+                    const size_t le = cur;
+                    cur += 2u;
+                    if (le <= ls) break;
+                    size_t col = ls;
+                    while (col < le && hdr[col] != ':') ++col;
+                    if (col >= le) continue;
+                    const size_t klen = col - ls;
+                    size_t vs = col + 1u;
+                    while (vs < le && (hdr[vs] == ' ' || hdr[vs] == '\t')) ++vs;
+                    size_t ve = le;
+                    while (ve > vs && (hdr[ve - 1u] == ' ' || hdr[ve - 1u] == '\t')) --ve;
+                    const size_t vlen = ve - vs;
+                    if (klen == 14u && mobile_ascii_iprefix(hdr + ls, klen, "content-length")) {
+                        if (vlen == 0u) return false;
+                        size_t cl = 0u;
+                        for (size_t i = 0u; i < vlen; ++i) {
+                            const char c = hdr[vs + i];
+                            if (c < '0' || c > '9') return false;
+                            if (cl > kMaxDevBundleBytes / 10u + 1u) return false;
+                            cl = cl * 10u + size_t(c - '0');
+                        }
+                        if (cl > kMaxDevBundleBytes) return false;
+                        if (has_content_length && content_length != cl) return false;
+                        has_content_length = true;
+                        content_length = cl;
+                    } else if (klen == 17u && mobile_ascii_iprefix(hdr + ls, klen, "transfer-encoding")) {
+                        for (size_t i = 0u; i + 7u <= vlen; ++i) {
+                            if (mobile_ascii_iprefix(hdr + vs + i, vlen - i, "chunked")) {
+                                is_chunked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (is_chunked && has_content_length) return false;
+                status_ok = true;
+                return true;
+            };
+
             char chunk[8192];
             while (sent_ok) {
                 const auto n = recv(sock, chunk, sizeof(chunk), 0);
-                if (n <= 0) break;
-                if (rlen + static_cast<size_t>(n) > kMaxDevBundleBytes) { sent_ok = false; break; }
-                if (!buf_append(resp, rlen, rcap, chunk, static_cast<size_t>(n))) { sent_ok = false; break; }
+                if (n < 0) { sent_ok = false; break; }
+                if (n == 0) break;
+                const size_t got = static_cast<size_t>(n);
+                if (!headers_done) {
+                    const size_t prev_hlen = hlen;
+                    if (hlen + got > kMaxHttpHeaderBytes + sizeof(chunk)) { sent_ok = false; break; }
+                    if (!buf_append(hdr, hlen, hcap, chunk, got)) { sent_ok = false; break; }
+                    const size_t search_from = prev_hlen >= 3u ? (prev_hlen - 3u) : 0u;
+                    size_t sep_pos = SIZE_MAX;
+                    for (size_t i = search_from; i + 3u < hlen; ++i) {
+                        if (hdr[i] == '\r' && hdr[i + 1u] == '\n' &&
+                            hdr[i + 2u] == '\r' && hdr[i + 3u] == '\n') {
+                            sep_pos = i;
+                            break;
+                        }
+                    }
+                    if (sep_pos != SIZE_MAX) {
+                        const size_t body_off = sep_pos + 4u;
+                        const size_t rem = hlen - body_off;
+                        hlen = sep_pos + 2u;
+                        headers_done = true;
+                        if (!parse_headers()) { sent_ok = false; break; }
+                        const size_t wire_cap = is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
+                        if (rem > wire_cap) { sent_ok = false; break; }
+                        if (rem > 0u && !buf_append(raw_body, blen, bcap, hdr + body_off, rem)) {
+                            sent_ok = false;
+                            break;
+                        }
+                    } else if (hlen > kMaxHttpHeaderBytes) {
+                        sent_ok = false;
+                        break;
+                    }
+                } else {
+                    const size_t wire_cap = is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
+                    if (blen + got > wire_cap) { sent_ok = false; break; }
+                    if (!buf_append(raw_body, blen, bcap, chunk, got)) { sent_ok = false; break; }
+                }
             }
 #if defined(_WIN32)
             closesocket(sock);
 #else
             close(sock);
 #endif
-            if (sent_ok && resp && rlen > 16u &&
-                (std::strncmp(resp, "HTTP/1.1 200", 12u) == 0 || std::strncmp(resp, "HTTP/1.0 200", 12u) == 0)) {
-                const char* sep = std::strstr(resp, "\r\n\r\n");
-                if (sep) {
-                    const size_t body_off = static_cast<size_t>((sep + 4) - resp);
-                    const size_t body_len = rlen - body_off;
-                    loaded = inlay_surface_load_bundle(app->surface, resp + body_off, body_len);
+            if (sent_ok && headers_done && status_ok) {
+                if (is_chunked) {
+                    char* decoded = nullptr;
+                    size_t dlen = 0u;
+                    if (decode_chunked_body(raw_body ? raw_body : "", blen, kMaxDevBundleBytes, decoded, dlen) &&
+                        decoded && dlen > 0u) {
+                        loaded = inlay_surface_load_bundle(app->surface, decoded, dlen);
+                        if (loaded) {
+                            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Loaded dev-server bundle from %s (%zu bytes)",
+                                        url, dlen);
+                        }
+                    }
+                    SDL_free(decoded);
+                } else if (raw_body && blen > 0u && (!has_content_length || blen == content_length)) {
+                    loaded = inlay_surface_load_bundle(app->surface, raw_body, blen);
                     if (loaded) {
                         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Loaded dev-server bundle from %s (%zu bytes)",
-                                    url, body_len);
+                                    url, blen);
                     }
                 }
             }
-            SDL_free(resp);
+            SDL_free(hdr);
+            SDL_free(raw_body);
         }
     }
 #if defined(_WIN32)

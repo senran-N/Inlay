@@ -97,6 +97,27 @@ public final class InlayPortalHost {
         }
     }
 
+    private static boolean isAllowedExternalUrl(String url) {
+        if (url == null || url.isEmpty() || url.length() > MAX_TEXT) return false;
+        for (int i = 0; i < url.length(); ++i) {
+            char ch = url.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) return false;
+        }
+        Uri uri = Uri.parse(url);
+        if (uri == null) return false;
+        String scheme = uri.getScheme();
+        if (scheme == null) return false;
+        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+            String host = uri.getHost();
+            return host != null && !host.isEmpty();
+        }
+        if ("mailto".equalsIgnoreCase(scheme)) {
+            String ssp = uri.getSchemeSpecificPart();
+            return ssp != null && !ssp.trim().isEmpty();
+        }
+        return false;
+    }
+
     private boolean evaluateNavigation(String url, boolean isNewWindow) {
         if (url == null) return true;
         byte[] bytes = url.getBytes(StandardCharsets.UTF_8);
@@ -107,7 +128,7 @@ public final class InlayPortalHost {
             decision = nativeOnNavCheck(nativeHandle, bytes, isNewWindow);
         }
         if (decision == NAV_ALLOW) return false;
-        if (decision == NAV_OPEN_EXTERNAL) {
+        if (decision == NAV_OPEN_EXTERNAL && isAllowedExternalUrl(url)) {
             try {
                 Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 activity.startActivity(intent);

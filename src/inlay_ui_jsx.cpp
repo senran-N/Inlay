@@ -2589,7 +2589,8 @@ struct TsStripper {
                             if (src[q] == '\n' || src[q] == '\r') { has_nl = true; break; }
                         }
                         if (!has_nl && p < end &&
-                            (is_ident_start(src[p]) || src[p] == '[' || src[p] == '#' || src[p] == '*')) {
+                            (is_ident_start(src[p]) || src[p] == '[' || src[p] == '#' || src[p] == '*' ||
+                             src[p] == '\'' || src[p] == '"' || (src[p] >= '0' && src[p] <= '9'))) {
                             while (p < end) {
                                 if (src[p] == ';') { ++p; break; }
                                 if (src[p] == '\n' || src[p] == '{') break;
@@ -2611,7 +2612,9 @@ struct TsStripper {
                         is_ts_ident_kw(id, id_len, "protected") || is_ts_ident_kw(id, id_len, "readonly") ||
                         is_ts_ident_kw(id, id_len, "override")) {
                         const size_t nxt = skip_ws_comments(i);
-                        if (nxt < end && (is_ident_start(src[nxt]) || src[nxt] == '[' || src[nxt] == '#' || src[nxt] == '*')) {
+                        if (nxt < end &&
+                            (is_ident_start(src[nxt]) || src[nxt] == '[' || src[nxt] == '#' || src[nxt] == '*' ||
+                             src[nxt] == '\'' || src[nxt] == '"' || (src[nxt] >= '0' && src[nxt] <= '9'))) {
                             erase_span(id_start, i);
                             continue; // stay stmt_start
                         }

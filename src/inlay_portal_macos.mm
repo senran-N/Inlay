@@ -2,23 +2,13 @@
 // Compiled as Objective-C++ when INLAY_ENABLE_PORTAL_MACOS=ON on Apple platforms;
 // non-Apple builds compile src/inlay_portal_macos_stub.cpp instead.
 #include "inlay_internal.h"
+#include "inlay_portal_mobile.h"
 #if defined(__APPLE__) && defined(INLAY_ENABLE_PORTAL_MACOS) && INLAY_ENABLE_PORTAL_MACOS
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-
-struct InlayPortalHostHooks {
-  InlayPortalNavDecision (*on_nav_check)(void *ctx, EtchStr url, bool is_new_window) noexcept;
-  void (*on_web_message)(void *ctx, EtchStr msg) noexcept;
-  bool (*on_perm_check)(void *ctx, EtchStr origin, EtchStr perm_kind) noexcept;
-  void (*on_title_changed)(void *ctx, EtchStr title) noexcept;
-  void (*on_loading_changed)(void *ctx, bool is_loading) noexcept;
-  void (*on_source_changed)(void *ctx, EtchStr url) noexcept;
-  void (*on_favicon_changed)(void *ctx, EtchStr favicon_url) noexcept;
-  void *ctx;
-};
 
 namespace {
 NSString *mac_text(EtchStr s) {
@@ -51,8 +41,13 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     return;
   }
   NSString *urlStr = action.request.URL.absoluteString ?: @"";
+  const EtchStr urlUtf8 = mac_utf8(urlStr);
   const bool isNew = (action.targetFrame == nil);
-  const InlayPortalNavDecision d = hooks.on_nav_check(hooks.ctx, mac_utf8(urlStr), isNew);
+  const InlayPortalNavDecision d = hooks.on_nav_check(hooks.ctx, urlUtf8, isNew);
+  if (d == INLAY_PORTAL_NAV_OPEN_EXTERNAL && inlay_portal_is_external_url_allowed(urlUtf8)) {
+    NSURL *extUrl = [NSURL URLWithString:urlStr];
+    if (extUrl) [[NSWorkspace sharedWorkspace] openURL:extUrl];
+  }
   decisionHandler(d == INLAY_PORTAL_NAV_ALLOW ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 

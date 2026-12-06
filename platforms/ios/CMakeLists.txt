@@ -58,14 +58,21 @@ set(_app_resources
     "${CMAKE_CURRENT_LIST_DIR}/LaunchScreen.storyboard"
 )
 if (INLAY_IOS_APP_BUNDLE_FILE AND EXISTS "${INLAY_IOS_APP_BUNDLE_FILE}")
-    set(_staged_ios_bundle "${CMAKE_CURRENT_BINARY_DIR}/app.inlaybundle")
-    add_custom_command(
-        OUTPUT "${_staged_ios_bundle}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${INLAY_IOS_APP_BUNDLE_FILE}" "${_staged_ios_bundle}"
-        DEPENDS "${INLAY_IOS_APP_BUNDLE_FILE}"
-        COMMENT "Staging iOS bundle as app.inlaybundle"
-    )
-    list(APPEND _app_resources "${_staged_ios_bundle}")
+    get_filename_component(_ios_bundle_src "${INLAY_IOS_APP_BUNDLE_FILE}" REALPATH)
+    set(_staged_ios_bundle "${CMAKE_CURRENT_BINARY_DIR}/staged_resources/app.inlaybundle")
+    get_filename_component(_ios_bundle_dst "${_staged_ios_bundle}" ABSOLUTE)
+    if (_ios_bundle_src STREQUAL _ios_bundle_dst)
+        list(APPEND _app_resources "${_ios_bundle_src}")
+    else ()
+        add_custom_command(
+            OUTPUT "${_staged_ios_bundle}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/staged_resources"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_ios_bundle_src}" "${_staged_ios_bundle}"
+            DEPENDS "${_ios_bundle_src}"
+            COMMENT "Staging iOS bundle as app.inlaybundle"
+        )
+        list(APPEND _app_resources "${_staged_ios_bundle}")
+    endif ()
 endif ()
 
 add_executable(InlayMobile MACOSX_BUNDLE

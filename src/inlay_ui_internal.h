@@ -2270,6 +2270,15 @@ struct SurfaceStorage {
     RegisteredFontFamily* registered_fonts;
     uint32_t              registered_font_count;
     uint32_t              registered_font_cap;
+    RegisteredFontFamily* bundle_fonts;
+    uint32_t              bundle_font_count;
+    uint32_t              bundle_font_cap;
+    uint16_t*             active_bundle_font_slots;
+    uint32_t              active_bundle_font_slot_count;
+    uint32_t              active_bundle_font_slot_cap;
+    uint16_t*             free_bundle_font_slots;
+    uint32_t              free_bundle_font_slot_count;
+    uint32_t              free_bundle_font_slot_cap;
     uint8_t               reads_system_prefs;
     uint64_t              last_locale_hash;
     uint64_t              last_i18n_rev;
@@ -2287,6 +2296,8 @@ struct SurfaceStorage {
     uint64_t              pending_effects_tree_rev;
     uint64_t              drawn_tree_rev;
     uint64_t              drawn_frame;
+    uint32_t              effect_layout_marker_id;
+    uint32_t              effect_layout_epoch;
     BundleAssetSet        bundle_assets;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
@@ -2365,8 +2376,10 @@ inline void inlay_ui_commit_staged_pools(InlaySurface* dst, InlaySurface* src) n
     se->memo_cache_bytes = 0u;
     de->pending_effects = se->pending_effects;
     de->pending_effects_tree_rev = se->pending_effects_tree_rev;
+    de->effect_layout_marker_id = 0u;
     se->pending_effects = false;
     se->pending_effects_tree_rev = 0u;
+    se->effect_layout_marker_id = 0u;
 
     if (de->node_drawn_ids && dst->tree.node_capacity > de->node_drawn_cap) {
         auto* nd = static_cast<uint32_t*>(
@@ -2634,10 +2647,18 @@ inline bool inlay_ui_effects_ready_to_flush(const InlaySurface* s) noexcept {
     const auto* e = inlay_ui_ext(s);
     if (!e->pending_effects || e->drawn_tree_rev < e->pending_effects_tree_rev) return false;
     if (!s->etch) return true;
-    return !etch_frame_in_progress(s->etch) || s->frame_counter > e->drawn_frame;
+    if (!etch_frame_in_progress(s->etch)) return true;
+    if (e->effect_layout_marker_id == 0u) return false;
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    EtchElementGeometry geom = {};
+    const bool completed = etch_element_geometry(e->effect_layout_marker_id, &geom);
+    etch_set_current_context(prev);
+    return completed;
 }
 
 void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global);
+void inlay_ui_rethrow_pending_effect_error(InlaySurface* s, JSValueConst global);
 bool inlay_ui_run_post_layout_effects(InlaySurface* s);
 bool inlay_ui_isolate_timer_exception(InlaySurface* s);
 void inlay_ui_free_bundle_assets(EtchContext* ctx, BundleAssetSet& set) noexcept;

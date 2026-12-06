@@ -1,6 +1,10 @@
 #include "inlay_internal.h"
 #include "inlay_portal_mobile.h"
+#include <SDL3/SDL_atomic.h>
+#include <SDL3/SDL_misc.h>
+#include <SDL3/SDL_mutex.h>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -56,7 +60,8 @@ struct InlayPortal {
   bool pending_draw;
   bool host_input_enabled, geom_visible, focused, captured, pointer_down;
   bool is_webview2, is_macos, is_gtk, is_ios, is_android, dispatching_message, is_loading, dispatching_state;
-  bool dispatching_policy;
+  SDL_AtomicInt dispatching_policy_count;
+  SDL_Mutex *policy_mutex;
   float zoom_factor;
   bool find_active;
   uint32_t find_active_match, find_total_matches;
@@ -277,8 +282,7 @@ struct OriginParts {
   uint32_t scheme_len;
   const char *host;
   uint32_t host_len;
-  const char *port;
-  uint32_t port_len;
+  uint16_t port_num;
 };
 bool extract_origin(const char *s, uint32_t len, OriginParts *out,
                     bool require_origin_only) noexcept {
@@ -294,7 +298,7 @@ bool extract_origin(const char *s, uint32_t len, OriginParts *out,
   uint32_t auth_end = auth_start;
   while (auth_end < len) {
     const unsigned char ch = static_cast<unsigned char>(s[auth_end]);
-    if (ch == '/' || ch == '?' || ch == '#' || ch <= 0x20u)
+    if (ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch <= 0x20u)
       break;
     ++auth_end;
   }
@@ -338,30 +342,35 @@ bool extract_origin(const char *s, uint32_t len, OriginParts *out,
   }
   if (host_end == host_start)
     return false;
+  uint16_t port_num = 0u;
   if (port) {
     if (port_len == 0u)
       return false;
+    uint32_t parsed = 0u;
     for (uint32_t k = 0u; k < port_len; ++k) {
       if (!is_ascii_digit(port[k]))
         return false;
+      parsed = parsed * 10u + static_cast<uint32_t>(port[k] - '0');
+      if (parsed > 65535u)
+        return false;
     }
+    if (parsed < 1u)
+      return false;
     const bool is_http = ascii_ieq(s, scheme_len, "http", 4u) ||
                          ascii_ieq(s, scheme_len, "ws", 2u);
     const bool is_https = ascii_ieq(s, scheme_len, "https", 5u) ||
                           ascii_ieq(s, scheme_len, "wss", 3u);
-    if ((is_http && port_len == 2u && port[0] == '8' && port[1] == '0') ||
-        (is_https && port_len == 3u && port[0] == '4' && port[1] == '4' &&
-         port[2] == '3')) {
-      port = nullptr;
-      port_len = 0u;
+    if ((is_http && parsed == 80u) || (is_https && parsed == 443u)) {
+      port_num = 0u;
+    } else {
+      port_num = static_cast<uint16_t>(parsed);
     }
   }
   out->scheme = s;
   out->scheme_len = scheme_len;
   out->host = s + host_start;
   out->host_len = host_end - host_start;
-  out->port = port;
-  out->port_len = port_len;
+  out->port_num = port_num;
   return true;
 }
 bool origin_in_allowlist(EtchStr url, const char *csv,
@@ -388,9 +397,7 @@ bool origin_in_allowlist(EtchStr url, const char *csv,
                     allowed.scheme_len) &&
           ascii_ieq(target.host, target.host_len, allowed.host,
                     allowed.host_len) &&
-          target.port_len == allowed.port_len &&
-          (target.port_len == 0u ||
-           std::memcmp(target.port, allowed.port, target.port_len) == 0))
+          target.port_num == allowed.port_num)
         return true;
     }
     pos = end < csv_len ? end + 1u : csv_len;
@@ -451,26 +458,32 @@ bool valid_portal_str(EtchStr s) noexcept {
 }
 InlayPortalNavDecision evaluate_navigation_policy(InlayPortal *p, EtchStr url,
                                                   bool is_new_window) noexcept {
+  SDL_LockMutex(p->policy_mutex);
   const InlayPortalNavFn nav_fn = p->policy.on_navigate;
   void *const user_data = p->policy.user_data;
   if (nav_fn) {
-    const bool was_dispatching = p->dispatching_policy;
-    p->dispatching_policy = true;
+    SDL_UnlockMutex(p->policy_mutex);
+    SDL_AddAtomicInt(&p->dispatching_policy_count, 1);
     const InlayPortalNavDecision decision = nav_fn(p, url, is_new_window, user_data);
-    p->dispatching_policy = was_dispatching;
-    if (is_new_window && !p->policy.allow_new_windows &&
+    SDL_AddAtomicInt(&p->dispatching_policy_count, -1);
+    SDL_LockMutex(p->policy_mutex);
+    const bool allow_new_windows = p->policy.allow_new_windows;
+    SDL_UnlockMutex(p->policy_mutex);
+    if (is_new_window && !allow_new_windows &&
         decision == INLAY_PORTAL_NAV_ALLOW)
       return INLAY_PORTAL_NAV_BLOCK;
     return decision;
   }
-  if (is_new_window && !p->policy.allow_new_windows)
-    return INLAY_PORTAL_NAV_BLOCK;
-  if (p->allowed_origins_len > 0u &&
-      !origin_in_allowlist(url, p->allowed_origins, p->allowed_origins_len)) {
-    return p->policy.allow_external_links ? INLAY_PORTAL_NAV_OPEN_EXTERNAL
-                                          : INLAY_PORTAL_NAV_BLOCK;
+  InlayPortalNavDecision decision = INLAY_PORTAL_NAV_ALLOW;
+  if (is_new_window && !p->policy.allow_new_windows) {
+    decision = INLAY_PORTAL_NAV_BLOCK;
+  } else if (p->allowed_origins_len > 0u &&
+             !origin_in_allowlist(url, p->allowed_origins, p->allowed_origins_len)) {
+    decision = p->policy.allow_external_links ? INLAY_PORTAL_NAV_OPEN_EXTERNAL
+                                              : INLAY_PORTAL_NAV_BLOCK;
   }
-  return INLAY_PORTAL_NAV_ALLOW;
+  SDL_UnlockMutex(p->policy_mutex);
+  return decision;
 }
 bool deliver_incoming_message(InlayPortal *p, EtchStr msg) noexcept {
   if (!enqueue_message(p, msg.chars, msg.length))
@@ -498,13 +511,15 @@ void portal_hook_web_message(void *ctx, EtchStr msg) noexcept {
 bool portal_hook_perm_check(void *ctx, EtchStr origin,
                             EtchStr perm_kind) noexcept {
   auto *p = static_cast<InlayPortal *>(ctx);
+  SDL_LockMutex(p->policy_mutex);
   const InlayPortalPermissionFn perm_fn = p->policy.on_permission;
+  void *const user_data = p->policy.user_data;
+  SDL_UnlockMutex(p->policy_mutex);
   if (!perm_fn)
     return false;
-  const bool was_dispatching = p->dispatching_policy;
-  p->dispatching_policy = true;
-  const bool allow = perm_fn(p, origin, perm_kind, p->policy.user_data);
-  p->dispatching_policy = was_dispatching;
+  SDL_AddAtomicInt(&p->dispatching_policy_count, 1);
+  const bool allow = perm_fn(p, origin, perm_kind, user_data);
+  SDL_AddAtomicInt(&p->dispatching_policy_count, -1);
   return allow;
 }
 void set_owned_str(char **dst, uint32_t *dst_len, EtchStr src) noexcept {
@@ -529,17 +544,21 @@ void derive_favicon_from_url(InlayPortal *p, EtchStr url) noexcept {
   if (extract_origin(url.chars, url.length, &parts, false) &&
       (ascii_ieq(parts.scheme, parts.scheme_len, "http", 4u) ||
        ascii_ieq(parts.scheme, parts.scheme_len, "https", 5u))) {
-    const uint32_t need = parts.scheme_len + 3u + parts.host_len +
-                          (parts.port_len ? (1u + parts.port_len) : 0u) + 12u;
+    char pbuf[8] = {};
+    uint32_t plen = 0u;
+    if (parts.port_num != 0u) {
+      const int pn = std::snprintf(pbuf, sizeof(pbuf), ":%u", unsigned(parts.port_num));
+      if (pn > 0 && static_cast<size_t>(pn) < sizeof(pbuf)) plen = static_cast<uint32_t>(pn);
+    }
+    const uint32_t need = parts.scheme_len + 3u + parts.host_len + plen + 12u;
     auto *buf = static_cast<char *>(std::malloc(size_t(need) + 1u));
     if (buf) {
       uint32_t wp = 0u;
       std::memcpy(buf + wp, parts.scheme, parts.scheme_len); wp += parts.scheme_len;
       std::memcpy(buf + wp, "://", 3u); wp += 3u;
       std::memcpy(buf + wp, parts.host, parts.host_len); wp += parts.host_len;
-      if (parts.port_len) {
-        buf[wp++] = ':';
-        std::memcpy(buf + wp, parts.port, parts.port_len); wp += parts.port_len;
+      if (plen > 0u) {
+        std::memcpy(buf + wp, pbuf, plen); wp += plen;
       }
       std::memcpy(buf + wp, "/favicon.ico", 12u); wp += 12u;
       buf[wp] = '\0';
@@ -671,6 +690,11 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
   auto *p = static_cast<InlayPortal *>(std::calloc(1, sizeof(InlayPortal)));
   if (!p)
     return nullptr;
+  p->policy_mutex = SDL_CreateMutex();
+  if (!p->policy_mutex) {
+    std::free(p);
+    return nullptr;
+  }
   p->context = ctx;
   p->host_input_enabled = true;
   p->is_webview2 = is_wv2;
@@ -687,6 +711,7 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
   p->mode = d.mode;
   p->backend = p->api.create(d.backend_user_data, d.width, d.height);
   if (!p->backend) {
+    SDL_DestroyMutex(p->policy_mutex);
     std::free(p);
     return nullptr;
   }
@@ -694,6 +719,7 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
     p->texture = blank_texture(ctx, d.width, d.height);
     if (!p->texture.texture) {
       p->api.destroy(p->backend);
+      SDL_DestroyMutex(p->policy_mutex);
       std::free(p);
       return nullptr;
     }
@@ -720,7 +746,8 @@ INLAY_API InlayPortal *inlay_portal_create(EtchContext *ctx,
 INLAY_API bool inlay_portal_destroy(InlayPortal *p) {
   if (!p)
     return true;
-  if (p->pending_draw || p->dispatching_state || p->dispatching_message || p->dispatching_policy)
+  if (p->pending_draw || p->dispatching_state || p->dispatching_message ||
+      SDL_GetAtomicInt(&p->dispatching_policy_count) > 0)
     return false;
   if (p->is_webview2)
     inlay_portal_webview2_set_hooks(p->backend, nullptr);
@@ -734,6 +761,7 @@ INLAY_API bool inlay_portal_destroy(InlayPortal *p) {
     inlay_portal_android_set_hooks(p->backend, nullptr);
   p->api.destroy(p->backend);
   etch_destroy_loaded_texture(p->context, &p->texture);
+  SDL_DestroyMutex(p->policy_mutex);
   std::free(p->allowed_origins);
   std::free(p->title);
   std::free(p->favicon_url);
@@ -1061,11 +1089,14 @@ INLAY_API void inlay_portal_set_policy(InlayPortal *p,
     std::memcpy(copy, next.allowed_origins_csv.chars, copy_len);
     copy[copy_len] = '\0';
   }
-  std::free(p->allowed_origins);
+  SDL_LockMutex(p->policy_mutex);
+  char *old_origins = p->allowed_origins;
   p->allowed_origins = copy;
   p->allowed_origins_len = copy_len;
   next.allowed_origins_csv = {copy, copy_len, false};
   p->policy = next;
+  SDL_UnlockMutex(p->policy_mutex);
+  std::free(old_origins);
 }
 INLAY_API bool inlay_portal_post_message(InlayPortal *p, EtchStr message_json) {
   if (!p || !valid_portal_str(message_json))
@@ -1435,4 +1466,38 @@ INLAY_API const InlayPortalBackendVTable *inlay_portal_native_backend(void) {
 }
 EtchContext *inlay_portal_context(const InlayPortal *p) noexcept {
   return p ? p->context : nullptr;
+}
+bool inlay_portal_is_external_url_allowed(EtchStr url) noexcept {
+  if (!valid_portal_str(url))
+    return false;
+  for (uint32_t i = 0u; i < url.length; ++i) {
+    const unsigned char c = static_cast<unsigned char>(url.chars[i]);
+    if (c < 0x20u || c == 0x7Fu)
+      return false;
+  }
+  OriginParts parts = {};
+  if (extract_origin(url.chars, url.length, &parts, false) &&
+      (ascii_ieq(parts.scheme, parts.scheme_len, "http", 4u) ||
+       ascii_ieq(parts.scheme, parts.scheme_len, "https", 5u))) {
+    return true;
+  }
+  if (url.length > 7u && ascii_ieq(url.chars, 7u, "mailto:", 7u)) {
+    for (uint32_t i = 7u; i < url.length; ++i) {
+      if (!is_ascii_space(url.chars[i]))
+        return true;
+    }
+  }
+  return false;
+}
+bool inlay_portal_open_external_url(EtchStr url) noexcept {
+  if (!inlay_portal_is_external_url_allowed(url))
+    return false;
+  char *copy = static_cast<char *>(std::malloc(size_t(url.length) + 1u));
+  if (!copy)
+    return false;
+  std::memcpy(copy, url.chars, url.length);
+  copy[url.length] = '\0';
+  const bool ok = SDL_OpenURL(copy);
+  std::free(copy);
+  return ok;
 }

@@ -8,6 +8,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2504,8 +2506,31 @@ uint32_t classify_bundle_file_kind(const char* fname) noexcept {
 struct BundleFiles {
     BundleSource* sources;
     uint32_t count;
+    uint32_t module_count;
     uint32_t cap;
 };
+
+bool valid_bundle_record_name(const char* name) noexcept {
+    if (!name || !name[0]) return false;
+    const size_t len = std::strlen(name);
+    if (len == 0u || len > inlay_bundle::max_name_bytes) return false;
+    size_t start = 0u;
+    for (size_t i = 0u; i <= len; ++i) {
+        if (i < len && name[i] != '/') {
+            if (name[i] == '\\' || name[i] == ':' || static_cast<unsigned char>(name[i]) < 0x20u) {
+                return false;
+            }
+            continue;
+        }
+        const size_t seg = i - start;
+        if (seg == 0u || (seg == 1u && name[start] == '.') ||
+            (seg == 2u && name[start] == '.' && name[start + 1u] == '.')) {
+            return false;
+        }
+        start = i + 1u;
+    }
+    return true;
+}
 
 struct BundleProject {
     ProjectWatcher path;
@@ -2556,11 +2581,15 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
         const uint32_t kind = classify_bundle_file_kind(fname);
         if (kind == UINT32_MAX) return SDL_ENUM_CONTINUE;
         auto& files = *scan->files;
-        const uint32_t max_sz = (kind == inlay_bundle::RecordModule)
+        const bool is_mod = (kind == inlay_bundle::RecordModule);
+        const uint32_t max_sz = is_mod
             ? inlay_bundle::max_source_bytes : inlay_bundle::max_asset_bytes;
+        const bool size_ok = is_mod ? (info.size <= max_sz) : (info.size > 0 && info.size <= max_sz);
+        const bool count_ok = files.count < inlay_bundle::max_records &&
+                              (!is_mod || files.module_count < inlay_bundle::max_modules);
         scan->ok = (!scan->prefix[0] ? copy_cstr(name, sizeof(name), fname) :
                     join_path(scan->prefix, fname, name, sizeof(name))) &&
-                   info.size <= max_sz && files.count < inlay_bundle::max_records;
+                   valid_bundle_record_name(name) && size_ok && count_ok;
         if (scan->ok && files.count == files.cap) {
             const uint32_t next = files.cap ? files.cap * 2u : 8u;
             auto* grown = static_cast<BundleSource*>(SDL_realloc(files.sources, size_t(next) * sizeof(BundleSource)));
@@ -2572,6 +2601,7 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
         }
         if (scan->ok) {
             auto& record = files.sources[files.count++];
+            if (is_mod) ++files.module_count;
             copy_cstr(record.name, sizeof(record.name), name);
             record.size = info.size;
             record.modified = info.modify_time;
@@ -3320,19 +3350,11 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     return true;
 }
 
-bool canonicalize_existing_path(const char* path, char* out, size_t cap) noexcept {
-    if (!path || !path[0] || !out || cap < 4u) return false;
 #if defined(_WIN32)
-    wchar_t wpath[kPathCap] = {};
-    const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, int(kPathCap));
-    if (wn <= 0) return false;
-    const HANDLE h = CreateFileW(
-        wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+bool canonicalize_win32_handle(HANDLE h, char* out, size_t cap) noexcept {
+    if (h == INVALID_HANDLE_VALUE || !out || cap < 4u) return false;
     wchar_t wcanon[kPathCap] = {};
     const DWORD n = GetFinalPathNameByHandleW(h, wcanon, DWORD(kPathCap - 1u), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(h);
     if (n == 0u || n >= kPathCap) return false;
     wcanon[n] = L'\0';
     const wchar_t* src_w = wcanon;
@@ -3348,6 +3370,22 @@ bool canonicalize_existing_path(const char* path, char* out, size_t cap) noexcep
         out[--len] = '\0';
     }
     return true;
+}
+#endif
+
+bool canonicalize_existing_path(const char* path, char* out, size_t cap) noexcept {
+    if (!path || !path[0] || !out || cap < 4u) return false;
+#if defined(_WIN32)
+    wchar_t wpath[kPathCap] = {};
+    const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, int(kPathCap));
+    if (wn <= 0) return false;
+    const HANDLE h = CreateFileW(
+        wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = canonicalize_win32_handle(h, out, cap);
+    CloseHandle(h);
+    return ok;
 #else
     char resolved[4096] = {};
     if (!realpath(path, resolved)) return false;
@@ -3380,15 +3418,13 @@ bool canonical_path_is_within(const char* canon_root, const char* canon_file) no
     return norm_ch(canon_file[rlen]) == '/' && flen > rlen + 1u;
 }
 
-bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept {
-    if (!root || !root[0] || !src.chars || src.length == 0u || !out || cap < 4u) return false;
+bool dev_normalize_safe_rel_image(EtchStr src, char* rel, size_t cap) noexcept {
+    if (!src.chars || src.length == 0u || !rel || cap < 4u) return false;
     if (src.length >= cap || std::memchr(src.chars, '\0', src.length) != nullptr) return false;
-    // Reject absolute paths, drive prefixes, and URL schemes.
     if (src.chars[0] == '/' || src.chars[0] == '\\') return false;
     for (uint32_t i = 0u; i < src.length; ++i) {
         if (src.chars[i] == ':') return false;
     }
-    char rel[kPathCap] = {};
     size_t rw = 0u;
     uint32_t i = 0u;
     while (i < src.length) {
@@ -3399,15 +3435,22 @@ bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_
         if (seg_len == 0u || (seg_len == 1u && src.chars[seg_start] == '.')) continue;
         if (seg_len == 2u && src.chars[seg_start] == '.' && src.chars[seg_start + 1u] == '.') return false;
         if (rw > 0u) {
-            if (rw + 1u >= sizeof(rel)) return false;
+            if (rw + 1u >= cap) return false;
             rel[rw++] = '/';
         }
-        if (rw + seg_len >= sizeof(rel)) return false;
+        if (rw + seg_len >= cap) return false;
         std::memcpy(rel + rw, src.chars + seg_start, seg_len);
         rw += seg_len;
     }
     if (rw == 0u) return false;
     rel[rw] = '\0';
+    return true;
+}
+
+bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept {
+    if (!root || !root[0] || !out || cap < 4u) return false;
+    char rel[kPathCap] = {};
+    if (!dev_normalize_safe_rel_image(src, rel, sizeof(rel))) return false;
     char candidate[kPathCap] = {};
     if (!join_path(root, rel, candidate, sizeof(candidate))) return false;
     char canon_root[kPathCap] = {};
@@ -3421,16 +3464,124 @@ bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_
     return true;
 }
 
+bool dev_read_safe_image_bytes(const char* root, EtchStr src, uint8_t** out_bytes, size_t* out_size) noexcept {
+    if (!out_bytes || !out_size) return false;
+    *out_bytes = nullptr;
+    *out_size = 0u;
+    if (!root || !root[0]) return false;
+    char rel[kPathCap] = {};
+    if (!dev_normalize_safe_rel_image(src, rel, sizeof(rel))) return false;
+#if defined(_WIN32)
+    char candidate[kPathCap] = {};
+    char canon_root[kPathCap] = {};
+    char canon_file[kPathCap] = {};
+    if (!join_path(root, rel, candidate, sizeof(candidate))) return false;
+    if (!canonicalize_existing_path(root, canon_root, sizeof(canon_root))) return false;
+    wchar_t wpath[kPathCap] = {};
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, candidate, -1, wpath, int(kPathCap)) <= 0) return false;
+    const HANDLE h = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION bhfi = {};
+    LARGE_INTEGER fsz = {};
+    bool ok = GetFileInformationByHandle(h, &bhfi) != FALSE &&
+              (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
+              canonicalize_win32_handle(h, canon_file, sizeof(canon_file)) &&
+              canonical_path_is_within(canon_root, canon_file) &&
+              GetFileSizeEx(h, &fsz) != FALSE &&
+              fsz.QuadPart > 0 && static_cast<uint64_t>(fsz.QuadPart) <= inlay_bundle::max_asset_bytes;
+    uint8_t* buf = nullptr;
+    size_t total = 0u;
+    if (ok) {
+        total = static_cast<size_t>(fsz.QuadPart);
+        buf = static_cast<uint8_t*>(SDL_malloc(total));
+        ok = (buf != nullptr);
+        size_t off = 0u;
+        while (ok && off < total) {
+            const size_t rem = total - off;
+            const DWORD want = rem > 0x100000u ? 0x100000u : static_cast<DWORD>(rem);
+            DWORD got = 0u;
+            if (!ReadFile(h, buf + off, want, &got, nullptr) || got == 0u) {
+                ok = false;
+                break;
+            }
+            off += got;
+        }
+    }
+    CloseHandle(h);
+    if (!ok) {
+        SDL_free(buf);
+        return false;
+    }
+    *out_bytes = buf;
+    *out_size = total;
+    return true;
+#else
+    int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) return false;
+    const char* p = rel;
+    int file_fd = -1;
+    while (*p) {
+        const char* slash = std::strchr(p, '/');
+        const bool is_last = (slash == nullptr);
+        char seg[256] = {};
+        const size_t slen = is_last ? std::strlen(p) : static_cast<size_t>(slash - p);
+        if (slen == 0u || slen >= sizeof(seg)) { close(dir_fd); return false; }
+        std::memcpy(seg, p, slen);
+        seg[slen] = '\0';
+        const int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (is_last ? 0 : O_DIRECTORY);
+        const int next_fd = openat(dir_fd, seg, flags);
+        close(dir_fd);
+        if (next_fd < 0) return false;
+        if (is_last) {
+            file_fd = next_fd;
+            break;
+        }
+        dir_fd = next_fd;
+        p = slash + 1;
+    }
+    if (file_fd < 0) return false;
+    struct stat st = {};
+    bool ok = fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= inlay_bundle::max_asset_bytes;
+    uint8_t* buf = nullptr;
+    size_t total = 0u;
+    if (ok) {
+        total = static_cast<size_t>(st.st_size);
+        buf = static_cast<uint8_t*>(SDL_malloc(total));
+        ok = (buf != nullptr);
+        size_t off = 0u;
+        while (ok && off < total) {
+            const ssize_t r = read(file_fd, buf + off, total - off);
+            if (r > 0) off += static_cast<size_t>(r);
+            else if (r < 0 && errno == EINTR) continue;
+            else { ok = false; break; }
+        }
+    }
+    close(file_fd);
+    if (!ok) {
+        SDL_free(buf);
+        return false;
+    }
+    *out_bytes = buf;
+    *out_size = total;
+    return true;
+#endif
+}
+
 bool dev_image_resolver(EtchStr, EtchStr src, InlayImageResult* out, void* user_data) {
     auto* host = static_cast<DevHost*>(user_data);
     if (!host || !host->image_loader || !host->watcher.project_root[0]) return false;
-    char resolved[kPathCap] = {};
-    if (!dev_resolve_safe_image_path(host->watcher.project_root, src, resolved, sizeof(resolved))) {
-        return false;
-    }
     const InlayImageLoadStatus st = inlay_image_loader_status(host->image_loader, src);
     if (st == INLAY_IMAGE_STATUS_IDLE) {
-        (void)inlay_image_loader_request_file(host->image_loader, src, resolved, true);
+        uint8_t* bytes = nullptr;
+        size_t size = 0u;
+        if (!dev_read_safe_image_bytes(host->watcher.project_root, src, &bytes, &size)) {
+            return false;
+        }
+        (void)inlay_image_loader_request_memory(host->image_loader, src, bytes, size, true);
+        SDL_free(bytes);
         if (host->ctx) etch::request_redraw(host->ctx);
     } else if (st == INLAY_IMAGE_STATUS_LOADING) {
         if (host->ctx) etch::request_redraw(host->ctx);
@@ -3924,9 +4075,13 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             link_created = (symlink(outside_dir, link_dir) == 0);
 #endif
             if (link_created) {
+                uint8_t* esc_bytes = nullptr;
+                size_t esc_size = 0u;
                 ok &= test_check(
-                    !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/escape_link/secret.png"), out_p, sizeof(out_p)),
-                    "dev_resolve_safe_image_path rejects symlink/junction escaping project root");
+                    !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/escape_link/secret.png"), out_p, sizeof(out_p)) &&
+                    !dev_read_safe_image_bytes(dir, ETCH_STR_LIT("assets/escape_link/secret.png"), &esc_bytes, &esc_size),
+                    "dev image helpers reject symlink/junction escaping project root");
+                SDL_free(esc_bytes);
 #if defined(_WIN32)
                 RemoveDirectoryA(link_dir);
 #else
@@ -3935,6 +4090,52 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             }
             (void)SDL_RemovePath(outside_png);
             (void)SDL_RemovePath(outside_dir);
+        }
+
+        // Verify handle-bound read helper reads valid PNG bytes and rejects traversal/absolute paths.
+        {
+            uint8_t* img_bytes = nullptr;
+            size_t img_size = 0u;
+            const bool read_valid = dev_read_safe_image_bytes(dir, ETCH_STR_LIT("assets/sample.png"), &img_bytes, &img_size);
+            ok &= test_check(read_valid && img_bytes && img_size > 8u &&
+                             img_bytes[0] == 0x89u && img_bytes[1] == 'P' && img_bytes[2] == 'N' && img_bytes[3] == 'G',
+                             "dev_read_safe_image_bytes reads validated PNG from open handle");
+            SDL_free(img_bytes);
+            img_bytes = nullptr;
+            img_size = 0u;
+            ok &= test_check(
+                !dev_read_safe_image_bytes(dir, ETCH_STR_LIT("../secret.png"), &img_bytes, &img_size) &&
+                !dev_read_safe_image_bytes(dir, ETCH_STR_LIT("/abs/path.png"), &img_bytes, &img_size),
+                "dev_read_safe_image_bytes rejects traversal and absolute paths");
+            SDL_free(img_bytes);
+        }
+
+        // Bundle packer parity: 0-byte image asset and >max_name_bytes path must fail packing explicitly.
+        {
+            char empty_png[kPathCap] = {};
+            char bad_bundle[kPathCap] = {};
+            if (join_path(assets_dir, "empty.png", empty_png, sizeof(empty_png)) &&
+                join_path(dir, "bad_empty.inlaybundle", bad_bundle, sizeof(bad_bundle))) {
+                ok &= test_check(SDL_SaveFile(empty_png, "", 0u), "write 0-byte test PNG");
+                ok &= test_check(!write_bundle(dir, bad_bundle, true),
+                                 "write_bundle rejects 0-byte image payload for loader parity");
+                (void)SDL_RemovePath(empty_png);
+                (void)SDL_RemovePath(bad_bundle);
+            }
+            char long_name[160] = {};
+            std::memset(long_name, 'a', 132u);
+            std::memcpy(long_name + 132u, ".png", 5u);
+            char long_png[kPathCap] = {};
+            if (join_path(assets_dir, long_name, long_png, sizeof(long_png)) &&
+                join_path(dir, "bad_long.inlaybundle", bad_bundle, sizeof(bad_bundle))) {
+                const uint8_t tiny[4] = {1u, 2u, 3u, 4u};
+                if (SDL_SaveFile(long_png, tiny, sizeof(tiny))) {
+                    ok &= test_check(!write_bundle(dir, bad_bundle, true),
+                                     "write_bundle rejects asset path exceeding inlay_bundle::max_name_bytes");
+                    (void)SDL_RemovePath(long_png);
+                }
+                (void)SDL_RemovePath(bad_bundle);
+            }
         }
 
         InlayImageResult img_res = {};

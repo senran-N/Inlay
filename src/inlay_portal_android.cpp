@@ -265,22 +265,38 @@ Java_org_inlay_InlayPortalHost_nativeOnNavCheck(JNIEnv *env, jclass, jlong handl
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnWebMessage(JNIEnv *env, jclass, jlong handle, jbyteArray msg) {
-  const auto hooks = portal_from_handle(handle)->hooks;
+  auto *p = portal_from_handle(handle);
+  if (!p) return;
+  SDL_LockMutex(p->hooks_mutex);
+  const auto hooks = p->hooks_cleared ? InlayPortalHostHooks{} : p->hooks;
+  SDL_UnlockMutex(p->hooks_mutex);
   if (hooks.on_web_message) with_utf8(env, msg, [&](EtchStr s) { hooks.on_web_message(hooks.ctx, s); });
 }
 extern "C" JNIEXPORT void JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnTitleChanged(JNIEnv *env, jclass, jlong handle, jbyteArray title) {
-  const auto hooks = portal_from_handle(handle)->hooks;
+  auto *p = portal_from_handle(handle);
+  if (!p) return;
+  SDL_LockMutex(p->hooks_mutex);
+  const auto hooks = p->hooks_cleared ? InlayPortalHostHooks{} : p->hooks;
+  SDL_UnlockMutex(p->hooks_mutex);
   if (hooks.on_title_changed) with_utf8(env, title, [&](EtchStr s) { hooks.on_title_changed(hooks.ctx, s); });
 }
 extern "C" JNIEXPORT void JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnLoadingChanged(JNIEnv *, jclass, jlong handle, jboolean loading) {
-  const auto hooks = portal_from_handle(handle)->hooks;
+  auto *p = portal_from_handle(handle);
+  if (!p) return;
+  SDL_LockMutex(p->hooks_mutex);
+  const auto hooks = p->hooks_cleared ? InlayPortalHostHooks{} : p->hooks;
+  SDL_UnlockMutex(p->hooks_mutex);
   if (hooks.on_loading_changed) hooks.on_loading_changed(hooks.ctx, loading == JNI_TRUE);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnSourceChanged(JNIEnv *env, jclass, jlong handle, jbyteArray url) {
-  const auto hooks = portal_from_handle(handle)->hooks;
+  auto *p = portal_from_handle(handle);
+  if (!p) return;
+  SDL_LockMutex(p->hooks_mutex);
+  const auto hooks = p->hooks_cleared ? InlayPortalHostHooks{} : p->hooks;
+  SDL_UnlockMutex(p->hooks_mutex);
   if (hooks.on_source_changed) with_utf8(env, url, [&](EtchStr s) { hooks.on_source_changed(hooks.ctx, s); });
 }
 extern "C" INLAY_API const InlayPortalBackendVTable *inlay_portal_android_backend(void) { return &android_api; }

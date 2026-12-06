@@ -909,8 +909,17 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
         }
 
         if (seg_idx == 0u) {
-            if (seg_len < 2u || !all_alpha) return 0u;
-            for (uint32_t k = 0u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
+            if (seg_len == 1u && ascii_lower(input.chars[seg_start]) == 'x') {
+                if (i >= e) return 0u; // bare "x" without private-use subtag is invalid
+                out[oi++] = 'x';
+                in_extension = true;
+                in_private_use = true;
+                dangling_singleton = true;
+                dangling_pos = 0u;
+            } else {
+                if (seg_len < 2u || !all_alpha) return 0u;
+                for (uint32_t k = 0u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
+            }
         } else if (in_extension) {
             for (uint32_t k = 0u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
         } else if (seg_len == 4u && all_alpha) {
@@ -1007,6 +1016,11 @@ uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, s
     if (!name || len == 0u) return uint16_t(ETCH_INVALID_FONT);
     if (s) {
         const auto* e = inlay_ui_ext(s);
+        for (uint32_t i = 0u; i < e->bundle_font_count; ++i) {
+            if (ascii_ieq_str(name, len, e->bundle_fonts[i].name)) {
+                return e->bundle_fonts[i].font_id;
+            }
+        }
         for (uint32_t i = 0u; i < e->registered_font_count; ++i) {
             if (ascii_ieq_str(name, len, e->registered_fonts[i].name)) {
                 return e->registered_fonts[i].font_id;
@@ -1413,7 +1427,7 @@ INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double 
             return (is_int && n == 1.0) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
 
         case PluralRuleKind::One01:
-            return (fl == 0.0 || fl == 1.0) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+            return (fl == 0.0 || n == 1.0) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
 
         case PluralRuleKind::RomanceOneI1:
             if (is_int && n == 1.0) return INLAY_PLURAL_ONE;

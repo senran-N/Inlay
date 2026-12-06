@@ -18,7 +18,9 @@
 #else
 #  include <cerrno>
 #  include <fcntl.h>
-#  include <sys/random.h>
+#  if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
+#    include <sys/random.h>
+#  endif
 #  include <unistd.h>
 #endif
 
@@ -73,6 +75,7 @@ JSValue unavailable_during_load(JSContext* js, const char* operation) {
 template <typename Fn>
 bool peek_str_prop(InlaySurface* s, JSValueConst object, const char* name, Fn&& fn) {
     const JSValue v = JS_GetPropertyStr(s->js, object, name);
+    if (JS_IsException(v)) return false;
     if (JS_IsUndefined(v) || JS_IsNull(v)) {
         JS_FreeValue(s->js, v);
         return false;
@@ -490,7 +493,7 @@ JSValue js_request_animation_frame(JSContext* js, JSValueConst, int argc, JSValu
 JSValue js_clear_timeout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     uint32_t id = 0u;
-    if (argc) JS_ToUint32(js, &id, argv[0]);
+    if (argc && JS_ToUint32(js, &id, argv[0]) < 0) return JS_EXCEPTION;
     for (uint32_t i = 0u; i < s->timer_cap; ++i) {
         auto& timer = s->timers[i];
         if (timer.id == id && id != 0u) {
@@ -696,6 +699,7 @@ JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* ar
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
     InlayUiKind kind{};
     uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     if (!eid) return JS_NewBool(js, false);
     if (kind == INLAY_UI_TERMINAL) {
         eid = etch_id_index(eid, 0x7E4Au);
@@ -716,9 +720,12 @@ JSValue js_scroll_to(JSContext* js, JSValueConst, int argc, JSValueConst* argv) 
     if (!s || !s->etch || argc < 3) return JS_NewBool(js, false);
     InlayUiKind kind{};
     const uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     double x = 0.0, y = 0.0;
-    if (!eid || JS_ToFloat64(js, &x, argv[1]) < 0 || JS_ToFloat64(js, &y, argv[2]) < 0 ||
-        !std::isfinite(x) || !std::isfinite(y)) {
+    if (JS_ToFloat64(js, &x, argv[1]) < 0 || JS_ToFloat64(js, &y, argv[2]) < 0) {
+        return JS_EXCEPTION;
+    }
+    if (!eid || !std::isfinite(x) || !std::isfinite(y)) {
         return JS_NewBool(js, false);
     }
     return submit_view_effect(s, {ViewOperation::Scroll, eid, kind, 0u, x, y})
@@ -730,6 +737,7 @@ JSValue js_scroll_to_bottom(JSContext* js, JSValueConst, int argc, JSValueConst*
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
     InlayUiKind kind{};
     const uint32_t eid = resolve_js_element_id(s, js, argv[0], &kind);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     if (!eid) return JS_NewBool(js, false);
     return submit_view_effect(s, {ViewOperation::Bottom, eid, kind, 0u, 0.0, 0.0})
         ? JS_NewBool(js, true) : JS_EXCEPTION;
@@ -739,9 +747,11 @@ JSValue js_scroll_into_view(JSContext* js, JSValueConst, int argc, JSValueConst*
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 2) return JS_NewBool(js, false);
     const uint32_t sc_id = resolve_js_element_id(s, js, argv[0]);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     const uint32_t item_id = resolve_js_element_id(s, js, argv[1]);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     double margin = 8.0;
-    if (argc > 2 && JS_ToFloat64(js, &margin, argv[2]) < 0) margin = 8.0;
+    if (argc > 2 && JS_ToFloat64(js, &margin, argv[2]) < 0) return JS_EXCEPTION;
     if (!sc_id || !item_id || !std::isfinite(margin)) return JS_NewBool(js, false);
     return submit_view_effect(s, {ViewOperation::IntoView, sc_id, {}, item_id, margin, 0.0})
         ? JS_NewBool(js, true) : JS_EXCEPTION;
@@ -751,6 +761,7 @@ JSValue js_measure_element(JSContext* js, JSValueConst, int argc, JSValueConst* 
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NULL;
     const uint32_t eid = resolve_js_element_id(s, js, argv[0]);
+    if (JS_HasException(js)) return JS_EXCEPTION;
     if (!eid) return JS_NULL;
     EtchContext* prev = etch_current_context();
     etch_set_current_context(s->etch);
@@ -794,19 +805,29 @@ JSValue js_notify_desktop(JSContext* js, JSValueConst, int argc, JSValueConst* a
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
     size_t tlen = 0u, blen = 0u;
     const char* title = JS_ToCStringLen(js, &tlen, argv[0]);
-    const char* body = (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
-        ? JS_ToCStringLen(js, &blen, argv[1]) : nullptr;
+    if (!title) return JS_EXCEPTION;
+    const bool has_body = argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]);
+    const char* body = has_body ? JS_ToCStringLen(js, &blen, argv[1]) : nullptr;
+    if (has_body && !body) {
+        JS_FreeCString(js, title);
+        return JS_EXCEPTION;
+    }
     EtchDesktopNotificationDesc d = etch_desktop_notification_desc_default();
-    d.title = {title ? title : "", static_cast<uint32_t>(tlen), false};
+    d.title = {title, static_cast<uint32_t>(tlen), false};
     d.body = {body ? body : "", static_cast<uint32_t>(blen), false};
     if (argc > 2 && JS_IsObject(argv[2]) && !JS_IsNull(argv[2])) {
         d.silent = inlay_ui_bool_prop(s, argv[2], "silent");
         uint32_t tag = 0u;
-        if (inlay_ui_opt_uint_prop(s, argv[2], "tag", UINT32_MAX, &tag)) d.tag = tag;
+        if (!JS_HasException(js) && inlay_ui_opt_uint_prop(s, argv[2], "tag", UINT32_MAX, &tag)) d.tag = tag;
+        if (JS_HasException(js)) {
+            JS_FreeCString(js, title);
+            if (body) JS_FreeCString(js, body);
+            return JS_EXCEPTION;
+        }
     }
     const bool staged = ext(s)->host_surface != nullptr;
     const bool ok = !staged && etch_notify_desktop(s->etch, &d);
-    if (title) JS_FreeCString(js, title);
+    JS_FreeCString(js, title);
     if (body) JS_FreeCString(js, body);
     return staged ? unavailable_during_load(js, "notifyDesktop") : JS_NewBool(js, ok);
 }
@@ -1479,6 +1500,7 @@ static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
     return true;
 #else
     size_t off = 0u;
+#  if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
     while (off < len) {
         const ssize_t r = getrandom(out + off, len - off, 0u);
         if (r > 0) {
@@ -1490,6 +1512,7 @@ static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
         }
     }
     if (off == len) return true;
+#  endif
     const int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) return false;
     while (off < len) {
@@ -1702,21 +1725,23 @@ static bool ls_prepare_mirror(JSContext* js, SurfaceStorage* stage, const Surfac
     return false;
 }
 
-static void ls_apply_host(SurfaceStorage* owner, EtchStr key, EtchStr value) {
+static bool ls_apply_host(SurfaceStorage* owner, EtchStr key, EtchStr value) {
     if (value.chars) {
-        if (owner->storage_set_fn) (void)owner->storage_set_fn(key, value, owner->storage_user);
-    } else {
-        if (owner->storage_remove_fn) (void)owner->storage_remove_fn(key, owner->storage_user);
+        return !owner->storage_set_fn || owner->storage_set_fn(key, value, owner->storage_user);
     }
+    return !owner->storage_remove_fn || owner->storage_remove_fn(key, owner->storage_user);
 }
 
 static void apply_storage_mutation(InlaySurface* live, const LocalStorageMutation& mutation) {
-    ls_apply_host(ext(live), mutation.key, mutation.value);
+    (void)ls_apply_host(ext(live), mutation.key, mutation.value);
 }
 
 static bool ls_mutate(JSContext* js, SurfaceStorage* stage, SurfaceStorage* owner, EtchStr key, EtchStr value) {
     if (stage == owner) {
-        ls_apply_host(owner, key, value);
+        if (!ls_apply_host(owner, key, value)) {
+            JS_ThrowPlainError(js, "localStorage persistence failed");
+            return false;
+        }
         return true;
     }
     if (!owner->storage_set_fn && !owner->storage_remove_fn) return true;
@@ -1759,15 +1784,15 @@ static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueCons
                 return value.chars ? JS_NewStringLen(js, value.chars, value.length) : JS_NULL;
             }
         }
-        const uint32_t cap = kLocalStorageMaxValueBytes;
-        char* buf = static_cast<char*>(SDL_malloc(cap + 1u));
+        const uint32_t buf_cap = kLocalStorageMaxValueBytes + 1u;
+        char* buf = static_cast<char*>(SDL_malloc(buf_cap));
         if (!buf) { JS_FreeCString(js, key); return JS_ThrowOutOfMemory(js); }
         uint32_t out_len = 0u;
         const bool found = owner->storage_get_fn({key, static_cast<uint32_t>(klen), false},
-                                                 buf, cap, &out_len, owner->storage_user);
+                                                 buf, buf_cap, &out_len, owner->storage_user);
         JS_FreeCString(js, key);
         if (!found) { SDL_free(buf); return JS_NULL; }
-        const uint32_t n = out_len <= cap ? out_len : cap;
+        const uint32_t n = out_len <= kLocalStorageMaxValueBytes ? out_len : kLocalStorageMaxValueBytes;
         const JSValue res = JS_NewStringLen(js, buf, n);
         SDL_free(buf);
         return res;
@@ -1879,8 +1904,18 @@ static JSValue js_ls_clear(JSContext* js, JSValueConst, int, JSValueConst*) {
     for (uint32_t i = 0u; i < stg->ls_count; ++i) {
         const char* key = stg->ls_entries[i].key;
         if (!ls_mutate(js, stg, owner, {key, uint32_t(std::strlen(key)), false}, {})) {
-            discard_effects(js, stg, effects);
-            stg->ls_mutations = keep;
+            if (stg != owner) {
+                discard_effects(js, stg, effects);
+                stg->ls_mutations = keep;
+            } else if (i > 0u) {
+                for (uint32_t j = 0u; j < i; ++j) {
+                    SDL_free(stg->ls_entries[j].key);
+                    SDL_free(stg->ls_entries[j].value);
+                }
+                const uint32_t rem = stg->ls_count - i;
+                std::memmove(stg->ls_entries, stg->ls_entries + i, rem * sizeof(*stg->ls_entries));
+                stg->ls_count = rem;
+            }
             return JS_EXCEPTION;
         }
     }
@@ -1915,7 +1950,8 @@ static void ls_sync_from_host(SurfaceStorage* owner) noexcept {
     if (!keys) return;
     const uint32_t got = owner->storage_keys_fn(keys, take, owner->storage_user);
     const uint32_t n = got < take ? got : take;
-    char* vbuf = owner->storage_get_fn ? static_cast<char*>(SDL_malloc(kLocalStorageMaxValueBytes + 1u)) : nullptr;
+    const uint32_t vbuf_cap = kLocalStorageMaxValueBytes + 1u;
+    char* vbuf = owner->storage_get_fn ? static_cast<char*>(SDL_malloc(vbuf_cap)) : nullptr;
     if (n > 0u && inlay_grow_pod(owner->ls_entries, owner->ls_cap, n, kLocalStorageInitCap, kLocalStorageHardCap)) {
         for (uint32_t i = 0u; i < n; ++i) {
             const EtchStr k = keys[i];
@@ -1927,7 +1963,7 @@ static void ls_sync_from_host(SurfaceStorage* owner) noexcept {
             char* nv = nullptr;
             if (owner->storage_get_fn && vbuf) {
                 uint32_t vlen = 0u;
-                if (owner->storage_get_fn(k, vbuf, kLocalStorageMaxValueBytes, &vlen, owner->storage_user)) {
+                if (owner->storage_get_fn(k, vbuf, vbuf_cap, &vlen, owner->storage_user)) {
                     const uint32_t cv = vlen <= kLocalStorageMaxValueBytes ? vlen : kLocalStorageMaxValueBytes;
                     nv = static_cast<char*>(SDL_malloc(size_t(cv) + 1u));
                     if (nv) {
@@ -2409,10 +2445,13 @@ static JSValue js_translate(JSContext* js, JSValueConst, int argc, JSValueConst*
     bool has_count = false;
     double count = 0.0;
 
+    bool prop_failed = false;
     if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
         JSPropertyEnum* props = nullptr;
         uint32_t pcnt = 0u;
-        if (JS_GetOwnPropertyNames(js, &props, &pcnt, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        if (JS_GetOwnPropertyNames(js, &props, &pcnt, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+            prop_failed = true;
+        } else {
             if (pcnt > var_cap) {
                 const uint32_t clamped = pcnt > 256u ? 256u : pcnt;
                 auto* vmem = static_cast<InlayI18nVar*>(SDL_malloc(size_t(clamped) * sizeof(InlayI18nVar)));
@@ -2432,11 +2471,12 @@ static JSValue js_translate(JSContext* js, JSValueConst, int argc, JSValueConst*
             }
             for (uint32_t i = 0u; i < pcnt && var_count < var_cap; ++i) {
                 const char* pn = JS_AtomToCString(js, props[i].atom);
-                if (!pn) continue;
+                if (!pn) { prop_failed = true; break; }
                 const JSValue pv = JS_GetProperty(js, argv[1], props[i].atom);
                 if (JS_IsException(pv)) {
                     JS_FreeCString(js, pn);
-                    continue;
+                    prop_failed = true;
+                    break;
                 }
                 if (std::strcmp(pn, "count") == 0 && JS_IsNumber(pv)) {
                     double dv = 0.0;
@@ -2450,7 +2490,8 @@ static JSValue js_translate(JSContext* js, JSValueConst, int argc, JSValueConst*
                 JS_FreeValue(js, pv);
                 if (!ps) {
                     JS_FreeCString(js, pn);
-                    continue;
+                    prop_failed = true;
+                    break;
                 }
                 c_names[var_count] = pn;
                 c_vals[var_count] = ps;
@@ -2464,20 +2505,22 @@ static JSValue js_translate(JSContext* js, JSValueConst, int argc, JSValueConst*
         }
     }
 
-    char sbuf[512];
-    const EtchStr kstr{key, static_cast<uint32_t>(klen), false};
-    const uint32_t need = inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, sbuf, sizeof(sbuf));
-    JSValue out = JS_UNDEFINED;
-    if (need < sizeof(sbuf)) {
-        out = JS_NewStringLen(js, sbuf, need);
-    } else {
-        auto* big = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
-        if (big) {
-            inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, big, need + 1u);
-            out = JS_NewStringLen(js, big, need);
-            SDL_free(big);
+    JSValue out = JS_EXCEPTION;
+    if (!prop_failed) {
+        char sbuf[512];
+        const EtchStr kstr{key, static_cast<uint32_t>(klen), false};
+        const uint32_t need = inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, sbuf, sizeof(sbuf));
+        if (need < sizeof(sbuf)) {
+            out = JS_NewStringLen(js, sbuf, need);
         } else {
-            out = JS_ThrowOutOfMemory(js);
+            auto* big = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
+            if (big) {
+                inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, big, need + 1u);
+                out = JS_NewStringLen(js, big, need);
+                SDL_free(big);
+            } else {
+                out = JS_ThrowOutOfMemory(js);
+            }
         }
     }
 
@@ -2535,7 +2578,8 @@ static JSValue js_format_number(JSContext* js, JSValueConst, int argc, JSValueCo
             d.max_fraction = static_cast<int8_t>(iv);
         }
         bool grp = true;
-        if (inlay_ui_opt_bool_prop(s, argv[1], "useGrouping", &grp)) d.use_grouping = grp;
+        if (!JS_HasException(js) && inlay_ui_opt_bool_prop(s, argv[1], "useGrouping", &grp)) d.use_grouping = grp;
+        if (JS_HasException(js)) return JS_EXCEPTION;
     }
     if (used_default_locale) {
         char snap_lbuf[32] = {};
@@ -2604,6 +2648,7 @@ static JSValue js_format_date(JSContext* js, JSValueConst, int argc, JSValueCons
             }
             return true;
         });
+        if (JS_HasException(js)) return JS_EXCEPTION;
     }
     if (used_default_locale) {
         char snap_lbuf[32] = {};
@@ -2632,11 +2677,11 @@ static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueC
     if (!s) return JS_UNDEFINED;
     if (argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
         if (ext(s)->host_surface) {
-            if (auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s)) {
-                eff->inlay_desc = inlay_ui_strings_desc_default();
-                eff->etch_desc = etch_ui_strings_desc_default();
-                eff->has_etch = true;
-            }
+            auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s);
+            if (!eff) return JS_EXCEPTION;
+            eff->inlay_desc = inlay_ui_strings_desc_default();
+            eff->etch_desc = etch_ui_strings_desc_default();
+            eff->has_etch = true;
         } else {
             inlay_surface_set_ui_strings(s, nullptr);
             if (s->etch) etch_set_ui_strings(s->etch, nullptr);
@@ -2673,17 +2718,27 @@ static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueC
         {"decrease", "decrease", nullptr, 0u}
     };
     size_t extra_bytes = 0u;
+    bool had_exc = false;
     for (auto& sl : slots) {
         JSValue v = JS_GetPropertyStr(js, argv[0], sl.camel);
+        if (JS_IsException(v)) { had_exc = true; break; }
         if ((JS_IsUndefined(v) || JS_IsNull(v)) && std::strcmp(sl.camel, sl.snake) != 0) {
             JS_FreeValue(js, v);
             v = JS_GetPropertyStr(js, argv[0], sl.snake);
+            if (JS_IsException(v)) { had_exc = true; break; }
         }
         if (JS_IsString(v)) {
             sl.cstr = JS_ToCStringLen(js, &sl.len, v);
-            if (sl.cstr) extra_bytes += sl.len + 1u;
+            if (!sl.cstr) { JS_FreeValue(js, v); had_exc = true; break; }
+            extra_bytes += sl.len + 1u;
         }
         JS_FreeValue(js, v);
+    }
+    if (had_exc) {
+        for (auto& sl : slots) {
+            if (sl.cstr) JS_FreeCString(js, sl.cstr);
+        }
+        return JS_EXCEPTION;
     }
 
     auto make_str = [](const StrSlot& sl) noexcept -> EtchStr {
@@ -2728,6 +2783,11 @@ static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueC
             eff->etch_desc.increase = copy_sl(slots[21]);
             eff->etch_desc.decrease = copy_sl(slots[22]);
             eff->has_etch = has_etch;
+        } else {
+            for (auto& sl : slots) {
+                if (sl.cstr) JS_FreeCString(js, sl.cstr);
+            }
+            return JS_EXCEPTION;
         }
     } else {
         InlayUiStringsDesc id = inlay_ui_strings_desc_default();

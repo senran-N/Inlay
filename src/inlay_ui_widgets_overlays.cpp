@@ -343,13 +343,31 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
     if (has_composable_items) {
         const uint32_t trigger_id = etch_id_index(id, 0xE101u);
         const uint32_t popup_id = etch_id_index(id, 0xE102u);
-        SelectStateSlot* mslot = inlay_ui_find_or_add_select_state(s, id);
-        bool is_open = spec.has_open ? spec.open : (mslot && mslot->open);
+        SelectStateSlot* init_mslot = inlay_ui_find_or_add_select_state(s, id);
+        uint32_t mslot_idx = init_mslot
+            ? static_cast<uint32_t>(init_mslot - inlay_ui_ext(s)->select_states)
+            : INLAY_UI_NONE;
+        const auto get_mslot = [&]() noexcept -> SelectStateSlot* {
+            auto* e = inlay_ui_ext(s);
+            if (mslot_idx < e->select_state_count && e->select_states[mslot_idx].element_id == id) {
+                return &e->select_states[mslot_idx];
+            }
+            for (uint32_t i = 0u; i < e->select_state_count; ++i) {
+                if (e->select_states[i].element_id == id) {
+                    mslot_idx = i;
+                    return &e->select_states[i];
+                }
+            }
+            return nullptr;
+        };
+        bool is_open = spec.has_open ? spec.open : (init_mslot && init_mslot->open);
         const auto set_menu_open = [&](bool next_open) {
-            if (!spec.has_open && mslot) {
-                mslot->open = next_open;
-                if (next_open) mslot->highlight_idx = -1;
-                etch_request_redraw(s->etch);
+            if (!spec.has_open) {
+                if (SelectStateSlot* ms = get_mslot()) {
+                    ms->open = next_open;
+                    if (next_open) ms->highlight_idx = -1;
+                    etch_request_redraw(s->etch);
+                }
             }
             if (has_event(spec.on_open_change_action, spec.on_open_change_handler)) {
                 queue_slice_event(s, events, spec.on_open_change_action, spec.on_open_change_handler,
@@ -402,6 +420,7 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
 
         // Keyboard Up/Down/Enter navigation while open
         int32_t commit_mi = -1;
+        SelectStateSlot* mslot = get_mslot();
         if (is_open && mslot && menu_item_cnt > 0u) {
             if (etch_key_pressed(SDLK_DOWN, true)) {
                 int32_t start = mslot->highlight_idx;
@@ -497,7 +516,8 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                 const bool mchk = (mst.flags & NfChecked) != 0u;
                 const CoreNodeExtra* mextra = inlay_ui_get_core_extra(s, ni);
                 const bool mdanger = mextra && (mextra->flags2 & Cef2MenuItemDanger) != 0u;
-                const bool mhl = mslot && (int32_t(mi) == mslot->highlight_idx);
+                SelectStateSlot* cur_mslot = get_mslot();
+                const bool mhl = cur_mslot && (int32_t(mi) == cur_mslot->highlight_idx);
                 const EtchColor fg = mdis ? theme.text_disabled
                                    : (mdanger ? theme.danger : resolve_ref(mst.color, theme, theme.text_primary));
 
@@ -587,7 +607,7 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                 if (!mdis && !mpres.exiting) {
                     if (etch_hovered(mid)) {
                         etch_set_cursor(ETCH_CURSOR_HAND);
-                        if (mslot) mslot->highlight_idx = int32_t(mi);
+                        if (SelectStateSlot* hms = get_mslot()) hms->highlight_idx = int32_t(mi);
                     }
                     if (is_activated(mid)) commit_mi = int32_t(mi);
                 }
@@ -1286,16 +1306,30 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
         if (s->tree.dock_pane_specs[px].split_second) any_split_second = true;
     }
 
-    DockSyncEntry* sync = nullptr;
+    uint32_t sync_idx = INLAY_UI_NONE;
     for (uint32_t i = 0u; i < s->dock_sync_cache_count; ++i) {
-        if (s->dock_sync_cache[i].element_id == id) { sync = &s->dock_sync_cache[i]; break; }
+        if (s->dock_sync_cache[i].element_id == id) { sync_idx = i; break; }
     }
-    if (!sync && inlay_grow_pod(s->dock_sync_cache, s->dock_sync_cache_cap, s->dock_sync_cache_count + 1u, 8u, 32u)) {
-        sync = &s->dock_sync_cache[s->dock_sync_cache_count++];
-        *sync = {};
-        sync->element_id = id;
-        sync->last_used_frame = s->frame_counter;
+    if (sync_idx == INLAY_UI_NONE &&
+        inlay_grow_pod(s->dock_sync_cache, s->dock_sync_cache_cap, s->dock_sync_cache_count + 1u, 8u, 32u)) {
+        sync_idx = s->dock_sync_cache_count++;
+        s->dock_sync_cache[sync_idx] = {};
+        s->dock_sync_cache[sync_idx].element_id = id;
+        s->dock_sync_cache[sync_idx].last_used_frame = s->frame_counter;
     }
+    const auto get_sync = [&]() noexcept -> DockSyncEntry* {
+        if (sync_idx < s->dock_sync_cache_count && s->dock_sync_cache[sync_idx].element_id == id) {
+            return &s->dock_sync_cache[sync_idx];
+        }
+        for (uint32_t i = 0u; i < s->dock_sync_cache_count; ++i) {
+            if (s->dock_sync_cache[i].element_id == id) {
+                sync_idx = i;
+                return &s->dock_sync_cache[i];
+            }
+        }
+        return nullptr;
+    };
+    DockSyncEntry* sync = get_sync();
     if (sync) sync->last_used_frame = s->frame_counter;
 
     auto make_pane_desc = [&](const DockPaneSpec& ps) -> EtchDockPaneDesc {
@@ -1418,6 +1452,7 @@ void inlay_ui_draw_dock_space_widget(InlaySurface* s, const InlayUiNode& node, c
         }
     }
     etch_end_dock_space();
+    sync = get_sync();
 
     if (events) {
         for (uint32_t i = 0u; i < pane_count; ++i) {
@@ -1498,7 +1533,21 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     const SheetSpec& spec = s->tree.sheet_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     SheetStateSlot* slot = find_or_add_sheet_state(s, id);
+    uint32_t slot_idx = slot ? static_cast<uint32_t>(slot - s->sheet_states) : INLAY_UI_NONE;
+    const auto get_sheet_slot = [&]() noexcept -> SheetStateSlot* {
+        if (slot_idx < s->sheet_state_count && s->sheet_states[slot_idx].element_id == id) {
+            return &s->sheet_states[slot_idx];
+        }
+        for (uint32_t i = 0u; i < s->sheet_state_count; ++i) {
+            if (s->sheet_states[i].element_id == id) {
+                slot_idx = i;
+                return &s->sheet_states[i];
+            }
+        }
+        return nullptr;
+    };
     uint32_t prev_snap = 0u;
+    uint32_t snap_idx = 0u;
     if (slot) {
         if (!slot->initialized) {
             slot->snap_index = spec.has_snap_index
@@ -1516,6 +1565,7 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             slot->snap_index = spec.snap_count - 1u;
         }
         prev_snap = slot->snap_index;
+        snap_idx = slot->snap_index;
     }
     bool open_val = spec.open;
     auto sd = etch_sheet_desc_default();
@@ -1526,7 +1576,7 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     if (spec.snap_count > 0u) {
         sd.snap_count = spec.snap_count;
         for (uint32_t i = 0u; i < spec.snap_count; ++i) sd.snap_points[i] = spec.snap_points[i];
-        if (slot) sd.snap_index = &slot->snap_index;
+        if (slot) sd.snap_index = &snap_idx;
     }
     sd.dismiss_on_backdrop = spec.dismiss_on_backdrop;
     sd.dismiss_on_escape = spec.dismiss_on_escape;
@@ -1557,8 +1607,8 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         body.height = etch_sizing_grow(0.f, 0.f);
         body.shrink_width = true;
         body.shrink_height = true;
-        const float active_frac = (spec.snap_count > 0u && slot && slot->snap_index < spec.snap_count)
-            ? spec.snap_points[slot->snap_index]
+        const float active_frac = (spec.snap_count > 0u && snap_idx < spec.snap_count)
+            ? spec.snap_points[snap_idx]
             : 1.0f;
         const float handle_w = spec.show_handle ? 24.f : 0.f;
         if (sd.edge == ETCH_SHEET_RIGHT && active_frac < 0.999f) {
@@ -1594,12 +1644,16 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         }
         etch_end_sheet();
     }
-    if (slot && spec.snap_count > 0u && slot->snap_index != prev_snap) {
-        slot->last_prop_snap = slot->snap_index;
-        if (has_event(spec.on_snap_action, spec.on_snap_handler)) {
-            auto jb = frame_json_begin(s->etch, 16u);
-            frame_json_u32(jb, slot->snap_index);
-            queue_slice_event(s, events, spec.on_snap_action, spec.on_snap_handler, frame_json_finish(jb), false);
+    slot = get_sheet_slot();
+    if (slot && spec.snap_count > 0u) {
+        slot->snap_index = snap_idx;
+        if (snap_idx != prev_snap) {
+            slot->last_prop_snap = snap_idx;
+            if (has_event(spec.on_snap_action, spec.on_snap_handler)) {
+                auto jb = frame_json_begin(s->etch, 16u);
+                frame_json_u32(jb, snap_idx);
+                queue_slice_event(s, events, spec.on_snap_action, spec.on_snap_handler, frame_json_finish(jb), false);
+            }
         }
     }
     if (((spec.open && !open_val) || sheet_esc_dismissed) && has_event(spec.on_close_action, spec.on_close_handler)) {

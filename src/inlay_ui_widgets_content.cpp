@@ -873,6 +873,37 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
 
     uint32_t left_hl_cap = 0u, right_hl_cap = 0u, uni_hl_cap = 0u, mk_cap = 0u, hunk_cap = 0u;
     uint32_t split_cap = 0u, uni_cap = 0u;
+    auto grow_split_meta = [&](uint32_t need) noexcept -> bool {
+        if (need <= split_cap && ce.left_meta && ce.right_meta) return true;
+        uint32_t next_cap = split_cap;
+        if (!inlay_grow_pod(ce.left_meta, next_cap, need, 32u, 262144u)) return false;
+        auto* rm = static_cast<DiffLineMeta*>(SDL_realloc(ce.right_meta, size_t(next_cap) * sizeof(DiffLineMeta)));
+        if (!rm) return false;
+        ce.right_meta = rm;
+        split_cap = next_cap;
+        return true;
+    };
+    auto utf8_word_diff_bounds = [](const LineView& dl, const LineView& al, uint32_t* out_cp, uint32_t* out_cs) noexcept {
+        uint32_t cp = 0u;
+        while (cp < dl.len && cp < al.len && dl.ptr[cp] == al.ptr[cp]) ++cp;
+        while (cp > 0u &&
+               ((cp < dl.len && (static_cast<unsigned char>(dl.ptr[cp]) & 0xC0u) == 0x80u) ||
+                (cp < al.len && (static_cast<unsigned char>(al.ptr[cp]) & 0xC0u) == 0x80u))) {
+            --cp;
+        }
+        uint32_t cs = 0u;
+        while (cs < (dl.len - cp) && cs < (al.len - cp) &&
+               dl.ptr[dl.len - 1u - cs] == al.ptr[al.len - 1u - cs]) {
+            ++cs;
+        }
+        while (cs > 0u &&
+               (((static_cast<unsigned char>(dl.ptr[dl.len - cs]) & 0xC0u) == 0x80u) ||
+                ((static_cast<unsigned char>(al.ptr[al.len - cs]) & 0xC0u) == 0x80u))) {
+            --cs;
+        }
+        *out_cp = cp;
+        *out_cs = cs;
+    };
 
     StrBuf lb, rb, ub;
     uint32_t p = 0u;
@@ -880,11 +911,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
         if (ops[p].op == 0) {
             const auto& lv = old_l[ops[p].oi];
             const uint32_t si = ce.split_line_count;
-            if (inlay_grow_pod(ce.left_meta, split_cap, si + 1u, 32u, 262144u)) {
-                auto* rm = static_cast<DiffLineMeta*>(SDL_realloc(ce.right_meta, size_t(split_cap) * sizeof(DiffLineMeta)));
-                if (rm) ce.right_meta = rm;
-            }
-            if (ce.left_meta && ce.right_meta && si < split_cap) {
+            if (grow_split_meta(si + 1u)) {
                 ce.left_meta[si] = {0, ops[p].oi + 1u};
                 ce.right_meta[si] = {0, ops[p].ni + 1u};
                 lb.push_line(lv.ptr, lv.len, si > 0u);
@@ -920,11 +947,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
 
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t si = ce.split_line_count;
-            if (inlay_grow_pod(ce.left_meta, split_cap, si + 1u, 32u, 262144u)) {
-                auto* rm = static_cast<DiffLineMeta*>(SDL_realloc(ce.right_meta, size_t(split_cap) * sizeof(DiffLineMeta)));
-                if (rm) ce.right_meta = rm;
-            }
-            if (!ce.left_meta || !ce.right_meta || si >= split_cap) break;
+            if (!grow_split_meta(si + 1u)) break;
             if (r < dc) {
                 const auto& dl = old_l[ops[del_start + r].oi];
                 ce.left_meta[si] = {-1, ops[del_start + r].oi + 1u};
@@ -946,11 +969,8 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
             if (spec.word_diff && r < dc && r < ac) {
                 const auto& dl = old_l[ops[del_start + r].oi];
                 const auto& al = new_l[ops[add_start + r].ni];
-                uint32_t cp = 0u;
-                while (cp < dl.len && cp < al.len && dl.ptr[cp] == al.ptr[cp]) ++cp;
-                uint32_t cs = 0u;
-                while (cs < (dl.len - cp) && cs < (al.len - cp) &&
-                       dl.ptr[dl.len - 1u - cs] == al.ptr[al.len - 1u - cs]) ++cs;
+                uint32_t cp = 0u, cs = 0u;
+                utf8_word_diff_bounds(dl, al, &cp, &cs);
                 if (dl.len > cp + cs) push_hl(ce.left_hls, ce.left_hl_count, left_hl_cap, si, cp, dl.len - cs, word_del_bg);
                 if (al.len > cp + cs) push_hl(ce.right_hls, ce.right_hl_count, right_hl_cap, si, cp, al.len - cs, word_add_bg);
             }
@@ -982,11 +1002,8 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
             for (uint32_t r = 0u; r < pairs; ++r) {
                 const auto& dl = old_l[ops[del_start + r].oi];
                 const auto& al = new_l[ops[add_start + r].ni];
-                uint32_t cp = 0u;
-                while (cp < dl.len && cp < al.len && dl.ptr[cp] == al.ptr[cp]) ++cp;
-                uint32_t cs = 0u;
-                while (cs < (dl.len - cp) && cs < (al.len - cp) &&
-                       dl.ptr[dl.len - 1u - cs] == al.ptr[al.len - 1u - cs]) ++cs;
+                uint32_t cp = 0u, cs = 0u;
+                utf8_word_diff_bounds(dl, al, &cp, &cs);
                 if (dl.len > cp + cs) push_hl(ce.unified_hls, ce.unified_hl_count, uni_hl_cap, uni_del_base + r, cp, dl.len - cs, word_del_bg);
                 if (al.len > cp + cs) push_hl(ce.unified_hls, ce.unified_hl_count, uni_hl_cap, uni_add_base + r, cp, al.len - cs, word_add_bg);
             }

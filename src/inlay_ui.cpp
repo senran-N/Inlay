@@ -5031,7 +5031,13 @@ bool rebuild(InlaySurface* s, bool eager_state) {
     ++s->tree_revision;
     if (ext(s)->pending_effects) {
         ext(s)->pending_effects_tree_rev = s->tree_revision;
+        ext(s)->effect_layout_marker_id = 0u;
         if (!ext(s)->host_surface) etch_request_redraw(s->etch);
+    }
+    if (!JS_HasException(s->js)) {
+        const JSValue end_g = JS_GetGlobalObject(s->js);
+        inlay_ui_rethrow_pending_effect_error(s, end_g);
+        JS_FreeValue(s->js, end_g);
     }
     return !JS_HasException(s->js);
 }
@@ -5214,6 +5220,7 @@ void clear_context(InlaySurface* s) {
         ext(s)->pending_effects_tree_rev = 0u;
         ext(s)->drawn_tree_rev = 0u;
         ext(s)->drawn_frame = 0u;
+        ext(s)->effect_layout_marker_id = 0u;
         ext(s)->runtime_error = false;
         clear_handlers(s);
         inlay_ui_clear_rejections(s);
@@ -5690,6 +5697,9 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     inlay_i18n_destroy(storage->i18n);
     inlay_i18n_destroy(storage->host_i18n);
     SDL_free(storage->registered_fonts);
+    SDL_free(storage->bundle_fonts);
+    SDL_free(storage->active_bundle_font_slots);
+    SDL_free(storage->free_bundle_font_slots);
     inlay_ui_free_bundle_assets(s->etch, storage->bundle_assets);
     SDL_free(storage);
 }
@@ -6047,7 +6057,24 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         }
     }
     etch_end_box();
-    if (ext(s)->pending_effects) etch_request_redraw(s->etch);
+    if (ext(s)->pending_effects) {
+        if (ext(s)->drawn_tree_rev >= ext(s)->pending_effects_tree_rev) {
+            if (ext(s)->effect_layout_marker_id == 0u) {
+                uint32_t mid = etch_id_index(etch_id("__inlay_fx_layout"), ++ext(s)->effect_layout_epoch);
+                if (mid == 0u) mid = 1u;
+                ext(s)->effect_layout_marker_id = mid;
+            }
+            auto mbox = etch_box_desc_default();
+            mbox.id = ext(s)->effect_layout_marker_id;
+            mbox.attach_to = ETCH_ATTACH_ROOT;
+            mbox.width = etch_sizing_fixed(1.f);
+            mbox.height = etch_sizing_fixed(1.f);
+            mbox.pointer_passthrough = true;
+            mbox.hitbox_behavior = ETCH_HITBOX_PASSTHROUGH;
+            etch_box(&mbox);
+        }
+        etch_request_redraw(s->etch);
+    }
 
     if (!ext(s)->inspector_pick_mode && etch_back_button_pressed(s->etch)) {
         if (events.has_overlay_back && etch_consume_back_button(s->etch)) {

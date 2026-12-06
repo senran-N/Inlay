@@ -1,23 +1,13 @@
 // Native Linux WebKitGTK underlay portal backend.
 // Enabled via INLAY_ENABLE_PORTAL_GTK=ON on Linux; provides clean nullptr stub elsewhere.
 #include "inlay_internal.h"
+#include "inlay_portal_mobile.h"
 #if defined(__linux__) && defined(INLAY_ENABLE_PORTAL_GTK) && INLAY_ENABLE_PORTAL_GTK
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-
-struct InlayPortalHostHooks {
-  InlayPortalNavDecision (*on_nav_check)(void *ctx, EtchStr url, bool is_new_window) noexcept;
-  void (*on_web_message)(void *ctx, EtchStr msg) noexcept;
-  bool (*on_perm_check)(void *ctx, EtchStr origin, EtchStr perm_kind) noexcept;
-  void (*on_title_changed)(void *ctx, EtchStr title) noexcept;
-  void (*on_loading_changed)(void *ctx, bool is_loading) noexcept;
-  void (*on_source_changed)(void *ctx, EtchStr url) noexcept;
-  void (*on_favicon_changed)(void *ctx, EtchStr favicon_url) noexcept;
-  void *ctx;
-};
 
 struct GtkPortal {
   GtkWidget *parent;
@@ -47,8 +37,14 @@ gboolean on_decide_policy(WebKitWebView *, WebKitPolicyDecision *decision,
   const EtchStr s = {uri ? uri : "", uri ? static_cast<uint32_t>(std::strlen(uri)) : 0u, false};
   const bool is_new = (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION);
   const InlayPortalNavDecision d = p->hooks.on_nav_check(p->hooks.ctx, s, is_new);
-  if (d == INLAY_PORTAL_NAV_ALLOW) webkit_policy_decision_use(decision);
-  else webkit_policy_decision_ignore(decision);
+  if (d == INLAY_PORTAL_NAV_ALLOW) {
+    webkit_policy_decision_use(decision);
+  } else {
+    if (d == INLAY_PORTAL_NAV_OPEN_EXTERNAL && uri && inlay_portal_is_external_url_allowed(s)) {
+      (void)g_app_info_launch_default_for_uri(uri, nullptr, nullptr);
+    }
+    webkit_policy_decision_ignore(decision);
+  }
   return TRUE;
 }
 
@@ -101,6 +97,7 @@ void *gtk_create(void *ud, uint32_t w, uint32_t h) {
   p->parent = static_cast<GtkWidget *>(opts.parent_gtk_widget);
   p->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
   if (!p->webview) { std::free(p); return nullptr; }
+  g_object_ref_sink(p->webview);
   gtk_widget_set_size_request(GTK_WIDGET(p->webview), static_cast<int>(w), static_cast<int>(h));
   g_signal_connect(p->webview, "decide-policy", G_CALLBACK(on_decide_policy), p);
   g_signal_connect(p->webview, "load-changed", G_CALLBACK(on_load_changed), p);
@@ -133,6 +130,7 @@ void gtk_destroy(void *b) {
     if (p->parent && GTK_IS_FIXED(p->parent)) {
       gtk_fixed_remove(GTK_FIXED(p->parent), GTK_WIDGET(p->webview));
     }
+    g_object_unref(p->webview);
     p->webview = nullptr;
   }
   std::free(p);

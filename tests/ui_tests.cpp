@@ -8737,6 +8737,508 @@ export function render() {
     return ok;
 }
 
+bool test_wave4_p0_logic_hardening(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    bool ok = true;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("w4_p0_view");
+    view.width_px = 640.f;
+    view.height_px = 480.f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 640u;
+    frame.viewport_h = 480u;
+    frame.dt_seconds = 1.f / 60.f;
+
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto send_key = [&](InlaySurface *s, SDL_Keycode key) {
+        SDL_Event ev = {};
+        ev.type = SDL_EVENT_KEY_DOWN;
+        ev.key.key = key;
+        ev.key.down = true;
+        etch_process_event(ctx, &ev);
+        step(s);
+        step(s);
+    };
+    auto click_pt = [&](InlaySurface *s, float x, float y) {
+        frame.pointer_pos = {x, y};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_down = false; step(s);
+        step(s);
+    };
+
+    // 1. Shared hoisted VNode in two memo() instances + quoted TS abstract methods + two views in one Etch frame
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kScript[] = R"TSX(
+const SHARED_LEAF = Object.freeze(<Text id="shared_leaf">SHARED</Text>);
+let m1Runs = 0, m2Runs = 0;
+const M1 = memo(function M1({ n }: { n: number }) { m1Runs++; return SHARED_LEAF; });
+const M2 = memo(function M2({ n }: { n: number }) { m2Runs++; return SHARED_LEAF; });
+function Counts() { return <Text id="m_counts">{m1Runs + ':' + m2Runs}</Text>; }
+abstract class QuotedAbs {
+  abstract 'render-body'(): void;
+  abstract "emit-val"(): number;
+}
+class QuotedImpl extends QuotedAbs {
+  'render-body'() {}
+  "emit-val"() { return 77; }
+}
+state.quotedAbsOk = (new QuotedImpl()["emit-val"]() === 77);
+function LayoutFx() {
+  useEffect(() => {
+    const r = measureElement('two_view_box');
+    state.twoViewW = r ? Math.round(r.w) : -1;
+    state.twoViewRuns = (state.twoViewRuns || 0) + 1;
+  }, []);
+  return <Box id="two_view_box" width={144} height={24}><Text>box</Text></Box>;
+}
+export function onEvent(name: string, val: any) {
+  if (name === 'bumpA') state.a = (state.a || 1) + 1;
+}
+export function render(st: any) {
+  return (
+    <Col>
+      <M1 n={st.a || 1} />
+      <M2 n={st.b || 10} />
+      <Counts />
+      <LayoutFx />
+    </Col>
+  );
+}
+)TSX";
+        ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}),
+                    "W4P0-1 memo shared VNode + quoted abstract + 2-view script loads");
+        // Call inlay_surface_view TWICE in ONE Etch frame -> must NOT flush post-layout effect prematurely!
+        auto view2 = view;
+        view2.id = etch_id("w4_p0_view_second");
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        inlay_surface_view(s, &view2);
+        etch_end_frame(ctx);
+        EtchStr js0 = inlay_surface_state_json(s);
+        ok &= check(js0.chars && std::strstr(js0.chars, "\"quotedAbsOk\":true") != nullptr,
+                    "W4P0-1 TS stripper erases quoted abstract member declarations cleanly");
+        ok &= check(js0.chars && std::strstr(js0.chars, "\"twoViewRuns\"") == nullptr,
+                    "W4P0-1 two inlay_surface_view calls in one Etch frame do not flush effects pre-layout");
+        // Next Etch frame sees layout completed -> post-layout effect measures 144px!
+        step(s);
+        step(s);
+        EtchStr js1 = inlay_surface_state_json(s);
+        ok &= check(js1.chars && std::strstr(js1.chars, "\"twoViewRuns\":1") != nullptr &&
+                    std::strstr(js1.chars, "\"twoViewW\":144") != nullptr,
+                    "W4P0-1 post-layout effect flushes on next Etch frame with laid-out 144px width");
+        // Updating only M1's prop re-renders M1 while M2 keeps its own distinct memo slot (m2Runs stays 1)
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("bumpA"), ETCH_STR_LIT("null")), "W4P0-1 bumpA");
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto *mc = find_node_by_id(nodes, cnt, "m_counts");
+        ok &= check(mc && str_eq(mc->text, "2:1"),
+                    "W4P0-1 shared hoisted VNode in two memo() instances does not collide memo slots");
+        inlay_surface_destroy(s);
+    }
+
+    // 2. Throwing useEffect does not suppress sibling useState update; throwing unmount cleanup does not suppress new mount useEffect
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kEffectIso[] = R"JS(
+function BadMount() {
+  useEffect(() => { throw new Error('bad_fx_boom'); }, []);
+  return <Text>bad</Text>;
+}
+function GoodStateFx() {
+  const [label, setLabel] = useState('INIT');
+  useEffect(() => { setLabel('UPDATED_BY_SIBLING'); }, []);
+  return <Text id="good_st_lbl">{label}</Text>;
+}
+function BadUnmount() {
+  useEffect(() => {
+    return () => { throw new Error('unmount_cleanup_boom'); };
+  }, []);
+  return <Text>leaving</Text>;
+}
+function FreshMount() {
+  useEffect(() => { state.freshMounted = true; }, []);
+  return <Text id="fresh_lbl">arrived</Text>;
+}
+export function onEvent(name) {
+  if (name === 'swap') state.swapped = true;
+}
+export function render(st) {
+  return (
+    <Col>
+      <BadMount />
+      <GoodStateFx />
+      {st.swapped ? <FreshMount /> : <BadUnmount />}
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kEffectIso, uint32_t(sizeof(kEffectIso) - 1u), true}),
+                    "W4P0-2 effect isolation script loads");
+        step(s); step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto *gl = find_node_by_id(nodes, cnt, "good_st_lbl");
+        ok &= check(gl && str_eq(gl->text, "UPDATED_BY_SIBLING"),
+                    "W4P0-2 throwing useEffect does not suppress sibling useState update");
+        // Now unmount BadUnmount (throws in cleanup) and mount FreshMount in the same commit
+        (void)inlay_surface_dispatch(s, ETCH_STR_LIT("swap"), ETCH_STR_LIT("null"));
+        step(s); step(s); step(s);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"freshMounted\":true") != nullptr,
+                    "W4P0-2 throwing unmount cleanup does not suppress newly mounted sibling useEffect");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. Throwing timer does not erase sibling timer's unhandled Promise rejection
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kTimerRej[] = R"JS(
+setTimeout(() => { Promise.reject(new Error('SIBLING_PROMISE_REJ')); }, 0);
+setTimeout(() => { throw new Error('SECOND_SYNC_THROW'); }, 0);
+export function render() { return <Text>timers</Text>; }
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kTimerRej, uint32_t(sizeof(kTimerRej) - 1u), true}),
+                    "W4P0-3 timer rejection script loads");
+        SDL_Delay(2);
+        step(s);
+        const EtchStr err = inlay_surface_error(s);
+        ok &= check(inlay_surface_stats(s).has_error && err.chars &&
+                    std::strstr(err.chars, "SIBLING_PROMISE_REJ") != nullptr,
+                    "W4P0-3 throwing timer preserves sibling unhandled Promise rejection");
+        inlay_surface_destroy(s);
+    }
+
+    // 4. BCP-47 private-use 'x-acme' accepted (bare 'x' rejected) & Hindi plural 1.5 -> other
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("x-acme")),
+                    "W4P0-4 BCP-47 leading private-use tag 'x-acme' accepted");
+        ok &= check(!inlay_surface_set_locale(s, ETCH_STR_LIT("x")),
+                    "W4P0-4 bare 'x' without private subtag rejected");
+        ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("hi-IN")), "W4P0-4 set hi-IN");
+        ok &= check(inlay_surface_load_locale_json(s, ETCH_STR_LIT("hi"),
+                        ETCH_STR_LIT("{\"n_one\":\"ONE\",\"n_other\":\"OTHER\"}")),
+                    "W4P0-4 load Hindi plural keys");
+        static const char kHindi[] = R"JS(
+export function render() {
+  return (
+    <Col>
+      <Text id="hi0">{t('n', { count: 0 })}</Text>
+      <Text id="hi05">{t('n', { count: 0.5 })}</Text>
+      <Text id="hi1">{t('n', { count: 1 })}</Text>
+      <Text id="hi15">{t('n', { count: 1.5 })}</Text>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kHindi, uint32_t(sizeof(kHindi) - 1u), true}),
+                    "W4P0-4 Hindi plural script loads");
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto *n0 = find_node_by_id(nodes, cnt, "hi0");
+        const auto *n05 = find_node_by_id(nodes, cnt, "hi05");
+        const auto *n1 = find_node_by_id(nodes, cnt, "hi1");
+        const auto *n15 = find_node_by_id(nodes, cnt, "hi15");
+        ok &= check(n0 && str_eq(n0->text, "ONE") &&
+                    n05 && str_eq(n05->text, "ONE") &&
+                    n1 && str_eq(n1->text, "ONE") &&
+                    n15 && str_eq(n15->text, "OTHER"),
+                    "W4P0-4 Hindi CLDR plural: 0/0.5/1 -> one, 1.5 -> other");
+        inlay_surface_destroy(s);
+    }
+
+    // 5. Controlled open disabled <Select> blocks commit + <Form> 20-char non-ASCII character class
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kSelAndRegex[] = R"JS(
+export function render() {
+  return (
+    <Col padding={8} gap={8}>
+      <Select id="dis_open_sel" open={true} disabled={true} value="a" width={160}
+              onChange={(v) => { state.disPicked = v; }}>
+        <Option value="a">Alpha</Option>
+        <Option value="b">Beta</Option>
+      </Select>
+      <Form id="greek_form" onSubmit={(d) => { state.greekOk = d.ch; }}>
+        <Input id="greek_in" name="ch" defaultValue="υ" pattern="^[αβγδεζηθικλμνξοπρστυ]$" width={120} />
+        <Button id="greek_sub" type="submit">Go</Button>
+      </Form>
+      <Form id="greek_bad_form" onSubmit={(d) => { state.greekBad = d.ch; }}>
+        <Input id="greek_bad_in" name="ch" defaultValue="ω" pattern="^[αβγδεζηθικλμνξοπρστυ]$" width={120} />
+        <Button id="greek_bad_sub" type="submit">Bad</Button>
+      </Form>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kSelAndRegex, uint32_t(sizeof(kSelAndRegex) - 1u), true}),
+                    "W4P0-5 disabled open Select + 20-char regex script loads");
+        step(s); step(s);
+        send_key(s, SDLK_DOWN);
+        send_key(s, SDLK_RETURN);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(!js.chars || std::strstr(js.chars, "\"disPicked\"") == nullptr,
+                    "W4P0-5 controlled open disabled Select ignores keyboard navigation and commit");
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto gb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "greek_sub"));
+        click_pt(s, gb.x + gb.w * 0.5f, gb.y + gb.h * 0.5f);
+        const auto bb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "greek_bad_sub"));
+        click_pt(s, bb.x + bb.w * 0.5f, bb.y + bb.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"greekOk\"") != nullptr &&
+                    std::strstr(js.chars, "\"greekBad\"") == nullptr,
+                    "W4P0-5 Form NFA character class with 20 non-ASCII literals matches 20th char and rejects non-member");
+        inlay_surface_destroy(s);
+    }
+
+    // 6. localStorage 65,536-byte boundary preservation + host write failure propagation
+    {
+        struct MemStore {
+            char big_val[65536];
+            uint32_t big_len;
+            bool fail_writes;
+        };
+        auto *store = static_cast<MemStore *>(std::calloc(1u, sizeof(MemStore)));
+        if (store) {
+            std::memset(store->big_val, 'A', 65535u);
+            store->big_val[65535u] = 'Z';
+            store->big_len = 65536u;
+            store->fail_writes = false;
+            auto get_fn = [](EtchStr key, char *out, uint32_t cap, uint32_t *out_len, void *u) -> bool {
+                auto *st = static_cast<MemStore *>(u);
+                if (!str_eq(key, "big")) return false;
+                if (out_len) *out_len = st->big_len;
+                const uint32_t take = st->big_len < cap ? st->big_len : cap;
+                if (out && take) std::memcpy(out, st->big_val, take);
+                if (out && take < cap) out[take] = '\0';
+                return true;
+            };
+            auto set_fn = [](EtchStr, EtchStr, void *u) -> bool {
+                return !static_cast<MemStore *>(u)->fail_writes;
+            };
+            auto rem_fn = [](EtchStr, void *u) -> bool {
+                return !static_cast<MemStore *>(u)->fail_writes;
+            };
+            auto keys_fn = [](EtchStr *out_keys, uint32_t max_keys, void *) -> uint32_t {
+                if (out_keys && max_keys > 0u) out_keys[0] = ETCH_STR_LIT("big");
+                return 1u;
+            };
+            auto *s = inlay_surface_create(ctx, &desc);
+            inlay_surface_set_storage_hooks_ex(s, get_fn, set_fn, rem_fn, keys_fn, store);
+            static const char kLsTest[] = R"JS(
+const v = localStorage.getItem('big');
+state.len = v ? v.length : -1;
+state.last = v ? v[v.length - 1] : '';
+export function onEvent(name) {
+  if (name === 'tryWrite') {
+    const before = localStorage.length;
+    let threw = false;
+    try { localStorage.setItem('denied', '1'); } catch (e) { threw = true; }
+    state.threw = threw;
+    state.lenUnchanged = (localStorage.length === before);
+  }
+}
+export function render() { return <Text>ls</Text>; }
+)JS";
+            ok &= check(inlay_surface_set_script(s, {kLsTest, uint32_t(sizeof(kLsTest) - 1u), true}),
+                        "W4P0-6 localStorage 64KiB script loads");
+            EtchStr js = inlay_surface_state_json(s);
+            ok &= check(js.chars && std::strstr(js.chars, "\"len\":65536") != nullptr &&
+                        std::strstr(js.chars, "\"last\":\"Z\"") != nullptr,
+                        "W4P0-6 localStorage 65536-byte getItem preserves final byte without NUL truncation");
+            store->fail_writes = true;
+            ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("tryWrite"), ETCH_STR_LIT("null")),
+                        "W4P0-6 tryWrite dispatch");
+            js = inlay_surface_state_json(s);
+            ok &= check(js.chars && std::strstr(js.chars, "\"threw\":true") != nullptr &&
+                        std::strstr(js.chars, "\"lenUnchanged\":true") != nullptr,
+                        "W4P0-6 host storage_set_fn failure throws in JS without mutating localStorage mirror");
+            inlay_surface_destroy(s);
+            std::free(store);
+        }
+    }
+
+    // 7. .inlaybundle v2 font transactional rollback on failed render + reload removal preserving host fonts
+    {
+        const char *mono_candidates[] = {
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf"
+        };
+        void *font_data = nullptr;
+        size_t font_size = 0u;
+        for (const char *cand : mono_candidates) {
+            font_data = SDL_LoadFile(cand, &font_size);
+            if (font_data && font_size > 0u) break;
+        }
+        if (font_data && font_size > 0u) {
+            auto pack_bundle = [&](const char *entry_src, const char *font_name,
+                                   const void *fdata, uint32_t fsize,
+                                   unsigned char **out_buf, size_t *out_len) -> bool {
+                const uint32_t rec_cnt = font_name ? 2u : 1u;
+                const uint32_t ename_len = 7u;
+                const uint32_t esrc_len = uint32_t(std::strlen(entry_src));
+                const uint32_t fname_len = font_name ? uint32_t(std::strlen(font_name)) : 0u;
+                const size_t total = inlay_bundle::header_bytes +
+                                     inlay_bundle::record_bytes + ename_len + esrc_len +
+                                     (font_name ? (inlay_bundle::record_bytes + fname_len + fsize) : 0u);
+                auto *b = static_cast<unsigned char *>(std::malloc(total));
+                if (!b) return false;
+                size_t p = 0u;
+                auto put32 = [&](uint32_t v) {
+                    b[p++] = uint8_t(v); b[p++] = uint8_t(v >> 8);
+                    b[p++] = uint8_t(v >> 16); b[p++] = uint8_t(v >> 24);
+                };
+                std::memcpy(b, inlay_bundle::magic, 4u); p = 4u;
+                put32(inlay_bundle::version);
+                put32(0u);
+                put32(rec_cnt);
+                put32(0u);
+                std::memset(b + p, 0, inlay_bundle::digest_bytes); p += inlay_bundle::digest_bytes;
+                put32(ename_len); put32(esrc_len); put32(inlay_bundle::RecordModule);
+                std::memcpy(b + p, "app.tsx", ename_len); p += ename_len;
+                std::memcpy(b + p, entry_src, esrc_len); p += esrc_len;
+                if (font_name) {
+                    put32(fname_len); put32(fsize); put32(inlay_bundle::RecordFont);
+                    std::memcpy(b + p, font_name, fname_len); p += fname_len;
+                    std::memcpy(b + p, fdata, fsize); p += fsize;
+                }
+                uint8_t digest[inlay_bundle::digest_bytes] = {};
+                inlay_bundle::compute_bundle_digest(b, p, digest);
+                std::memcpy(b + inlay_bundle::digest_offset, digest, sizeof(digest));
+                *out_buf = b;
+                *out_len = p;
+                return true;
+            };
+            static const char kGoodApp[] =
+                "export function render(){return <Col><Box id=\"b_sans\"><Text wrap={false} fontFamily=\"sans\">iiiiii</Text></Box>"
+                "<Box id=\"b_pkg\"><Text wrap={false} fontFamily=\"PkgMono\">iiiiii</Text></Box>"
+                "<Box id=\"b_host\"><Text wrap={false} fontFamily=\"HostMono\">iiiiii</Text></Box></Col>;}";
+            static const char kBadApp[] =
+                "export function render(){throw new Error('bundle_render_boom');}";
+            auto *s = inlay_surface_create(ctx, &desc);
+            ok &= check(inlay_surface_register_font(s, ETCH_STR_LIT("HostMono"), uint16_t(ETCH_FONT_MONO)),
+                        "W4P0-7 register host HostMono");
+            unsigned char *b1 = nullptr, *b2 = nullptr, *b3 = nullptr;
+            size_t b1_len = 0u, b2_len = 0u, b3_len = 0u;
+            const uint32_t fsz32 = uint32_t(font_size);
+            if (pack_bundle(kGoodApp, "fonts/PkgMono.ttf", font_data, fsz32, &b1, &b1_len) &&
+                pack_bundle(kBadApp, "fonts/BadMono.ttf", font_data, fsz32, &b2, &b2_len) &&
+                pack_bundle(kGoodApp, nullptr, nullptr, 0u, &b3, &b3_len)) {
+                ok &= check(inlay_surface_load_bundle(s, b1, b1_len), "W4P0-7 load v2 bundle with PkgMono");
+                step(s); step(s);
+                uint32_t cnt = 0u;
+                const auto *nodes = inlay_surface_nodes(s, &cnt);
+                const float w_sans = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_sans")).w;
+                const float w_pkg1 = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_pkg")).w;
+                const float w_host1 = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_host")).w;
+                ok &= check(w_pkg1 > w_sans + 4.f && w_host1 > w_sans + 4.f,
+                            "W4P0-7 bundle PkgMono and host HostMono both resolve wider than sans");
+
+                // Bundle with throwing render() MUST return false and preserve live bundle + PkgMono!
+                ok &= check(!inlay_surface_load_bundle(s, b2, b2_len),
+                            "W4P0-7 failing bundle with font returns false (rolls back staged fonts)");
+                step(s); step(s);
+                nodes = inlay_surface_nodes(s, &cnt);
+                const float w_pkg_after_fail = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_pkg")).w;
+                ok &= check(w_pkg_after_fail > w_sans + 4.f,
+                            "W4P0-7 failed bundle preserves previous live PkgMono font");
+
+                // Reload bundle without PkgMono -> PkgMono is removed while host HostMono survives!
+                ok &= check(inlay_surface_load_bundle(s, b3, b3_len),
+                            "W4P0-7 load v2 bundle dropping PkgMono");
+                step(s); step(s);
+                nodes = inlay_surface_nodes(s, &cnt);
+                const float w_pkg_drop = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_pkg")).w;
+                const float w_host_keep = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "b_host")).w;
+                ok &= check(std::fabs(w_pkg_drop - w_sans) < 1.5f && w_host_keep > w_sans + 4.f,
+                            "W4P0-7 dropped bundle font unloads cleanly while host font survives");
+            }
+            std::free(b1); std::free(b2); std::free(b3);
+            inlay_surface_destroy(s);
+            SDL_free(font_data);
+        }
+    }
+
+    // 8. Nested recursive Form / Menu / Sheet / DockSpace / CodeEditor pool reallocation safety
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        EtchTextBuffer *ebuf = etch_create_text_buffer(ETCH_STR_LIT("line1\nline2\nline3\n"), 0);
+        if (ebuf) (void)inlay_surface_bind_text_buffer(s, ETCH_STR_LIT("nested_buf"), ebuf);
+        static const char kNestedGrow[] = R"JS(
+const innerForms = [];
+for (let i = 0; i < 18; ++i) innerForms.push(<Form key={i}><Input name={'f' + i} defaultValue="x" width={20} /></Form>);
+const innerMenus = [];
+for (let i = 0; i < 18; ++i) innerMenus.push(<Menu key={i} items={['A']} />);
+const innerSheets = [];
+for (let i = 0; i < 18; ++i) innerSheets.push(<Sheet key={i} open={false}><Text>s</Text></Sheet>);
+const innerDocks = [];
+for (let i = 0; i < 10; ++i) innerDocks.push(<DockSpace key={i} width={40} height={24}><DockPane id={'p' + i} title="P"><Text>d</Text></DockPane></DockSpace>);
+const innerEditors = [];
+for (let i = 0; i < 18; ++i) innerEditors.push(<CodeEditor key={i} buffer="nested_buf" width={40} height={18} />);
+export function render() {
+  return (
+    <Col width={600} height={440} gap={4}>
+      <Form id="outer_f">{innerForms}</Form>
+      <Menu id="outer_m" open={true}>
+        <Row>{innerMenus}</Row>
+        <MenuItem value="x">Item X</MenuItem>
+      </Menu>
+      <Sheet id="outer_sh" open={true}>{innerSheets}</Sheet>
+      <DockSpace id="outer_dk" width={300} height={120}>
+        <DockPane id="dp_main" title="Main"><Col>{innerDocks}</Col></DockPane>
+      </DockSpace>
+      <CodeEditor id="outer_ce" buffer="nested_buf" width={260} height={80} viewZones={[{id: 1, afterLine: 1, height: 24}]}>
+        <ViewZone zoneId={1}><Row>{innerEditors}</Row></ViewZone>
+      </CodeEditor>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kNestedGrow, uint32_t(sizeof(kNestedGrow) - 1u), true}),
+                    "W4P0-8 nested recursive pool-growth widget script loads");
+        for (int i = 0; i < 4; ++i) step(s);
+        ok &= check(!inlay_surface_stats(s).has_error,
+                    "W4P0-8 nested recursive Form/Menu/Sheet/DockSpace/CodeEditor render cleanly");
+        inlay_surface_destroy(s);
+        if (ebuf) etch_destroy_text_buffer(ebuf);
+    }
+
+    // 9. inlay_doc_view_copy_markdown stale revision guard after doc mutation
+    {
+        auto *doc = inlay_doc_create(ctx, nullptr);
+        if (doc) {
+            inlay_doc_set_utf8(doc, ETCH_STR_LIT("# Heading\n\nParagraph text."));
+            auto dvd = inlay_doc_view_desc_default();
+            dvd.id = etch_id("w4_p0_doc_copy");
+            dvd.width_px = 400.f;
+            dvd.height_px = 200.f;
+            etch_begin_frame(ctx, &frame);
+            inlay_doc_view(doc, &dvd);
+            etch_end_frame(ctx);
+            inlay_doc_view_select_all(doc, dvd.id);
+            char md_buf[256] = {};
+            const uint32_t copied1 = inlay_doc_view_copy_markdown(doc, dvd.id, md_buf, sizeof(md_buf));
+            ok &= check(copied1 > 0u && std::strstr(md_buf, "Heading") != nullptr,
+                        "W4P0-9 inlay_doc_view_copy_markdown succeeds on matching doc revision");
+            inlay_doc_set_utf8(doc, ETCH_STR_LIT("Short."));
+            const uint32_t copied_stale = inlay_doc_view_copy_markdown(doc, dvd.id, md_buf, sizeof(md_buf));
+            ok &= check(copied_stale == 0u,
+                        "W4P0-9 inlay_doc_view_copy_markdown returns 0 cleanly on stale doc revision");
+        }
+        inlay_doc_destroy(doc);
+    }
+
+    etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -9061,6 +9563,7 @@ int main(int argc, char **argv) {
     ok &= test_passive_children_icons_and_bubbling(context, functional_desc);
     ok &= test_i18n_rtl_json_fonts_a11y(context);
     ok &= test_tier2b_production_hardening(context, functional_desc, argc > 1 ? argv[1] : nullptr);
+    ok &= test_wave4_p0_logic_hardening(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

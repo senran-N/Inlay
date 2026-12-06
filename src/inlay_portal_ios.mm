@@ -50,9 +50,14 @@ UIView *portal_parent(void *opaque) {
 decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
   (void)webView;
   NSString *url = action.request.URL.absoluteString;
+  const EtchStr urlUtf8 = ios_utf8(url);
   const auto decision = hooks.on_nav_check
-      ? hooks.on_nav_check(hooks.ctx, ios_utf8(url), action.targetFrame == nil)
+      ? hooks.on_nav_check(hooks.ctx, urlUtf8, action.targetFrame == nil)
       : INLAY_PORTAL_NAV_ALLOW;
+  if (decision == INLAY_PORTAL_NAV_OPEN_EXTERNAL && inlay_portal_is_external_url_allowed(urlUtf8)) {
+    NSURL *extUrl = url ? [NSURL URLWithString:url] : nil;
+    if (extUrl) [UIApplication.sharedApplication openURL:extUrl options:@{} completionHandler:nil];
+  }
   handler(decision == INLAY_PORTAL_NAV_ALLOW ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)config

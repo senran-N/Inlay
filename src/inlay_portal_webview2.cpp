@@ -17,6 +17,7 @@ void inlay_portal_webview2_set_hooks(void *backend,
                                      const InlayPortalHostHooks *hooks) noexcept;
 bool inlay_portal_webview2_set_zoom(void *backend, float zoom_factor) noexcept;
 bool inlay_portal_webview2_inject_mouse_button(void *backend, EtchVec2 local_pos, uint8_t button, bool down) noexcept;
+bool inlay_portal_open_external_url(EtchStr url) noexcept;
 #if defined(_WIN32) && INLAY_ENABLE_PORTAL_WEBVIEW2
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -310,7 +311,6 @@ struct WebPortal {
   DWORD com_thread;
   HWND parent;
   HWND child_hwnd;
-  HMODULE loader;
   HMODULE dcomp_dll;
   IDCompositionDevice *dcomp_device;
   IDCompositionTarget *dcomp_target;
@@ -367,7 +367,6 @@ struct WebPortal {
         com_thread(0),
         parent(nullptr),
         child_hwnd(nullptr),
-        loader(nullptr),
         dcomp_dll(nullptr),
         dcomp_device(nullptr),
         dcomp_target(nullptr),
@@ -530,8 +529,6 @@ ULONG release(WebPortal *p) noexcept {
     p->pending_init_scripts = nullptr;
     p->pending_init_count = 0u;
     p->pending_init_cap = 0u;
-    if (p->loader)
-      FreeLibrary(p->loader);
     if (p->com_initialized && GetCurrentThreadId() == p->com_thread)
       CoUninitialize();
     std::free(p);
@@ -713,7 +710,11 @@ void attach_web_events(WebPortal *p) noexcept {
     static constexpr wchar_t kWebView2BridgeScript[] =
         L"window.__inlayPostMessage=function(m){"
         L"var s=typeof m==='string'?m:JSON.stringify(m);"
-        L"window.chrome.webview.postMessage(s);};";
+        L"window.chrome.webview.postMessage(s);};"
+        L"if(window.chrome&&window.chrome.webview&&!window.__inlayWv2Fwd){"
+        L"window.__inlayWv2Fwd=true;"
+        L"window.chrome.webview.addEventListener('message',function(e){"
+        L"window.dispatchEvent(new MessageEvent('message',{data:e.data}));});}";
     (void)p->web->AddScriptToExecuteOnDocumentCreated(kWebView2BridgeScript, nullptr);
     p->has_bridge_script = true;
   }
@@ -836,6 +837,9 @@ HRESULT on_navigation_starting(
   }
   const EtchStr url = {url_utf8 ? url_utf8 : "", url_len, false};
   const InlayPortalNavDecision decision = check(ctx, url, false);
+  if (decision == INLAY_PORTAL_NAV_OPEN_EXTERNAL) {
+    (void)inlay_portal_open_external_url(url);
+  }
   std::free(url_utf8);
   if (decision != INLAY_PORTAL_NAV_ALLOW) {
     args->put_Cancel(TRUE);
@@ -866,6 +870,9 @@ HRESULT on_new_window_requested(
   }
   const EtchStr url = {url_utf8 ? url_utf8 : "", url_len, false};
   const InlayPortalNavDecision decision = check(ctx, url, true);
+  if (decision == INLAY_PORTAL_NAV_OPEN_EXTERNAL) {
+    (void)inlay_portal_open_external_url(url);
+  }
   std::free(url_utf8);
   if (decision != INLAY_PORTAL_NAV_ALLOW)
     args->put_Handled(TRUE);
@@ -1171,9 +1178,17 @@ void *create(void *user, uint32_t w, uint32_t h) {
     std::free(data_path);
     return nullptr;
   }
+  // Pin WebView2Loader.dll process-resident so async COM handler Release() can never
+  // self-unload the loader while WebView2Loader.dll frames are still on the stack.
+  HMODULE pinned = nullptr;
+  const bool loader_pinned =
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                         reinterpret_cast<LPCWSTR>(address), &pinned) != FALSE;
+  if (loader_pinned) {
+    FreeLibrary(module);
+  }
   void *raw = std::malloc(sizeof(WebPortal));
   if (!raw) {
-    FreeLibrary(module);
     std::free(data_path);
     return nullptr;
   }
@@ -1181,7 +1196,6 @@ void *create(void *user, uint32_t w, uint32_t h) {
   p->completed = options.completed;
   p->user = options.user_data;
   p->disable_dcomp = options.disable_dcomp;
-  p->loader = module;
   const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (FAILED(initialized)) {
     std::free(data_path);
@@ -1407,7 +1421,7 @@ bool inlay_portal_webview2_post_message(void *backend, EtchStr msg) noexcept {
   wchar_t *wmsg = wide(msg.chars, msg.length);
   if (!wmsg)
     return false;
-  const HRESULT hr = p->web->PostWebMessageAsString(wmsg);
+  const HRESULT hr = p->web->PostWebMessageAsJson(wmsg);
   std::free(wmsg);
   return SUCCEEDED(hr);
 }

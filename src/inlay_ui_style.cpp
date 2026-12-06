@@ -3635,11 +3635,22 @@ struct RegexCpRange {
 };
 
 struct RegexClass {
-    static constexpr uint8_t kMaxRanges = 16u;
+    static constexpr uint32_t kInlineRanges = 8u;
+    static constexpr uint32_t kMaxRanges = 4096u;
     uint32_t ascii[4];
-    RegexCpRange ranges[kMaxRanges];
-    uint8_t range_cnt;
+    RegexCpRange inline_ranges[kInlineRanges];
+    RegexCpRange* heap_ranges;
+    uint32_t range_cnt;
+    uint32_t range_cap;
     bool negated;
+    RegexCpRange* range_data() noexcept { return heap_ranges ? heap_ranges : inline_ranges; }
+    const RegexCpRange* range_data() const noexcept { return heap_ranges ? heap_ranges : inline_ranges; }
+    void destroy() noexcept {
+        SDL_free(heap_ranges);
+        heap_ranges = nullptr;
+        range_cnt = 0u;
+        range_cap = 0u;
+    }
     bool add_range(uint32_t lo, uint32_t hi) noexcept {
         if (lo > hi) { const uint32_t t = lo; lo = hi; hi = t; }
         if (lo < 128u) {
@@ -3648,8 +3659,53 @@ struct RegexClass {
             if (hi < 128u) return true;
             lo = 128u;
         }
-        if (range_cnt >= kMaxRanges) return false;
-        ranges[range_cnt++] = {lo, hi};
+        RegexCpRange* data = range_data();
+        // Find insertion point in sorted non-overlapping ranges and merge overlapping/adjacent entries.
+        uint32_t ins = 0u;
+        while (ins < range_cnt && data[ins].hi + 1u < lo) ++ins;
+        uint32_t merge_end = ins;
+        uint32_t merged_lo = lo;
+        uint32_t merged_hi = hi;
+        while (merge_end < range_cnt && data[merge_end].lo <= merged_hi + 1u) {
+            if (data[merge_end].lo < merged_lo) merged_lo = data[merge_end].lo;
+            if (data[merge_end].hi > merged_hi) merged_hi = data[merge_end].hi;
+            ++merge_end;
+        }
+        if (merge_end > ins) {
+            data[ins] = {merged_lo, merged_hi};
+            const uint32_t drop = merge_end - (ins + 1u);
+            if (drop > 0u) {
+                if (merge_end < range_cnt) {
+                    std::memmove(data + ins + 1u, data + merge_end, size_t(range_cnt - merge_end) * sizeof(RegexCpRange));
+                }
+                range_cnt -= drop;
+            }
+            return true;
+        }
+        const uint32_t cur_cap = heap_ranges ? range_cap : kInlineRanges;
+        if (range_cnt >= cur_cap) {
+            if (range_cnt >= kMaxRanges) return false;
+            uint32_t next_cap = cur_cap * 2u;
+            if (next_cap > kMaxRanges) next_cap = kMaxRanges;
+            if (!heap_ranges) {
+                auto* nb = static_cast<RegexCpRange*>(SDL_malloc(size_t(next_cap) * sizeof(RegexCpRange)));
+                if (!nb) return false;
+                std::memcpy(nb, inline_ranges, size_t(range_cnt) * sizeof(RegexCpRange));
+                heap_ranges = nb;
+                range_cap = next_cap;
+            } else {
+                auto* nb = static_cast<RegexCpRange*>(SDL_realloc(heap_ranges, size_t(next_cap) * sizeof(RegexCpRange)));
+                if (!nb) return false;
+                heap_ranges = nb;
+                range_cap = next_cap;
+            }
+            data = heap_ranges;
+        }
+        if (ins < range_cnt) {
+            std::memmove(data + ins + 1u, data + ins, size_t(range_cnt - ins) * sizeof(RegexCpRange));
+        }
+        data[ins] = {merged_lo, merged_hi};
+        ++range_cnt;
         return true;
     }
     bool set(uint32_t cp) noexcept { return add_range(cp, cp); }
@@ -3658,8 +3714,13 @@ struct RegexClass {
         if (cp < 128u) {
             hit = (ascii[cp >> 5] & (1u << (cp & 31u))) != 0u;
         } else {
-            for (uint8_t i = 0u; i < range_cnt; ++i) {
-                if (cp >= ranges[i].lo && cp <= ranges[i].hi) { hit = true; break; }
+            const RegexCpRange* data = range_data();
+            uint32_t lo = 0u, hi = range_cnt;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (cp < data[mid].lo) hi = mid;
+                else if (cp > data[mid].hi) lo = mid + 1u;
+                else { hit = true; break; }
             }
         }
         return negated ? !hit : hit;
@@ -3699,6 +3760,11 @@ struct RegexCompiler {
     uint16_t op_cnt;
     uint8_t class_cnt;
     bool err;
+
+    void free_classes() noexcept {
+        for (uint8_t i = 0u; i < class_cnt; ++i) classes[i].destroy();
+        class_cnt = 0u;
+    }
 
     uint16_t emit(RegexOpKind kind, uint32_t cp = 0u, uint16_t o1 = 0u, uint16_t o2 = 0u) noexcept {
         if (op_cnt >= kMaxOps) { err = true; return 0u; }
@@ -3983,9 +4049,9 @@ bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
     rc.pat = pattern.chars;
     rc.len = pattern.length;
     rc.parse_alt(0u);
-    if (rc.err || rc.pos != rc.len) return false;
+    if (rc.err || rc.pos != rc.len) { rc.free_classes(); return false; }
     const uint16_t match_pc = rc.emit(RxMatch);
-    if (rc.err) return false;
+    if (rc.err) { rc.free_classes(); return false; }
 
     uint64_t cur[4] = {};
     regex_add_eps(rc, cur, 0u, 0u, value.length);
@@ -4010,10 +4076,12 @@ bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
             }
         }
         std::memcpy(cur, nxt, sizeof(cur));
-        if ((cur[0] | cur[1] | cur[2] | cur[3]) == 0u) return false;
+        if ((cur[0] | cur[1] | cur[2] | cur[3]) == 0u) { rc.free_classes(); return false; }
         i = next_i;
     }
-    return (cur[match_pc >> 6] & (uint64_t(1u) << (match_pc & 63u))) != 0u;
+    const bool matched = (cur[match_pc >> 6] & (uint64_t(1u) << (match_pc & 63u))) != 0u;
+    rc.free_classes();
+    return matched;
 }
 
 #endif // INLAY_ENABLE_SCRIPT

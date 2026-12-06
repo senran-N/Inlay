@@ -27,3 +27,6 @@ bool inlay_portal_android_add_init_script(void *, EtchStr) noexcept;
 bool inlay_portal_android_post_message(void *, EtchStr) noexcept;
 bool inlay_portal_android_set_zoom(void *, float) noexcept;
 void inlay_portal_android_set_hooks(void *, const InlayPortalHostHooks *) noexcept;
+
+bool inlay_portal_is_external_url_allowed(EtchStr url) noexcept;
+bool inlay_portal_open_external_url(EtchStr url) noexcept;

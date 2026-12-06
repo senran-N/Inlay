@@ -1377,7 +1377,8 @@ uint32_t collect_presence_plan(PresPlan& pl, uint32_t first_orig, uint32_t depth
         }
         if (const CoreNodeExtra* cx = get_core_extra(pl.s, orig)) {
             ++pl.extra_count;
-            pl.text_bytes += cx->field_name.len + cx->field_error.len + cx->slot_props_json.len;
+            pl.text_bytes += cx->field_name.len + cx->field_error.len +
+                             cx->slot_props_json.len + cx->tab_badge.len;
         }
         if (nd.first_child != INLAY_UI_NONE) {
             pl.first_child_out[ni] = collect_presence_plan(pl, nd.first_child, depth + 1u);
@@ -1542,18 +1543,31 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
             cx.rclick_handler = INLAY_UI_NONE;
             cx.submit_handler = INLAY_UI_NONE;
             cx.invalid_handler = INLAY_UI_NONE;
+            cx.long_press_handler = INLAY_UI_NONE;
             cx.dbl_action = {};
             cx.rclick_action = {};
             cx.submit_action = {};
+            cx.long_press_action = {};
             cx.password_text = {};
             cx.field_name = copy_slice(cx.field_name);
             cx.field_error = copy_slice(cx.field_error);
             cx.field_pattern = {};
             cx.default_val_str = {};
+            cx.tab_badge = copy_slice(cx.tab_badge);
             cx.a11y_label = {};
             cx.a11y_description = {};
             cx.a11y_lang = {};
             cx.slot_props_json = copy_slice(cx.slot_props_json);
+            if (cx.navigation_actions != INLAY_UI_NONE) {
+                uint32_t mapped = INLAY_UI_NONE;
+                for (uint32_t ni = 0u; ni < pl.node_count; ++ni) {
+                    if (pl.orig_node[ni] == cx.navigation_actions) {
+                        mapped = ni;
+                        break;
+                    }
+                }
+                cx.navigation_actions = mapped;
+            }
             dst_xidx[i] = extra_cur;
             dst_extras[extra_cur++] = cx;
         } else {
@@ -2783,11 +2797,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
         }
 
-        FormStateEntry* form_state = nullptr;
+        uint32_t form_state_idx = INLAY_UI_NONE;
         ActiveFormCtx form_ctx = {};
         ActiveFormCtx* prev_form = ext(s)->active_form;
         if (n.kind == INLAY_UI_FORM) {
-            form_state = find_or_add_form_state(s, id);
+            FormStateEntry* form_state = find_or_add_form_state(s, id);
+            if (form_state) {
+                form_state_idx = static_cast<uint32_t>(form_state - ext(s)->form_states);
+            }
             const uint64_t rhash = (extra && extra->field_name.len > 0u)
                 ? inlay_fnv1a_64(s->tree.text + extra->field_name.off, extra->field_name.len)
                 : 0u;
@@ -2917,6 +2934,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
 
         if (n.kind == INLAY_UI_FORM) {
             ext(s)->active_form = prev_form;
+            FormStateEntry* form_state = nullptr;
+            if (form_state_idx < ext(s)->form_state_count && ext(s)->form_states[form_state_idx].element_id == id) {
+                form_state = &ext(s)->form_states[form_state_idx];
+            } else {
+                for (uint32_t fi = 0u; fi < ext(s)->form_state_count; ++fi) {
+                    if (ext(s)->form_states[fi].element_id == id) { form_state = &ext(s)->form_states[fi]; break; }
+                }
+            }
             if (form_ctx.submit_requested) {
                 const ActiveFormField* fields = (form_ctx.field_count > 0u && ext(s)->form_field_pool)
                     ? (ext(s)->form_field_pool + form_ctx.field_offset)
@@ -3353,6 +3378,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const CodeEditorRichSpec* espec = (st.ext_idx != INLAY_UI_NONE && st.ext_idx < s->tree.editor_rich_spec_count)
                 ? &s->tree.editor_rich_specs[st.ext_idx] : nullptr;
             EditorScrollSlot* es = find_or_add_editor_slot(s, id);
+            const uint32_t es_idx = es ? static_cast<uint32_t>(es - s->editor_scroll_states) : INLAY_UI_NONE;
 
             // Change-tracked inline completion sync (avoids clobbering accept/dismiss & zero idle redraws).
             const EtchStr ghost_str = (extra && (extra->flags & CefEditorHasGhost) != 0u)
@@ -3600,6 +3626,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     }
                     s->draw_parent_col = prev_col;
                     etch_code_editor_end_view_zone();
+                }
+            }
+            es = nullptr;
+            if (es_idx < s->editor_scroll_state_count && s->editor_scroll_states[es_idx].element_id == id) {
+                es = &s->editor_scroll_states[es_idx];
+            } else {
+                for (uint32_t ei = 0u; ei < s->editor_scroll_state_count; ++ei) {
+                    if (s->editor_scroll_states[ei].element_id == id) { es = &s->editor_scroll_states[ei]; break; }
                 }
             }
             if (edit.changed || etch_clicked(id)) ext(s)->child_consumed_mask |= ConsumeClick;
@@ -4575,9 +4609,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             }
         }
 
+        if (disabled && !controlled_open && sslot && sslot->open) {
+            sslot->open = false;
+            is_open = false;
+        }
         int32_t commit_opt_idx = -1;
         const EtchPresenceResult spres = etch_presence(etch_id_index(id, 0x5E03u), is_open, etch_spring_spec_snappy());
         if (spres.visible) {
+            const bool pop_inactive = spres.exiting || disabled;
             auto ci_contains = [](EtchStr hay, const char* needle, uint32_t nlen) noexcept -> bool {
                 if (nlen == 0u) return true;
                 if (!hay.chars || hay.length < nlen) return false;
@@ -4628,13 +4667,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             pop.flip_on_overflow = true;
             pop.clamp_to_viewport = true;
             pop.z_index = 140;
-            pop.pointer_passthrough = spres.exiting;
+            pop.pointer_passthrough = pop_inactive;
             etch_begin_box(&pop);
-            if (!spres.exiting) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C2u), true);
+            if (!pop_inactive) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C2u), true);
 
             bool filter_changed = false;
             bool filter_submitted = false;
-            if (is_searchable && sslot && !spres.exiting) {
+            if (is_searchable && sslot && !pop_inactive) {
                 auto finput = etch_text_input_desc_default();
                 finput.id = filter_id;
                 finput.buffer = sslot->filter;
@@ -4678,7 +4717,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             };
 
             // Keyboard navigation & same-frame Enter commit over freshly filtered options (0 JS ticks)
-            if (is_open && vis_count > 0u && sslot) {
+            if (is_open && !pop_inactive && vis_count > 0u && sslot) {
                 if (filter_changed || sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(vis_count)) {
                     int32_t def_hl = 0;
                     if (!filter_changed) {
@@ -4739,9 +4778,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const uint16_t chk_icon = etch_builtin_icon(s->etch, ETCH_STR_LIT("check"));
             for (uint32_t vi = 0u; vi < vis_count; ++vi) {
                 const uint32_t oi = vis_opts[vi];
-                const bool odis = opt_disabled(oi);
+                const bool odis = disabled || opt_disabled(oi);
                 const bool oactive = (int32_t(oi) == active_opt_idx);
-                const bool ohl = sslot && (int32_t(vi) == sslot->highlight_idx);
+                const bool ohl = !disabled && sslot && (int32_t(vi) == sslot->highlight_idx);
                 const uint32_t oid = use_items_pool ? etch_id_index(popup_id, 0x5E10u + oi)
                                                     : etch_id_index(popup_id, s->tree.nodes[opt_nodes[oi]].id);
                 if (!use_items_pool) inlay_ui_stamp_drawn(s, opt_nodes[oi], oid);
@@ -4759,11 +4798,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 row.continuous_corners = true;
                 row.background = ohl ? theme.surface_hover
                                : (oactive ? theme.surface_selected : etch_color_transparent());
-                if (!odis && !spres.exiting) row.hover_background = theme.surface_hover;
-                row.focusable = !odis && !spres.exiting;
-                row.pointer_passthrough = spres.exiting;
+                if (!odis && !pop_inactive) row.hover_background = theme.surface_hover;
+                row.focusable = !odis && !pop_inactive;
+                row.pointer_passthrough = pop_inactive;
                 if (!use_items_pool) inlay_ui_populate_box_desc(s, s->tree.styles[opt_nodes[oi]], theme, oid, row, false);
-                if (spres.exiting) row.pointer_passthrough = true;
+                if (pop_inactive) row.pointer_passthrough = true;
                 etch_begin_box(&row);
 
                 auto content = etch_box_desc_default();
@@ -4772,7 +4811,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 content.gap = 8.f;
                 content.width = etch_sizing_grow(0.f, 0.f);
                 content.height = etch_sizing_fit(0.f, 0.f);
-                content.pointer_passthrough = spres.exiting;
+                content.pointer_passthrough = pop_inactive;
                 etch_begin_box(&content);
                 if (!use_items_pool && s->tree.nodes[opt_nodes[oi]].first_child != INLAY_UI_NONE) {
                     const bool prev_col = s->draw_parent_col;
@@ -4803,7 +4842,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 }
                 etch_end_box();
 
-                if (!odis && !spres.exiting) {
+                if (!odis && !pop_inactive) {
                     if (etch_hovered(oid)) {
                         etch_set_cursor(ETCH_CURSOR_HAND);
                         if (sslot) sslot->highlight_idx = int32_t(vi);
@@ -4811,16 +4850,16 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     if (commit_opt_idx < 0 && is_activated(oid)) commit_opt_idx = int32_t(oi);
                 }
             }
-            if (!spres.exiting) etch_end_focus_scope();
+            if (!pop_inactive) etch_end_focus_scope();
             etch_end_box();
             if (anim) etch_pop_layer();
 
-            if (!spres.exiting && is_open && etch_back_button_pressed(s->etch)) {
+            if (!pop_inactive && is_open && etch_back_button_pressed(s->etch)) {
                 inlay_ui_set_overlay_back(events, cold ? inlay_ui_slice(s, cold->on_text_action) : EtchStr{},
                     cold ? cold->on_text_handler : INLAY_UI_NONE, pop.z_index,
                     !controlled_open && sslot ? id : 0u);
             }
-            if (commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
+            if (!disabled && commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
                 ext(s)->child_consumed_mask |= ConsumeClick;
                 const NodeStyle* chosen_st = use_items_pool ? nullptr : &s->tree.styles[opt_nodes[commit_opt_idx]];
                 if (!sel_ctrl) {
