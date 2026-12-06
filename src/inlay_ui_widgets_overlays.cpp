@@ -2251,7 +2251,7 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     }
     etch_end_box();
 
-    const bool is_rtl = (etch_active_layout_direction(s->etch) == ETCH_LAYOUT_RTL) || inlay_ui_ext(s)->draw_is_rtl;
+    const bool is_rtl = inlay_ui_ext(s)->draw_is_rtl;
     const uint32_t content_id = etch_id_index(id, etch_id("mobile-screen"));
     const uint32_t anim_id = etch_id_index(id, etch_id("mobile-slide"));
     const EtchRect bounds = etch_element_bounds(content_id);

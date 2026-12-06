@@ -3065,6 +3065,7 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
 
     // Remount A + swap order: A starts fresh at 0 while B stays at 1!
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("showA"), ETCH_STR_LIT("null")), "show A");
+    step_frame();
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("swap"), ETCH_STR_LIT("null")), "swap A and B");
     ok &= check(str_is(find_text("A:"), "A:0:2:2") && str_is(find_text("B:"), "B:1:2:6"),
                 "keyed swap keeps B=1 and fresh A=0 isolated");
@@ -3073,6 +3074,7 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("dep"), ETCH_STR_LIT("5")), "change dep to 5");
     ok &= check(str_is(find_text("A:"), "A:0:10:3") && str_is(find_text("B:"), "B:1:10:7"),
                 "useMemo recomputed on dep change");
+    step_frame();
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("noop"), ETCH_STR_LIT("null")), "observe post-dep counters");
     ok &= check(str_is(find_text("M="), "M=5,E=5,C=3,S=7"),
                 "useEffect cleanup ran before re-run on dep change");
@@ -3100,6 +3102,7 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
             if(name==='reset'){ broken=false; ++reset; }
         }
     )JS")), "mount scoped error boundary");
+    step_frame();
     ok &= check(str_is(find_text("healthy"), "healthy") &&
                 inlay_surface_dispatch(s, ETCH_STR_LIT("break"), ETCH_STR_LIT("null")) &&
                 str_is(find_text("chart offline"), "chart offline") && !inlay_surface_stats(s).has_error,
@@ -3107,8 +3110,9 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("click"), ETCH_STR_LIT("null")) &&
                 str_is(find_text("sibling"), "sibling 1 2 1 1"), "sibling updates, failed effects discarded");
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("retry"), ETCH_STR_LIT("null")) &&
-                str_is(find_text("healthy"), "healthy") &&
-                inlay_surface_dispatch(s, ETCH_STR_LIT("break"), ETCH_STR_LIT("null")) &&
+                str_is(find_text("healthy"), "healthy"), "retry remounts healthy panel");
+    step_frame();
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("break"), ETCH_STR_LIT("null")) &&
                 inlay_surface_dispatch(s, ETCH_STR_LIT("reset"), ETCH_STR_LIT("null")) &&
                 str_is(find_text("sibling"), "sibling 1 5 2 2"), "retry and resetKey remount only failed panel");
     ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
@@ -3149,6 +3153,7 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
             if(k==='hide') hide=true;
         }
     )JS")), "mount nested memo components and 50 panels");
+    step_frame();
     if (const auto error = inlay_surface_error(s); error.length)
         std::fprintf(stderr, "memo mount: %.*s\n", int(error.length), error.chars);
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("active"), ETCH_STR_LIT("null")) &&
@@ -8309,13 +8314,274 @@ export function render() {
         frame.pointer_pos = {lb.x + 200.f, lb.y + 22.f};
         frame.pointer_down = false; step(s);
         frame.pointer_down = true;  step(s);
-        frame.pointer_pos = {lb.x + 201.f, lb.y + 46.f}; step(s); // vertical dy=+24 -> locks out horizontal swipe
+        // 4px diagonal horizontal drift with 7px vertical drift must NOT prematurely capture at 3px!
+        frame.pointer_pos = {lb.x + 196.f, lb.y + 29.f}; step(s);
+        frame.pointer_pos = {lb.x + 194.f, lb.y + 46.f}; step(s); // vertical dy=+24 -> locks out horizontal swipe
         frame.pointer_pos = {lb.x + 110.f, lb.y + 46.f}; step(s); // subsequent horizontal drag ignored
         frame.pointer_down = false; step(s);
         step(s);
         js = inlay_surface_state_json(s);
         ok &= check(!js.chars || std::strstr(js.chars, "\"lockedSwiped\"") == nullptr,
-                    "T2B Swipeable locks out horizontal swipe when vertical scroll motion dominates");
+                    "T2B Swipeable locks out horizontal swipe even with 4px initial diagonal drift");
+        inlay_surface_destroy(s);
+    }
+
+    // 9. Tier 2B audit regression suite: hoisted VNode immutability, pre-layout dispatch defer,
+    //    throwing effects/timers isolation, TS class abstract() method, SelectTrigger slot growth,
+    //    Combobox same-frame filter+Enter, UTF-8 NFA pattern, local dir="ltr" NavigationStack in RTL.
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        // 9a. Hoisted host VNode immutability across Context changes + pre-layout dispatch defer + TS `abstract()` method
+        static const char kHoistAndTs[] = R"JS(
+const ThemeCtx = createContext('light');
+function ThemedLabel() {
+  return <Text id="hoist_lbl">{useContext(ThemeCtx)}</Text>;
+}
+const HOISTED_EL = <Box><ThemedLabel /></Box>;
+class MethodAbstract {
+  abstract(): number { return 42; }
+  abstractVal: number = 7;
+}
+abstract class BaseAbstract {
+  abstract compute(): number;
+}
+class ImplAbstract extends BaseAbstract {
+  compute(): number { return 99; }
+}
+state.absOk = (new MethodAbstract().abstract() === 42) && (new ImplAbstract().compute() === 99);
+let fxRuns = 0;
+function PostLayoutProbe() {
+  useEffect(() => {
+    fxRuns++;
+    const r = measureElement('post_fx_box');
+    state.postW = r ? Math.round(r.w) : -1;
+    state.fxRuns = fxRuns;
+  }, []);
+  return <Box id="post_fx_box" width={160} height={24}><Text>probe</Text></Box>;
+}
+export function onEvent(name, val) {
+  if (name === 'setTheme') state.theme = val;
+  if (name === 'ping') state.pings = (state.pings || 0) + 1;
+}
+export function render(st) {
+  return (
+    <Col>
+      <ThemeCtx.Provider value={st.theme || 'light'}>
+        {HOISTED_EL}
+      </ThemeCtx.Provider>
+      <PostLayoutProbe />
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kHoistAndTs, uint32_t(sizeof(kHoistAndTs) - 1u), true}),
+                    "audit 9a script loads");
+        // Dispatch BEFORE any inlay_surface_view -> effect must NOT flush pre-layout!
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("ping"), ETCH_STR_LIT("null")),
+                    "audit 9a pre-layout dispatch succeeds");
+        EtchStr st0 = inlay_surface_state_json(s);
+        ok &= check(st0.chars && std::strstr(st0.chars, "\"absOk\":true") != nullptr,
+                    "audit 9a TS class method named abstract() preserved alongside abstract class");
+        ok &= check(st0.chars && std::strstr(st0.chars, "\"fxRuns\"") == nullptr,
+                    "audit 9a dispatch before first layout does not prematurely flush post-layout useEffect");
+        // Now run layout frames -> post-layout effect flushes with real 160px width!
+        step(s); step(s); step(s);
+        EtchStr st1 = inlay_surface_state_json(s);
+        ok &= check(st1.chars && std::strstr(st1.chars, "\"postW\":160") != nullptr &&
+                    std::strstr(st1.chars, "\"fxRuns\":1") != nullptr,
+                    "audit 9a post-layout useEffect runs after layout with real 160px width");
+        // Switch Context value light -> dark -> ocean: hoisted VNode must re-resolve cleanly!
+        auto read_lbl = [&]() -> EtchStr {
+            uint32_t c = 0u;
+            const auto *ns = inlay_surface_nodes(s, &c);
+            const auto *n = find_node_by_id(ns, c, "hoist_lbl");
+            return n ? n->text : EtchStr{};
+        };
+        auto eq_lit = [](EtchStr a, const char *lit) {
+            const size_t n = std::strlen(lit);
+            return a.chars && a.length == n && std::memcmp(a.chars, lit, n) == 0;
+        };
+        ok &= check(eq_lit(read_lbl(), "light"), "audit 9a hoisted VNode initial Context=light");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("setTheme"), ETCH_STR_LIT("\"dark\"")) &&
+                    eq_lit(read_lbl(), "dark"),
+                    "audit 9a hoisted VNode re-resolves when Context switches to dark");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("setTheme"), ETCH_STR_LIT("\"ocean\"")) &&
+                    eq_lit(read_lbl(), "ocean"),
+                    "audit 9a hoisted VNode re-resolves when Context switches to ocean");
+        inlay_surface_destroy(s);
+    }
+
+    // 9b. Throwing useEffect/cleanup does not strand remaining effects; throwing setInterval does not starve sibling timers
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kIsoFxTimers[] = R"JS(
+let secondFx = 0;
+function BadFx({ step }) {
+  useEffect(() => {
+    if (step === 1) throw new Error('boom_fx');
+  }, [step]);
+  return <Text>bad</Text>;
+}
+function GoodFx({ step }) {
+  useEffect(() => {
+    secondFx = step;
+    state.goodFx = secondFx;
+  }, [step]);
+  return <Text>good</Text>;
+}
+let badTicks = 0;
+const badIv = setInterval(() => {
+  badTicks++;
+  if (badTicks >= 1) clearInterval(badIv);
+  throw new Error('boom_interval');
+}, 0);
+setTimeout(() => { state.afterBadTimer = 'ALIVE'; }, 0);
+export function onEvent(name, val) {
+  if (name === 'step') state.step = val;
+}
+export function render(st) {
+  const n = st.step || 1;
+  return <Col><BadFx step={n} /><GoodFx step={n} /></Col>;
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kIsoFxTimers, uint32_t(sizeof(kIsoFxTimers) - 1u), true}),
+                    "audit 9b throwing effect + timer script loads");
+        for (int i = 0; i < 4; ++i) { SDL_Delay(2); step(s); }
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"goodFx\":1") != nullptr,
+                    "audit 9b sibling useEffect still runs when earlier useEffect throws");
+        ok &= check(js.chars && std::strstr(js.chars, "\"afterBadTimer\":\"ALIVE\"") != nullptr,
+                    "audit 9b sibling due timer still fires when earlier setInterval throws");
+        // Now change dep 1 -> 2: GoodFx must NOT be stuck with queued=true and must re-run!
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("step"), ETCH_STR_LIT("2")), "audit 9b step=2");
+        step(s); step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"goodFx\":2") != nullptr,
+                    "audit 9b sibling useEffect re-queues cleanly on subsequent dep change");
+        inlay_surface_destroy(s);
+    }
+
+    // 9c. SelectTrigger uncontrolled slot reallocation safety + Combobox same-frame filter+Enter + UTF-8 Form pattern
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kWidgetsAudit[] = R"JS(
+const fillerInputs = [];
+for (let i = 0; i < 20; ++i) fillerInputs.push(<Input key={i} defaultValue={'v' + i} width={16} height={16} />);
+export function render() {
+  return (
+    <Col padding={8} gap={8}>
+      <Select id="sel_grow" defaultValue="alpha" onChange={(v) => { state.selVal = v; }}>
+        <SelectTrigger id="sel_grow_trig">
+          <Row gap={2}><Text width={48}>Pick</Text>{fillerInputs}</Row>
+        </SelectTrigger>
+        <Option value="alpha">Alpha</Option>
+        <Option value="beta">Beta</Option>
+      </Select>
+      <Combobox id="cb_same" searchable={true} onChange={(v) => { state.cbVal = v; }}>
+        <Option value="Rust">Rust</Option>
+        <Option value="Python">Python</Option>
+        <Option value="Zig">Zig</Option>
+      </Combobox>
+      <Form id="utf8_form" onSubmit={(data) => { state.utf8Sub = data; }}>
+        <Input id="utf8_dot" name="one" defaultValue="é" pattern="^.$" />
+        <Input id="utf8_han" name="han" defaultValue="汉" pattern="^[é汉]$" />
+        <Button id="utf8_submit" type="submit">Submit</Button>
+      </Form>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kWidgetsAudit, uint32_t(sizeof(kWidgetsAudit) - 1u), true}),
+                    "audit 9c widgets script loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+
+        // Open sel_grow (with 20 uncontrolled Inputs inside SelectTrigger causing slot reallocation) and choose Beta
+        const uint32_t sel_eid = find_surface_eid(nodes, cnt, view.id, "sel_grow");
+        const auto sb = etch_element_bounds(sel_eid);
+        click_pt(s, sb.x + 12.f, sb.y + sb.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        send_key(s, SDLK_DOWN);
+        send_key(s, SDLK_RETURN);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"selVal\":\"beta\"") != nullptr,
+                    "audit 9c uncontrolled Select with growing SelectTrigger children commits cleanly");
+
+        // Combobox same-frame search text edit ("py") + Return commits "Python" (NOT stale "Rust"!)
+        const uint32_t cb_eid = find_surface_eid(nodes, cnt, view.id, "cb_same");
+        const auto cbb = etch_element_bounds(cb_eid);
+        click_pt(s, cbb.x + cbb.w * 0.5f, cbb.y + cbb.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        // Inject BOTH text "py" AND Return key in the EXACT SAME frame!
+        {
+            SDL_Event tev = {};
+            tev.type = SDL_EVENT_TEXT_INPUT;
+            tev.text.text = "py";
+            etch_process_event(ctx, &tev);
+            SDL_Event kev = {};
+            kev.type = SDL_EVENT_KEY_DOWN;
+            kev.key.key = SDLK_RETURN;
+            kev.key.down = true;
+            etch_process_event(ctx, &kev);
+            step(s);
+            step(s);
+        }
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"cbVal\":\"Python\"") != nullptr,
+                    "audit 9c Combobox same-frame search edit + Enter commits freshly filtered Python");
+
+        // UTF-8 Form NFA pattern="^.$" matches "é" and "^[é汉]$" matches "汉"
+        const auto sub_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "utf8_submit"));
+        click_pt(s, sub_b.x + sub_b.w * 0.5f, sub_b.y + sub_b.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"utf8Sub\"") != nullptr,
+                    "audit 9c Form NFA pattern matches UTF-8 multi-byte codepoints (é and 汉)");
+        inlay_surface_destroy(s);
+    }
+
+    // 9d. Local dir="ltr" <NavigationStack> inside global RTL window uses left-edge swipe + atomic load_locale_json
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_RTL);
+        static const char kLtrInRtl[] = R"JS(
+export function render() {
+  return (
+    <Box dir="ltr" width={360} height={160}>
+      <NavigationStack id="nav_ltr_in_rtl" title="LTR" activeIndex={1} width={360} height={160}
+        onBack={() => { state.ltrBack = (state.ltrBack || 0) + 1; }}>
+        <Box width={360} height={80}><Text>S0</Text></Box>
+        <Box width={360} height={80}><Text>S1</Text></Box>
+      </NavigationStack>
+    </Box>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kLtrInRtl, uint32_t(sizeof(kLtrInRtl) - 1u), true}),
+                    "audit 9d dir=ltr NavigationStack inside RTL window loads");
+        for (int i = 0; i < 4; ++i) step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t nid = find_surface_eid(nodes, cnt, view.id, "nav_ltr_in_rtl");
+        const auto nb = etch_element_bounds(etch_id_index(nid, etch_id("mobile-screen")));
+        // Left-edge rightward swipe MUST fire onBack even though window is RTL!
+        frame.pointer_pos = etch_frame_desc_default().pointer_pos;
+        frame.pointer_down = false;
+        touch_ev(SDL_EVENT_FINGER_DOWN, nb.x + 6.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        touch_ev(SDL_EVENT_FINGER_MOTION, nb.x + 130.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        touch_ev(SDL_EVENT_FINGER_UP, nb.x + 130.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        step(s);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"ltrBack\":1") != nullptr,
+                    "audit 9d local dir=ltr NavigationStack inside RTL window uses left-edge swipe");
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+        // Transactional inlay_surface_load_locale_json: invalid JSON leaves surface locale catalog clean
+        ok &= check(inlay_surface_load_locale_json(s, ETCH_STR_LIT("en"), ETCH_STR_LIT("{\"k\":\"v1\"}")) &&
+                    !inlay_surface_load_locale_json(s, ETCH_STR_LIT("en"), ETCH_STR_LIT("{bad")),
+                    "audit 9d transactional inlay_surface_load_locale_json rejects malformed JSON cleanly");
         inlay_surface_destroy(s);
     }
 

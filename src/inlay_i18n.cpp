@@ -57,8 +57,10 @@ inline bool ascii_eq_lit(const char* s, uint32_t len, const char* lit) noexcept 
 
 enum class PluralRuleKind : uint8_t {
     None = 0,       // zh, ja, ko, vi, th, id, ms, ...
-    OneI1,          // en, de, nl, sv, da, nb, nn, it, es, fi, tr, ...
-    One01,          // fr, pt, hi, bn, fa, ...
+    OneI1,          // en, de, nl, sv, da, nb, nn, fi, tr, ...
+    One01,          // hi, bn, fa, gu, pa, ...
+    RomanceOneI1,   // pt-PT, es, it, ca (one: i == 1; many: e == 0 && i != 0 && i % 1e6 == 0 && v == 0)
+    RomanceOne01,   // pt, pt-BR, fr (one: i == 0 || i == 1; many: e == 0 && i != 0 && i % 1e6 == 0 && v == 0)
     EastSlavic,     // ru, uk, be (one / few / many / other)
     SouthSlavic,    // sr, hr, bs (one / few / other)
     Polish,         // pl (one / few / many / other)
@@ -78,8 +80,8 @@ inline constexpr PluralLangRule kPluralRules[] = {
     {"ms", PluralRuleKind::None}, {"my", PluralRuleKind::None}, {"lo", PluralRuleKind::None},
     {"km", PluralRuleKind::None}, {"bo", PluralRuleKind::None}, {"dz", PluralRuleKind::None},
     {"ka", PluralRuleKind::None}, {"yo", PluralRuleKind::None}, {"ig", PluralRuleKind::None},
-    // 0 or 1 -> one
-    {"fr", PluralRuleKind::One01}, {"pt", PluralRuleKind::One01}, {"hi", PluralRuleKind::One01},
+    // 0 or 1 -> one (Romance with million-many vs general One01)
+    {"fr", PluralRuleKind::RomanceOne01}, {"pt", PluralRuleKind::RomanceOne01}, {"hi", PluralRuleKind::One01},
     {"bn", PluralRuleKind::One01}, {"fa", PluralRuleKind::One01}, {"gu", PluralRuleKind::One01},
     {"pa", PluralRuleKind::One01}, {"am", PluralRuleKind::One01}, {"zu", PluralRuleKind::One01},
     {"hy", PluralRuleKind::One01}, {"fil", PluralRuleKind::One01}, {"tl", PluralRuleKind::One01},
@@ -90,14 +92,16 @@ inline constexpr PluralLangRule kPluralRules[] = {
     {"cs", PluralRuleKind::WestSlavic}, {"sk", PluralRuleKind::WestSlavic},
     // Arabic
     {"ar", PluralRuleKind::Arabic},
-    // Germanic / Romance / Default one (i == 1)
+    // Romance i == 1 with million-many
+    {"it", PluralRuleKind::RomanceOneI1}, {"es", PluralRuleKind::RomanceOneI1}, {"ca", PluralRuleKind::RomanceOneI1},
+    // Germanic / Default one (i == 1)
     {"en", PluralRuleKind::OneI1}, {"de", PluralRuleKind::OneI1}, {"nl", PluralRuleKind::OneI1},
     {"sv", PluralRuleKind::OneI1}, {"da", PluralRuleKind::OneI1}, {"nb", PluralRuleKind::OneI1},
-    {"nn", PluralRuleKind::OneI1}, {"no", PluralRuleKind::OneI1}, {"it", PluralRuleKind::OneI1},
-    {"es", PluralRuleKind::OneI1}, {"fi", PluralRuleKind::OneI1}, {"et", PluralRuleKind::OneI1},
+    {"nn", PluralRuleKind::OneI1}, {"no", PluralRuleKind::OneI1},
+    {"fi", PluralRuleKind::OneI1}, {"et", PluralRuleKind::OneI1},
     {"el", PluralRuleKind::OneI1}, {"he", PluralRuleKind::OneI1}, {"hu", PluralRuleKind::OneI1},
     {"tr", PluralRuleKind::OneI1}, {"bg", PluralRuleKind::OneI1}, {"eu", PluralRuleKind::OneI1},
-    {"ca", PluralRuleKind::OneI1}, {"gl", PluralRuleKind::OneI1}, {"af", PluralRuleKind::OneI1},
+    {"gl", PluralRuleKind::OneI1}, {"af", PluralRuleKind::OneI1},
     {"sw", PluralRuleKind::OneI1}, {"ta", PluralRuleKind::OneI1}, {"te", PluralRuleKind::OneI1},
     {"ur", PluralRuleKind::OneI1}, {"kn", PluralRuleKind::OneI1}, {"ml", PluralRuleKind::OneI1},
     {"mr", PluralRuleKind::OneI1}
@@ -126,10 +130,10 @@ PluralRuleKind find_plural_rule(EtchStr locale) noexcept {
             if (seg_len == 2u &&
                 ascii_lower(locale.chars[seg_start]) == 'p' &&
                 ascii_lower(locale.chars[seg_start + 1u]) == 't') {
-                return PluralRuleKind::OneI1;
+                return PluralRuleKind::RomanceOneI1;
             }
         }
-        return PluralRuleKind::One01;
+        return PluralRuleKind::RomanceOne01;
     }
     for (const auto& r : kPluralRules) {
         if (ascii_eq_lit(lang, len, r.lang)) return r.kind;
@@ -867,6 +871,9 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
     uint32_t oi = 0u;
     uint32_t seg_idx = 0u;
     bool in_extension = false;
+    bool in_private_use = false;
+    bool dangling_singleton = false;
+    uint32_t dangling_pos = 0u;
     uint32_t i = s;
     while (i < e) {
         const uint32_t seg_start = i;
@@ -876,6 +883,17 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
         }
         const uint32_t seg_len = i - seg_start;
         if (seg_len == 0u || seg_len > 8u) return 0u;
+
+        if (seg_idx > 0u && !in_private_use && seg_len == 1u) {
+            if (dangling_singleton) oi = dangling_pos;
+            dangling_singleton = true;
+            dangling_pos = oi;
+            in_extension = true;
+            if (ascii_lower(input.chars[seg_start]) == 'x') in_private_use = true;
+        } else if (seg_idx > 0u) {
+            dangling_singleton = false;
+        }
+
         if (seg_idx > 0u) {
             if (oi + 1u >= 32u) return 0u;
             out[oi++] = '-';
@@ -895,9 +913,6 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
             for (uint32_t k = 0u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
         } else if (in_extension) {
             for (uint32_t k = 0u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
-        } else if (seg_len == 1u) {
-            in_extension = true;
-            out[oi++] = ascii_lower(input.chars[seg_start]);
         } else if (seg_len == 4u && all_alpha) {
             out[oi++] = ascii_upper(input.chars[seg_start]);
             for (uint32_t k = 1u; k < seg_len; ++k) out[oi++] = ascii_lower(input.chars[seg_start + k]);
@@ -914,9 +929,10 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
             if (i >= e) return 0u; // trailing separator
         }
     }
-    // Strip any dangling 1-character BCP-47 extension singleton (e.g. en-u -> en, zh-Hans-t -> zh-Hans).
-    while (oi >= 2u && out[oi - 2u] == '-') {
-        oi -= 2u;
+    // Strip any dangling 1-character BCP-47 extension/private-use singleton with no following subtag
+    // (e.g. en-u -> en, en-x -> en), while preserving valid private-use subtags like en-x-a.
+    if (dangling_singleton) {
+        oi = dangling_pos;
     }
     out[oi] = '\0';
     return oi;
@@ -1390,12 +1406,24 @@ INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double 
         : static_cast<uint64_t>(std::fmod(fl, 100.0));
     const uint64_t mod10 = mod100 % 10ull;
 
+    const bool is_million = is_int && n >= 1000000.0 && std::fmod(n, 1000000.0) == 0.0;
+
     switch (rule) {
         case PluralRuleKind::OneI1:
             return (is_int && n == 1.0) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
 
         case PluralRuleKind::One01:
             return (fl == 0.0 || fl == 1.0) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::RomanceOneI1:
+            if (is_int && n == 1.0) return INLAY_PLURAL_ONE;
+            if (is_million) return INLAY_PLURAL_MANY;
+            return INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::RomanceOne01:
+            if (fl == 0.0 || fl == 1.0) return INLAY_PLURAL_ONE;
+            if (is_million) return INLAY_PLURAL_MANY;
+            return INLAY_PLURAL_OTHER;
 
         case PluralRuleKind::EastSlavic:
             if (!is_int) return INLAY_PLURAL_OTHER;
@@ -1902,8 +1930,76 @@ INLAY_API bool inlay_surface_load_locale_json(InlaySurface* surface, EtchStr loc
         e->host_i18n = inlay_i18n_create();
         if (!e->host_i18n) return false;
     }
-    if (!inlay_i18n_load_json(e->i18n, locale, json_utf8)) return false;
-    if (!inlay_i18n_load_json(e->host_i18n, locale, json_utf8)) return false;
+    // Transactional dual-catalog merge: stage BOTH host_i18n and live i18n before committing either.
+    if (!json_utf8.chars || json_utf8.length == 0u || !inlay_is_valid_utf8(json_utf8.chars, json_utf8.length)) {
+        return false;
+    }
+    char norm[32] = {};
+    const uint32_t nlen = inlay_i18n_normalize_locale(locale, norm);
+    if (nlen == 0u) return false;
+    InlayJsonScanner sc{json_utf8.chars, json_utf8.length, 0u};
+    JsonStage stage;
+    if (!json_flatten_object(sc, stage, nullptr, 0u, 0u)) {
+        stage.destroy();
+        return false;
+    }
+    sc.skip_ws();
+    if (sc.pos != sc.len) {
+        stage.destroy();
+        return false;
+    }
+
+    auto prepare_merge = [&](InlayI18n* target, I18nLocaleCatalog& out_cat, I18nLocaleCatalog*& out_slot) -> bool {
+        out_cat = {};
+        out_slot = i18n_find_locale(target, norm, nlen);
+        if (!out_slot && !inlay_grow_pod(target->locales, target->locale_cap, target->locale_count + 1u, 4u, kMaxI18nLocales)) {
+            return false;
+        }
+        std::memcpy(out_cat.tag, norm, nlen + 1u);
+        out_cat.tag_len = nlen;
+        out_cat.tag_hash = inlay_fnv1a_64(norm, nlen);
+        if (out_slot) {
+            for (uint32_t i = 0u; i < out_slot->entry_count; ++i) {
+                if (!catalog_upsert(out_cat, out_slot->entries[i].key, out_slot->entries[i].key_len,
+                                    out_slot->entries[i].value, out_slot->entries[i].val_len, true)) {
+                    catalog_destroy(out_cat);
+                    return false;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < stage.count; ++i) {
+            if (!catalog_upsert(out_cat, stage.entries[i].key, stage.entries[i].key_len,
+                                stage.entries[i].value, stage.entries[i].val_len, true)) {
+                catalog_destroy(out_cat);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    I18nLocaleCatalog host_merged = {};
+    I18nLocaleCatalog live_merged = {};
+    I18nLocaleCatalog* host_slot = nullptr;
+    I18nLocaleCatalog* live_slot = nullptr;
+    if (!prepare_merge(e->host_i18n, host_merged, host_slot) ||
+        !prepare_merge(e->i18n, live_merged, live_slot)) {
+        catalog_destroy(host_merged);
+        catalog_destroy(live_merged);
+        stage.destroy();
+        return false;
+    }
+    stage.destroy();
+    auto commit_merge = [](InlayI18n* target, I18nLocaleCatalog& merged, I18nLocaleCatalog* slot) {
+        if (slot) {
+            catalog_destroy(*slot);
+            *slot = merged;
+        } else {
+            target->locales[target->locale_count++] = merged;
+        }
+        ++target->revision;
+    };
+    commit_merge(e->host_i18n, host_merged, host_slot);
+    commit_merge(e->i18n, live_merged, live_slot);
     e->i18n_dirty = true;
     if (surface->etch) etch_request_redraw(surface->etch);
     return true;

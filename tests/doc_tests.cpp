@@ -3189,12 +3189,20 @@ int main(int argc,char** argv) {
               inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 100.0) == INLAY_PLURAL_OTHER;
    i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("zh"), 1.0) == INLAY_PLURAL_OTHER &&
               inlay_i18n_plural_category(ETCH_STR_LIT("ja"), 1.0) == INLAY_PLURAL_OTHER;
-   // CLDR pt vs pt-PT and sr/bs/hr fractional rules
+   // CLDR pt vs pt-PT (including million MANY rule) and sr/bs/hr fractional rules
    const bool plurals_ok =
               inlay_i18n_plural_category(ETCH_STR_LIT("pt"), 0.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt"), 1000000.0) == INLAY_PLURAL_MANY &&
               inlay_i18n_plural_category(ETCH_STR_LIT("pt-BR"), 0.0) == INLAY_PLURAL_ONE &&
               inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 0.0) == INLAY_PLURAL_OTHER &&
               inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 2.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 1000000.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 2000000.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 1000000.5) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("fr"), 1000000.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("es"), 1000000.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("it"), 1000000.0) == INLAY_PLURAL_MANY &&
               inlay_i18n_plural_category(ETCH_STR_LIT("pt-Latn-PT"), 0.0) == INLAY_PLURAL_OTHER &&
               inlay_i18n_plural_category(ETCH_STR_LIT("sr"), 1.2) == INLAY_PLURAL_FEW &&
               inlay_i18n_plural_category(ETCH_STR_LIT("hr"), 1.21) == INLAY_PLURAL_ONE &&
@@ -3205,12 +3213,21 @@ int main(int argc,char** argv) {
    if (!plurals_ok) std::fprintf(stderr, "i18n FAIL: pt-PT/sr plurals\n");
    i18n_ok &= plurals_ok;
 
-   // Dangling BCP-47 singleton extension stripped in normalize AND fallback chain
+   // Dangling BCP-47 singleton extension stripped in normalize AND fallback chain, while en-x-a is preserved!
    {
     bool ext_ok = true;
     ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en-u"));
     const EtchStr enu = inlay_i18n_locale(cat);
     ext_ok &= enu.length == 2u && std::memcmp(enu.chars, "en", 2u) == 0;
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en-x"));
+    const EtchStr enx = inlay_i18n_locale(cat);
+    ext_ok &= enx.length == 2u && std::memcmp(enx.chars, "en", 2u) == 0;
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en-x-a"));
+    const EtchStr enxa = inlay_i18n_locale(cat);
+    ext_ok &= enxa.length == 6u && std::memcmp(enxa.chars, "en-x-a", 6u) == 0;
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en-u-x-a"));
+    const EtchStr enuxa = inlay_i18n_locale(cat);
+    ext_ok &= enuxa.length == 6u && std::memcmp(enuxa.chars, "en-x-a", 6u) == 0;
     ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("zh-Hans-t"));
     const EtchStr zht = inlay_i18n_locale(cat);
     ext_ok &= zht.length == 7u && std::memcmp(zht.chars, "zh-Hans", 7u) == 0;

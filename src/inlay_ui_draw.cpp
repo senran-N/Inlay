@@ -4376,25 +4376,32 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
 
         const bool sel_ctrl = (st.flags2 & Nf2HasValue) != 0u || (cold && (cold->cflags2 & Cf2HasValueStr) != 0u);
-        UncontrolledControlSlot* sel_us = sel_ctrl ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
-        if (sel_us && !sel_us->initialized) {
-            sel_us->initialized = true;
-            sel_us->int_val = -1;
-            if (extra && (extra->flags2 & Cef2HasDefaultVal)) {
-                if (extra->flags2 & Cef2DefaultChecked) {
-                    inlay_ui_uncontrolled_set_str(sel_us, inlay_ui_slice(s, extra->default_val_str));
-                } else {
-                    sel_us->int_val = st.int_value;
+        bool cur_has_str = false;
+        EtchStr cur_str = {};
+        bool cur_has_int = false;
+        int32_t cur_int = -1;
+        if (sel_ctrl) {
+            cur_has_str = (cold && (cold->cflags2 & Cf2HasValueStr) != 0u);
+            cur_str = cur_has_str ? inlay_ui_slice(s, cold->value_str) : EtchStr{};
+            cur_has_int = ((st.flags2 & Nf2HasValue) != 0u);
+            cur_int = st.int_value;
+        } else if (UncontrolledControlSlot* init_us = inlay_ui_find_or_add_uncontrolled(s, id)) {
+            if (!init_us->initialized) {
+                init_us->initialized = true;
+                init_us->int_val = -1;
+                if (extra && (extra->flags2 & Cef2HasDefaultVal)) {
+                    if (extra->flags2 & Cef2DefaultChecked) {
+                        inlay_ui_uncontrolled_set_str(init_us, inlay_ui_slice(s, extra->default_val_str));
+                    } else {
+                        init_us->int_val = st.int_value;
+                    }
                 }
             }
+            cur_has_str = init_us->has_str_val;
+            cur_str = cur_has_str ? EtchStr{init_us->str_val, init_us->str_len, false} : EtchStr{};
+            cur_has_int = !init_us->has_str_val && init_us->int_val >= 0;
+            cur_int = init_us->int_val;
         }
-        const bool cur_has_str = sel_ctrl ? (cold && (cold->cflags2 & Cf2HasValueStr) != 0u)
-                                          : (sel_us && sel_us->has_str_val);
-        const EtchStr cur_str = sel_ctrl ? (cur_has_str ? inlay_ui_slice(s, cold->value_str) : EtchStr{})
-                                         : (cur_has_str ? EtchStr{sel_us->str_val, sel_us->str_len, false} : EtchStr{});
-        const bool cur_has_int = sel_ctrl ? ((st.flags2 & Nf2HasValue) != 0u)
-                                          : (sel_us && !sel_us->has_str_val && sel_us->int_val >= 0);
-        const int32_t cur_int = sel_ctrl ? st.int_value : (sel_us ? sel_us->int_val : -1);
 
         auto option_label = [&](uint32_t oi) noexcept -> EtchStr {
             if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi];
@@ -4450,13 +4457,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         const uint32_t popup_id = etch_id_index(id, 0x5E02u);
         const uint32_t filter_id = etch_id_index(popup_id, 0x5E04u);
         const auto emit_open_change = [&](bool next_open) {
-            if (sslot) {
-                sslot->filter[0] = '\0';
-                sslot->filter_len = 0u;
+            SelectStateSlot* cur_ss = inlay_ui_find_or_add_select_state(s, id);
+            if (cur_ss) {
+                cur_ss->filter[0] = '\0';
+                cur_ss->filter_len = 0u;
             }
-            if (!controlled_open && sslot) {
-                sslot->open = next_open;
-                if (next_open) sslot->highlight_idx = active_opt_idx >= 0 ? active_opt_idx : 0;
+            if (!controlled_open && cur_ss) {
+                cur_ss->open = next_open;
+                if (next_open) cur_ss->highlight_idx = active_opt_idx >= 0 ? active_opt_idx : 0;
                 etch_request_redraw(s->etch);
             }
             if (cold && has_event(cold->on_text_action, cold->on_text_handler)) {
@@ -4532,6 +4540,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 inlay_ui_draw_node(s, ch, trigger_id, theme, events);
             }
             s->draw_parent_col = prev_col;
+            sslot = inlay_ui_find_or_add_select_state(s, id);
         } else {
             auto td = etch_text_desc_default();
             td.font_size_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
@@ -4583,65 +4592,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 return false;
             };
 
-            uint32_t stack_vis[64] = {};
-            uint32_t* vis_opts = stack_vis;
-            uint32_t vis_cap = 64u;
-            if (opt_count > 64u) {
-                if (auto* av = static_cast<uint32_t*>(
-                        etch_frame_arena_alloc(s->etch, size_t(opt_count) * sizeof(uint32_t), alignof(uint32_t)))) {
-                    vis_opts = av;
-                    vis_cap = opt_count;
-                }
-            }
-            const uint32_t flen = (is_searchable && sslot) ? sslot->filter_len : 0u;
-            const char* fstr = (is_searchable && sslot) ? sslot->filter : nullptr;
-            uint32_t vis_count = 0u;
-            for (uint32_t oi = 0u; oi < opt_count && vis_count < vis_cap; ++oi) {
-                if (flen == 0u || ci_contains(option_label(oi), fstr, flen) || ci_contains(option_value_str(oi), fstr, flen)) {
-                    vis_opts[vis_count++] = oi;
-                }
-            }
-
-            auto opt_disabled = [&](uint32_t oi) noexcept -> bool {
-                return !use_items_pool && (s->tree.styles[opt_nodes[oi]].flags & NfDisabled) != 0u;
-            };
-
-            // Keyboard navigation over visible filtered options (0 JS ticks)
-            if (is_open && vis_count > 0u && sslot) {
-                if (sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(vis_count)) {
-                    int32_t def_hl = 0;
-                    for (uint32_t vi = 0u; vi < vis_count; ++vi) {
-                        if (int32_t(vis_opts[vi]) == active_opt_idx) { def_hl = int32_t(vi); break; }
-                    }
-                    sslot->highlight_idx = def_hl;
-                }
-                if (etch_key_pressed(SDLK_DOWN, true)) {
-                    for (uint32_t step = 1u; step <= vis_count; ++step) {
-                        const int32_t cand = (sslot->highlight_idx + int32_t(step)) % int32_t(vis_count);
-                        if (!opt_disabled(vis_opts[cand])) {
-                            sslot->highlight_idx = cand;
-                            etch_request_redraw(s->etch);
-                            break;
-                        }
-                    }
-                } else if (etch_key_pressed(SDLK_UP, true)) {
-                    for (uint32_t step = 1u; step <= vis_count; ++step) {
-                        const int32_t cand = (sslot->highlight_idx - int32_t(step) + int32_t(vis_count) * 4) % int32_t(vis_count);
-                        if (!opt_disabled(vis_opts[cand])) {
-                            sslot->highlight_idx = cand;
-                            etch_request_redraw(s->etch);
-                            break;
-                        }
-                    }
-                } else if ((!is_searchable || !etch_focused(filter_id)) &&
-                           (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false))) {
-                    if (sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(vis_count) &&
-                        !opt_disabled(vis_opts[sslot->highlight_idx])) {
-                        commit_opt_idx = int32_t(vis_opts[sslot->highlight_idx]);
-                    }
-                }
-            }
-
             const bool anim = spres.opacity < 0.999f || spres.exiting;
             if (anim) {
                 auto pl = etch_layer_desc_default();
@@ -4682,6 +4632,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             etch_begin_box(&pop);
             if (!spres.exiting) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C2u), true);
 
+            bool filter_changed = false;
+            bool filter_submitted = false;
             if (is_searchable && sslot && !spres.exiting) {
                 auto finput = etch_text_input_desc_default();
                 finput.id = filter_id;
@@ -4696,12 +4648,75 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 if (fedit.changed) {
                     sslot->filter_len = fedit.byte_length;
                     sslot->highlight_idx = 0;
+                    filter_changed = true;
                     etch_request_redraw(s->etch);
                 }
-                if (fedit.submitted && vis_count > 0u &&
-                    sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(vis_count) &&
-                    !opt_disabled(vis_opts[sslot->highlight_idx])) {
-                    commit_opt_idx = int32_t(vis_opts[sslot->highlight_idx]);
+                filter_submitted = fedit.submitted;
+            }
+
+            uint32_t stack_vis[64] = {};
+            uint32_t* vis_opts = stack_vis;
+            uint32_t vis_cap = 64u;
+            if (opt_count > 64u) {
+                if (auto* av = static_cast<uint32_t*>(
+                        etch_frame_arena_alloc(s->etch, size_t(opt_count) * sizeof(uint32_t), alignof(uint32_t)))) {
+                    vis_opts = av;
+                    vis_cap = opt_count;
+                }
+            }
+            const uint32_t flen = (is_searchable && sslot) ? sslot->filter_len : 0u;
+            const char* fstr = (is_searchable && sslot) ? sslot->filter : nullptr;
+            uint32_t vis_count = 0u;
+            for (uint32_t oi = 0u; oi < opt_count && vis_count < vis_cap; ++oi) {
+                if (flen == 0u || ci_contains(option_label(oi), fstr, flen) || ci_contains(option_value_str(oi), fstr, flen)) {
+                    vis_opts[vis_count++] = oi;
+                }
+            }
+
+            auto opt_disabled = [&](uint32_t oi) noexcept -> bool {
+                return !use_items_pool && (s->tree.styles[opt_nodes[oi]].flags & NfDisabled) != 0u;
+            };
+
+            // Keyboard navigation & same-frame Enter commit over freshly filtered options (0 JS ticks)
+            if (is_open && vis_count > 0u && sslot) {
+                if (filter_changed || sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(vis_count)) {
+                    int32_t def_hl = 0;
+                    if (!filter_changed) {
+                        for (uint32_t vi = 0u; vi < vis_count; ++vi) {
+                            if (int32_t(vis_opts[vi]) == active_opt_idx) { def_hl = int32_t(vi); break; }
+                        }
+                    } else {
+                        for (uint32_t vi = 0u; vi < vis_count; ++vi) {
+                            if (!opt_disabled(vis_opts[vi])) { def_hl = int32_t(vi); break; }
+                        }
+                    }
+                    sslot->highlight_idx = def_hl;
+                }
+                if (etch_key_pressed(SDLK_DOWN, true)) {
+                    for (uint32_t step = 1u; step <= vis_count; ++step) {
+                        const int32_t cand = (sslot->highlight_idx + int32_t(step)) % int32_t(vis_count);
+                        if (!opt_disabled(vis_opts[cand])) {
+                            sslot->highlight_idx = cand;
+                            etch_request_redraw(s->etch);
+                            break;
+                        }
+                    }
+                } else if (etch_key_pressed(SDLK_UP, true)) {
+                    for (uint32_t step = 1u; step <= vis_count; ++step) {
+                        const int32_t cand = (sslot->highlight_idx - int32_t(step) + int32_t(vis_count) * 4) % int32_t(vis_count);
+                        if (!opt_disabled(vis_opts[cand])) {
+                            sslot->highlight_idx = cand;
+                            etch_request_redraw(s->etch);
+                            break;
+                        }
+                    }
+                } else if (filter_submitted ||
+                           ((!is_searchable || !etch_focused(filter_id)) &&
+                            (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false)))) {
+                    if (sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(vis_count) &&
+                        !opt_disabled(vis_opts[sslot->highlight_idx])) {
+                        commit_opt_idx = int32_t(vis_opts[sslot->highlight_idx]);
+                    }
                 }
             }
 
@@ -4746,7 +4761,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                : (oactive ? theme.surface_selected : etch_color_transparent());
                 if (!odis && !spres.exiting) row.hover_background = theme.surface_hover;
                 row.focusable = !odis && !spres.exiting;
+                row.pointer_passthrough = spres.exiting;
                 if (!use_items_pool) inlay_ui_populate_box_desc(s, s->tree.styles[opt_nodes[oi]], theme, oid, row, false);
+                if (spres.exiting) row.pointer_passthrough = true;
                 etch_begin_box(&row);
 
                 auto content = etch_box_desc_default();
@@ -4755,6 +4772,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 content.gap = 8.f;
                 content.width = etch_sizing_grow(0.f, 0.f);
                 content.height = etch_sizing_fit(0.f, 0.f);
+                content.pointer_passthrough = spres.exiting;
                 etch_begin_box(&content);
                 if (!use_items_pool && s->tree.nodes[opt_nodes[oi]].first_child != INLAY_UI_NONE) {
                     const bool prev_col = s->draw_parent_col;
@@ -4763,6 +4781,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         inlay_ui_draw_node(s, ch, oid, theme, events);
                     }
                     s->draw_parent_col = prev_col;
+                    sslot = inlay_ui_find_or_add_select_state(s, id);
                 } else {
                     const EtchStr olbl = option_label(oi);
                     if (olbl.length > 0u) {
@@ -4789,7 +4808,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         etch_set_cursor(ETCH_CURSOR_HAND);
                         if (sslot) sslot->highlight_idx = int32_t(vi);
                     }
-                    if (is_activated(oid)) commit_opt_idx = int32_t(oi);
+                    if (commit_opt_idx < 0 && is_activated(oid)) commit_opt_idx = int32_t(oi);
                 }
             }
             if (!spres.exiting) etch_end_focus_scope();
@@ -4804,16 +4823,18 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
                 ext(s)->child_consumed_mask |= ConsumeClick;
                 const NodeStyle* chosen_st = use_items_pool ? nullptr : &s->tree.styles[opt_nodes[commit_opt_idx]];
-                if (sel_us) {
-                    const ColdVisualStyle* icold = chosen_st ? inlay_ui_get_cold(s, *chosen_st) : nullptr;
-                    if (icold && (icold->cflags2 & Cf2HasValueStr)) {
-                        inlay_ui_uncontrolled_set_str(sel_us, inlay_ui_slice(s, icold->value_str));
-                    } else if (chosen_st && (chosen_st->flags2 & Nf2HasValue)) {
-                        sel_us->has_str_val = false;
-                        sel_us->int_val = chosen_st->int_value;
-                    } else {
-                        sel_us->has_str_val = false;
-                        sel_us->int_val = commit_opt_idx;
+                if (!sel_ctrl) {
+                    if (UncontrolledControlSlot* commit_us = inlay_ui_find_or_add_uncontrolled(s, id)) {
+                        const ColdVisualStyle* icold = chosen_st ? inlay_ui_get_cold(s, *chosen_st) : nullptr;
+                        if (icold && (icold->cflags2 & Cf2HasValueStr)) {
+                            inlay_ui_uncontrolled_set_str(commit_us, inlay_ui_slice(s, icold->value_str));
+                        } else if (chosen_st && (chosen_st->flags2 & Nf2HasValue)) {
+                            commit_us->has_str_val = false;
+                            commit_us->int_val = chosen_st->int_value;
+                        } else {
+                            commit_us->has_str_val = false;
+                            commit_us->int_val = commit_opt_idx;
+                        }
                     }
                 }
                 emit_selection_value_event(s, events, st, chosen_st, commit_opt_idx);

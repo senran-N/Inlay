@@ -3285,6 +3285,66 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     return true;
 }
 
+bool canonicalize_existing_path(const char* path, char* out, size_t cap) noexcept {
+    if (!path || !path[0] || !out || cap < 4u) return false;
+#if defined(_WIN32)
+    wchar_t wpath[kPathCap] = {};
+    const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, int(kPathCap));
+    if (wn <= 0) return false;
+    const HANDLE h = CreateFileW(
+        wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    wchar_t wcanon[kPathCap] = {};
+    const DWORD n = GetFinalPathNameByHandleW(h, wcanon, DWORD(kPathCap - 1u), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0u || n >= kPathCap) return false;
+    wcanon[n] = L'\0';
+    const wchar_t* src_w = wcanon;
+    if (src_w[0] == L'\\' && src_w[1] == L'\\' && src_w[2] == L'?' && src_w[3] == L'\\' &&
+        ((src_w[4] >= L'A' && src_w[4] <= L'Z') || (src_w[4] >= L'a' && src_w[4] <= L'z')) &&
+        src_w[5] == L':') {
+        src_w += 4;
+    }
+    const int u8n = WideCharToMultiByte(CP_UTF8, 0, src_w, -1, out, int(cap), nullptr, nullptr);
+    if (u8n <= 1) return false;
+    size_t len = static_cast<size_t>(u8n - 1);
+    while (len > 3u && (out[len - 1u] == '\\' || out[len - 1u] == '/')) {
+        out[--len] = '\0';
+    }
+    return true;
+#else
+    char resolved[4096] = {};
+    if (!realpath(path, resolved)) return false;
+    size_t len = std::strlen(resolved);
+    while (len > 1u && resolved[len - 1u] == '/') resolved[--len] = '\0';
+    if (len + 1u > cap) return false;
+    std::memcpy(out, resolved, len + 1u);
+    return true;
+#endif
+}
+
+bool canonical_path_is_within(const char* canon_root, const char* canon_file) noexcept {
+    if (!canon_root || !canon_file) return false;
+    const size_t rlen = std::strlen(canon_root);
+    const size_t flen = std::strlen(canon_file);
+    if (rlen == 0u || flen <= rlen) return false;
+    auto norm_ch = [](char c) noexcept -> char {
+#if defined(_WIN32)
+        if (c == '\\') return '/';
+        return ascii_lower(c);
+#else
+        return c;
+#endif
+    };
+    for (size_t i = 0u; i < rlen; ++i) {
+        if (norm_ch(canon_root[i]) != norm_ch(canon_file[i])) return false;
+    }
+    const char root_last = norm_ch(canon_root[rlen - 1u]);
+    if (root_last == '/') return flen > rlen;
+    return norm_ch(canon_file[rlen]) == '/' && flen > rlen + 1u;
+}
+
 bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept {
     if (!root || !root[0] || !src.chars || src.length == 0u || !out || cap < 4u) return false;
     if (src.length >= cap || std::memchr(src.chars, '\0', src.length) != nullptr) return false;
@@ -3313,7 +3373,17 @@ bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_
     }
     if (rw == 0u) return false;
     rel[rw] = '\0';
-    return join_path(root, rel, out, cap);
+    char candidate[kPathCap] = {};
+    if (!join_path(root, rel, candidate, sizeof(candidate))) return false;
+    char canon_root[kPathCap] = {};
+    char canon_file[kPathCap] = {};
+    if (!canonicalize_existing_path(root, canon_root, sizeof(canon_root))) return false;
+    if (!canonicalize_existing_path(candidate, canon_file, sizeof(canon_file))) return false;
+    if (!canonical_path_is_within(canon_root, canon_file)) return false;
+    const size_t flen = std::strlen(canon_file);
+    if (flen + 1u > cap) return false;
+    std::memcpy(out, canon_file, flen + 1u);
+    return true;
 }
 
 bool dev_image_resolver(EtchStr, EtchStr src, InlayImageResult* out, void* user_data) {
@@ -3779,8 +3849,17 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         ok &= test_check(!saw_tsconfig, "root tsconfig.json excluded from script module catalog");
     }
 
-    // 6. InlayImageLoader path-safety & asset loading + DiskStorage key enumeration.
+    // 6. InlayImageLoader path-safety (including symlink/junction escape) & asset loading + DiskStorage key enumeration.
     {
+        char assets_dir[kPathCap] = {};
+        char sample_png[kPathCap] = {};
+        ok &= join_path(dir, "assets", assets_dir, sizeof(assets_dir)) &&
+              join_path(assets_dir, "sample.png", sample_png, sizeof(sample_png));
+        SDL_CreateDirectory(assets_dir);
+        ok &= test_check(etch_render_headless_png(inlay::to_c_context(host.ctx), 32, 32, sample_png,
+                                                  etch_rgba8(64, 128, 255, 255)),
+                         "render sample PNG asset into project assets/");
+
         char out_p[kPathCap] = {};
         ok &= test_check(
             !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("../secret.png"), out_p, sizeof(out_p)) &&
@@ -3790,14 +3869,38 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/sample.png"), out_p, sizeof(out_p)),
             "dev_resolve_safe_image_path rejects traversal/absolute paths and accepts project-relative paths");
 
-        char assets_dir[kPathCap] = {};
-        char sample_png[kPathCap] = {};
-        ok &= join_path(dir, "assets", assets_dir, sizeof(assets_dir)) &&
-              join_path(assets_dir, "sample.png", sample_png, sizeof(sample_png));
-        SDL_CreateDirectory(assets_dir);
-        ok &= test_check(etch_render_headless_png(inlay::to_c_context(host.ctx), 32, 32, sample_png,
-                                                  etch_rgba8(64, 128, 255, 255)),
-                         "render sample PNG asset into project assets/");
+        // Verify a symlink / directory junction escaping the project root is rejected!
+        char outside_dir[kPathCap] = {};
+        char outside_png[kPathCap] = {};
+        char link_dir[kPathCap] = {};
+        if (std::snprintf(outside_dir, sizeof(outside_dir), "%s_outside", dir) > 0 &&
+            join_path(outside_dir, "secret.png", outside_png, sizeof(outside_png)) &&
+            join_path(assets_dir, "escape_link", link_dir, sizeof(link_dir))) {
+            SDL_CreateDirectory(outside_dir);
+            (void)etch_render_headless_png(inlay::to_c_context(host.ctx), 8, 8, outside_png,
+                                           etch_rgba8(255, 0, 0, 255));
+            bool link_created = false;
+#if defined(_WIN32)
+            char cmd[kPathCap * 3u] = {};
+            if (std::snprintf(cmd, sizeof(cmd), "mklink /J \"%s\" \"%s\" >nul 2>nul", link_dir, outside_dir) > 0) {
+                link_created = (std::system(cmd) == 0);
+            }
+#else
+            link_created = (symlink(outside_dir, link_dir) == 0);
+#endif
+            if (link_created) {
+                ok &= test_check(
+                    !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/escape_link/secret.png"), out_p, sizeof(out_p)),
+                    "dev_resolve_safe_image_path rejects symlink/junction escaping project root");
+#if defined(_WIN32)
+                RemoveDirectoryA(link_dir);
+#else
+                unlink(link_dir);
+#endif
+            }
+            (void)SDL_RemovePath(outside_png);
+            (void)SDL_RemovePath(outside_dir);
+        }
 
         InlayImageResult img_res = {};
         bool resolved_img = false;

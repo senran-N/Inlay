@@ -2584,21 +2584,28 @@ struct TsStripper {
                 if (in_class_body && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && stmt_start) {
                     if (is_ts_ident_kw(id, id_len, "abstract")) {
                         size_t p = skip_ws_comments(i);
-                        while (p < end) {
-                            if (src[p] == ';') { ++p; break; }
-                            if (src[p] == '\n' || src[p] == '{') break;
-                            if (src[p] == '(') { p = skip_balanced(p, '(', ')'); continue; }
-                            if (src[p] == '<') { const size_t a = skip_angle_group(p, false); p = a != SIZE_MAX ? a : p + 1u; continue; }
-                            if (src[p] == '\'' || src[p] == '"') { p = skip_string(p); continue; }
-                            ++p;
+                        bool has_nl = false;
+                        for (size_t q = i; q < p; ++q) {
+                            if (src[q] == '\n' || src[q] == '\r') { has_nl = true; break; }
                         }
-                        if (p < end && src[p] == '{') {
-                            erase_span(id_start, i);
-                            continue;
+                        if (!has_nl && p < end &&
+                            (is_ident_start(src[p]) || src[p] == '[' || src[p] == '#' || src[p] == '*')) {
+                            while (p < end) {
+                                if (src[p] == ';') { ++p; break; }
+                                if (src[p] == '\n' || src[p] == '{') break;
+                                if (src[p] == '(') { p = skip_balanced(p, '(', ')'); continue; }
+                                if (src[p] == '<') { const size_t a = skip_angle_group(p, false); p = a != SIZE_MAX ? a : p + 1u; continue; }
+                                if (src[p] == '\'' || src[p] == '"') { p = skip_string(p); continue; }
+                                ++p;
+                            }
+                            if (p < end && src[p] == '{') {
+                                erase_span(id_start, i);
+                                continue;
+                            }
+                            erase_span(id_start, p);
+                            i = p;
+                            continue; // stay stmt_start
                         }
-                        erase_span(id_start, p);
-                        i = p;
-                        continue; // stay stmt_start
                     }
                     if (is_ts_ident_kw(id, id_len, "public") || is_ts_ident_kw(id, id_len, "private") ||
                         is_ts_ident_kw(id, id_len, "protected") || is_ts_ident_kw(id, id_len, "readonly") ||

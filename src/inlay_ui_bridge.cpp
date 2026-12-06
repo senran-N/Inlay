@@ -1460,13 +1460,6 @@ static JSValue js_perf_now(JSContext* js, JSValueConst, int, JSValueConst*) {
     return JS_NewFloat64(js, s ? inlay_ui_now_ms(s) : 0.0);
 }
 
-static uint64_t splitmix64_next(uint64_t& x) noexcept {
-    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
 static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
     if (len == 0u) return true;
     if (!out) return false;
@@ -1515,16 +1508,9 @@ static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
 }
 
 static JSValue js_crypto_random_uuid(JSContext* js, JSValueConst, int, JSValueConst*) {
-    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    auto* owner = s ? ext(s) : nullptr;
     uint8_t b[16] = {};
     if (!inlay_os_random_bytes(b, sizeof(b))) {
-        uint64_t seed = SDL_GetPerformanceCounter() ^ (uint64_t(uintptr_t(s)) * 0x517CC1B727220A95ULL);
-        if (owner) seed ^= (++owner->uuid_seq) * 0x9E3779B97F4A7C15ULL;
-        const uint64_t r0 = splitmix64_next(seed);
-        const uint64_t r1 = splitmix64_next(seed);
-        std::memcpy(b, &r0, 8u);
-        std::memcpy(b + 8u, &r1, 8u);
+        return JS_ThrowInternalError(js, "OS CSPRNG unavailable");
     }
     b[6] = static_cast<uint8_t>((b[6] & 0x0Fu) | 0x40u); // UUID v4
     b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u); // RFC 4122 variant

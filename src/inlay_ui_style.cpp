@@ -3591,37 +3591,100 @@ enum RegexOpKind : uint8_t {
     RxAnchorEnd
 };
 
+uint32_t regex_decode_utf8(const char* s, uint32_t len, uint32_t& pos) noexcept {
+    if (pos >= len) return 0u;
+    const uint8_t b0 = static_cast<uint8_t>(s[pos++]);
+    if (b0 < 0x80u) return b0;
+    if ((b0 & 0xE0u) == 0xC0u && pos < len) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((uint32_t(b0 & 0x1Fu) << 6) | uint32_t(b1 & 0x3Fu));
+            if (cp >= 0x80u) { ++pos; return cp; }
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 1u < len) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos]);
+        const uint8_t b2 = static_cast<uint8_t>(s[pos + 1u]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((uint32_t(b0 & 0x0Fu) << 12) |
+                                 (uint32_t(b1 & 0x3Fu) << 6) | uint32_t(b2 & 0x3Fu));
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { pos += 2u; return cp; }
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 2u < len) {
+        const uint8_t b1 = static_cast<uint8_t>(s[pos]);
+        const uint8_t b2 = static_cast<uint8_t>(s[pos + 1u]);
+        const uint8_t b3 = static_cast<uint8_t>(s[pos + 2u]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((uint32_t(b0 & 0x07u) << 18) | (uint32_t(b1 & 0x3Fu) << 12) |
+                                 (uint32_t(b2 & 0x3Fu) << 6) | uint32_t(b3 & 0x3Fu));
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) { pos += 3u; return cp; }
+        }
+    }
+    return 0xFFFDu;
+}
+
 struct RegexInst {
     uint8_t kind;
-    uint8_t ch;
     uint16_t out1;
     uint16_t out2;
+    uint32_t cp;
+};
+
+struct RegexCpRange {
+    uint32_t lo;
+    uint32_t hi;
 };
 
 struct RegexClass {
-    uint32_t bits[8];
-    void set(uint8_t b) noexcept { bits[b >> 5] |= (1u << (b & 31u)); }
-    bool test(uint8_t b) const noexcept { return (bits[b >> 5] & (1u << (b & 31u))) != 0u; }
-    void invert() noexcept { for (uint32_t& w : bits) w = ~w; }
+    static constexpr uint8_t kMaxRanges = 16u;
+    uint32_t ascii[4];
+    RegexCpRange ranges[kMaxRanges];
+    uint8_t range_cnt;
+    bool negated;
+    bool add_range(uint32_t lo, uint32_t hi) noexcept {
+        if (lo > hi) { const uint32_t t = lo; lo = hi; hi = t; }
+        if (lo < 128u) {
+            const uint32_t atop = hi < 127u ? hi : 127u;
+            for (uint32_t c = lo; c <= atop; ++c) ascii[c >> 5] |= (1u << (c & 31u));
+            if (hi < 128u) return true;
+            lo = 128u;
+        }
+        if (range_cnt >= kMaxRanges) return false;
+        ranges[range_cnt++] = {lo, hi};
+        return true;
+    }
+    bool set(uint32_t cp) noexcept { return add_range(cp, cp); }
+    bool test(uint32_t cp) const noexcept {
+        bool hit = false;
+        if (cp < 128u) {
+            hit = (ascii[cp >> 5] & (1u << (cp & 31u))) != 0u;
+        } else {
+            for (uint8_t i = 0u; i < range_cnt; ++i) {
+                if (cp >= ranges[i].lo && cp <= ranges[i].hi) { hit = true; break; }
+            }
+        }
+        return negated ? !hit : hit;
+    }
 };
 
-void regex_add_shorthand(RegexClass& cl, char esc) noexcept {
-    const auto fill = [&](auto&& pred, bool neg) {
+bool regex_add_shorthand(RegexClass& cl, uint32_t esc) noexcept {
+    const auto fill = [&](auto&& pred, bool neg) -> bool {
         for (uint32_t c = 0u; c < 128u; ++c) {
-            if (pred(static_cast<char>(c)) != neg) cl.set(static_cast<uint8_t>(c));
+            if (pred(static_cast<char>(c)) != neg) (void)cl.set(c);
         }
-        if (neg) {
-            for (uint32_t c = 128u; c < 256u; ++c) cl.set(static_cast<uint8_t>(c));
-        }
+        if (neg) return cl.add_range(0x80u, 0x10FFFFu);
+        return true;
     };
     switch (esc) {
-        case 'd': fill([](char c) { return c >= '0' && c <= '9'; }, false); break;
-        case 'D': fill([](char c) { return c >= '0' && c <= '9'; }, true); break;
-        case 'w': fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, false); break;
-        case 'W': fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, true); break;
-        case 's': fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, false); break;
-        case 'S': fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, true); break;
-        default: cl.set(static_cast<uint8_t>(esc)); break;
+        case 'd': return fill([](char c) { return c >= '0' && c <= '9'; }, false);
+        case 'D': return fill([](char c) { return c >= '0' && c <= '9'; }, true);
+        case 'w': return fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, false);
+        case 'W': return fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, true);
+        case 's': return fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, false);
+        case 'S': return fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, true);
+        case 'n': return cl.set('\n');
+        case 'r': return cl.set('\r');
+        case 't': return cl.set('\t');
+        default: return cl.set(esc);
     }
 }
 
@@ -3637,10 +3700,10 @@ struct RegexCompiler {
     uint8_t class_cnt;
     bool err;
 
-    uint16_t emit(RegexOpKind kind, uint8_t ch = 0u, uint16_t o1 = 0u, uint16_t o2 = 0u) noexcept {
+    uint16_t emit(RegexOpKind kind, uint32_t cp = 0u, uint16_t o1 = 0u, uint16_t o2 = 0u) noexcept {
         if (op_cnt >= kMaxOps) { err = true; return 0u; }
         const uint16_t idx = op_cnt++;
-        ops[idx] = {static_cast<uint8_t>(kind), ch, o1, o2};
+        ops[idx] = {static_cast<uint8_t>(kind), o1, o2, cp};
         return idx;
     }
 
@@ -3686,41 +3749,43 @@ struct RegexCompiler {
         const uint8_t cid = alloc_class();
         if (err) return;
         RegexClass& cl = classes[cid];
-        bool neg = false;
-        if (pos < len && pat[pos] == '^') { neg = true; ++pos; }
+        if (pos < len && pat[pos] == '^') { cl.negated = true; ++pos; }
         bool first = true;
         bool has_prev = false;
-        uint8_t prev_ch = 0u;
+        uint32_t prev_cp = 0u;
         while (pos < len && (first || pat[pos] != ']')) {
             first = false;
             if (pat[pos] == '\\' && pos + 1u < len) {
                 ++pos;
-                const char e = pat[pos++];
+                const uint32_t e = regex_decode_utf8(pat, len, pos);
                 if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
-                    regex_add_shorthand(cl, e);
+                    if (!regex_add_shorthand(cl, e)) { err = true; return; }
                     has_prev = false;
                 } else {
-                    prev_ch = static_cast<uint8_t>(e);
-                    cl.set(prev_ch);
+                    prev_cp = (e == 'n') ? '\n' : (e == 'r') ? '\r' : (e == 't') ? '\t' : e;
+                    if (!cl.set(prev_cp)) { err = true; return; }
                     has_prev = true;
                 }
             } else if (has_prev && pat[pos] == '-' && pos + 1u < len && pat[pos + 1u] != ']') {
                 ++pos;
-                uint8_t hi = static_cast<uint8_t>(pat[pos++]);
-                if (hi == '\\' && pos < len) hi = static_cast<uint8_t>(pat[pos++]);
-                const uint8_t lo = prev_ch <= hi ? prev_ch : hi;
-                const uint8_t top = prev_ch <= hi ? hi : prev_ch;
-                for (uint32_t c = lo; c <= top; ++c) cl.set(static_cast<uint8_t>(c));
+                uint32_t hi = 0u;
+                if (pat[pos] == '\\' && pos + 1u < len) {
+                    ++pos;
+                    const uint32_t e = regex_decode_utf8(pat, len, pos);
+                    hi = (e == 'n') ? '\n' : (e == 'r') ? '\r' : (e == 't') ? '\t' : e;
+                } else {
+                    hi = regex_decode_utf8(pat, len, pos);
+                }
+                if (!cl.add_range(prev_cp, hi)) { err = true; return; }
                 has_prev = false;
             } else {
-                prev_ch = static_cast<uint8_t>(pat[pos++]);
-                cl.set(prev_ch);
+                prev_cp = regex_decode_utf8(pat, len, pos);
+                if (!cl.set(prev_cp)) { err = true; return; }
                 has_prev = true;
             }
         }
         if (pos >= len || pat[pos] != ']') { err = true; return; }
         ++pos;
-        if (neg) cl.invert();
         emit(RxClass, cid);
     }
 
@@ -3747,18 +3812,19 @@ struct RegexCompiler {
         } else if (c == '\\') {
             ++pos;
             if (pos >= len) { err = true; return; }
-            const char e = pat[pos++];
+            const uint32_t e = regex_decode_utf8(pat, len, pos);
             if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
                 const uint8_t cid = alloc_class();
                 if (err) return;
-                regex_add_shorthand(classes[cid], e);
+                if (!regex_add_shorthand(classes[cid], e)) { err = true; return; }
                 emit(RxClass, cid);
             } else {
-                emit(RxChar, static_cast<uint8_t>(e));
+                const uint32_t lit = (e == 'n') ? '\n' : (e == 'r') ? '\r' : (e == 't') ? '\t' : e;
+                emit(RxChar, lit);
             }
         } else {
-            ++pos;
-            emit(RxChar, static_cast<uint8_t>(c));
+            const uint32_t cp = regex_decode_utf8(pat, len, pos);
+            emit(RxChar, cp);
         }
     }
 
@@ -3772,9 +3838,9 @@ struct RegexCompiler {
             ++pos;
             if (pos < len && pat[pos] == '?') ++pos;
             if (q == '?') {
-                insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u)});
+                insert_before(start, {RxSplit, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u), 0u});
             } else if (q == '*') {
-                insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u)});
+                insert_before(start, {RxSplit, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u), 0u});
                 emit(RxJmp, 0u, start);
             } else {
                 emit(RxSplit, 0u, start, static_cast<uint16_t>(end + 1u));
@@ -3808,18 +3874,18 @@ struct RegexCompiler {
                         return;
                     }
                     if (!has_max) {
-                        insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u)});
+                        insert_before(start, {RxSplit, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u), 0u});
                         emit(RxJmp, 0u, start);
                         return;
                     }
-                    insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u)});
+                    insert_before(start, {RxSplit, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u), 0u});
                     const uint16_t opt_start = start + 1u;
                     const uint16_t opt_end = end + 1u;
                     for (uint32_t r = 1u; r < max_r && !err; ++r) {
                         const uint16_t s_i = op_cnt;
                         if (!copy_range(opt_start, opt_end)) return;
                         const uint16_t e_i = op_cnt;
-                        insert_before(s_i, {RxSplit, 0u, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u)});
+                        insert_before(s_i, {RxSplit, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u), 0u});
                     }
                 } else {
                     for (uint32_t r = 1u; r < min_r && !err; ++r) {
@@ -3829,14 +3895,14 @@ struct RegexCompiler {
                         const uint16_t tail_start = op_cnt;
                         if (!copy_range(start, end)) return;
                         const uint16_t tail_end = op_cnt;
-                        insert_before(tail_start, {RxSplit, 0u, static_cast<uint16_t>(tail_start + 1u), static_cast<uint16_t>(tail_end + 2u)});
+                        insert_before(tail_start, {RxSplit, static_cast<uint16_t>(tail_start + 1u), static_cast<uint16_t>(tail_end + 2u), 0u});
                         emit(RxJmp, 0u, tail_start);
                     } else {
                         for (uint32_t r = min_r; r < max_r && !err; ++r) {
                             const uint16_t s_i = op_cnt;
                             if (!copy_range(start, end)) return;
                             const uint16_t e_i = op_cnt;
-                            insert_before(s_i, {RxSplit, 0u, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u)});
+                            insert_before(s_i, {RxSplit, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u), 0u});
                         }
                     }
                 }
@@ -3875,7 +3941,7 @@ struct RegexCompiler {
         for (uint32_t i = bcnt - 1u; i > 0u; --i) {
             const uint16_t target = static_cast<uint16_t>(branch_starts[i] + 1u);
             const uint16_t next_s = static_cast<uint16_t>(first_start + 1u);
-            insert_before(first_start, {RxSplit, 0u, next_s, target});
+            insert_before(first_start, {RxSplit, next_s, target, 0u});
             for (uint32_t j = 0u; j < i; ++j) ++branch_starts[j];
         }
     }
@@ -3923,9 +3989,11 @@ bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
 
     uint64_t cur[4] = {};
     regex_add_eps(rc, cur, 0u, 0u, value.length);
-    for (uint32_t i = 0u; i < value.length; ++i) {
+    uint32_t i = 0u;
+    while (i < value.length) {
         uint64_t nxt[4] = {};
-        const uint8_t c = static_cast<uint8_t>(value.chars[i]);
+        uint32_t next_i = i;
+        const uint32_t cp = regex_decode_utf8(value.chars, value.length, next_i);
         for (uint32_t w = 0u; w < 4u; ++w) {
             uint64_t bits = cur[w];
             while (bits != 0u) {
@@ -3935,14 +4003,15 @@ bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
                 const uint16_t pc = static_cast<uint16_t>((w << 6) | b);
                 const RegexInst& ins = rc.ops[pc];
                 bool ok = false;
-                if (ins.kind == RxChar) ok = (c == ins.ch);
-                else if (ins.kind == RxAny) ok = (c != '\n' && c != '\r');
-                else if (ins.kind == RxClass && ins.ch < rc.class_cnt) ok = rc.classes[ins.ch].test(c);
-                if (ok) regex_add_eps(rc, nxt, static_cast<uint16_t>(pc + 1u), i + 1u, value.length);
+                if (ins.kind == RxChar) ok = (cp == ins.cp);
+                else if (ins.kind == RxAny) ok = (cp != '\n' && cp != '\r');
+                else if (ins.kind == RxClass && ins.cp < rc.class_cnt) ok = rc.classes[ins.cp].test(cp);
+                if (ok) regex_add_eps(rc, nxt, static_cast<uint16_t>(pc + 1u), next_i, value.length);
             }
         }
         std::memcpy(cur, nxt, sizeof(cur));
         if ((cur[0] | cur[1] | cur[2] | cur[3]) == 0u) return false;
+        i = next_i;
     }
     return (cur[match_pc >> 6] & (uint64_t(1u) << (match_pc & 63u))) != 0u;
 }

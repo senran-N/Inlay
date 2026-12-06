@@ -4948,7 +4948,7 @@ bool rebuild(InlaySurface* s, bool eager_state) {
     bool repeat = false;
     do {
         const JSValue global = JS_GetGlobalObject(s->js);
-        if (ext(s)->pending_effects) {
+        if (inlay_ui_effects_ready_to_flush(s)) {
             inlay_ui_flush_pending_effects(s, global);
             if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) drain_jobs(s);
         }
@@ -4989,7 +4989,10 @@ bool rebuild(InlaySurface* s, bool eager_state) {
             const JSValue commit_fn = JS_GetPropertyStr(s->js, global, "__inlay_commit_unmount");
             if (JS_IsFunction(s->js, commit_fn)) {
                 const JSValue cr = JS_Call(s->js, commit_fn, global, 0, nullptr);
-                if (!JS_IsException(cr) && JS_ToBool(s->js, cr) > 0) ext(s)->pending_effects = true;
+                if (!JS_IsException(cr) && JS_ToBool(s->js, cr) > 0) {
+                    ext(s)->pending_effects = true;
+                    ext(s)->pending_effects_tree_rev = s->tree_revision + 1u;
+                }
                 JS_FreeValue(s->js, cr);
             }
             JS_FreeValue(s->js, commit_fn);
@@ -5161,7 +5164,7 @@ bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = f
     if (!ext(s)->reload_error) s->error[0] = '\0';
     const JSValue global = JS_GetGlobalObject(s->js);
     bool ok = true;
-    if (ext(s)->pending_effects && !JS_HasException(s->js)) {
+    if (inlay_ui_effects_ready_to_flush(s) && !JS_HasException(s->js)) {
         inlay_ui_flush_pending_effects(s, global);
         if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) drain_jobs(s);
     }
@@ -5210,6 +5213,7 @@ void clear_context(InlaySurface* s) {
         ext(s)->pending_effects = false;
         ext(s)->pending_effects_tree_rev = 0u;
         ext(s)->drawn_tree_rev = 0u;
+        ext(s)->drawn_frame = 0u;
         ext(s)->runtime_error = false;
         clear_handlers(s);
         inlay_ui_clear_rejections(s);
@@ -5904,7 +5908,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (due_count) {
         const uint64_t start = SDL_GetPerformanceCounter();
         begin_tick(s);
-        for (uint32_t di = 0u; di < due_count && !JS_HasException(s->js); ++di) {
+        for (uint32_t di = 0u; di < due_count; ++di) {
+            if (s->timed_out || (s->deadline && SDL_GetPerformanceCounter() >= s->deadline)) { s->timed_out = true; break; }
             auto& timer = s->timers[due[di].slot];
             if (timer.id != due[di].id || JS_IsUndefined(timer.function)) continue;
             const bool raf = timer.is_raf;
@@ -5947,8 +5952,9 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             JS_FreeValue(s->js, result);
             JS_FreeValue(s->js, targs);
             JS_FreeValue(s->js, function);
+            if (JS_HasException(s->js) && !inlay_ui_isolate_timer_exception(s)) break;
         }
-        if (!JS_HasException(s->js)) rebuild(s, false);
+        if (!JS_HasException(s->js) && !s->timed_out) rebuild(s, false);
         inlay_ui_finish_tick_ex(s, start, true);
         etch_request_redraw(s->etch);
     }
@@ -6035,6 +6041,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             inlay_ui_draw_node(s, 0u, input.id, theme, &events);
             s->drawing = false;
             ext(s)->drawn_tree_rev = s->tree_revision;
+            ext(s)->drawn_frame = s->frame_counter;
         }
     }
     etch_end_box();

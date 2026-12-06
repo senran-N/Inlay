@@ -1018,13 +1018,19 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_begin=()=>{globalThis.__inlay_dirty=false;globalThis.__inlay_seen=Object.create(null);"
         "globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null}];"
         "globalThis.__inlay_seen.__root=globalThis.__inlay_visit=1;};"
-        "globalThis.__inlay_commit_unmount=()=>{if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
+        "globalThis.__inlay_commit_unmount=()=>{const cls=[];if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
         "let any=false;for(const k in hm){if(!seen[k]){const a=hm[k];for(let j=0;j<a.length;++j){"
-        "const sl=a[j];if(sl&&sl.__fx){sl.unmounted=true;if(typeof sl.cl==='function'){try{sl.cl();}catch(_){}}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
-        "globalThis.__inlay_has_hm=any;}return globalThis.__inlay_fx.length>0;};"
+        "const sl=a[j];if(sl&&sl.__fx){sl.unmounted=true;sl.queued=false;if(typeof sl.cl==='function'){cls.push(sl.cl);sl.cl=undefined;}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
+        "globalThis.__inlay_has_hm=any;}let hasErr=false,firstErr;"
+        "for(let j=0;j<cls.length;++j){try{cls[j]();}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
+        "if(hasErr)throw firstErr;return globalThis.__inlay_fx.length>0;};"
         "globalThis.__inlay_flush_effects=()=>{const fx=globalThis.__inlay_fx;if(!fx.length)return;"
-        "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j){const r=fx[j];r.queued=false;if(r.unmounted)continue;"
-        "if(typeof r.cl==='function')r.cl();const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}};"
+        "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j)fx[j].queued=false;"
+        "let hasErr=false,firstErr;for(let j=0;j<fx.length;++j){const r=fx[j];if(r.unmounted)continue;"
+        "const prevCl=r.cl;r.cl=undefined;"
+        "if(typeof prevCl==='function'){try{prevCl();}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
+        "try{const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}catch(e){if(!hasErr){hasErr=true;firstErr=e;}}}"
+        "if(hasErr)throw firstErr;};"
         "globalThis.__inlay_commit=()=>{globalThis.__inlay_commit_unmount();globalThis.__inlay_flush_effects();};"
         "globalThis.__inlay_resolve=function resolve(v){"
         "if(v===null||v===undefined||typeof v!=='object')return v;"
@@ -1038,11 +1044,19 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "stk.push({k:sk,i:0,c:0,memo:pf.memo,eb:pf.eb||'',ctx:pf.ctx||null});"
         "try{return resolve(tag(v.props));}finally{stk.pop();}}"
         "const stk=globalThis.__inlay_stk,pf=stk.length?stk[stk.length-1]:null;"
-        "if(pf&&pf.eb&&typeof v.tag==='string'&&Object.isExtensible(v)&&!Object.hasOwn(v,'__ebKey'))"
-        "Object.defineProperty(v,'__ebKey',{value:pf.eb,configurable:true});"
-        "if(v.__resolved)return v;"
-        "const pr=v.props;if(pr&&typeof pr==='object'&&pr.actions&&typeof pr.actions==='object'){const ra=resolve(pr.actions);if(ra!==pr.actions)pr.actions=ra;}"
-        "const ch=v.children;if(ch!==undefined&&ch!==null&&typeof ch==='object'){const rch=resolve(ch);if(rch!==ch)v.children=rch;}"
+        "const eb=pf&&pf.eb&&typeof v.tag==='string'?pf.eb:'';"
+        "const needEb=!!(eb&&!Object.hasOwn(v,'__ebKey'));"
+        "const cp=(pr2,ch2,res)=>{const o={tag:v.tag,props:pr2,children:ch2};"
+        "if(v.key!==undefined)o.key=v.key;"
+        "if(eb)Object.defineProperty(o,'__ebKey',{value:eb,configurable:true});"
+        "else if(Object.hasOwn(v,'__ebKey'))Object.defineProperty(o,'__ebKey',{value:v.__ebKey,configurable:true});"
+        "if(Object.hasOwn(v,'__memoKey')){Object.defineProperty(o,'__memoKey',{value:v.__memoKey,configurable:true});"
+        "Object.defineProperty(o,'__memoRev',{value:v.__memoRev,configurable:true});}"
+        "if(res)Object.defineProperty(o,'__resolved',{value:true,configurable:true});return o;};"
+        "if(v.__resolved)return needEb?cp(v.props,v.children,true):v;"
+        "const pr=v.props;let npr=pr;if(pr&&typeof pr==='object'&&pr.actions&&typeof pr.actions==='object'){const ra=resolve(pr.actions);if(ra!==pr.actions)npr=Object.assign({},pr,{actions:ra});}"
+        "const ch=v.children;let nch=ch;if(ch!==undefined&&ch!==null&&typeof ch==='object')nch=resolve(ch);"
+        "if(npr!==pr||nch!==ch||needEb)return cp(npr,nch,false);"
         "return v;};"
         "globalThis.__inlay_h_js=(tag,props,...children)=>{"
         "if(tag===globalThis.__frag)return children;"
@@ -1508,7 +1522,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->audit_user = live_ext->audit_user;
     staged->async_actions_closed = live_ext->async_actions_closed;
     staged->next_async_action = live_ext->next_async_action;
-    staged->uuid_seq = live_ext->uuid_seq;
     staged->next_dialog_tag = live_ext->next_dialog_tag;
     if (is_hmr && live_ext->container_width_count > 0u) {
         if (inlay_grow_pod(staged->container_widths, staged->container_width_cap,
@@ -1784,7 +1797,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         }
     }
     live_ext->next_async_action = staged->next_async_action;
-    live_ext->uuid_seq = staged->uuid_seq;
     live_ext->next_dialog_tag = staged->next_dialog_tag;
     std::memcpy(live_ext->pending_dialogs, staged->pending_dialogs, sizeof(live_ext->pending_dialogs));
     SDL_free(live_ext->command_names);
@@ -2230,8 +2242,7 @@ void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global) {
 
 bool inlay_ui_run_post_layout_effects(InlaySurface* s) {
     if (!s || !s->js || !s->loaded || s->stats.has_error) return true;
-    auto* stg = ext(s);
-    if (!stg->pending_effects || stg->drawn_tree_rev < stg->pending_effects_tree_rev) return true;
+    if (!inlay_ui_effects_ready_to_flush(s)) return true;
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(s, 1.0);
     const JSValue global = JS_GetGlobalObject(s->js);
@@ -2247,6 +2258,33 @@ bool inlay_ui_run_post_layout_effects(InlaySurface* s) {
     const bool ok = inlay_ui_finish_tick_ex(s, start, true);
     etch_request_redraw(s->etch);
     return ok;
+}
+
+bool inlay_ui_isolate_timer_exception(InlaySurface* s) {
+    if (!s || !s->js) return false;
+    if (s->deadline && SDL_GetPerformanceCounter() >= s->deadline) s->timed_out = true;
+    if (s->timed_out || ext(s)->host_surface || s->stats.has_error) return false;
+    const JSValue exception = JS_GetException(s->js);
+    if (!JS_IsNull(exception) && !JS_IsUndefined(exception) && JS_IsUncatchableError(exception)) {
+        JS_Throw(s->js, exception);
+        return false;
+    }
+    char formatted[1024] = {};
+    if (!JS_IsUndefined(exception) && !JS_IsNull(exception)) {
+        format_js_error_value(s->js, exception, formatted, sizeof(formatted));
+    } else {
+        std::snprintf(formatted, sizeof(formatted), "Timer callback threw an exception");
+    }
+    JS_FreeValue(s->js, exception);
+    if (JS_HasException(s->js)) {
+        const JSValue nested = JS_GetException(s->js);
+        JS_FreeValue(s->js, nested);
+    }
+    inlay_ui_clear_rejections(s);
+    std::snprintf(s->error, sizeof(s->error), "%s", formatted);
+    ext(s)->runtime_error = true;
+    inlay_ui_emit_runtime_console_error(s, s->error);
+    return true;
 }
 
 extern "C" {

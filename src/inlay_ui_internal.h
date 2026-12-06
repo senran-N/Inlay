@@ -2209,7 +2209,6 @@ struct SurfaceStorage {
     uint32_t ls_count;
     uint32_t ls_cap;
     LocalStorageMutation* ls_mutations;
-    uint64_t uuid_seq;
     uint32_t* node_drawn_ids;
     uint32_t  node_drawn_cap;
     InspectorConsoleEntry inspector_console[kInspectorConsoleCap];
@@ -2271,6 +2270,7 @@ struct SurfaceStorage {
     bool                  pending_effects;
     uint64_t              pending_effects_tree_rev;
     uint64_t              drawn_tree_rev;
+    uint64_t              drawn_frame;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
 static_assert(offsetof(SurfaceStorage, pub) == 0);
@@ -2613,8 +2613,16 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
 bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err);
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr = false);
 JSValue inlay_ui_resolve_vnode(InlaySurface* s, JSValue tree);
+inline bool inlay_ui_effects_ready_to_flush(const InlaySurface* s) noexcept {
+    const auto* e = inlay_ui_ext(s);
+    if (!e->pending_effects || e->drawn_tree_rev < e->pending_effects_tree_rev) return false;
+    if (!s->etch) return true;
+    return !etch_frame_in_progress(s->etch) || s->frame_counter > e->drawn_frame;
+}
+
 void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global);
 bool inlay_ui_run_post_layout_effects(InlaySurface* s);
+bool inlay_ui_isolate_timer_exception(InlaySurface* s);
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)
 bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,
