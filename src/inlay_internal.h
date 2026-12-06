@@ -356,6 +356,9 @@ struct InlayDoc {
  uint32_t revision;
  InlayDocAnchor* anchors;
  uint32_t anchor_count,anchor_capacity;
+ uint32_t* anchor_slots;
+ uint32_t anchor_slot_capacity;
+ bool anchors_dirty;
  InlayMeasure* views;
  uint32_t view_count,view_capacity;
  char utf8_carry[4];uint8_t utf8_carry_len;

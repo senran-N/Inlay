@@ -2350,6 +2350,7 @@ INLAY_API void inlay_doc_destroy(InlayDoc* d) {
  }
  SDL_free(d->views);
  SDL_free(d->anchors);
+ SDL_free(d->anchor_slots);
  SDL_free(d->source);
  SDL_free(d->blocks);
  SDL_free(d->block_meta);
@@ -2453,14 +2454,100 @@ bool source_boundary(const InlayDoc* d, uint32_t byte) noexcept {
  return byte == d->source_size || (uint8_t(d->source[byte]) & 0xc0u) != 0x80u;
 }
 
-uint32_t anchor_index(const InlayDoc* d, uint64_t id) noexcept {
- uint32_t lo = 0, hi = d->anchor_count;
- while (lo < hi) {
-  const uint32_t mid = lo + (hi - lo) / 2u;
-  if (d->anchors[mid].id < id) lo = mid + 1u;
-  else hi = mid;
+inline uint64_t anchor_hash_id(uint64_t x) noexcept {
+ x ^= x >> 30u;
+ x *= 0xBF58476D1CE4E5B9ULL;
+ x ^= x >> 27u;
+ x *= 0x94D049BB133111EBULL;
+ x ^= x >> 31u;
+ return x;
+}
+
+void anchor_index_clear(InlayDoc* d) noexcept {
+ d->anchor_count = 0u;
+ d->anchors_dirty = false;
+ if (d->anchor_slots && d->anchor_slot_capacity) {
+  std::memset(d->anchor_slots, 0xFF, size_t(d->anchor_slot_capacity) * sizeof(uint32_t));
  }
- return lo;
+}
+
+void anchor_index_rebuild(InlayDoc* d, uint32_t min_items) noexcept {
+ uint32_t want = d->anchor_slot_capacity ? d->anchor_slot_capacity : 32u;
+ while (want < min_items * 2u + 2u && want < 262144u) want <<= 1u;
+ if (want > d->anchor_slot_capacity || !d->anchor_slots) {
+  auto* next = static_cast<uint32_t*>(SDL_malloc(size_t(want) * sizeof(uint32_t)));
+  if (!next) {
+   SDL_free(d->anchor_slots);
+   d->anchor_slots = nullptr;
+   d->anchor_slot_capacity = 0u;
+   return;
+  }
+  SDL_free(d->anchor_slots);
+  d->anchor_slots = next;
+  d->anchor_slot_capacity = want;
+ }
+ std::memset(d->anchor_slots, 0xFF, size_t(d->anchor_slot_capacity) * sizeof(uint32_t));
+ const uint32_t mask = d->anchor_slot_capacity - 1u;
+ for (uint32_t i = 0u; i < d->anchor_count; ++i) {
+  uint32_t slot = static_cast<uint32_t>(anchor_hash_id(d->anchors[i].id)) & mask;
+  while (d->anchor_slots[slot] != UINT32_MAX) slot = (slot + 1u) & mask;
+  d->anchor_slots[slot] = i;
+ }
+}
+
+void anchor_index_insert(InlayDoc* d, uint64_t id, uint32_t idx) noexcept {
+ if (!d->anchor_slots || (d->anchor_count + 1u) * 2u > d->anchor_slot_capacity) {
+  anchor_index_rebuild(d, d->anchor_count + 1u);
+  return;
+ }
+ const uint32_t mask = d->anchor_slot_capacity - 1u;
+ uint32_t slot = static_cast<uint32_t>(anchor_hash_id(id)) & mask;
+ while (d->anchor_slots[slot] != UINT32_MAX) slot = (slot + 1u) & mask;
+ d->anchor_slots[slot] = idx;
+}
+
+uint32_t anchor_find(const InlayDoc* d, uint64_t id) noexcept {
+ if (d->anchor_slots && d->anchor_slot_capacity) {
+  const uint32_t mask = d->anchor_slot_capacity - 1u;
+  uint32_t slot = static_cast<uint32_t>(anchor_hash_id(id)) & mask;
+  for (;;) {
+   const uint32_t idx = d->anchor_slots[slot];
+   if (idx == UINT32_MAX) return UINT32_MAX;
+   if (d->anchors[idx].id == id) return idx;
+   slot = (slot + 1u) & mask;
+  }
+ }
+ for (uint32_t i = 0u; i < d->anchor_count; ++i) {
+  if (d->anchors[i].id == id) return i;
+ }
+ return UINT32_MAX;
+}
+
+void anchor_sort_if_dirty(InlayDoc* d) noexcept {
+ if (!d->anchors_dirty) return;
+ // Iterative heapsort (zero heap allocations, O(N log N) worst case, Orthodox C++20).
+ const uint32_t n = d->anchor_count;
+ auto sift = [&](uint32_t root, uint32_t end) noexcept {
+  while (root * 2u + 1u < end) {
+   uint32_t child = root * 2u + 1u;
+   if (child + 1u < end && d->anchors[child].id < d->anchors[child + 1u].id) ++child;
+   if (d->anchors[root].id < d->anchors[child].id) {
+    const InlayDocAnchor tmp = d->anchors[root];
+    d->anchors[root] = d->anchors[child];
+    d->anchors[child] = tmp;
+    root = child;
+   } else break;
+  }
+ };
+ for (uint32_t i = n / 2u; i-- > 0u;) sift(i, n);
+ for (uint32_t end = n; end-- > 1u;) {
+  const InlayDocAnchor tmp = d->anchors[0];
+  d->anchors[0] = d->anchors[end];
+  d->anchors[end] = tmp;
+  sift(0u, end);
+ }
+ d->anchors_dirty = false;
+ if (d->anchor_slots) anchor_index_rebuild(d, d->anchor_count);
 }
 
 void move_anchors(InlayDoc* d, uint32_t begin, uint32_t end, uint32_t inserted) noexcept {
@@ -2564,7 +2651,7 @@ bool update_doc_text(InlayDoc* d, EtchStr chunk, bool replace) noexcept {
   carry[i] = at < carry_len ? d->utf8_carry[at] : chunk.chars[at - carry_len];
  }
  if (replace) {
-  d->anchor_count = 0;
+  anchor_index_clear(d);
   reset_doc_parse(d);
   invalidate_doc_views(d);
  }
@@ -2626,7 +2713,7 @@ void inlay_doc_parse_pending(InlayDoc* d) noexcept {
 extern "C" {
 INLAY_API void inlay_doc_clear(InlayDoc* d) {
  if (!d) return;
- d->anchor_count = 0;
+ anchor_index_clear(d);
  d->source_size = 0;
  d->utf8_carry_len = 0;
  reset_doc_parse(d);
@@ -2693,38 +2780,85 @@ INLAY_API uint32_t inlay_doc_revision(const InlayDoc* d) {
 INLAY_API bool inlay_doc_set_anchor(InlayDoc* d, InlayDocAnchor anchor) {
  if (!d || !anchor.id || anchor.begin > anchor.end || anchor.end > d->source_size ||
      !source_boundary(d, anchor.begin) || !source_boundary(d, anchor.end)) return false;
- const uint32_t i = anchor_index(d, anchor.id);
- if (i == d->anchor_count || d->anchors[i].id != anchor.id) {
-  if (!inlay_grow_pod(d->anchors, d->anchor_capacity, d->anchor_count + 1u, 8u, 65536u)) return false;
-  std::memmove(d->anchors + i + 1u, d->anchors + i, (d->anchor_count - i) * sizeof(anchor));
-  ++d->anchor_count;
- }
  // A point at EOF follows the stream. Keeping it symbolic makes appends O(1)
  // in the number of annotations, including while a UTF-8 sequence is pending.
  if (anchor.begin == d->source_size) anchor.begin = anchor.end = UINT32_MAX;
- d->anchors[i] = anchor;
+ const uint32_t existing = anchor_find(d, anchor.id);
+ if (existing != UINT32_MAX) {
+  d->anchors[existing] = anchor;
+  return true;
+ }
+ if (!inlay_grow_pod(d->anchors, d->anchor_capacity, d->anchor_count + 1u, 8u, 65536u)) return false;
+ const uint32_t idx = d->anchor_count++;
+ if (idx > 0u && d->anchors[idx - 1u].id > anchor.id) d->anchors_dirty = true;
+ d->anchors[idx] = anchor;
+ anchor_index_insert(d, anchor.id, idx);
  return true;
 }
 
 INLAY_API bool inlay_doc_get_anchor(const InlayDoc* d, uint64_t id, InlayDocAnchor* out) {
  if (!d || !out) return false;
- const uint32_t i = anchor_index(d, id);
- if (i == d->anchor_count || d->anchors[i].id != id) return false;
- return inlay_doc_anchor_at(d, i, out);
+ const uint32_t i = anchor_find(d, id);
+ if (i == UINT32_MAX) return false;
+ *out = d->anchors[i];
+ if (out->begin == UINT32_MAX) out->begin = out->end = d->source_size;
+ return true;
 }
 
 INLAY_API bool inlay_doc_remove_anchor(InlayDoc* d, uint64_t id) {
  if (!d) return false;
- const uint32_t i = anchor_index(d, id);
- if (i == d->anchor_count || d->anchors[i].id != id) return false;
- --d->anchor_count;
- std::memmove(d->anchors + i, d->anchors + i + 1u, (d->anchor_count - i) * sizeof(*d->anchors));
+ uint32_t idx = UINT32_MAX;
+ uint32_t ds = UINT32_MAX;
+ if (d->anchor_slots && d->anchor_slot_capacity) {
+  const uint32_t mask = d->anchor_slot_capacity - 1u;
+  uint32_t slot = static_cast<uint32_t>(anchor_hash_id(id)) & mask;
+  for (;;) {
+   const uint32_t cur = d->anchor_slots[slot];
+   if (cur == UINT32_MAX) return false;
+   if (d->anchors[cur].id == id) { idx = cur; ds = slot; break; }
+   slot = (slot + 1u) & mask;
+  }
+ } else {
+  idx = anchor_find(d, id);
+  if (idx == UINT32_MAX) return false;
+ }
+ const uint32_t last = --d->anchor_count;
+ const bool moved = (idx != last);
+ uint64_t moved_id = 0u;
+ if (moved) {
+  d->anchors[idx] = d->anchors[last];
+  moved_id = d->anchors[idx].id;
+  if (d->anchor_count > 1u) d->anchors_dirty = true;
+ }
+ if (d->anchor_slots && d->anchor_slot_capacity) {
+  const uint32_t mask = d->anchor_slot_capacity - 1u;
+  if (moved) {
+   uint32_t ms = static_cast<uint32_t>(anchor_hash_id(moved_id)) & mask;
+   while (d->anchor_slots[ms] != UINT32_MAX) {
+    if (d->anchor_slots[ms] == last) { d->anchor_slots[ms] = idx; break; }
+    ms = (ms + 1u) & mask;
+   }
+  }
+  uint32_t hole = ds;
+  uint32_t cur = (hole + 1u) & mask;
+  while (d->anchor_slots[cur] != UINT32_MAX) {
+   const uint32_t cur_idx = d->anchor_slots[cur];
+   const uint32_t home = static_cast<uint32_t>(anchor_hash_id(d->anchors[cur_idx].id)) & mask;
+   if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+    d->anchor_slots[hole] = cur_idx;
+    hole = cur;
+   }
+   cur = (cur + 1u) & mask;
+  }
+  d->anchor_slots[hole] = UINT32_MAX;
+ }
  return true;
 }
 
 INLAY_API uint32_t inlay_doc_anchor_count(const InlayDoc* d) { return d ? d->anchor_count : 0u; }
 INLAY_API bool inlay_doc_anchor_at(const InlayDoc* d, uint32_t index, InlayDocAnchor* out) {
  if (!d || !out || index >= d->anchor_count) return false;
+ anchor_sort_if_dirty(const_cast<InlayDoc*>(d));
  *out = d->anchors[index];
  if (out->begin == UINT32_MAX) out->begin = out->end = d->source_size;
  return true;
