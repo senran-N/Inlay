@@ -1330,7 +1330,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     if (mindmap_diag) {
         while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
         constexpr uint32_t kMaxMindNodes = 128u;
-        struct MindItem { EtchStr label; int32_t parent; uint32_t depth; float sub_h; };
+        struct MindItem { EtchStr label; int32_t parent; uint32_t depth; float sub_h; int32_t first_child; int32_t last_child; int32_t next_sibling; };
         auto* items = static_cast<MindItem*>(env.alloc(kMaxMindNodes * sizeof(MindItem), alignof(MindItem)));
         auto* mnodes = static_cast<InlayDiagramNode*>(env.alloc(kMaxMindNodes * sizeof(InlayDiagramNode), alignof(InlayDiagramNode)));
         auto* mshapes = static_cast<InlayDiagramShape*>(env.alloc(kMaxMindNodes * sizeof(InlayDiagramShape), alignof(InlayDiagramShape)));
@@ -1374,7 +1374,13 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             const int32_t par = sp > 0u ? static_cast<int32_t>(stk[sp - 1u].idx) : -1;
             const uint32_t dep = sp;
             const uint32_t ni = mcount++;
-            items[ni] = { lbl, par, dep, 0.0f };
+            items[ni] = { lbl, par, dep, 0.0f, -1, -1, -1 };
+            if (par >= 0) {
+                auto& pi = items[par];
+                if (pi.first_child < 0) pi.first_child = static_cast<int32_t>(ni);
+                else items[pi.last_child].next_sibling = static_cast<int32_t>(ni);
+                pi.last_child = static_cast<int32_t>(ni);
+            }
             mnodes[ni] = { lbl, lbl, {}, dep };
             mshapes[ni] = InlayShapeMindmapNode;
             if (par >= 0 && ecount < kMaxMindNodes) {
@@ -1406,31 +1412,27 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             float col_x[32] = {};
             col_x[0] = input->pos.x + pad;
             for (uint32_t d = 1u; d <= max_dep; ++d) col_x[d] = col_x[d - 1u] + col_w[d - 1u] + h_gap;
-            // Bottom-up subtree height
+            // Bottom-up subtree height (O(N) via linked child list)
             for (uint32_t i = mcount; i-- > 0u;) {
                 float ch_sum = 0.0f;
                 uint32_t ch_cnt = 0u;
-                for (uint32_t j = i + 1u; j < mcount; ++j) {
-                    if (items[j].parent == static_cast<int32_t>(i)) {
-                        ch_sum += items[j].sub_h;
-                        ++ch_cnt;
-                    }
+                for (int32_t j = items[i].first_child; j >= 0; j = items[j].next_sibling) {
+                    ch_sum += items[j].sub_h;
+                    ++ch_cnt;
                 }
                 if (ch_cnt > 1u) ch_sum += float(ch_cnt - 1u) * v_gap;
                 items[i].sub_h = std::fmax(mnodes[i].bounds.h, ch_sum);
             }
-            // Top-down vertical placement
+            // Top-down vertical placement (O(N) via linked child list)
             float cur_root_y = input->pos.y + pad;
             auto place_sub = [&](auto&& self, uint32_t idx, float top_y) noexcept -> void {
                 const uint32_t d = items[idx].depth < 31u ? items[idx].depth : 31u;
                 mnodes[idx].bounds.x = col_x[d];
                 mnodes[idx].bounds.y = top_y + (items[idx].sub_h - mnodes[idx].bounds.h) * 0.5f;
                 float cy = top_y;
-                for (uint32_t j = idx + 1u; j < mcount; ++j) {
-                    if (items[j].parent == static_cast<int32_t>(idx)) {
-                        self(self, j, cy);
-                        cy += items[j].sub_h + v_gap;
-                    }
+                for (int32_t j = items[idx].first_child; j >= 0; j = items[j].next_sibling) {
+                    self(self, static_cast<uint32_t>(j), cy);
+                    cy += items[j].sub_h + v_gap;
                 }
             };
             for (uint32_t i = 0u; i < mcount; ++i) {
