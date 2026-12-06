@@ -3189,6 +3189,88 @@ int main(int argc,char** argv) {
               inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 100.0) == INLAY_PLURAL_OTHER;
    i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("zh"), 1.0) == INLAY_PLURAL_OTHER &&
               inlay_i18n_plural_category(ETCH_STR_LIT("ja"), 1.0) == INLAY_PLURAL_OTHER;
+   // CLDR pt vs pt-PT and sr/bs/hr fractional rules
+   const bool plurals_ok =
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt"), 0.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-BR"), 0.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 0.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-PT"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pt-Latn-PT"), 0.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("sr"), 1.2) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("hr"), 1.21) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("bs"), 1.11) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("sr"), 1.12) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("sr"), 0.24) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("sr"), 1.5) == INLAY_PLURAL_OTHER;
+   if (!plurals_ok) std::fprintf(stderr, "i18n FAIL: pt-PT/sr plurals\n");
+   i18n_ok &= plurals_ok;
+
+   // Dangling BCP-47 singleton extension stripped in normalize AND fallback chain
+   {
+    bool ext_ok = true;
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en-u"));
+    const EtchStr enu = inlay_i18n_locale(cat);
+    ext_ok &= enu.length == 2u && std::memcmp(enu.chars, "en", 2u) == 0;
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("zh-Hans-t"));
+    const EtchStr zht = inlay_i18n_locale(cat);
+    ext_ok &= zht.length == 7u && std::memcmp(zht.chars, "zh-Hans", 7u) == 0;
+    ext_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("zh-Hans"), ETCH_STR_LIT("{\"ext_fb\":\"HANS_OK\"}"));
+    ext_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("zh-Hans-t-en"));
+    inlay_i18n_translate(cat, ETCH_STR_LIT("ext_fb"), nullptr, 0u, false, 0.0, buf, sizeof(buf));
+    ext_ok &= std::strcmp(buf, "HANS_OK") == 0;
+    if (!ext_ok) std::fprintf(stderr, "i18n FAIL: dangling singleton ext (buf='%s')\n", buf);
+    i18n_ok &= ext_ok;
+   }
+
+   // UTF-8 safe truncation on tight output buffer (never splits multi-byte codepoints)
+   {
+    bool trunc_ok = true;
+    trunc_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("zh"));
+    trunc_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("zh"),
+     ETCH_STR_LIT("{\"cjk\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xF0\x9F\x98\x80\"}"));
+    for (uint32_t cap = 1u; cap <= 12u; ++cap) {
+     char small_buf[16] = {};
+     (void)inlay_i18n_translate(cat, ETCH_STR_LIT("cjk"), nullptr, 0u, false, 0.0, small_buf, cap);
+     const size_t slen = std::strlen(small_buf);
+     trunc_ok &= slen < cap && inlay_is_valid_utf8(small_buf, static_cast<uint32_t>(slen));
+    }
+    if (!trunc_ok) std::fprintf(stderr, "i18n FAIL: UTF-8 boundary truncation\n");
+    i18n_ok &= trunc_ok;
+   }
+
+   // Transactional merge: exceeding kMaxI18nEntriesPerLocale (131072) must not partially mutate live catalog
+   {
+    bool tx_ok = true;
+    InlayI18n* tcat = inlay_i18n_create();
+    tx_ok &= tcat != nullptr;
+    if (tcat) {
+     char* big_json = static_cast<char*>(SDL_malloc(4u * 1024u * 1024u));
+     if (big_json) {
+      size_t off = 0u;
+      big_json[off++] = '{';
+      for (uint32_t i = 0u; i < 131068u; ++i) {
+       if (i > 0u) big_json[off++] = ',';
+       off += static_cast<size_t>(std::snprintf(big_json + off, 32u, "\"k%u\":\"v%u\"", i, i));
+      }
+      big_json[off++] = '}';
+      big_json[off] = '\0';
+      tx_ok &= inlay_i18n_load_json(tcat, ETCH_STR_LIT("en"), {big_json, static_cast<uint32_t>(off), false});
+      const uint64_t rev_before = inlay_i18n_revision(tcat);
+      // Attempting to add 10 new keys exceeds 131072 cap: must fail atomically with zero partial inserts.
+      tx_ok &= !inlay_i18n_load_json(tcat, ETCH_STR_LIT("en"), ETCH_STR_LIT(
+       "{\"over0\":\"A\",\"over1\":\"B\",\"over2\":\"C\",\"over3\":\"D\",\"over4\":\"E\","
+       "\"over5\":\"F\",\"over6\":\"G\",\"over7\":\"H\",\"over8\":\"I\",\"over9\":\"J\"}"));
+      tx_ok &= inlay_i18n_revision(tcat) == rev_before;
+      char check_buf[32] = {};
+      inlay_i18n_translate(tcat, ETCH_STR_LIT("over0"), nullptr, 0u, false, 0.0, check_buf, sizeof(check_buf));
+      tx_ok &= std::strcmp(check_buf, "over0") == 0;
+      SDL_free(big_json);
+     }
+     inlay_i18n_destroy(tcat);
+    }
+    if (!tx_ok) std::fprintf(stderr, "i18n FAIL: transactional catalog merge\n");
+    i18n_ok &= tx_ok;
+   }
 
    i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("ru"), ETCH_STR_LIT(
     "{\"msg_one\":\"{count} \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\","
@@ -3242,6 +3324,18 @@ int main(int argc,char** argv) {
    nfd = inlay_number_format_desc_default();
    nl = inlay_format_number(ETCH_STR_LIT("xx_INVALID_999"), 1234.5, &nfd, nb, sizeof(nb));
    i18n_ok &= std::strcmp(nb, "1,234.5") == 0;
+
+   // Huge finite double must not silently truncate at 127 bytes
+   {
+    char big_nb[512] = {};
+    nfd = inlay_number_format_desc_default();
+    nfd.use_grouping = false;
+    nfd.max_fraction = 0;
+    const uint32_t big_nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1.0e150, &nfd, big_nb, sizeof(big_nb));
+    const bool big_ok = big_nl >= 150u && big_nl <= 152u && std::strlen(big_nb) == big_nl;
+    if (!big_ok) std::fprintf(stderr, "i18n FAIL: huge double len=%u buf='%s'\n", big_nl, big_nb);
+    i18n_ok &= big_ok;
+   }
 
    char db[128] = {};
    InlayDateFormatDesc dfd = inlay_date_format_desc_default();

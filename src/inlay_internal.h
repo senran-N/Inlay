@@ -241,7 +241,24 @@ struct InlayTextBuf {
  }
  uint32_t finish() noexcept {
   if (buf && cap > 0u) {
-   buf[len < cap - 1u ? len : cap - 1u] = '\0';
+   uint32_t w = len < cap - 1u ? len : cap - 1u;
+   if (len >= cap && w > 0u) {
+    uint32_t start = w - 1u;
+    while (start > 0u && (static_cast<uint8_t>(buf[start]) & 0xC0u) == 0x80u) {
+     --start;
+    }
+    const uint8_t lead = static_cast<uint8_t>(buf[start]);
+    uint32_t need = 1u;
+    if ((lead & 0x80u) == 0x00u) need = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+    else need = 0u;
+    if (need == 0u || (w - start) < need) {
+     w = start;
+    }
+   }
+   buf[w] = '\0';
   }
   return len;
  }

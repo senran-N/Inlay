@@ -3835,19 +3835,6 @@ inline TextSlice memo_abs_slice(TextSlice sl, uint32_t base_text) noexcept {
     return sl.len ? TextSlice{sl.off + base_text, sl.len} : TextSlice{};
 }
 
-void clear_memo_cache(InlaySurface* s) noexcept {
-    if (!s) return;
-    auto* e = ext(s);
-    if (e->memo_cache) {
-        for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
-            SDL_free(e->memo_cache[i].blob);
-            e->memo_cache[i] = {};
-        }
-    }
-    e->memo_cache_clock = 0u;
-    e->memo_cache_bytes = 0u;
-}
-
 struct MemoBlobOffsets {
     size_t nodes;
     size_t node_texts;
@@ -3881,7 +3868,7 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
         for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
             auto& ent = e->memo_cache[i];
             if (ent.blob && ent.memo_key == memo_key && ent.memo_rev == memo_rev &&
-                ent.bp_bucket == bp && ent.is_rtl == static_cast<uint8_t>(ext(s)->build_is_rtl)) {
+                ent.bp_bucket == bp && ent.dir_is_rtl == static_cast<uint8_t>(ext(s)->build_is_rtl)) {
                 hit = &ent;
                 break;
             }
@@ -3954,6 +3941,9 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
         cx.field_name = memo_abs_slice(cx.field_name, base_text);
         cx.field_error = memo_abs_slice(cx.field_error, base_text);
         cx.slot_props_json = memo_abs_slice(cx.slot_props_json, base_text);
+        cx.a11y_label = memo_abs_slice(cx.a11y_label, base_text);
+        cx.a11y_description = memo_abs_slice(cx.a11y_description, base_text);
+        cx.a11y_lang = memo_abs_slice(cx.a11y_lang, base_text);
         s->tree.core_extras[base_extra + i] = cx;
     }
 
@@ -3979,9 +3969,8 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
         s->tree.nodes[base_node].id = hash_slot_id(sibling_slot, s->tree.nodes[base_node].kind);
     }
     s->tree.node_count += hit->node_count;
-    if (hit->has_responsive) {
-        inlay_ui_note_responsive_cls(s);
-    }
+    if (hit->has_responsive) inlay_ui_note_responsive_cls(s);
+    if (hit->uses_dir_cls) inlay_ui_note_dir_cls(s);
     hit->last_used = ++e->memo_cache_clock;
     s->memo_reused_nodes += hit->node_count;
     return base_node;
@@ -3991,7 +3980,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
                        uint32_t node_start, uint32_t cold_start, uint32_t extra_start,
                        uint32_t text_start, uint32_t handler_start, uint32_t shadow_start,
                        uint32_t grad_start, uint32_t item_start, uint32_t grid_track_start,
-                       uint32_t resp_hits_start, bool root_explicit_id) noexcept {
+                       uint32_t resp_hits_start, uint32_t dir_hits_start, bool root_explicit_id) noexcept {
     if (JS_HasException(s->js)) return;
     auto* e = ext(s);
     if (s->tree.node_count <= node_start) return;
@@ -4063,7 +4052,10 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
                 !memo_slice_in_range(cx.submit_action, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_name, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_error, text_start, text_end) ||
-                !memo_slice_in_range(cx.slot_props_json, text_start, text_end)) {
+                !memo_slice_in_range(cx.slot_props_json, text_start, text_end) ||
+                !memo_slice_in_range(cx.a11y_label, text_start, text_end) ||
+                !memo_slice_in_range(cx.a11y_description, text_start, text_end) ||
+                !memo_slice_in_range(cx.a11y_lang, text_start, text_end)) {
                 return;
             }
         }
@@ -4107,6 +4099,9 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         cx.field_name = memo_rel_slice(cx.field_name, text_start);
         cx.field_error = memo_rel_slice(cx.field_error, text_start);
         cx.slot_props_json = memo_rel_slice(cx.slot_props_json, text_start);
+        cx.a11y_label = memo_rel_slice(cx.a11y_label, text_start);
+        cx.a11y_description = memo_rel_slice(cx.a11y_description, text_start);
+        cx.a11y_lang = memo_rel_slice(cx.a11y_lang, text_start);
         dst_extras[i] = cx;
     }
     for (uint32_t i = 0u; i < node_count; ++i) {
@@ -4202,6 +4197,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         current_bp_bucket(s),
         root_explicit_id,
         s->tree.responsive_cls_hits > resp_hits_start,
+        s->tree.dir_cls_hits > dir_hits_start,
         static_cast<uint8_t>(ext(s)->build_is_rtl),
         blob,
         o.total
@@ -4371,6 +4367,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     const uint32_t memo_item_start = s->tree.item_pool_count;
     const uint32_t memo_grid_track_start = s->tree.grid_track_count;
     const uint32_t memo_resp_start = s->tree.responsive_cls_hits;
+    const uint32_t memo_dir_start = s->tree.dir_cls_hits;
 
     // Handle top-level Fragment / Array transparently by wrapping in a fit/grow column box.
     if (JS_IsArray(value)) {
@@ -4830,7 +4827,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         store_memo_native(s, memo_key, memo_rev, index, memo_cold_start, memo_extra_start,
                           memo_text_start, memo_handler_start, memo_shadow_start,
                           memo_grad_start, memo_item_start, memo_grid_track_start,
-                          memo_resp_start, explicit_id);
+                          memo_resp_start, memo_dir_start, explicit_id);
     }
     return index;
 }
@@ -5239,7 +5236,7 @@ bool run_update(InlaySurface* s, EtchStr name, EtchStr payload) {
 }
 
 void clear_context(InlaySurface* s) {
-    clear_memo_cache(s);
+    inlay_ui_clear_memo_cache(s);
     if (s->js) {
         inlay_ui_retire_async_actions(s);
         if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
@@ -5720,6 +5717,7 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     inlay_ui_inspector_clear_console(s);
     inlay_ui_strings_free(storage->ui_strings);
     inlay_i18n_destroy(storage->i18n);
+    inlay_i18n_destroy(storage->host_i18n);
     SDL_free(storage->registered_fonts);
     SDL_free(storage);
 }
@@ -5735,7 +5733,7 @@ INLAY_API bool inlay_surface_set_script(InlaySurface* s, EtchStr script) {
 INLAY_API void inlay_surface_trim_memory(InlaySurface* s, bool aggressive) {
     if (!s || s->running || s->drawing) return;
     if (aggressive) {
-        clear_memo_cache(s);
+        inlay_ui_clear_memo_cache(s);
         auto* storage = ext(s);
         SDL_free(storage->memo_cache);
         storage->memo_cache = nullptr;

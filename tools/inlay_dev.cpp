@@ -652,6 +652,7 @@ R"JSON({
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "resolveJsonModule": true,
     "jsx": "react",
     "jsxFactory": "__jsx",
     "jsxFragmentFactory": "__frag",
@@ -659,7 +660,7 @@ R"JSON({
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["**/*.ts", "**/*.tsx", ".inlay/inlay-env.d.ts"]
+  "include": ["**/*.ts", "**/*.tsx", ".inlay/inlay-env.d.ts", ".inlay/inlay-json.d.ts"]
 }
 )JSON";
 
@@ -2095,8 +2096,10 @@ bool export_dts_from_surface(const InlaySurface* surface, const char* project_ro
     if (!surface || !project_root) return false;
     char inlay_dir[kPathCap] = {};
     char dts_path[kPathCap] = {};
+    char json_dts_path[kPathCap] = {};
     if (!join_path(project_root, ".inlay", inlay_dir, sizeof(inlay_dir)) ||
-        !join_path(inlay_dir, "inlay-env.d.ts", dts_path, sizeof(dts_path))) {
+        !join_path(inlay_dir, "inlay-env.d.ts", dts_path, sizeof(dts_path)) ||
+        !join_path(inlay_dir, "inlay-json.d.ts", json_dts_path, sizeof(json_dts_path))) {
         return false;
     }
     SDL_CreateDirectory(inlay_dir);
@@ -2106,16 +2109,28 @@ bool export_dts_from_surface(const InlaySurface* surface, const char* project_ro
     auto* buf = static_cast<char*>(SDL_malloc(size_t(req) + 1u));
     if (!buf) return false;
     const uint32_t len = inlay_surface_export_dts(surface, buf, req + 1u);
-    ByteBuf full_dts = {};
-    bool ok = (len == req) && byte_buf_append(&full_dts, buf, len) &&
-              append_discovered_json_dts(&full_dts, project_root) &&
-              save_file_if_changed(dts_path, full_dts.data, full_dts.len, out_written);
+    bool env_written = false;
+    bool ok = (len == req) && save_file_if_changed(dts_path, buf, len, &env_written);
     SDL_free(buf);
+
+    // Emit ambient JSON module declarations in a separate script-mode .d.ts (zero top-level import/export).
+    ByteBuf json_dts = {};
+    bool json_written = false;
+    ok = ok &&
+         byte_buf_append_lit(&json_dts,
+             "// Auto-generated Inlay ambient JSON module declarations\n"
+             "declare module \"*.json\" {\n"
+             "  const value: Record<string, unknown>;\n"
+             "  export default value;\n"
+             "}\n") &&
+         append_discovered_json_dts(&json_dts, project_root) &&
+         save_file_if_changed(json_dts_path, json_dts.data, json_dts.len, &json_written);
+    if (out_written) *out_written = env_written || json_written;
     if (ok) {
-        if (out_bytes) *out_bytes = static_cast<uint32_t>(full_dts.len);
+        if (out_bytes) *out_bytes = static_cast<uint32_t>(len + json_dts.len);
         if (out_path && out_path_cap > 0u) copy_cstr(out_path, out_path_cap, dts_path);
     }
-    byte_buf_free(&full_dts);
+    byte_buf_free(&json_dts);
     return ok;
 }
 
@@ -3616,12 +3631,19 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          SDL_SaveFile(zh_json_path, kZhJson, sizeof(kZhJson) - 1u),
                          "write locales/en.json and locales/zh.json");
 
+        char json_dts_path[kPathCap] = {};
+        ok &= join_path(dir, ".inlay/inlay-json.d.ts", json_dts_path, sizeof(json_dts_path));
         uint32_t json_dts_bytes = 0u;
         ok &= test_check(export_dts_from_surface(host.surface, dir, &json_dts_bytes, nullptr, 0u) &&
-                         file_contains(dts_path, "declare module \"*.json\"") &&
-                         file_contains(dts_path, "declare module \"./locales/en.json\"") &&
-                         file_contains(dts_path, "\"home\": string;"),
-                         ".inlay/inlay-env.d.ts emits wildcard and typed .json module declarations");
+                         file_contains(tsconfig_path, "\"resolveJsonModule\": true") &&
+                         file_contains(tsconfig_path, ".inlay/inlay-json.d.ts") &&
+                         !file_contains(dts_path, "declare module \"*.json\"") &&
+                         file_contains(json_dts_path, "declare module \"*.json\"") &&
+                         file_contains(json_dts_path, "declare module \"./locales/en.json\"") &&
+                         file_contains(json_dts_path, "\"home\": string;") &&
+                         !file_contains(json_dts_path, "\nexport ") &&
+                         !file_contains(json_dts_path, "\nimport "),
+                         ".inlay/inlay-json.d.ts emits script-mode ambient .json declarations and tsconfig enables resolveJsonModule");
 
         static constexpr char kJsonApp[] =
             "import en from './locales/en.json';\n"

@@ -7153,12 +7153,12 @@ export function render() {
                         str_eq(node_str("t_f11"), "AR11"),
                         "Arabic CLDR plurals (zero/one/two/few/many)");
 
-            // Check .d.ts export includes new globals, props & *.json module declaration
+            // Check .d.ts export includes new globals, props and keeps ambient *.json out of module-mode inlay-env.d.ts
             const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
             auto *dts = static_cast<char *>(std::malloc(size_t(dts_req) + 1u));
             const uint32_t dts_n = dts ? inlay_surface_export_dts(s, dts, dts_req + 1u) : 0u;
             ok &= check(dts && dts_n == dts_req && dts_n > 0u &&
-                        std::strstr(dts, "declare module \"*.json\"") != nullptr &&
+                        std::strstr(dts, "declare module \"*.json\"") == nullptr &&
                         std::strstr(dts, "useSystemPreferences") != nullptr &&
                         std::strstr(dts, "registerMessages") != nullptr &&
                         std::strstr(dts, "formatNumber") != nullptr &&
@@ -7166,7 +7166,7 @@ export function render() {
                         std::strstr(dts, "setUiStrings") != nullptr &&
                         std::strstr(dts, "fontFamily?: string") != nullptr &&
                         std::strstr(dts, "ariaLabel?: string") != nullptr,
-                        "inlay_surface_export_dts includes i18n, prefs, fontFamily, aria* and *.json");
+                        "inlay_surface_export_dts includes i18n, prefs, fontFamily, aria* without module-mode *.json augmentation");
             std::free(dts);
 
             inlay_surface_destroy(s);
@@ -7339,6 +7339,191 @@ export function render() {
             step(s);
             ok &= check(a11y_has_label("Champ requis") && !a11y_has_label("This field is required"),
                         "setUiStrings replaces required form validation message with Champ requis");
+
+            inlay_surface_destroy(s);
+        }
+    }
+
+    // 4. Tier 1B audit regressions: JSON __proto__, HMR deleted key eviction, formatDate range,
+    //    default-locale memo tracking, no-op setLocale/setLayoutDirection, memo direction + ARIA rebase,
+    //    dir="auto" inheritance, aria-description without aria-label, late fontFamily registration.
+    {
+        etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+        auto *s = inlay_surface_create(ctx, nullptr);
+        ok &= check(s != nullptr, "Tier 1B audit regression surface create");
+        if (s) {
+            // Host C-API catalog entry must survive HMR reload while deleted script JSON keys disappear
+            ok &= check(inlay_surface_load_locale_json(s, ETCH_STR_LIT("en"),
+                            ETCH_STR_LIT("{\"host_keep\":\"HOST_OK\"}")),
+                        "host C-API load_locale_json");
+            static const char kProtoJson[] =
+                "{\"__proto__\":{\"polluted\":1},\"__proto__\":{\"ok\":2},\"normal\":3}";
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("proto.json"),
+                            {kProtoJson, uint32_t(sizeof(kProtoJson) - 1u), true}),
+                        "register proto.json with duplicate __proto__");
+            static const char kLocV1[] = "{\"keep\":\"V1_KEEP\",\"gone\":\"V1_GONE\"}";
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("loc.json"),
+                            {kLocV1, uint32_t(sizeof(kLocV1) - 1u), true}),
+                        "register loc.json v1");
+            static const char kAuditScript[] = R"TSX(
+import protoData from './proto.json';
+import locData from './loc.json';
+registerMessages('en', locData);
+const FmtMemo = memo(function FmtMemo({ tick }: { tick: number }) {
+  return (
+    <Col>
+      <Text id="memo_num">{formatNumber(1234.5)}</Text>
+      <Text id="memo_dt">{formatDate(1736951400000, { dateStyle: 'short', utc: true })}</Text>
+      <Box id="memo_dir" width={200} height={32} cls="ps-4" ariaLabel="MemoLabel" ariaDescription="MemoDesc">
+        <Box id="memo_dir_ch" width={40} height={16} />
+      </Box>
+    </Col>
+  );
+});
+export function render(state: any) {
+  // Repeated no-op calls must not cause idle render loops
+  setLocale(getLocale());
+  setLayoutDirection(getLayoutDirection());
+  const protoOk = Object.getPrototypeOf(protoData) === Object.prototype &&
+                  Object.prototype.hasOwnProperty.call(protoData, '__proto__') &&
+                  (protoData as any)['__proto__'].ok === 2 &&
+                  (protoData as any).polluted === undefined &&
+                  (protoData as any).normal === 3;
+  const badDt = formatDate(1e20) === '' && formatDate(-1e20) === '';
+  const padText = state && state.pad ? 'SHIFT_TEXT_OFFSET_LONGER_STRING_FOR_MEMO_REBASE' : 'S';
+  return (
+    <Col width={600} height={500}>
+      <Text id="pad_t">{padText}</Text>
+      <Text id="proto_ok">{protoOk ? 'PROTO_OK' : 'PROTO_BAD'}</Text>
+      <Text id="bad_dt">{badDt ? 'DT_SAFE' : 'DT_BAD'}</Text>
+      <Text id="k_host">{t('host_keep')}</Text>
+      <Text id="k_keep">{t('keep')}</Text>
+      <Text id="k_gone">{t('gone')}</Text>
+      <FmtMemo tick={0} />
+      <Box id="outer_rtl" dir="rtl" width={200} height={40}>
+        <Row id="auto_child" dir="auto" width={200} height={40} cls="ps-4">
+          <Box id="auto_first" width={40} height={16} />
+          <Box id="auto_second" width={40} height={16} />
+        </Row>
+      </Box>
+      <Input id="desc_only_ph" value="hello" placeholder="Email" ariaDescription="Work address" width={180} />
+      <Input id="desc_only_bare" value="world" ariaDescription="Just hint" width={180} />
+      <Row gap={4}>
+        <Box id="late_sans"><Text wrap={false} fontFamily="sans">iiiiii</Text></Box>
+        <Box id="late_mono"><Text wrap={false} fontFamily="LateMono">iiiiii</Text></Box>
+      </Row>
+    </Col>
+  );
+}
+)TSX";
+            ok &= check(inlay_surface_set_script(s, {kAuditScript, uint32_t(sizeof(kAuditScript) - 1u), true}),
+                        "Tier 1B audit script loads");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            auto node_str = [&](const char *id_str) -> EtchStr {
+                const uint32_t nid = etch_id(id_str);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    if (nodes[i].id == nid) return nodes[i].text;
+                }
+                return {};
+            };
+            ok &= check(str_eq(node_str("proto_ok"), "PROTO_OK"),
+                        ".json C module preserves own __proto__ property without prototype pollution");
+            ok &= check(str_eq(node_str("bad_dt"), "DT_SAFE"),
+                        "formatDate(+-1e20) returns empty string safely without int64 UB");
+            ok &= check(str_eq(node_str("k_host"), "HOST_OK") &&
+                        str_eq(node_str("k_keep"), "V1_KEEP") &&
+                        str_eq(node_str("k_gone"), "V1_GONE"),
+                        "initial host + script locale keys resolve");
+
+            // No-op setLocale/setLayoutDirection inside render must maintain 0 idle JS ticks
+            const uint64_t ticks_before = inlay_surface_stats(s).js_ticks;
+            step(s);
+            step(s);
+            ok &= check(inlay_surface_stats(s).js_ticks == ticks_before,
+                        "no-op setLocale/setLayoutDirection inside render causes 0 idle JS ticks");
+
+            // dir="auto" inside dir="rtl" inherits parent RTL in both style build (ps-4 -> right, left pad 0) and draw (first to right of second)
+            const EtchRect ac_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "auto_child"));
+            const EtchRect af_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "auto_first"));
+            const EtchRect as_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "auto_second"));
+            ok &= check(std::fabs(as_b.x - ac_b.x) < 1.5f && af_b.x > as_b.x + as_b.w - 1.f,
+                        "dir='auto' inside dir='rtl' inherits parent RTL for ps-4 and row layout");
+
+            // aria-description without aria-label preserved on Input without clobbering value_text
+            EtchA11yNode dph = {}, dbare = {};
+            ok &= check(etch_find_a11y_node(find_surface_eid(nodes, cnt, view.id, "desc_only_ph"), &dph, ctx, nullptr) &&
+                        str_eq(dph.label, "Email - Work address") && str_eq(dph.value_text, "hello"),
+                        "aria-description without aria-label preserves placeholder label and live value");
+            ok &= check(etch_find_a11y_node(find_surface_eid(nodes, cnt, view.id, "desc_only_bare"), &dbare, ctx, nullptr) &&
+                        str_eq(dbare.label, "Just hint") && str_eq(dbare.value_text, "world"),
+                        "aria-description without aria-label or placeholder applies label without clobbering value");
+
+            // Trigger memo replay at a shifted text offset (state.pad = true) -> ARIA slices must rebase cleanly
+            ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"pad\":true}")), "shift memo text offset");
+            step(s);
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            EtchA11yNode memo_a11y = {};
+            ok &= check(etch_find_a11y_node(find_surface_eid(nodes, cnt, view.id, "memo_dir"), &memo_a11y, ctx, nullptr) &&
+                        str_eq(memo_a11y.label, "MemoLabel") && str_eq(memo_a11y.value_text, "MemoDesc"),
+                        "native memo subtree replay rebases CoreNodeExtra ARIA TextSlice offsets");
+
+            // Flip direction to RTL AFTER a native memo cache hit -> memo must miss & flip ps-4 to right edge
+            etch_set_layout_direction(ctx, ETCH_LAYOUT_RTL);
+            step(s);
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            const EtchRect md_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "memo_dir"));
+            const EtchRect mdc_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "memo_dir_ch"));
+            const float memo_right_pad = (md_b.x + md_b.w) - (mdc_b.x + mdc_b.w);
+            ok &= check(std::fabs(memo_right_pad - 16.f) < 1.5f && (mdc_b.x - md_b.x) > 20.f,
+                        "native memo preserves uses_dir_cls dependency and flips ps-4 on RTL switch");
+            etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+            step(s);
+
+            // Default-locale formatNumber/formatDate inside memo updates on host locale switch
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("memo_num"), "1,234.5"), "memo formatNumber defaults to en-US");
+            ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("de-DE")), "switch host locale to de-DE");
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("memo_num"), "1.234,5"),
+                        "formatNumber inside memo updates when default locale switches to de-DE");
+            ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("en-US")), "restore en-US");
+            step(s);
+
+            // Late fontFamily registration after script load rebuilds and resolves monospace metrics
+            nodes = inlay_surface_nodes(s, &cnt);
+            const float before_sans_w = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "late_sans")).w;
+            const float before_mono_w = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "late_mono")).w;
+            ok &= check(std::fabs(before_mono_w - before_sans_w) < 1.5f,
+                        "unregistered LateMono initially falls back to sans");
+            ok &= check(inlay_surface_register_font(s, ETCH_STR_LIT("LateMono"), uint16_t(ETCH_FONT_MONO)),
+                        "register LateMono after script load");
+            step(s);
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            const float after_mono_w = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "late_mono")).w;
+            ok &= check(after_mono_w > before_sans_w + 4.f,
+                        "late inlay_surface_register_font rebuilds surface and applies monospace font");
+
+            // HMR reload after removing key 'gone' from loc.json must evict 'gone' while preserving host_keep
+            static const char kLocV2[] = "{\"keep\":\"V2_KEEP\"}";
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("loc.json"),
+                            {kLocV2, uint32_t(sizeof(kLocV2) - 1u), true}),
+                        "update loc.json removing key 'gone'");
+            ok &= check(inlay_surface_set_script(s, {kAuditScript, uint32_t(sizeof(kAuditScript) - 1u), true}),
+                        "HMR reload after removing JSON locale key");
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("k_host"), "HOST_OK") &&
+                        str_eq(node_str("k_keep"), "V2_KEEP") &&
+                        str_eq(node_str("k_gone"), "gone"),
+                        "HMR evicts deleted script JSON locale keys while retaining host C-API keys");
 
             inlay_surface_destroy(s);
         }

@@ -135,6 +135,13 @@ char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const 
     return js_strdup(ctx, resolved);
 }
 
+static int json_module_init(JSContext* ctx, JSModuleDef* m) {
+    const JSValue val = JS_GetModulePrivateValue(ctx, m);
+    JS_SetModulePrivateValue(ctx, m, JS_UNDEFINED);
+    if (JS_IsException(val)) return -1;
+    return JS_SetModuleExport(ctx, m, "default", val);
+}
+
 JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, void* opaque) {
     auto* s = static_cast<InlaySurface*>(opaque);
     const auto* stg = s ? ext(s) : nullptr;
@@ -152,26 +159,15 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
     if (module_name_is_json(module_name)) {
         const JSValue parsed = JS_ParseJSON(ctx, src, src_len, module_name);
         if (JS_IsException(parsed)) return nullptr;
-        JS_FreeValue(ctx, parsed);
-        static constexpr char kJsonPre[] = "export default (";
-        static constexpr char kJsonSuf[] = ");\n";
-        const size_t pre_len = sizeof(kJsonPre) - 1u;
-        const size_t suf_len = sizeof(kJsonSuf) - 1u;
-        const size_t wrapped_len = pre_len + src_len + suf_len;
-        auto* wrapped = static_cast<char*>(SDL_malloc(wrapped_len + 1u));
-        if (!wrapped) {
-            JS_ThrowOutOfMemory(ctx);
+        JSModuleDef* def = JS_NewCModule(ctx, module_name, json_module_init);
+        if (!def) {
+            JS_FreeValue(ctx, parsed);
             return nullptr;
         }
-        std::memcpy(wrapped, kJsonPre, pre_len);
-        if (src_len > 0u) std::memcpy(wrapped + pre_len, src, src_len);
-        std::memcpy(wrapped + pre_len + src_len, kJsonSuf, suf_len + 1u);
-        const JSValue func_val = JS_Eval(ctx, wrapped, wrapped_len, module_name,
-                                         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-        SDL_free(wrapped);
-        if (JS_IsException(func_val)) return nullptr;
-        auto* def = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func_val));
-        JS_FreeValue(ctx, func_val);
+        JS_SetModulePrivateValue(ctx, def, parsed);
+        if (JS_AddModuleExport(ctx, def, "default") < 0) {
+            return nullptr;
+        }
         return def;
     }
     char* jsx_tmp = nullptr;
@@ -1160,7 +1156,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
             for (const name of [
                 'getSafeArea', 'useSafeArea', 'getKeyboardInset', 'useKeyboardInset', 'useBackHandler',
                 'getSystemPreferences', 'useSystemPreferences', 'getLocale', 'useLocale',
-                'getLayoutDirection', 'useLayoutDirection', 'getTextScale', 'useTextScale', 't'
+                'getLayoutDirection', 'useLayoutDirection', 'getTextScale', 'useTextScale',
+                't', 'formatNumber', 'formatDate'
             ]) {
                 const helper = G[name];
                 G[name] = (...args) => {
@@ -1519,7 +1516,13 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->registered_fonts = live_ext->registered_fonts;
     staged->registered_font_count = live_ext->registered_font_count;
     staged->registered_font_cap = live_ext->registered_font_cap;
-    staged->i18n = inlay_i18n_clone(live_ext->i18n);
+    staged->i18n = live_ext->host_i18n ? inlay_i18n_clone(live_ext->host_i18n) : inlay_i18n_create();
+    if (staged->i18n && live_ext->i18n) {
+        const EtchStr cur_loc = inlay_i18n_locale(live_ext->i18n);
+        if (cur_loc.length > 0u) inlay_i18n_set_locale(staged->i18n, cur_loc);
+        const EtchStr cur_fb = inlay_i18n_fallback_locale(live_ext->i18n);
+        inlay_i18n_set_fallback_locale(staged->i18n, cur_fb);
+    }
 
     bool borrowed_released = false;
     auto release_borrowed = [&]() noexcept {

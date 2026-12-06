@@ -2012,7 +2012,6 @@ void inlay_ui_parse_dir_prop(InlaySurface* s, JSValueConst props, NodeStyle& st)
             return true;
         }
         if (inlay_ui_str_eq(c, n, "auto")) {
-            ext(s)->build_is_rtl = inlay_ui_effective_is_rtl(s);
             if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 0u;
             return true;
         }
@@ -2112,6 +2111,12 @@ static JSValue js_set_locale(JSContext* js, JSValueConst, int argc, JSValueConst
     if (nlen == 0u) return JS_FALSE;
 
     auto* e = ext(s);
+    char cur_buf[32] = {};
+    const EtchStr cur_eff = inlay_ui_effective_locale(s, cur_buf);
+    if (cur_eff.length == nlen && std::memcmp(cur_eff.chars, norm, nlen) == 0) {
+        if (e->i18n) inlay_i18n_set_locale(e->i18n, EtchStr{norm, nlen, false});
+        return JS_TRUE;
+    }
     if (!e->i18n) e->i18n = inlay_i18n_create();
     if (e->i18n) inlay_i18n_set_locale(e->i18n, EtchStr{norm, nlen, false});
     if (e->host_surface) {
@@ -2155,14 +2160,18 @@ static JSValue js_set_layout_direction(JSContext* js, JSValueConst, int argc, JS
     }
     auto* e = ext(s);
     if (e->host_surface) {
+        if (e->staged_dir_mode == mode) return JS_TRUE;
         e->staged_dir_mode = mode;
         if (auto* eff = stage_effect<DirEffect, apply_dir_effect>(s)) eff->mode = mode;
     } else if (s->etch) {
+        const EtchLayoutDirection prev_dir = etch_active_layout_direction(s->etch);
         if (mode == 1u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_LTR);
         else if (mode == 2u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_RTL);
         else etch_reset_layout_direction(s->etch);
-        e->i18n_dirty = true;
-        etch_request_redraw(s->etch);
+        if (etch_active_layout_direction(s->etch) != prev_dir) {
+            e->i18n_dirty = true;
+            etch_request_redraw(s->etch);
+        }
     }
     return JS_TRUE;
 }
@@ -2352,11 +2361,15 @@ static JSValue js_format_number(JSContext* js, JSValueConst, int argc, JSValueCo
 
     char loc_buf[32] = {};
     EtchStr loc = inlay_ui_effective_locale(s, loc_buf);
+    bool used_default_locale = true;
     InlayNumberFormatDesc d = inlay_number_format_desc_default();
     if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
         peek_str_prop(s, argv[1], "locale", [&](const char* c, size_t n) noexcept {
             const uint32_t nl = inlay_i18n_normalize_locale(EtchStr{c, static_cast<uint32_t>(n), false}, loc_buf);
-            if (nl > 0u) loc = EtchStr{loc_buf, nl, false};
+            if (nl > 0u) {
+                loc = EtchStr{loc_buf, nl, false};
+                used_default_locale = false;
+            }
             return nl > 0u;
         });
         peek_str_prop(s, argv[1], "style", [&](const char* c, size_t n) noexcept {
@@ -2383,9 +2396,22 @@ static JSValue js_format_number(JSContext* js, JSValueConst, int argc, JSValueCo
         bool grp = true;
         if (inlay_ui_opt_bool_prop(s, argv[1], "useGrouping", &grp)) d.use_grouping = grp;
     }
-    char out[256] = {};
+    if (used_default_locale) {
+        char snap_lbuf[32] = {};
+        const PrefsSnapshot snap = sample_system_prefs(s, snap_lbuf, nullptr);
+        record_prefs_read(s, kReadsPrefsLocale, snap);
+    }
+    char out[512] = {};
     const uint32_t len = inlay_format_number(loc, val, &d, out, sizeof(out));
-    return JS_NewStringLen(js, out, len < sizeof(out) ? len : (sizeof(out) - 1u));
+    if (len < sizeof(out)) {
+        return JS_NewStringLen(js, out, len);
+    }
+    auto* big = static_cast<char*>(SDL_malloc(size_t(len) + 1u));
+    if (!big) return JS_ThrowOutOfMemory(js);
+    inlay_format_number(loc, val, &d, big, len + 1u);
+    const JSValue res = JS_NewStringLen(js, big, len);
+    SDL_free(big);
+    return res;
 }
 
 static InlayDateStyle parse_date_style_token(const char* c, size_t n, InlayDateStyle fallback) noexcept {
@@ -2401,15 +2427,19 @@ static JSValue js_format_date(JSContext* js, JSValueConst, int argc, JSValueCons
     if (!s || argc < 1) return JS_NewString(js, "");
     double ms_f = 0.0;
     if (JS_ToFloat64(js, &ms_f, argv[0]) < 0) return JS_EXCEPTION;
-    if (!std::isfinite(ms_f)) return JS_NewString(js, "");
+    if (!std::isfinite(ms_f) || ms_f < -8.64e15 || ms_f > 8.64e15) return JS_NewString(js, "");
 
     char loc_buf[32] = {};
     EtchStr loc = inlay_ui_effective_locale(s, loc_buf);
+    bool used_default_locale = true;
     InlayDateFormatDesc d = inlay_date_format_desc_default();
     if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
         peek_str_prop(s, argv[1], "locale", [&](const char* c, size_t n) noexcept {
             const uint32_t nl = inlay_i18n_normalize_locale(EtchStr{c, static_cast<uint32_t>(n), false}, loc_buf);
-            if (nl > 0u) loc = EtchStr{loc_buf, nl, false};
+            if (nl > 0u) {
+                loc = EtchStr{loc_buf, nl, false};
+                used_default_locale = false;
+            }
             return nl > 0u;
         });
         bool has_date = false;
@@ -2433,6 +2463,11 @@ static JSValue js_format_date(JSContext* js, JSValueConst, int argc, JSValueCons
             }
             return true;
         });
+    }
+    if (used_default_locale) {
+        char snap_lbuf[32] = {};
+        const PrefsSnapshot snap = sample_system_prefs(s, snap_lbuf, nullptr);
+        record_prefs_read(s, kReadsPrefsLocale, snap);
     }
     char out[256] = {};
     const uint32_t len = inlay_format_date(loc, static_cast<int64_t>(ms_f), &d, out, sizeof(out));
@@ -3409,11 +3444,6 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function encodeTerminalKey(k: number, m?: number, a?: boolean): string; function encodeTerminalMouseSgr(b: number, c: number, r: number, m: number, p: boolean, mv: boolean): string;\n"
         "  function pushFocusRestorePoint(): boolean; function popFocusRestorePoint(): number; function setUiZoom(z: number): number; function getUiZoom(): number;\n"
         "  const Canvas: ((p?: CanvasProps, ...c: _N[]) => _N) & { Line: string; Polyline: string; Area: string; Bezier: string; Path: string; Polygon: string; Ring: string; Rect: string; Circle: string; Text: string; Icon: string };\n"
-        "}\n"
-        "\n"
-        "declare module \"*.json\" {\n"
-        "  const value: Record<string, unknown>;\n"
-        "  export default value;\n"
         "}\n");
 
     if (out_buf && cap > 0u) {

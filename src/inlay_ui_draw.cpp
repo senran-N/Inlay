@@ -5524,13 +5524,30 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (!has_live_value) {
                 aov.value_text = inlay_ui_frame_text(s, adesc);
                 aov.has_value_text = true;
-            } else if (albl.length > 0u) {
-                const uint32_t comb_len = albl.length + 3u + adesc.length;
-                if (auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, comb_len, 1u))) {
-                    std::memcpy(buf, albl.chars, albl.length);
-                    std::memcpy(buf + albl.length, " - ", 3u);
-                    std::memcpy(buf + albl.length + 3u, adesc.chars, adesc.length);
-                    aov.label = {buf, comb_len, false};
+            } else {
+                EtchStr base_lbl = albl;
+                if (base_lbl.length == 0u) {
+                    if (n.text.length > 0u && n.kind != INLAY_UI_INPUT && n.kind != INLAY_UI_CODE_EDITOR) {
+                        base_lbl = n.text;
+                    } else if (cold && cold->label_str.len > 0u) {
+                        base_lbl = inlay_ui_slice(s, cold->label_str);
+                    } else if (cold && cold->placeholder.len > 0u) {
+                        base_lbl = inlay_ui_slice(s, cold->placeholder);
+                    } else if (extra->field_name.len > 0u) {
+                        base_lbl = inlay_ui_slice(s, extra->field_name);
+                    }
+                }
+                if (base_lbl.length > 0u) {
+                    const uint32_t comb_len = base_lbl.length + 3u + adesc.length;
+                    if (auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, comb_len, 1u))) {
+                        std::memcpy(buf, base_lbl.chars, base_lbl.length);
+                        std::memcpy(buf + base_lbl.length, " - ", 3u);
+                        std::memcpy(buf + base_lbl.length + 3u, adesc.chars, adesc.length);
+                        aov.label = {buf, comb_len, false};
+                        aov.has_label = true;
+                    }
+                } else {
+                    aov.label = inlay_ui_frame_text(s, adesc);
                     aov.has_label = true;
                 }
             }

@@ -3239,20 +3239,12 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
         if (own_cold->dir_override == 1u) is_rtl = false;
         else if (own_cold->dir_override == 2u) is_rtl = true;
     }
-    const auto note_dir_cls = [&]() noexcept {
-        auto* e = inlay_ui_ext(s);
-        e->reads_system_prefs |= kReadsPrefsDir;
-        e->last_layout_dir = inlay_ui_effective_is_rtl(s) ? ETCH_LAYOUT_RTL : ETCH_LAYOUT_LTR;
-    };
-
-    // Bypass cache if node already carries cold state, container width diverges from viewport bucket,
-    // or string exceeds cache cap.
     if (st.cold_idx != INLAY_UI_NONE || cls_len > kClsCacheMaxStrLen || vp_bp != ct_bp) {
         bool saw_responsive = false;
         bool saw_dir = false;
         inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, is_rtl, &saw_responsive, &saw_dir);
         if (saw_responsive) inlay_ui_note_responsive_cls(s);
-        if (saw_dir) note_dir_cls();
+        if (saw_dir) inlay_ui_note_dir_cls(s);
         return;
     }
 
@@ -3283,7 +3275,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
                     inlay_ui_note_responsive_cls(s);
                 }
                 if ((e.dir_flags & 0x02u) != 0u) {
-                    note_dir_cls();
+                    inlay_ui_note_dir_cls(s);
                 }
                 if ((e.key_flags & 0x04u) != 0u) {
                     ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
@@ -3302,7 +3294,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     bool saw_dir = false;
     inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, is_rtl, &saw_responsive, &saw_dir);
     if (saw_responsive) inlay_ui_note_responsive_cls(s);
-    if (saw_dir) note_dir_cls();
+    if (saw_dir) inlay_ui_note_dir_cls(s);
     if (JS_HasException(s->js) || s->tree.shadow_pool_count != prev_shadows ||
         s->tree.gradient_pool_count != prev_grads || s->tree.grid_track_count != prev_grid_tracks) {
         return;

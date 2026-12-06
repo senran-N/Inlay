@@ -1687,6 +1687,7 @@ struct RebuildTreePools {
     uint32_t boundary_root_count;
     TextSlice cur_eb_key;
     uint32_t responsive_cls_hits;
+    uint32_t dir_cls_hits;
     bool uses_responsive_cls;
 };
 
@@ -1832,7 +1833,8 @@ struct MemoNativeEntry {
     uint8_t bp_bucket;
     bool root_explicit_id;
     bool has_responsive;
-    uint8_t is_rtl;
+    bool uses_dir_cls;
+    uint8_t dir_is_rtl;
     uint8_t* blob;
     size_t blob_bytes;
 };
@@ -2204,6 +2206,7 @@ struct SurfaceStorage {
     bool                  in_canvas_paint;
     InlayUiStringsStorage ui_strings;
     InlayI18n*            i18n;
+    InlayI18n*            host_i18n;
     RegisteredFontFamily* registered_fonts;
     uint32_t              registered_font_count;
     uint32_t              registered_font_cap;
@@ -2239,6 +2242,7 @@ inline void inlay_ui_reset_rebuild_pools(RebuildTreePools& p) noexcept {
     p.cur_eb_key = {};
     p.uses_responsive_cls = false;
     p.responsive_cls_hits = 0u;
+    p.dir_cls_hits = 0u;
 #define INLAY_RESET_POOL(T, ptr, cnt, cap) p.cnt = 0u;
     INLAY_FOR_EACH_REBUILD_AUX_POOL(INLAY_RESET_POOL)
 #undef INLAY_RESET_POOL
@@ -2497,6 +2501,25 @@ void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, c
                                   bool use_layer, WidgetEvents* events);
 
 void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
+inline void inlay_ui_note_dir_cls(InlaySurface* s) noexcept {
+    if (!s) return;
+    ++s->tree.dir_cls_hits;
+    auto* e = inlay_ui_ext(s);
+    e->reads_system_prefs |= kReadsPrefsDir;
+    e->last_layout_dir = inlay_ui_effective_is_rtl(s) ? ETCH_LAYOUT_RTL : ETCH_LAYOUT_LTR;
+}
+inline void inlay_ui_clear_memo_cache(InlaySurface* s) noexcept {
+    if (!s) return;
+    auto* e = inlay_ui_ext(s);
+    if (e->memo_cache) {
+        for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
+            SDL_free(e->memo_cache[i].blob);
+            e->memo_cache[i] = {};
+        }
+    }
+    e->memo_cache_clock = 0u;
+    e->memo_cache_bytes = 0u;
+}
 void inlay_ui_record_container_width(InlaySurface* s, uint32_t path_id, float width_px) noexcept;
 TextSlice inlay_ui_copy_text_slice(InlaySurface* s, JSValueConst value);
 EtchStr inlay_ui_copy_text(InlaySurface* s, JSValueConst value);

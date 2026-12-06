@@ -112,6 +112,25 @@ PluralRuleKind find_plural_rule(EtchStr locale) noexcept {
         if (c == '-' || c == '_') break;
         lang[len++] = ascii_lower(c);
     }
+    if (ascii_eq_lit(lang, len, "pt")) {
+        uint32_t pos = len;
+        while (pos < locale.length) {
+            if (locale.chars[pos] == '-' || locale.chars[pos] == '_') {
+                ++pos;
+                continue;
+            }
+            const uint32_t seg_start = pos;
+            while (pos < locale.length && locale.chars[pos] != '-' && locale.chars[pos] != '_') ++pos;
+            const uint32_t seg_len = pos - seg_start;
+            if (seg_len == 1u) break;
+            if (seg_len == 2u &&
+                ascii_lower(locale.chars[seg_start]) == 'p' &&
+                ascii_lower(locale.chars[seg_start + 1u]) == 't') {
+                return PluralRuleKind::OneI1;
+            }
+        }
+        return PluralRuleKind::One01;
+    }
     for (const auto& r : kPluralRules) {
         if (ascii_eq_lit(lang, len, r.lang)) return r.kind;
     }
@@ -447,7 +466,11 @@ const I18nEntry* resolve_entry_chain(const InlayI18n* i18n, EtchStr key,
             while (dash > 0u && cur[dash - 1u] != '-') --dash;
             if (dash <= 1u) break;
             len = dash - 1u;
+            while (len >= 2u && cur[len - 2u] == '-') {
+                len -= 2u;
+            }
             cur[len] = '\0';
+            if (len == 0u) break;
         }
         return nullptr;
     };
@@ -637,16 +660,16 @@ void resolve_fraction_bounds(const InlayNumberFormatDesc& d, uint8_t currency_de
 }
 
 // Formats finite double as canonical C decimal string and returns actual fractional digit count in [min_f, max_f].
-uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[128], uint32_t* out_frac) noexcept {
+uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[384], uint32_t* out_frac) noexcept {
     if (v == 0.0) v = 0.0;
-    int n = std::snprintf(out, 128u, "%.*f", max_f, v);
+    int n = std::snprintf(out, 384u, "%.*f", max_f, v);
     if (n <= 0) {
         out[0] = '0';
         out[1] = '\0';
         *out_frac = 0u;
         return 1u;
     }
-    uint32_t len = static_cast<uint32_t>(n < 127 ? n : 127);
+    uint32_t len = static_cast<uint32_t>(n < 383 ? n : 383);
     out[len] = '\0';
     int dot_pos = -1;
     for (uint32_t i = 0u; i < len; ++i) {
@@ -890,6 +913,10 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
             ++i; // consume '-' or '_'
             if (i >= e) return 0u; // trailing separator
         }
+    }
+    // Strip any dangling 1-character BCP-47 extension singleton (e.g. en-u -> en, zh-Hans-t -> zh-Hans).
+    while (oi >= 2u && out[oi - 2u] == '-') {
+        oi -= 2u;
     }
     out[oi] = '\0';
     return oi;
@@ -1256,13 +1283,27 @@ INLAY_API bool inlay_i18n_load_json(InlayI18n* i18n, EtchStr locale, EtchStr jso
         }
         ++i18n->locale_count;
     } else {
-        for (uint32_t i = 0u; i < stage.count; ++i) {
-            if (!catalog_upsert(*cat, stage.entries[i].key, stage.entries[i].key_len,
-                                stage.entries[i].value, stage.entries[i].val_len, true)) {
-                stage.destroy();
-                return false;
-            }
+        // Transactional merge: stage combined catalog before replacing live entries.
+        I18nLocaleCatalog merged = {};
+        std::memcpy(merged.tag, cat->tag, sizeof(merged.tag));
+        merged.tag_len = cat->tag_len;
+        merged.tag_hash = cat->tag_hash;
+        bool merge_ok = true;
+        for (uint32_t i = 0u; merge_ok && i < cat->entry_count; ++i) {
+            merge_ok = catalog_upsert(merged, cat->entries[i].key, cat->entries[i].key_len,
+                                      cat->entries[i].value, cat->entries[i].val_len, true);
         }
+        for (uint32_t i = 0u; merge_ok && i < stage.count; ++i) {
+            merge_ok = catalog_upsert(merged, stage.entries[i].key, stage.entries[i].key_len,
+                                      stage.entries[i].value, stage.entries[i].val_len, true);
+        }
+        if (!merge_ok) {
+            catalog_destroy(merged);
+            stage.destroy();
+            return false;
+        }
+        catalog_destroy(*cat);
+        *cat = merged;
     }
 
     stage.destroy();
@@ -1362,11 +1403,49 @@ INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double 
             if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
             return INLAY_PLURAL_MANY;
 
-        case PluralRuleKind::SouthSlavic:
-            if (!is_int) return INLAY_PLURAL_OTHER;
-            if (mod10 == 1ull && mod100 != 11ull) return INLAY_PLURAL_ONE;
-            if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
+        case PluralRuleKind::SouthSlavic: {
+            if (is_int) {
+                if (mod10 == 1ull && mod100 != 11ull) return INLAY_PLURAL_ONE;
+                if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
+                return INLAY_PLURAL_OTHER;
+            }
+            char fbuf[64] = {};
+            const int fn = std::snprintf(fbuf, sizeof(fbuf), "%.15g", n);
+            if (fn <= 0) return INLAY_PLURAL_OTHER;
+            const uint32_t flen = static_cast<uint32_t>(fn < 63 ? fn : 63);
+            uint32_t exp_pos = flen;
+            for (uint32_t k = 0u; k < flen; ++k) {
+                if (fbuf[k] == 'e' || fbuf[k] == 'E') { exp_pos = k; break; }
+            }
+            uint32_t start = 0u;
+            if (exp_pos == flen) {
+                uint32_t dot = flen;
+                for (uint32_t k = 0u; k < flen; ++k) {
+                    if (fbuf[k] == '.' || fbuf[k] == ',') { dot = k; break; }
+                }
+                if (dot >= flen) {
+                    if (mod10 == 1ull && mod100 != 11ull) return INLAY_PLURAL_ONE;
+                    if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
+                    return INLAY_PLURAL_OTHER;
+                }
+                start = dot + 1u;
+            }
+            uint32_t end = exp_pos;
+            while (end > start && fbuf[end - 1u] == '0') --end;
+            uint32_t d1 = 0u, d2 = 0u, digits = 0u;
+            for (uint32_t k = start; k < end; ++k) {
+                if (fbuf[k] >= '0' && fbuf[k] <= '9') {
+                    d2 = d1;
+                    d1 = static_cast<uint32_t>(fbuf[k] - '0');
+                    ++digits;
+                }
+            }
+            if (digits == 0u) return INLAY_PLURAL_OTHER;
+            const uint32_t f_mod100 = (digits >= 2u ? d2 * 10u : 0u) + d1;
+            if (d1 == 1u && f_mod100 != 11u) return INLAY_PLURAL_ONE;
+            if (d1 >= 2u && d1 <= 4u && (f_mod100 < 12u || f_mod100 > 14u)) return INLAY_PLURAL_FEW;
             return INLAY_PLURAL_OTHER;
+        }
 
         case PluralRuleKind::Polish:
             if (!is_int) return INLAY_PLURAL_OTHER;
@@ -1455,10 +1534,10 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
 
 #if defined(_WIN32)
     const double scaled = (d.style == INLAY_NUMBER_PERCENT) ? (value * 100.0) : value;
-    char raw[128] = {};
+    char raw[384] = {};
     uint32_t actual_frac = 0u;
     const uint32_t raw_len = format_canonical_decimal(scaled, min_f, max_f, raw, &actual_frac);
-    wchar_t wraw[128] = {};
+    wchar_t wraw[384] = {};
     for (uint32_t i = 0u; i < raw_len; ++i) wraw[i] = static_cast<wchar_t>(raw[i]);
     wraw[raw_len] = L'\0';
 
@@ -1476,7 +1555,7 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
     GetLocaleInfoEx(wloc, LOCALE_ILZERO | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&lzero), sizeof(lzero) / sizeof(wchar_t));
     GetLocaleInfoEx(wloc, LOCALE_INEGNUMBER | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&neg_ord), sizeof(neg_ord) / sizeof(wchar_t));
 
-    wchar_t wout[256] = {};
+    wchar_t wout[512] = {};
     if (d.style == INLAY_NUMBER_CURRENCY) {
         wchar_t wcdec[16] = {};
         wchar_t wcthou[16] = {};
@@ -1503,7 +1582,7 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
         cfmt.NegativeOrder = neg_curr;
         cfmt.PositiveOrder = pos_curr;
         cfmt.lpCurrencySymbol = wcsym;
-        if (GetCurrencyFormatEx(wloc, 0u, wraw, &cfmt, wout, 256) > 0) {
+        if (GetCurrencyFormatEx(wloc, 0u, wraw, &cfmt, wout, 512) > 0) {
             win_wide_to_utf8_buf(wout, tb);
             return tb.finish();
         }
@@ -1515,7 +1594,7 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
         nfmt.lpDecimalSep = wdec;
         nfmt.lpThousandSep = wthou;
         nfmt.NegativeOrder = neg_ord;
-        if (GetNumberFormatEx(wloc, 0u, wraw, &nfmt, wout, 256) > 0) {
+        if (GetNumberFormatEx(wloc, 0u, wraw, &nfmt, wout, 512) > 0) {
             win_wide_to_utf8_buf(wout, tb);
             if (d.style == INLAY_NUMBER_PERCENT) tb.write_char('%');
             return tb.finish();
@@ -1556,7 +1635,7 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
 
 #else
     const double scaled = (d.style == INLAY_NUMBER_PERCENT) ? (value * 100.0) : value;
-    char raw[128] = {};
+    char raw[384] = {};
     uint32_t actual_frac = 0u;
     const uint32_t raw_len = format_canonical_decimal(scaled, min_f, max_f, raw, &actual_frac);
     (void)actual_frac;
@@ -1819,7 +1898,12 @@ INLAY_API bool inlay_surface_load_locale_json(InlaySurface* surface, EtchStr loc
         if (!e->i18n) return false;
         inlay_ui_sync_surface_i18n_locale(surface);
     }
+    if (!e->host_i18n) {
+        e->host_i18n = inlay_i18n_create();
+        if (!e->host_i18n) return false;
+    }
     if (!inlay_i18n_load_json(e->i18n, locale, json_utf8)) return false;
+    if (!inlay_i18n_load_json(e->host_i18n, locale, json_utf8)) return false;
     e->i18n_dirty = true;
     if (surface->etch) etch_request_redraw(surface->etch);
     return true;
@@ -1837,6 +1921,9 @@ INLAY_API bool inlay_surface_set_locale(InlaySurface* surface, EtchStr locale) {
     char norm[32] = {};
     const uint32_t nlen = inlay_i18n_normalize_locale(locale, norm);
     if (nlen == 0u) return false;
+    char cur_buf[32] = {};
+    const EtchStr cur_eff = inlay_ui_effective_locale(surface, cur_buf);
+    const bool already_same = (cur_eff.length == nlen && std::memcmp(cur_eff.chars, norm, nlen) == 0);
     auto* e = inlay_ui_ext(surface);
     if (!e->i18n) {
         e->i18n = inlay_i18n_create();
@@ -1844,6 +1931,7 @@ INLAY_API bool inlay_surface_set_locale(InlaySurface* surface, EtchStr locale) {
     }
     const EtchStr norm_str{norm, nlen, false};
     if (!inlay_i18n_set_locale(e->i18n, norm_str)) return false;
+    if (already_same) return true;
     if (surface->etch) {
         etch_set_locale(surface->etch, norm_str);
         etch_request_redraw(surface->etch);
@@ -1883,7 +1971,10 @@ INLAY_API bool inlay_surface_register_font(InlaySurface* surface, EtchStr family
     auto* e = inlay_ui_ext(surface);
     for (uint32_t i = 0u; i < e->registered_font_count; ++i) {
         if (ascii_ieq_str(family.chars, family.length, e->registered_fonts[i].name)) {
+            if (e->registered_fonts[i].font_id == etch_font_id) return true;
             e->registered_fonts[i].font_id = etch_font_id;
+            inlay_ui_clear_memo_cache(surface);
+            if (surface->loaded) e->i18n_dirty = true;
             if (surface->etch) etch_request_redraw(surface->etch);
             return true;
         }
@@ -1897,6 +1988,8 @@ INLAY_API bool inlay_surface_register_font(InlaySurface* surface, EtchStr family
     std::memcpy(dst.name, family.chars, family.length);
     dst.name[family.length] = '\0';
     dst.font_id = etch_font_id;
+    inlay_ui_clear_memo_cache(surface);
+    if (surface->loaded) e->i18n_dirty = true;
     if (surface->etch) etch_request_redraw(surface->etch);
     return true;
 #else
