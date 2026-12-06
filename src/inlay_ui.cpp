@@ -5660,7 +5660,6 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     SDL_free(s->slots);
     SDL_free(s->content);
     SDL_free(s->terminals);
-    SDL_free(s->streams);
     SDL_free(storage->command_names);
     for (uint32_t i = 0u; i < storage->ls_count; ++i) {
         SDL_free(storage->ls_entries[i].key);
@@ -5775,21 +5774,6 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         inlay_surface_poll_hmr(s);
     }
     if (s->pending_state && s->loaded && !s->stats.has_error) run_update(s, {}, {});
-
-    // Reactive bound InlayStream change detection (auto-rebuilds when host appends stream items).
-    if (s->stream_count > 0u && s->loaded && !s->stats.has_error) {
-        bool stream_changed = false;
-        for (uint32_t si = 0u; si < s->stream_count; ++si) {
-            auto& sb = s->streams[si];
-            if (!sb.stream || sb.last_seen_cursor == UINT64_MAX) continue;
-            const uint64_t cur = inlay_stream_cursor(sb.stream);
-            if (cur != sb.last_seen_cursor) {
-                sb.last_seen_cursor = cur;
-                stream_changed = true;
-            }
-        }
-        if (stream_changed) run_update(s, {}, {});
-    }
 
     // Async native file/folder/save dialog completion bridge.
     if (s->loaded && !s->stats.has_error) {
@@ -6132,7 +6116,6 @@ INLAY_API bool inlay_surface_bind_document(InlaySurface*, EtchStr, InlayDoc*) { 
 INLAY_API bool inlay_surface_bind_text_buffer(InlaySurface*, EtchStr, EtchTextBuffer*) { return false; }
 INLAY_API bool inlay_surface_bind_terminal(InlaySurface*, EtchStr, InlayTerminalReadFn, void*) { return false; }
 INLAY_API bool inlay_surface_bind_portal(InlaySurface*, EtchStr, InlayPortal*) { return false; }
-INLAY_API bool inlay_surface_bind_stream(InlaySurface*, EtchStr, InlayStream*) { return false; }
 INLAY_API void inlay_surface_set_console_callback(InlaySurface*, InlayConsoleFn, void*) {}
 INLAY_API void inlay_surface_set_storage_hooks(InlaySurface*, InlayStorageGetFn, InlayStorageSetFn, InlayStorageRemoveFn, void*) {}
 INLAY_API void inlay_surface_set_code_tokenizer(InlaySurface*, EtchSyntaxTokenizeFn, void*) {}

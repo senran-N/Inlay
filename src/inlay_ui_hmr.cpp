@@ -1455,9 +1455,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     st->terminals = s->terminals;
     st->terminal_count = s->terminal_count;
     st->terminal_cap = s->terminal_cap;
-    st->streams = s->streams;
-    st->stream_count = s->stream_count;
-    st->stream_cap = s->stream_cap;
     staged->modules = bundle ? bundle->modules : live_ext->modules;
     staged->module_count = bundle ? bundle->count : live_ext->module_count;
     staged->module_cap = bundle ? bundle->cap : live_ext->module_cap;
@@ -1507,9 +1504,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         st->terminals = nullptr;
         st->terminal_count = 0u;
         st->terminal_cap = 0u;
-        st->streams = nullptr;
-        st->stream_count = 0u;
-        st->stream_cap = 0u;
         staged->modules = nullptr;
         staged->module_count = 0u;
         staged->module_cap = 0u;

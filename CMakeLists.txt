@@ -33,7 +33,7 @@ function(inlay_cpp target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
  endif()
 endfunction()
-add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_stream.cpp src/inlay_genui.cpp src/inlay_tokens.cpp src/inlay_image_loader.cpp)
+add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp)
 add_library(Inlay::inlay ALIAS inlay)
 inlay_cpp(inlay)
 target_include_directories(inlay PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -113,8 +113,8 @@ set(_inlay_ui_header_deps
  "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_ui_widgets_internal.h")
 set_source_files_properties(
  src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp
- src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_stream.cpp src/inlay_genui.cpp
- src/inlay_tokens.cpp src/inlay_image_loader.cpp src/inlay_portal.cpp src/inlay_portal_webview2.cpp
+ src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp
+ src/inlay_portal.cpp src/inlay_portal_webview2.cpp
  PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps}")
 set_source_files_properties(
  src/inlay_model.cpp src/inlay_ui.cpp src/inlay_ui_inspector.cpp

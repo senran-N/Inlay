@@ -1209,66 +1209,6 @@ JSValue js_pop_command_scope(JSContext* js, JSValueConst, int, JSValueConst*) {
     return change_command_scope(s, 0u);
 }
 
-struct StreamCursorEffect {
-    InlayStream* stream;
-    uint32_t index;
-    uint64_t cursor;
-};
-
-void apply_stream_cursor(InlaySurface* live, const StreamCursorEffect& effect) {
-    if (effect.index >= live->stream_count) return;
-    auto& binding = live->streams[effect.index];
-    if (binding.stream == effect.stream) binding.last_seen_cursor = effect.cursor;
-}
-
-JSValue js_read_stream(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    if (!s || argc < 1 || !JS_IsString(argv[0])) return JS_NULL;
-    size_t nlen = 0u;
-    const char* name = JS_ToCStringLen(js, &nlen, argv[0]);
-    if (!name) return JS_EXCEPTION;
-    StreamBinding* found = nullptr;
-    for (uint32_t i = 0u; i < s->stream_count; ++i) {
-        if (inlay_ui_str_eq(name, nlen, s->streams[i].name)) {
-            found = &s->streams[i];
-            break;
-        }
-    }
-    JS_FreeCString(js, name);
-    if (!found || !found->stream) return JS_NULL;
-    bool has_since = false;
-    uint64_t since = 0u;
-    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
-        double dv = 0.0;
-        if (JS_ToFloat64(js, &dv, argv[1]) == 0 && std::isfinite(dv) && dv >= 0.0) {
-            since = static_cast<uint64_t>(dv);
-            has_since = true;
-        }
-    }
-    const uint32_t need = has_since
-        ? inlay_stream_export_since_json(found->stream, since, nullptr, 0u)
-        : inlay_stream_export_json(found->stream, nullptr, 0u);
-    auto* buf = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
-    if (!buf) return JS_ThrowOutOfMemory(js);
-    if (has_since) inlay_stream_export_since_json(found->stream, since, buf, need + 1u);
-    else inlay_stream_export_json(found->stream, buf, need + 1u);
-    buf[need] = '\0';
-    const uint64_t cursor = inlay_stream_cursor(found->stream);
-    if (ext(s)->host_surface) {
-        auto* effect = stage_effect<StreamCursorEffect, apply_stream_cursor>(s);
-        if (!effect) {
-            SDL_free(buf);
-            return JS_EXCEPTION;
-        }
-        *effect = {found->stream, static_cast<uint32_t>(found - s->streams), cursor};
-    } else {
-        found->last_seen_cursor = cursor;
-    }
-    const JSValue parsed = JS_ParseJSON(js, buf, need, "<stream>");
-    SDL_free(buf);
-    return parsed;
-}
-
 JSValue js_save_dock_layout(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewString(js, "");
@@ -2066,8 +2006,6 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                       JS_NewCFunction(s->js, js_push_command_scope, "pushCommandScope", 1));
     JS_SetPropertyStr(s->js, global, "popCommandScope",
                       JS_NewCFunction(s->js, js_pop_command_scope, "popCommandScope", 0));
-    JS_SetPropertyStr(s->js, global, "readStream",
-                      JS_NewCFunction(s->js, js_read_stream, "readStream", 2));
     JS_SetPropertyStr(s->js, global, "saveDockLayout",
                       JS_NewCFunction(s->js, js_save_dock_layout, "saveDockLayout", 1));
     JS_SetPropertyStr(s->js, global, "loadDockLayout",
@@ -2431,16 +2369,6 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         }
     }
     w.put(";\n");
-    w.put("export type StreamName = ");
-    if (s->stream_count == 0u) {
-        w.put("never");
-    } else {
-        for (uint32_t i = 0u; i < s->stream_count; ++i) {
-            if (i > 0u) w.put(" | ");
-            w.put_ts_str(s->streams[i].name);
-        }
-    }
-    w.put(";\n");
 
     w.put(
         "\n"
@@ -2579,7 +2507,6 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "declare function dispatchCommand(id: string|number): boolean;\n"
         "declare function pushCommandScope(id: string|number): void;\n"
         "declare function popCommandScope(): void;\n"
-        "declare function readStream(name: StreamName, sinceCursor?: number): { cursor: number; items: unknown[] } | null;\n"
         "declare function saveDockLayout(id: string|number): string;\n"
         "declare function loadDockLayout(id: string|number, json: string): boolean;\n"
         "declare function detachDockPane(dockId: string|number, paneId: string|number): boolean;\n"
@@ -2766,7 +2693,6 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function clipboardWrite(text: string): boolean; function clipboardRead(): string; function clipboardReadImage(): { mime: string; sizeBytes: number; base64: string } | null;\n"
         "  function fuzzyMatch(p: string, c: string): { matched: boolean; score: number; positions: number[] }; function openUrl(u: string): boolean;\n"
         "  function notifyDesktop(t: string, b?: string, o?: { tag?: number; silent?: boolean }): boolean;\n"
-        "  function readStream(n: StreamName, c?: number): { cursor: number; items: unknown[] } | null;\n"
         "  function saveDockLayout(id: string|number): string; function loadDockLayout(id: string|number, j: string): boolean; function detachDockPane(d: string|number, p: string|number): boolean;\n"
         "  function encodeTerminalKey(k: number, m?: number, a?: boolean): string; function encodeTerminalMouseSgr(b: number, c: number, r: number, m: number, p: boolean, mv: boolean): string;\n"
         "  function pushFocusRestorePoint(): boolean; function popFocusRestorePoint(): number; function setUiZoom(z: number): number; function getUiZoom(): number;\n"
@@ -2825,39 +2751,6 @@ INLAY_API bool inlay_surface_bind_terminal(InlaySurface* s, EtchStr name, InlayT
 INLAY_API bool inlay_surface_bind_portal(InlaySurface* s, EtchStr name, InlayPortal* portal) {
     if (portal && (!s || inlay_portal_context(portal) != s->etch)) return false;
     return bind_content(s, name, INLAY_UI_PORTAL, portal);
-}
-
-INLAY_API bool inlay_surface_bind_stream(InlaySurface* s, EtchStr name, InlayStream* stream) {
-    if (!s || s->running || s->drawing || !name.chars || !name.length ||
-        name.length >= sizeof(StreamBinding::name) || std::memchr(name.chars, 0, name.length)) {
-        return false;
-    }
-    uint32_t found = s->stream_count;
-    for (uint32_t i = 0u; i < s->stream_count; ++i) {
-        if (inlay_ui_equal(name, s->streams[i].name)) {
-            found = i;
-            break;
-        }
-    }
-    if (!stream) {
-        if (found < s->stream_count) {
-            s->streams[found] = s->streams[--s->stream_count];
-            etch_request_redraw(s->etch);
-        }
-        return true;
-    }
-    if (found == s->stream_count) {
-        if (!inlay_grow_pod(s->streams, s->stream_cap, s->stream_count + 1u, 4u, 64u)) return false;
-        ++s->stream_count;
-    }
-    auto& dst = s->streams[found];
-    dst = {};
-    std::memcpy(dst.name, name.chars, name.length);
-    dst.name[name.length] = '\0';
-    dst.stream = stream;
-    dst.last_seen_cursor = UINT64_MAX;
-    etch_request_redraw(s->etch);
-    return true;
 }
 
 INLAY_API void inlay_surface_set_console_callback(InlaySurface* s, InlayConsoleFn fn, void* user_data) {

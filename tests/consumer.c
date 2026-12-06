@@ -131,7 +131,6 @@ int main(void) {
      inlay_portal_capture_preview_rgba(NULL,NULL,0u,0u))return 1;
   (void)inlay_surface_bind_terminal(NULL,ETCH_STR_LIT("t"),NULL,NULL);
   (void)inlay_surface_bind_portal(NULL,ETCH_STR_LIT("p"),NULL);
-  (void)inlay_surface_bind_stream(NULL,ETCH_STR_LIT("s"),NULL);
   inlay_surface_set_console_callback(NULL,NULL,NULL);
   inlay_surface_set_storage_hooks(NULL,NULL,NULL,NULL,NULL);
   inlay_surface_set_code_tokenizer(NULL,NULL,NULL);
@@ -278,58 +277,6 @@ int main(void) {
      act_pol.permission!=INLAY_ACTION_READ || act_pol.require_approval)return 1;
   char dts_null[64];
   (void)inlay_surface_export_dts(NULL,dts_null,(uint32_t)sizeof(dts_null));
- }
- /* Structured AI stream C99 ABI smoke */
- {
-  InlayStream* stream=inlay_stream_create();
-  if(!stream)return 1;
-  inlay_stream_set_max_bytes(stream,65536u);
-  InlayStreamItem item={0};
-  item.id=101u;
-  item.message_id=1u;
-  item.role=INLAY_STREAM_ROLE_ASSISTANT;
-  item.kind=INLAY_STREAM_ITEM_MARKDOWN;
-  item.status=INLAY_STREAM_STATUS_RUNNING;
-  item.progress=0.5f;
-  item.title=ETCH_STR_LIT("Reply");
-  item.body=ETCH_STR_LIT("Hello");
-  item.metadata_json=ETCH_STR_LIT("{\"src\":\"c99\"}");
-  if(!inlay_stream_upsert(stream,&item) || inlay_stream_count(stream)!=1u)return 1;
-  const uint64_t cur0=inlay_stream_cursor(stream);
-  if(!inlay_stream_append_body(stream,101u,ETCH_STR_LIT(" world")) ||
-     inlay_stream_cursor(stream)<=cur0)return 1;
-  char stream_json[512];
-  const uint32_t sj_len=inlay_stream_export_json(stream,stream_json,(uint32_t)sizeof(stream_json));
-  if(sj_len==0u || strstr(stream_json,"Hello world")==NULL)return 1;
-  char delta_json[512];
-  const uint32_t dj_len=inlay_stream_export_since_json(stream,cur0,delta_json,(uint32_t)sizeof(delta_json));
-  if(dj_len==0u || strstr(delta_json,"Hello world")==NULL)return 1;
-  inlay_stream_destroy(stream);
- }
- /* Generative UI JSON schema validator & action lister C99 ABI smoke */
- {
-  InlayGenUiValidation gv={0};
-  if(inlay_genui_validate_json(ETCH_STR_LIT("{invalid"),1u,&gv) || gv.valid)return 1;
-  const EtchStr spec=ETCH_STR_LIT("{\"type\":\"card\",\"children\":[{\"type\":\"button\",\"label\":\"Go\",\"action\":\"run\"}]}");
-  (void)inlay_genui_validate_json(spec,1u,&gv);
-  char actions_buf[256];
-  actions_buf[0]='\0';
-  (void)inlay_genui_list_actions(spec,actions_buf,(uint32_t)sizeof(actions_buf));
- }
- /* Design Tokens Format (DTCG JSON) theme export/import C99 ABI smoke */
- {
-  const EtchTheme src_theme=etch_theme_dark();
-  char dtcg_buf[16384];
-  const uint32_t dtcg_len=inlay_tokens_export_theme(&src_theme,dtcg_buf,(uint32_t)sizeof(dtcg_buf));
-  if(dtcg_len==0u || dtcg_len>=(uint32_t)sizeof(dtcg_buf))return 1;
-  EtchStr exported_dtcg={0};
-  exported_dtcg.chars=dtcg_buf;
-  exported_dtcg.length=dtcg_len;
-  exported_dtcg.is_static=false;
-  EtchTheme imported_theme={0};
-  if(!inlay_tokens_import_theme(exported_dtcg,true,&imported_theme))return 1;
-  EtchTheme bad_theme={0};
-  if(inlay_tokens_import_theme(ETCH_STR_LIT("{invalid"),true,&bad_theme))return 1;
  }
  /* Host-owned virtual model C99 ABI smoke */
  {
@@ -495,20 +442,13 @@ int main(void) {
  const bool dashed=graph.valid && graph.edge_count==1 && graph.edges[0].dashed && graph.edges[0].label.length==5 &&
                    graph.scale==1.0f && graph.natural_width==graph.width &&
                    state_g.valid && state_g.node_count==3 && state_g.edge_count==2;
- char diag_svg[8192];
- const uint32_t diag_svg_len=inlay_diagram_export_svg(ETCH_STR_LIT("flowchart LR\nA --> B"),&diagram,diag_svg,(uint32_t)sizeof(diag_svg));
- char math_svg[8192];
- const uint32_t math_svg_len=inlay_math_export_svg(ETCH_STR_LIT("\\frac{a+b}{c}"),&math,math_svg,(uint32_t)sizeof(math_svg));
- char math_ml[4096];
- const uint32_t math_ml_len=inlay_math_export_mathml(ETCH_STR_LIT("\\frac{a+b}{c}"),math_ml,(uint32_t)sizeof(math_ml));
+ const InlayMathResult mres=inlay_measure_math(ETCH_STR_LIT("\\frac{a+b}{c}"),math.font_size_px);
  etch_end_frame(ctx);
  if(bad_res.total_rows!=0 || !dashed || legacy_res.total_rows!=7 ||
     !legacy_graph.valid || legacy_graph.scale!=1.0f ||
     !fit_graph.valid || fit_graph.scale>=1.0f || fit_graph.width>220.5f ||
     fit_graph.natural_width<=220.0f ||
-    diag_svg_len==0u || strstr(diag_svg,"<svg")==NULL ||
-    math_svg_len==0u || strstr(math_svg,"<svg")==NULL ||
-    math_ml_len==0u || strstr(math_ml,"<math")==NULL)return 1;
+    !mres.valid || mres.width<=0.0f)return 1;
  /* Doc HTML export, outline, multi-match find & Mermaid diagram cache stats C99 ABI smoke */
  {
   char html_buf[4096];

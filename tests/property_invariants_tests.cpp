@@ -16,9 +16,7 @@
 //   - e6398e2: Passive layout hitboxes, stopPropagation on disabled boxes
 //   - 5c49f06, d5b7a88: Terminal ANSI incremental chunk equivalence
 //   - Portal input cancel/pointer_down, go_back policy check, load_html title/favicon reset
-//   - DTCG theme export/import roundtrip & deep path overflow protection
 //   - TeX math non-negative width & Mermaid gantt/timeline/classDiagram invariants
-//   - InlayStream randomized upsert/append/remove/JSON roundtrip
 
 namespace {
 
@@ -315,48 +313,14 @@ bool check_portal_invariants(EtchContext* ctx) noexcept {
     return ok;
 }
 
-bool check_tokens_math_diagram_stream_invariants(EtchContext* ctx) noexcept {
+bool check_math_and_diagram_invariants(EtchContext* ctx) noexcept {
     bool ok = true;
     const auto fail = [&](const char* msg, uint32_t detail = 0u) noexcept {
         std::fprintf(stderr, "inlay core property FAILED [%s] detail=%u\n", msg, detail);
         ok = false;
     };
 
-    // 1. DTCG theme roundtrip + deep path overflow protection (must NOT hijack root color.accent).
-    {
-        EtchTheme src = etch_theme_dark();
-        src.accent = etch_rgba8(0x12, 0x34, 0x56, 0xFF);
-        src.radius_small_px = 7.5f;
-        char json[8192] = {};
-        const uint32_t jlen = inlay_tokens_export_theme(&src, json, sizeof(json));
-        EtchTheme rt = {};
-        if (jlen == 0u || jlen >= sizeof(json) ||
-            !inlay_tokens_import_theme({json, jlen, false}, true, &rt) ||
-            rt.accent.r != 0x12 || rt.accent.g != 0x34 || rt.accent.b != 0x56 ||
-            std::fabs(rt.radius_small_px - 7.5f) > 0.01f) {
-            fail("dtcg_theme_roundtrip");
-        }
-
-        // Deep path >= 192 bytes (4 keys x 50B < 64B key cap) containing nested color.accent MUST NOT overwrite theme.accent!
-        char k1[56], k2[56], k3[56], k4[56];
-        std::memset(k1, 'a', 50u); k1[50] = '\0';
-        std::memset(k2, 'b', 50u); k2[50] = '\0';
-        std::memset(k3, 'c', 50u); k3[50] = '\0';
-        std::memset(k4, 'd', 50u); k4[50] = '\0';
-        char evil[512];
-        const int en = std::snprintf(evil, sizeof(evil),
-            "{\"%s\":{\"%s\":{\"%s\":{\"%s\":{\"color\":{\"accent\":{\"$type\":\"color\",\"$value\":\"#ff00ff\"}}}}}}}",
-            k1, k2, k3, k4);
-        EtchTheme out_t = {};
-        const EtchTheme base_dark = etch_theme_dark();
-        if (en <= 0 || !inlay_tokens_import_theme({evil, static_cast<uint32_t>(en), false}, true, &out_t) ||
-            (out_t.accent.r == 0xFF && out_t.accent.g == 0x00 && out_t.accent.b == 0xFF) ||
-            out_t.accent.r != base_dark.accent.r) {
-            fail("dtcg_deep_path_overflow_hijack");
-        }
-    }
-
-    // 2. TeX math negative spacing must NOT produce negative valid width.
+    // 1. TeX math negative spacing must NOT produce negative valid width.
     {
         EtchFrameDesc fd = etch_frame_desc_default();
         etch_begin_frame(ctx, &fd);
@@ -367,7 +331,7 @@ bool check_tokens_math_diagram_stream_invariants(EtchContext* ctx) noexcept {
         }
     }
 
-    // 3. Mermaid gantt date collision, timeline >32 periods, and unclosed classDiagram '{'.
+    // 2. Mermaid gantt date collision, timeline >32 periods, and unclosed classDiagram '{'.
     {
         EtchFrameDesc fd = etch_frame_desc_default();
         etch_begin_frame(ctx, &fd);
@@ -416,69 +380,6 @@ bool check_tokens_math_diagram_stream_invariants(EtchContext* ctx) noexcept {
             }
         }
         etch_end_frame(ctx);
-    }
-
-    // 4. InlayStream randomized upsert / append / remove / JSON roundtrip.
-    {
-        InlayStream* st = inlay_stream_create();
-        if (!st) return false;
-        PropRng rng{0xF00DCAFE12345678ULL};
-        constexpr uint32_t kSlots = 64u;
-        bool present[kSlots] = {};
-        uint32_t expected_len[kSlots] = {};
-        for (uint32_t step = 0u; step < 300u && ok; ++step) {
-            const uint32_t idx = rng.u32(kSlots);
-            const uint64_t id = static_cast<uint64_t>(idx + 1u);
-            const uint32_t op = rng.u32(10u);
-            if (op < 5u) {
-                char body[32];
-                const uint32_t blen = static_cast<uint32_t>(std::snprintf(body, sizeof(body), "msg_%u", step));
-                InlayStreamItem item = {};
-                item.id = id;
-                item.message_id = id;
-                item.role = INLAY_STREAM_ROLE_ASSISTANT;
-                item.kind = INLAY_STREAM_ITEM_MARKDOWN;
-                item.status = INLAY_STREAM_STATUS_RUNNING;
-                item.body = {body, blen, false};
-                if (!inlay_stream_upsert(st, &item)) { fail("stream_upsert", step); break; }
-                present[idx] = true;
-                expected_len[idx] = blen;
-            } else if (op < 8u && present[idx]) {
-                const EtchStr delta = ETCH_STR_LIT("+\xE4\xB8\xAD");
-                if (!inlay_stream_append_body(st, id, delta)) { fail("stream_append", step); break; }
-                expected_len[idx] += delta.length;
-            } else if (present[idx]) {
-                if (!inlay_stream_remove(st, id)) { fail("stream_remove", step); break; }
-                present[idx] = false;
-                expected_len[idx] = 0u;
-            }
-        }
-        uint32_t want_count = 0u;
-        for (uint32_t i = 0u; i < kSlots; ++i) want_count += present[i];
-        if (inlay_stream_count(st) != want_count) {
-            fail("stream_count_mismatch", inlay_stream_count(st));
-        }
-        for (uint32_t i = 0u; i < kSlots && ok; ++i) {
-            InlayStreamItem got = {};
-            const bool found = inlay_stream_get_by_id(st, static_cast<uint64_t>(i + 1u), &got);
-            if (found != present[i] || (found && got.body.length != expected_len[i])) {
-                fail("stream_item_parity", i);
-                break;
-            }
-        }
-        // JSON export -> import roundtrip.
-        char* json = static_cast<char*>(std::malloc(65536u));
-        if (json) {
-            const uint32_t n = inlay_stream_export_json(st, json, 65536u);
-            InlayStream* rt = inlay_stream_create();
-            if (!rt || n == 0u || n >= 65536u || !inlay_stream_import_json(rt, {json, n, false}) ||
-                inlay_stream_count(rt) != want_count) {
-                fail("stream_json_roundtrip", n);
-            }
-            if (rt) inlay_stream_destroy(rt);
-            std::free(json);
-        }
-        inlay_stream_destroy(st);
     }
 
     return ok;
@@ -641,7 +542,7 @@ int main() {
     bool ok = true;
     ok &= check_markdown_streaming_and_details(ctx);
     ok &= check_portal_invariants(ctx);
-    ok &= check_tokens_math_diagram_stream_invariants(ctx);
+    ok &= check_math_and_diagram_invariants(ctx);
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
     ok &= check_surface_hmr_timers_bubbling_invariants(ctx);
 #endif

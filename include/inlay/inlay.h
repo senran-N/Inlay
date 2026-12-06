@@ -73,12 +73,6 @@ using ModelReadFn=InlayModelReadFn;
 using ModelChangeKind=InlayModelChangeKind;
 using ModelChange=InlayModelChange;
 using DocOutlineEntry=InlayDocOutlineEntry;
-using Stream=InlayStream;
-using StreamRole=InlayStreamRole;
-using StreamItemKind=InlayStreamItemKind;
-using StreamStatus=InlayStreamStatus;
-using StreamItem=InlayStreamItem;
-using GenUiValidation=InlayGenUiValidation;
 using ImageLoader=InlayImageLoader;
 using ImageLoadStatus=InlayImageLoadStatus;
 using ImageLoaderDesc=InlayImageLoaderDesc;
@@ -218,9 +212,6 @@ inline bool surface_bind_terminal(Surface* s, EtchStr name, TerminalReadFn read_
 }
 inline bool surface_bind_portal(Surface* s, EtchStr name, Portal* portal) noexcept {
  return inlay_surface_bind_portal(s, name, portal);
-}
-inline bool surface_bind_stream(Surface* s, EtchStr name, Stream* stream) noexcept {
- return inlay_surface_bind_stream(s, name, stream);
 }
 inline void surface_set_console_callback(Surface* s, ConsoleFn fn, void* user_data=nullptr) noexcept {
  inlay_surface_set_console_callback(s, fn, user_data);

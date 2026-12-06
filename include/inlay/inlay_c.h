@@ -219,8 +219,6 @@ typedef struct InlayMathResult {
 INLAY_API InlayMathDesc inlay_math_desc_default(void);
 INLAY_API InlayMathResult inlay_draw_math(EtchStr tex,const InlayMathDesc* desc);
 INLAY_API InlayMathResult inlay_measure_math(EtchStr tex,float font_size_px);
-INLAY_API uint32_t inlay_math_export_svg(EtchStr tex,const InlayMathDesc* desc,char* out_buf,uint32_t cap);
-INLAY_API uint32_t inlay_math_export_mathml(EtchStr tex,char* out_buf,uint32_t cap);
 typedef enum InlayDiagramDiagnosticKind {
  INLAY_DIAGRAM_UNSUPPORTED_DIRECTIVE, INLAY_DIAGRAM_UNSUPPORTED_KIND,
  INLAY_DIAGRAM_INVALID_DIRECTION, INLAY_DIAGRAM_INVALID_SYNTAX
@@ -261,7 +259,6 @@ typedef struct InlayDiagramResult {
 INLAY_API InlayDiagramDesc inlay_diagram_desc_default(void);
 INLAY_API InlayDiagramResult inlay_diagram_layout(EtchStr source,const InlayDiagramDesc* desc);
 INLAY_API InlayDiagramResult inlay_diagram_view(EtchStr source,const InlayDiagramDesc* desc);
-INLAY_API uint32_t inlay_diagram_export_svg(EtchStr source,const InlayDiagramDesc* desc,char* out_buf,uint32_t cap);
 INLAY_API InlayDocConfig inlay_doc_config_default(void);
 INLAY_API InlayDocStyle inlay_doc_style_default(void);
 INLAY_API InlayDocViewDesc inlay_doc_view_desc_default(void);
@@ -336,7 +333,6 @@ INLAY_API void inlay_doc_diagram_cache_stats(const InlayDoc* doc,uint32_t* out_e
 
 typedef struct InlaySurface InlaySurface;
 typedef struct InlayPortal InlayPortal;
-typedef struct InlayStream InlayStream;
 typedef struct InlaySurfaceDesc {
  uint32_t struct_size;
  size_t memory_limit_bytes,max_stack_bytes;
@@ -520,8 +516,6 @@ INLAY_API InlayTerminalSnapshot inlay_terminal_snapshot_default(void);
 INLAY_API bool inlay_surface_bind_terminal(InlaySurface*,EtchStr name,InlayTerminalReadFn read_fn,void* user_data);
 /* Bind a host-owned InlayPortal from the same Etch context for <Portal name="..." />. Pass NULL to unbind. */
 INLAY_API bool inlay_surface_bind_portal(InlaySurface*,EtchStr name,InlayPortal* portal);
-/* Bind a host-owned InlayStream for zero-serialization JS readStream(name, sinceCursor?). Pass NULL to unbind. */
-INLAY_API bool inlay_surface_bind_stream(InlaySurface*,EtchStr name,InlayStream* stream);
 typedef enum InlayConsoleLevel {
  INLAY_CONSOLE_DEBUG = 0,
  INLAY_CONSOLE_INFO = 1,
@@ -599,70 +593,6 @@ INLAY_API void inlay_inbox_close(InlayInbox*);
 INLAY_API void inlay_inbox_destroy(InlayInbox*);
 /* Drains up to max_messages from inbox and dispatches UTF-8 JSON payloads to surface. */
 INLAY_API uint32_t inlay_inbox_drain_to_surface(InlayInbox*,InlaySurface*,uint32_t max_messages);
-
-/* Structured AI conversation & tool-result stream with stable 64-bit IDs and resumable cursor. */
-typedef enum InlayStreamRole {
- INLAY_STREAM_ROLE_USER = 0,
- INLAY_STREAM_ROLE_ASSISTANT = 1,
- INLAY_STREAM_ROLE_TOOL = 2,
- INLAY_STREAM_ROLE_SYSTEM = 3
-} InlayStreamRole;
-typedef enum InlayStreamItemKind {
- INLAY_STREAM_ITEM_MARKDOWN = 0,
- INLAY_STREAM_ITEM_TOOL_CALL = 1,
- INLAY_STREAM_ITEM_TOOL_RESULT = 2,
- INLAY_STREAM_ITEM_CITATION = 3,
- INLAY_STREAM_ITEM_ATTACHMENT = 4,
- INLAY_STREAM_ITEM_PROGRESS = 5
-} InlayStreamItemKind;
-typedef enum InlayStreamStatus {
- INLAY_STREAM_STATUS_PENDING = 0,
- INLAY_STREAM_STATUS_RUNNING = 1,
- INLAY_STREAM_STATUS_DONE = 2,
- INLAY_STREAM_STATUS_ERROR = 3,
- INLAY_STREAM_STATUS_CANCELLED = 4
-} InlayStreamStatus;
-typedef struct InlayStreamItem {
- uint64_t id;
- uint64_t message_id;
- InlayStreamRole role;
- InlayStreamItemKind kind;
- InlayStreamStatus status;
- float progress;
- uint64_t revision;
- EtchStr title;
- EtchStr body;
- EtchStr metadata_json;
-} InlayStreamItem;
-INLAY_API InlayStream* inlay_stream_create(void);
-INLAY_API void inlay_stream_destroy(InlayStream*);
-INLAY_API bool inlay_stream_upsert(InlayStream*,const InlayStreamItem* item);
-INLAY_API bool inlay_stream_append_body(InlayStream*,uint64_t id,EtchStr delta_utf8);
-INLAY_API bool inlay_stream_remove(InlayStream*,uint64_t id);
-INLAY_API uint32_t inlay_stream_count(const InlayStream*);
-INLAY_API bool inlay_stream_get_by_id(const InlayStream*,uint64_t id,InlayStreamItem* out_item);
-INLAY_API bool inlay_stream_at(const InlayStream*,uint32_t index,InlayStreamItem* out_item);
-INLAY_API uint64_t inlay_stream_cursor(const InlayStream*);
-INLAY_API uint32_t inlay_stream_export_json(const InlayStream*,char* out_buf,uint32_t cap);
-INLAY_API uint32_t inlay_stream_export_since_json(const InlayStream*,uint64_t since_cursor,char* out_buf,uint32_t cap);
-INLAY_API bool inlay_stream_import_json(InlayStream*,EtchStr json);
-INLAY_API void inlay_stream_set_max_bytes(InlayStream*,size_t max_bytes);
-
-/* Verifiable Generative UI declarative JSON schema validator & safe surface renderer. */
-typedef struct InlayGenUiValidation {
- bool valid;
- uint32_t node_count;
- uint32_t error_node_index;
- uint32_t error_offset;
- char error_message[256];
-} InlayGenUiValidation;
-INLAY_API bool inlay_genui_validate_json(EtchStr spec_json,uint32_t schema_version,InlayGenUiValidation* out);
-INLAY_API bool inlay_genui_render_to_surface(InlaySurface*,EtchStr spec_json,uint32_t schema_version,InlayGenUiValidation* out);
-INLAY_API uint32_t inlay_genui_list_actions(EtchStr spec_json,char* out_buf,uint32_t cap);
-
-/* Design Tokens Format (DTCG JSON) import/export mapped directly to EtchTheme. */
-INLAY_API bool inlay_tokens_import_theme(EtchStr dtcg_json,bool dark_mode,EtchTheme* out_theme);
-INLAY_API uint32_t inlay_tokens_export_theme(const EtchTheme* theme,char* out_buf,uint32_t cap);
 
 /* Non-blocking async image loader with bounded LRU cache, cancellation & UI-thread upload. */
 typedef struct InlayImageLoader InlayImageLoader;

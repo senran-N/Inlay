@@ -2266,10 +2266,10 @@ int main(int argc,char** argv) {
   ok &= i1;
  }
 
- // Track I3 checks: #26 Mermaid layout cache, #22 semantic A11y, #23 HTML5 & SVG exports, #42 async image loader.
+ // Track I3 checks: #26 Mermaid layout cache, #22 semantic A11y, #23 HTML5 export, #42 async image loader.
  {
   bool i3=true;
-  bool i3_cache=true,i3_a11y=true,i3_html=true,i3_dsvg=true,i3_msvg=true,i3_loader=true;
+  bool i3_cache=true,i3_a11y=true,i3_html=true,i3_loader=true;
   auto fr=etch_frame_desc_default();fr.viewport_w=760;fr.viewport_h=960;
 
   // 1. #26 Mermaid cross-frame layout cache & #22 Semantic A11y nodes
@@ -2366,58 +2366,6 @@ int main(int argc,char** argv) {
    inlay_doc_destroy(doc3);
   } else i3=false;
 
-  // 3. #23 Standalone Vector SVG exports (both OUTSIDE and INSIDE an active Etch frame!)
-  const EtchStr dg_src=ETCH_STR_LIT(
-   "flowchart TD\n"
-   "subgraph Group1\n"
-   "A([Start]) --> B{Check}\n"
-   "B -. retry .-> C((Done))\n"
-   "end\n");
-  const EtchStr seq_src=ETCH_STR_LIT("sequenceDiagram\nAlice->>Bob: Hello\nBob-->>Alice: Hi\n");
-  const EtchStr math_src=ETCH_STR_LIT("\\frac{a+b}{\\sqrt{x^2+1}}");
-
-  const auto check_diagram_svg=[](EtchStr src,bool expect_shapes) -> bool {
-   const uint32_t need=inlay_diagram_export_svg(src,nullptr,nullptr,0u);
-   if(need<64u)return false;
-   char* buf=static_cast<char*>(SDL_malloc(size_t(need)+1u));
-   if(!buf)return false;
-   const uint32_t got=inlay_diagram_export_svg(src,nullptr,buf,need+1u);
-   bool ok_s = got==need && buf[need]=='\0' &&
-               std::strstr(buf,"<svg xmlns=\"http://www.w3.org/2000/svg\"")!=nullptr &&
-               std::strstr(buf,"<defs>")!=nullptr &&
-               std::strstr(buf,"</svg>")!=nullptr;
-   if(expect_shapes) {
-    ok_s &= std::strstr(buf,"<polygon")!=nullptr &&
-            std::strstr(buf,"<circle")!=nullptr &&
-            std::strstr(buf,"stroke-dasharray")!=nullptr;
-   }
-   SDL_free(buf);
-   return ok_s;
-  };
-  const auto check_math_svg=[](EtchStr src) -> bool {
-   const uint32_t need=inlay_math_export_svg(src,nullptr,nullptr,0u);
-   if(need<64u)return false;
-   char* buf=static_cast<char*>(SDL_malloc(size_t(need)+1u));
-   if(!buf)return false;
-   const uint32_t got=inlay_math_export_svg(src,nullptr,buf,need+1u);
-   const bool ok_m = got==need && buf[need]=='\0' &&
-                     std::strstr(buf,"<svg xmlns=\"http://www.w3.org/2000/svg\"")!=nullptr &&
-                     std::strstr(buf,"<line")!=nullptr &&
-                     std::strstr(buf,"<polyline")!=nullptr &&
-                     std::strstr(buf,"<text")!=nullptr &&
-                     std::strstr(buf,"</svg>")!=nullptr;
-   SDL_free(buf);
-   return ok_m;
-  };
-  // Outside active frame:
-  i3_dsvg &= check_diagram_svg(dg_src,true) && check_diagram_svg(seq_src,false);
-  i3_msvg &= check_math_svg(math_src);
-  // Inside active frame:
-  etch_begin_frame(ctx,&fr);
-  i3_dsvg &= check_diagram_svg(dg_src,true);
-  i3_msvg &= check_math_svg(math_src);
-  etch_end_frame(ctx);
-
   // 4. #42 Non-blocking Async Image Loader (SVG + raster BMP + cancel + resolve + epoch)
   if(auto* loader=inlay_image_loader_create(ctx,nullptr)) {
    static const char kSvgBytes[]="<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><rect width=\"24\" height=\"24\" fill=\"#4f6ef7\"/></svg>";
@@ -2468,8 +2416,8 @@ int main(int argc,char** argv) {
   } else i3_loader=false;
 
   // 5. Wave-2 Track I3 checks: C01 O(delta) open code fence streaming, C02 outline & find_all,
-  //    C03 scroll A11y actions, C04 copy_html, C05 MathML export.
-  bool i3_fence=true,i3_outline_find_html=true,i3_mathml=true,i3_scroll_a11y=true;
+  //    C03 scroll A11y actions, C04 copy_html.
+  bool i3_fence=true,i3_outline_find_html=true,i3_scroll_a11y=true;
 
   // C01: 64 KiB fenced code appended in 256-byte chunks with per-chunk parse checks -> exact equivalence with set_utf8!
   {
@@ -2627,38 +2575,6 @@ int main(int argc,char** argv) {
    inlay_doc_destroy(d2);
   } else { i3_outline_find_html=false; i3_scroll_a11y=false; }
 
-  // C05: Standard MathML export (outside and inside active frame)
-  {
-   const auto check_mathml=[](EtchStr tex,const char* must1,const char* must2,const char* must3) -> bool {
-    const uint32_t need=inlay_math_export_mathml(tex,nullptr,0u);
-    if(need<32u) return false;
-    char short_b[8]={};
-    if(inlay_math_export_mathml(tex,short_b,static_cast<uint32_t>(sizeof(short_b)))!=need || short_b[7]!='\0') return false;
-    char* buf=static_cast<char*>(SDL_malloc(size_t(need)+1u));
-    if(!buf) return false;
-    const uint32_t got=inlay_math_export_mathml(tex,buf,need+1u);
-    bool ok_ml = got==need && buf[need]=='\0' &&
-                 std::strstr(buf,"<math xmlns=\"http://www.w3.org/1998/Math/MathML\"")!=nullptr &&
-                 std::strstr(buf,"</math>")!=nullptr;
-    if(must1) ok_ml &= std::strstr(buf,must1)!=nullptr;
-    if(must2) ok_ml &= std::strstr(buf,must2)!=nullptr;
-    if(must3) ok_ml &= std::strstr(buf,must3)!=nullptr;
-    SDL_free(buf);
-    return ok_ml;
-   };
-   // Outside active frame:
-   i3_mathml &= check_mathml(ETCH_STR_LIT("\\frac{a+b}{\\sqrt{x^2+1}}"),"<mfrac>","<msqrt>","<msup>");
-   i3_mathml &= check_mathml(ETCH_STR_LIT("\\sqrt[3]{y_i^2}"),"<mroot>","<msubsup>","<mn>3</mn>");
-   i3_mathml &= check_mathml(ETCH_STR_LIT("\\begin{bmatrix}a&b\\\\c&d\\end{bmatrix}"),"<mtable>","<mtr>","<mtd>");
-   i3_mathml &= check_mathml(ETCH_STR_LIT("a < b"),"<mo>&lt;</mo>","<mi>a</mi>","<mi>b</mi>");
-   char bad_ml[8]={'X','X','X','X','X','X','X','X'};
-   i3_mathml &= inlay_math_export_mathml(ETCH_STR_LIT("\\frac{x}"),bad_ml,static_cast<uint32_t>(sizeof(bad_ml)))==0u && bad_ml[0]=='\0';
-   // Inside active frame:
-   etch_begin_frame(ctx,&fr);
-   i3_mathml &= check_mathml(ETCH_STR_LIT("\\frac{a+b}{\\sqrt{x^2+1}}"),"<mfrac>","<msqrt>","<msup>");
-   etch_end_frame(ctx);
-  }
-
   // C06: Pluggable code_highlight_fn + Mermaid stateDiagram-v2 & configurable node/edge capacity
   bool i3_hl_state = true;
   {
@@ -2698,8 +2614,6 @@ int main(int argc,char** argv) {
         "  Run --> [*] : complete\n";
     InlayDiagramDesc sd = inlay_diagram_desc_default();
     const InlayDiagramResult sres = inlay_diagram_view({kStateDiag, uint32_t(sizeof(kStateDiag) - 1u), true}, &sd);
-    char ssvg[8192] = {};
-    const uint32_t ssvg_len = inlay_diagram_export_svg({kStateDiag, uint32_t(sizeof(kStateDiag) - 1u), true}, &sd, ssvg, uint32_t(sizeof(ssvg)));
     // Configurable max_nodes > default 256 (300 nodes chain)
     char big_src[6144];
     uint32_t bp = uint32_t(std::snprintf(big_src, sizeof(big_src), "flowchart LR\n"));
@@ -2714,8 +2628,7 @@ int main(int argc,char** argv) {
     const InlayDiagramResult r_big = inlay_diagram_layout({big_src, bp, false}, &big_cap);
     etch_end_frame(ctx);
     i3_hl_state &= r3.measured_height_px > 0.f && hl_ctx.calls == 2u && hl_ctx.last_line == 1u;
-    i3_hl_state &= sres.valid && sres.horizontal && sres.node_count == 5u && sres.edge_count == 4u &&
-                   ssvg_len > 0u && std::strstr(ssvg, "<circle") != nullptr;
+    i3_hl_state &= sres.valid && sres.horizontal && sres.node_count == 5u && sres.edge_count == 4u;
     i3_hl_state &= !r_def.valid && r_big.valid && r_big.node_count == 300u && r_big.edge_count == 299u;
     inlay_doc_destroy(d3);
    }
@@ -2857,7 +2770,6 @@ int main(int argc,char** argv) {
 
     // Mermaid Round 3 diagram types: classDiagram, erDiagram, pie, gantt
     const InlayDiagramDesc dd = inlay_diagram_desc_default();
-    char svg_buf[16384] = {};
 
     const auto cls_src = ETCH_STR_LIT(
         "classDiagram\n"
@@ -2889,25 +2801,15 @@ int main(int argc,char** argv) {
     const InlayDiagramResult gantt_r = inlay_diagram_layout(gantt_src, &dd);
     etch_end_frame(ctx);
 
-    const uint32_t cls_svg = inlay_diagram_export_svg(cls_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
     const bool cls_ok = cls_r.valid && cls_r.node_count >= 2u && cls_r.edge_count >= 1u &&
-                        cls_r.width > 40.f && cls_r.height > 40.f &&
-                        cls_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "Animal");
+                        cls_r.width > 40.f && cls_r.height > 40.f;
 
-    const uint32_t er_svg = inlay_diagram_export_svg(er_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
     const bool er_ok = er_r.valid && er_r.node_count >= 3u && er_r.edge_count >= 2u &&
-                       er_r.width > 40.f && er_r.height > 40.f &&
-                       er_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "CUSTOMER");
+                       er_r.width > 40.f && er_r.height > 40.f;
 
-    const uint32_t pie_svg = inlay_diagram_export_svg(pie_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
-    const bool pie_ok = pie_r.valid && pie_r.width > 80.f && pie_r.height > 80.f &&
-                        pie_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "<path") &&
-                        std::strstr(svg_buf, "GPU");
+    const bool pie_ok = pie_r.valid && pie_r.width > 80.f && pie_r.height > 80.f;
 
-    const uint32_t gantt_svg = inlay_diagram_export_svg(gantt_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
-    const bool gantt_ok = gantt_r.valid && gantt_r.width > 120.f && gantt_r.height > 60.f &&
-                          gantt_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "<rect") &&
-                          std::strstr(svg_buf, "Etch");
+    const bool gantt_ok = gantt_r.valid && gantt_r.width > 120.f && gantt_r.height > 60.f;
 
     // Also render all 4 diagrams fenced inside InlayDoc on GPU path
     const auto fenced_md = ETCH_STR_LIT(
@@ -2986,7 +2888,6 @@ int main(int argc,char** argv) {
 
     // Mermaid Round 4 diagram types: gitGraph, mindmap, timeline
     const InlayDiagramDesc dd = inlay_diagram_desc_default();
-    char svg_buf[16384] = {};
     const auto git_src = ETCH_STR_LIT(
         "gitGraph\n"
         "commit id: \"init\"\n"
@@ -3018,20 +2919,14 @@ int main(int argc,char** argv) {
     const InlayDiagramResult tl_r = inlay_diagram_layout(tl_src, &dd);
     etch_end_frame(ctx);
 
-    const uint32_t git_svg = inlay_diagram_export_svg(git_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
     const bool git_ok = git_r.valid && git_r.node_count >= 3u && git_r.edge_count >= 2u &&
-                        git_r.width > 80.f && git_r.height > 40.f &&
-                        git_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "init");
+                        git_r.width > 80.f && git_r.height > 40.f;
 
-    const uint32_t mm_svg = inlay_diagram_export_svg(mm_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
     const bool mm_ok = mm_r.valid && mm_r.node_count >= 5u && mm_r.edge_count >= 4u &&
-                       mm_r.width > 80.f && mm_r.height > 60.f &&
-                       mm_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "Orca");
+                       mm_r.width > 80.f && mm_r.height > 60.f;
 
-    const uint32_t tl_svg = inlay_diagram_export_svg(tl_src, &dd, svg_buf, uint32_t(sizeof(svg_buf)));
     const bool tl_ok = tl_r.valid && tl_r.node_count >= 3u &&
-                       tl_r.width > 80.f && tl_r.height > 50.f &&
-                       tl_svg > 0u && std::strstr(svg_buf, "<svg") && std::strstr(svg_buf, "Convergence");
+                       tl_r.width > 80.f && tl_r.height > 50.f;
 
     // Fenced rendering + cache hit verification + interactive node click hit-testing
     const auto diag_md = ETCH_STR_LIT(
@@ -3095,11 +2990,11 @@ int main(int argc,char** argv) {
    }
   }
 
-  i3 &= i3_cache && i3_a11y && i3_html && i3_dsvg && i3_msvg && i3_loader &&
-        i3_fence && i3_outline_find_html && i3_mathml && i3_scroll_a11y && i3_hl_state && i3_r2 && i3_r3 && i3_r4;
-  if(!i3)std::fprintf(stderr,"Track I3 failed: cache=%d a11y=%d html=%d dsvg=%d msvg=%d loader=%d fence=%d outline_find_html=%d mathml=%d scroll_a11y=%d hl_state=%d r2=%d r3=%d r4=%d\n",
-                      i3_cache,i3_a11y,i3_html,i3_dsvg,i3_msvg,i3_loader,
-                      i3_fence,i3_outline_find_html,i3_mathml,i3_scroll_a11y,i3_hl_state,i3_r2,i3_r3,i3_r4);
+  i3 &= i3_cache && i3_a11y && i3_html && i3_loader &&
+        i3_fence && i3_outline_find_html && i3_scroll_a11y && i3_hl_state && i3_r2 && i3_r3 && i3_r4;
+  if(!i3)std::fprintf(stderr,"Track I3 failed: cache=%d a11y=%d html=%d loader=%d fence=%d outline_find_html=%d scroll_a11y=%d hl_state=%d r2=%d r3=%d r4=%d\n",
+                      i3_cache,i3_a11y,i3_html,i3_loader,
+                      i3_fence,i3_outline_find_html,i3_scroll_a11y,i3_hl_state,i3_r2,i3_r3,i3_r4);
   ok &= i3;
  }
 

@@ -1482,12 +1482,6 @@ struct TerminalBinding {
     void* user;
 };
 
-struct StreamBinding {
-    char name[64];
-    InlayStream* stream;
-    uint64_t last_seen_cursor;
-};
-
 struct TimerEntry {
     JSValue function;
     double due;
@@ -1764,8 +1758,6 @@ struct InlaySurface {
     uint32_t content_count, content_cap;
     TerminalBinding* terminals;
     uint32_t terminal_count, terminal_cap;
-    StreamBinding* streams;
-    uint32_t stream_count, stream_cap;
     InlayImageResolverFn image_resolver_fn;
     void* image_resolver_user_data;
     InlayConsoleFn console_fn;

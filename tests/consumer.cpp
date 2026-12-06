@@ -42,7 +42,6 @@ int main() {
  inlay::surface_set_console_callback(nullptr,nullptr);
  inlay::surface_set_code_tokenizer(nullptr,nullptr);
  inlay::surface_set_doc_hooks(nullptr,nullptr);
- (void)inlay::surface_bind_stream(nullptr,ETCH_STR_LIT("s"),nullptr);
  const inlay::PortalDesc portal=inlay_portal_desc_default();
  const inlay::SurfaceDesc surface=inlay_surface_desc_default();
  if(portal.struct_size!=sizeof(inlay::PortalDesc) || surface.struct_size!=sizeof(inlay::SurfaceDesc) ||
