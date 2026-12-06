@@ -33,7 +33,7 @@ function(inlay_cpp target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
  endif()
 endfunction()
-add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp)
+add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp src/inlay_i18n.cpp)
 add_library(Inlay::inlay ALIAS inlay)
 inlay_cpp(inlay)
 target_include_directories(inlay PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -49,6 +49,9 @@ target_link_libraries(inlay PUBLIC $<BUILD_INTERFACE:Etch::etch> $<INSTALL_INTER
 target_sources(inlay PRIVATE src/inlay_model.cpp src/inlay_ui.cpp src/inlay_ui_inspector.cpp src/inlay_portal.cpp src/inlay_portal_webview2.cpp src/inlay_portal_gtk.cpp)
 option(INLAY_ENABLE_PORTAL_MACOS "Enable macOS native WKWebView underlay" OFF)
 option(INLAY_ENABLE_PORTAL_GTK "Enable Linux native WebKitGTK underlay" OFF)
+if(APPLE)
+ target_link_libraries(inlay PRIVATE "-framework CoreFoundation")
+endif()
 if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND INLAY_ENABLE_PORTAL_MACOS)
  enable_language(OBJCXX)
  target_sources(inlay PRIVATE src/inlay_portal_macos.mm)
@@ -117,7 +120,7 @@ set_source_files_properties(
  src/inlay_portal.cpp src/inlay_portal_webview2.cpp
  PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps}")
 set_source_files_properties(
- src/inlay_model.cpp src/inlay_ui.cpp src/inlay_ui_inspector.cpp
+ src/inlay_model.cpp src/inlay_ui.cpp src/inlay_ui_inspector.cpp src/inlay_i18n.cpp
  PROPERTIES OBJECT_DEPENDS "${_inlay_ui_header_deps}")
 set_source_files_properties(
  tests/doc_tests.cpp tests/ui_tests.cpp tests/consumer.c tests/portal_tests.cpp

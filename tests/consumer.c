@@ -121,6 +121,33 @@ int main(void) {
   const InlayPortalGtkOptions pgtk=inlay_portal_gtk_options_default();
   if(pmac.struct_size!=(uint32_t)sizeof(InlayPortalMacOSOptions) ||
      pgtk.struct_size!=(uint32_t)sizeof(InlayPortalGtkOptions))return 1;
+  /* Internationalization, OS formatters & UI strings C99 ABI smoke */
+  {
+   const InlayNumberFormatDesc nf=inlay_number_format_desc_default();
+   const InlayDateFormatDesc df=inlay_date_format_desc_default();
+   const InlayUiStringsDesc us=inlay_ui_strings_desc_default();
+   if(nf.struct_size!=(uint32_t)sizeof(InlayNumberFormatDesc) || !nf.use_grouping ||
+      df.struct_size!=(uint32_t)sizeof(InlayDateFormatDesc) ||
+      us.struct_size!=(uint32_t)sizeof(InlayUiStringsDesc))return 1;
+   InlayI18n* i18n=inlay_i18n_create();
+   if(!i18n)return 1;
+   if(!inlay_i18n_load_json(i18n,ETCH_STR_LIT("en_us"),ETCH_STR_LIT("{\"nav\":{\"home\":\"Home\"},\"items_one\":\"{count} item\",\"items_other\":\"{count} items\"}")) ||
+      !inlay_i18n_set_locale(i18n,ETCH_STR_LIT("en_US")))return 1;
+   const EtchStr loc=inlay_i18n_locale(i18n);
+   if(loc.length!=5u || memcmp(loc.chars,"en-US",5u)!=0)return 1;
+   char tbuf[64];
+   const uint32_t tlen=inlay_i18n_translate(i18n,ETCH_STR_LIT("items"),NULL,0u,true,1.0,tbuf,(uint32_t)sizeof(tbuf));
+   if(tlen!=6u || strcmp(tbuf,"1 item")!=0)return 1;
+   if(inlay_i18n_plural_category(ETCH_STR_LIT("ar"),2.0)!=INLAY_PLURAL_TWO)return 1;
+   char nbuf[64];
+   if(inlay_format_number(ETCH_STR_LIT("en-US"),1234.5,&nf,nbuf,(uint32_t)sizeof(nbuf))==0u)return 1;
+   char dbuf[64];
+   if(inlay_format_date(ETCH_STR_LIT("en-US"),1735689600000LL,&df,dbuf,(uint32_t)sizeof(dbuf))==0u)return 1;
+   inlay_i18n_clear_locale(i18n,ETCH_STR_LIT("en-US"));
+   inlay_i18n_destroy(i18n);
+   inlay_doc_set_ui_strings(NULL,&us);
+   inlay_surface_set_ui_strings(NULL,&us);
+  }
   (void)inlay_portal_native_backend();
   EtchRect dummy_rect={0};
   if(inlay_doc_view_selection_rect(NULL,0u,&dummy_rect))return 1;

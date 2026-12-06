@@ -88,6 +88,14 @@ using ConsoleFn=InlayConsoleFn;
 using StorageGetFn=InlayStorageGetFn;
 using StorageSetFn=InlayStorageSetFn;
 using StorageRemoveFn=InlayStorageRemoveFn;
+using I18n=InlayI18n;
+using PluralCategory=InlayPluralCategory;
+using I18nVar=InlayI18nVar;
+using NumberStyle=InlayNumberStyle;
+using NumberFormatDesc=InlayNumberFormatDesc;
+using DateStyle=InlayDateStyle;
+using DateFormatDesc=InlayDateFormatDesc;
+using UiStringsDesc=InlayUiStringsDesc;
 
 inline uint32_t abi_version() noexcept { return inlay_abi_version(); }
 inline EtchContext* to_c_context(etch::Context* ctx) noexcept {
@@ -321,5 +329,45 @@ inline void image_loader_trim_memory(ImageLoader* loader, size_t target_vram_byt
 }
 inline ImageLoader* create_image_loader(etch::Context* ctx, const ImageLoaderDesc* desc=nullptr) noexcept {
  return inlay_image_loader_create(to_c_context(ctx), desc);
+}
+inline I18n* create_i18n() noexcept { return inlay_i18n_create(); }
+inline void destroy_i18n(I18n* i18n) noexcept { inlay_i18n_destroy(i18n); }
+inline bool i18n_load_json(I18n* i18n, EtchStr locale, EtchStr json_utf8) noexcept {
+ return inlay_i18n_load_json(i18n, locale, json_utf8);
+}
+inline void i18n_clear_locale(I18n* i18n, EtchStr locale) noexcept {
+ inlay_i18n_clear_locale(i18n, locale);
+}
+inline bool i18n_set_locale(I18n* i18n, EtchStr locale) noexcept {
+ return inlay_i18n_set_locale(i18n, locale);
+}
+inline EtchStr i18n_locale(const I18n* i18n) noexcept { return inlay_i18n_locale(i18n); }
+inline bool i18n_set_fallback_locale(I18n* i18n, EtchStr locale) noexcept {
+ return inlay_i18n_set_fallback_locale(i18n, locale);
+}
+inline EtchStr i18n_fallback_locale(const I18n* i18n) noexcept { return inlay_i18n_fallback_locale(i18n); }
+inline PluralCategory i18n_plural_category(EtchStr locale, double count) noexcept {
+ return inlay_i18n_plural_category(locale, count);
+}
+inline uint32_t i18n_translate(const I18n* i18n, EtchStr key, const I18nVar* vars, uint32_t var_count,
+                               bool has_count, double count, char* out_buf, uint32_t cap) noexcept {
+ return inlay_i18n_translate(i18n, key, vars, var_count, has_count, count, out_buf, cap);
+}
+inline NumberFormatDesc number_format_desc_default() noexcept { return inlay_number_format_desc_default(); }
+inline uint32_t format_number(EtchStr locale, double value, const NumberFormatDesc* desc,
+                              char* out_buf, uint32_t cap) noexcept {
+ return inlay_format_number(locale, value, desc, out_buf, cap);
+}
+inline DateFormatDesc date_format_desc_default() noexcept { return inlay_date_format_desc_default(); }
+inline uint32_t format_date(EtchStr locale, int64_t unix_ms, const DateFormatDesc* desc,
+                            char* out_buf, uint32_t cap) noexcept {
+ return inlay_format_date(locale, unix_ms, desc, out_buf, cap);
+}
+inline UiStringsDesc ui_strings_desc_default() noexcept { return inlay_ui_strings_desc_default(); }
+inline void doc_set_ui_strings(Doc* doc, const UiStringsDesc* desc) noexcept {
+ inlay_doc_set_ui_strings(doc, desc);
+}
+inline void surface_set_ui_strings(Surface* surface, const UiStringsDesc* desc) noexcept {
+ inlay_surface_set_ui_strings(surface, desc);
 }
 }

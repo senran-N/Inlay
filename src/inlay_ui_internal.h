@@ -2190,6 +2190,7 @@ struct SurfaceStorage {
     bool                  in_cached_layout;
     uint32_t              active_canvas_spec_idx;
     bool                  in_canvas_paint;
+    InlayUiStringsStorage ui_strings;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
 static_assert(offsetof(SurfaceStorage, pub) == 0);
@@ -2316,6 +2317,10 @@ inline EtchStr inlay_ui_slice(const InlaySurface* s, TextSlice sl) noexcept {
 
 inline EtchStr inlay_ui_frame_text(InlaySurface* s, EtchStr text) noexcept {
     return text.length ? etch_frame_arena_push_str(s->etch, text.chars, text.length) : EtchStr{};
+}
+
+inline EtchStr inlay_ui_surface_str(const InlaySurface* s, InlayUiStringId id, EtchStr fallback) noexcept {
+    return s ? inlay_ui_string_get(inlay_ui_ext(s)->ui_strings, id, fallback) : fallback;
 }
 
 inline double inlay_ui_now_ms(const InlaySurface* s) noexcept {

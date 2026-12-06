@@ -392,7 +392,8 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             auto btn = etch_button_desc_default();
             btn.id = trigger_id;
             const EtchStr lbl = spec.label.len ? inlay_ui_slice(s, spec.label)
-                              : node.text.length ? node.text : ETCH_STR_LIT("Menu");
+                              : node.text.length ? node.text
+                              : inlay_ui_surface_str(s, InlayUiStrMenuLabel, ETCH_STR_LIT("Menu"));
             btn.label = inlay_ui_frame_text(s, lbl);
             btn.variant = static_cast<EtchButtonVariant>(st.button_variant);
             btn.disabled = (st.flags & NfDisabled) != 0u;
@@ -680,7 +681,7 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
         btn.id = trigger_id;
         const EtchStr lbl = spec.label.len ? inlay_ui_slice(s, spec.label)
                           : node.text.length ? node.text
-                                             : ETCH_STR_LIT("Menu");
+                                             : inlay_ui_surface_str(s, InlayUiStrMenuLabel, ETCH_STR_LIT("Menu"));
         btn.label = inlay_ui_frame_text(s, lbl);
         btn.variant = static_cast<EtchButtonVariant>(st.button_variant);
         btn.disabled = (st.flags & NfDisabled) != 0u;
@@ -997,7 +998,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         EtchA11yOverrideDesc ov = {};
         ov.element_id = close_id;
         ov.role = ETCH_A11Y_BUTTON;
-        ov.label = ETCH_STR_LIT("Dismiss");
+        ov.label = inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrCloseLabel, ETCH_STR_LIT("Dismiss")));
         ov.actions_mask = pres.exiting ? 0u : 3u;
         ov.has_role = true;
         ov.has_label = true;
@@ -2212,7 +2213,7 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
         back.width = etch_sizing_fixed(44.f);
         back.height = etch_sizing_fixed(44.f);
         back.variant = ETCH_BUTTON_GHOST;
-        back.label = ETCH_STR_LIT("Back");
+        back.label = inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrBackLabel, ETCH_STR_LIT("Back")));
         go_back = etch_button(&back);
     }
     draw_mobile_text(s, node.text, 19.f, theme.text_primary);

@@ -1552,7 +1552,11 @@ void render_copy_button(InlayDoc* doc, InlayMeasure* measure, uint32_t block_idx
  btn.id = etch_id_index(row_id, 1);
  push_u32(&measure->vis_ctrl_ids, &measure->vis_ctrl_count, &measure->vis_ctrl_cap, btn.id);
  btn.variant = ETCH_BUTTON_GHOST;
- btn.label = copied_active ? ETCH_STR_LIT("Copied") : ETCH_STR_LIT("Copy");
+ const EtchStr raw_lbl = copied_active
+  ? inlay_ui_string_get(doc->ui_strings, InlayUiStrCopied, ETCH_STR_LIT("Copied"))
+  : inlay_ui_string_get(doc->ui_strings, InlayUiStrCopy, ETCH_STR_LIT("Copy"));
+ btn.label = doc->context && raw_lbl.length > 0u
+  ? etch_frame_arena_push_str(doc->context, raw_lbl.chars, raw_lbl.length) : raw_lbl;
  btn.font_size_px = std::fmax(11.f, font_size_px * 0.78f);
  btn.padding = etch_padding_xy(6, 2);
  if (etch_button(&btn)) {

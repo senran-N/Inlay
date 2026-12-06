@@ -582,6 +582,44 @@ struct InlayMeasure {
  uint32_t token_count,token_capacity,parsed_tail;
 };
 
+enum InlayUiStringId : uint8_t {
+ InlayUiStrCopy = 0,
+ InlayUiStrCopied,
+ InlayUiStrSelectPlaceholder,
+ InlayUiStrMenuLabel,
+ InlayUiStrBackLabel,
+ InlayUiStrPrevLabel,
+ InlayUiStrNextLabel,
+ InlayUiStrFieldRequired,
+ InlayUiStrFieldTooShort,
+ InlayUiStrFieldTooLong,
+ InlayUiStrFormValidationFailed,
+ InlayUiStrNoResults,
+ InlayUiStrSearchPlaceholder,
+ InlayUiStrCloseLabel,
+ InlayUiStrCount
+};
+
+struct InlayUiStringsStorage {
+ char* buf;
+ uint32_t offsets[InlayUiStrCount];
+ uint32_t lengths[InlayUiStrCount];
+};
+
+inline EtchStr inlay_ui_string_get(const InlayUiStringsStorage& st, InlayUiStringId id, EtchStr fallback) noexcept {
+ const uint8_t idx = static_cast<uint8_t>(id);
+ if (idx < InlayUiStrCount && st.buf && st.lengths[idx] > 0u) {
+  return EtchStr{st.buf + st.offsets[idx], st.lengths[idx], false};
+ }
+ return fallback;
+}
+
+void inlay_ui_strings_free(InlayUiStringsStorage& st) noexcept;
+void inlay_ui_strings_set(InlayUiStringsStorage& st, const InlayUiStringsDesc* desc) noexcept;
+void inlay_ui_strings_copy(InlayUiStringsStorage& dst, const InlayUiStringsStorage& src) noexcept;
+uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept;
+uint64_t inlay_i18n_revision(const InlayI18n* i18n) noexcept;
+
 struct InlayDoc {
  EtchContext* context;
  char* source;
@@ -611,6 +649,7 @@ struct InlayDoc {
  uint32_t view_count,view_capacity;
  char utf8_carry[4];uint8_t utf8_carry_len;
  struct InlayDiagramCache* diagram_cache;
+ struct InlayUiStringsStorage ui_strings;
 };
 
 void inlay_doc_free_diagram_cache(InlayDoc* doc) noexcept;

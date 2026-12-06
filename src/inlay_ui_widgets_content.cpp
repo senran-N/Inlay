@@ -175,6 +175,7 @@ DocCacheEntry* find_or_add_doc_cache(InlaySurface* s, DocWidgetSpec& spec) noexc
         *entry = s->doc_cache[--s->doc_cache_count];
         return nullptr;
     }
+    inlay_ui_strings_copy(entry->doc->ui_strings, inlay_ui_ext(s)->ui_strings);
     entry->element_id = id;
     entry->spec_index = INLAY_UI_NONE;
     spec.cache_index = static_cast<uint32_t>(entry - s->doc_cache);
@@ -3181,7 +3182,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             auto pbtn = etch_button_desc_default();
             pbtn.id = etch_id_index(id, 0xDF21u);
             pbtn.variant = ETCH_BUTTON_GHOST;
-            pbtn.label = ETCH_STR_LIT("Prev");
+            pbtn.label = inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrPrevLabel, ETCH_STR_LIT("Prev")));
             pbtn.font_size_px = 11.f;
             pbtn.padding = etch_padding_xy(6.f, 2.f);
             if (etch_button(&pbtn)) {
@@ -3201,7 +3202,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             auto nbtn = etch_button_desc_default();
             nbtn.id = etch_id_index(id, 0xDF22u);
             nbtn.variant = ETCH_BUTTON_GHOST;
-            nbtn.label = ETCH_STR_LIT("Next");
+            nbtn.label = inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrNextLabel, ETCH_STR_LIT("Next")));
             nbtn.font_size_px = 11.f;
             nbtn.padding = etch_padding_xy(6.f, 2.f);
             if (etch_button(&nbtn)) {

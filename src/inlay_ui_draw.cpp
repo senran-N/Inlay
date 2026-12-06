@@ -376,18 +376,50 @@ bool validate_input_field(const InlaySurface* s, const CoreNodeExtra* extra,
         }
     }
     if (req && !non_ws) {
-        *out_err_str = ETCH_STR_LIT("This field is required");
+        *out_err_str = inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
         return false;
     }
+    const auto format_len_msg = [](EtchStr custom, const char* def_fmt, const char* fallback_lit,
+                                   uint32_t limit, char out[96]) noexcept -> EtchStr {
+        if (custom.length > 0u) {
+            char num[24] = {};
+            const int nl = std::snprintf(num, sizeof(num), "%u", limit);
+            const uint32_t nlen = nl > 0 ? static_cast<uint32_t>(nl) : 0u;
+            InlayTextBuf tb{out, 96u, 0u};
+            uint32_t i = 0u;
+            while (i < custom.length) {
+                if (custom.chars[i] == '{') {
+                    uint32_t end = i + 1u;
+                    while (end < custom.length && custom.chars[end] != '}') ++end;
+                    if (end < custom.length) {
+                        const char* tok = custom.chars + i + 1u;
+                        const uint32_t tlen = end - (i + 1u);
+                        if (inlay_ui_str_eq(tok, tlen, "min") || inlay_ui_str_eq(tok, tlen, "max") ||
+                            inlay_ui_str_eq(tok, tlen, "n") || inlay_ui_str_eq(tok, tlen, "count")) {
+                            tb.write(num, nlen);
+                            i = end + 1u;
+                            continue;
+                        }
+                    }
+                }
+                tb.write_char(custom.chars[i++]);
+            }
+            const uint32_t written = tb.finish();
+            return EtchStr{out, written < 95u ? written : 95u, false};
+        }
+        const int n = std::snprintf(out, 96u, def_fmt, limit);
+        return n > 0 ? EtchStr{out, static_cast<uint32_t>(n < 96 ? n : 95), false}
+                     : EtchStr{fallback_lit, static_cast<uint32_t>(std::strlen(fallback_lit)), false};
+    };
     const uint32_t cp_len = utf8_codepoint_count(val, byte_len);
     if (has_min && cp_len < extra->min_length) {
-        const int n = std::snprintf(out_err, 96u, "Minimum %u characters", extra->min_length);
-        *out_err_str = n > 0 ? EtchStr{out_err, static_cast<uint32_t>(n), false} : ETCH_STR_LIT("Too short");
+        *out_err_str = format_len_msg(inlay_ui_surface_str(s, InlayUiStrFieldTooShort, EtchStr{}),
+                                      "Minimum %u characters", "Too short", extra->min_length, out_err);
         return false;
     }
     if (has_max && cp_len > extra->max_length) {
-        const int n = std::snprintf(out_err, 96u, "Maximum %u characters", extra->max_length);
-        *out_err_str = n > 0 ? EtchStr{out_err, static_cast<uint32_t>(n), false} : ETCH_STR_LIT("Too long");
+        *out_err_str = format_len_msg(inlay_ui_surface_str(s, InlayUiStrFieldTooLong, EtchStr{}),
+                                      "Maximum %u characters", "Too long", extra->max_length, out_err);
         return false;
     }
     return true;
@@ -2811,9 +2843,12 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         etch_request_focus(first_invalid_id);
                         char ann_buf[256] = {};
                         int ann_len = 0;
+                        const EtchStr vfail = inlay_ui_surface_str(s, InlayUiStrFormValidationFailed,
+                                                                   ETCH_STR_LIT("Form validation failed"));
                         if (first_invalid_err.length > 0u) {
                             ann_len = std::snprintf(
-                                ann_buf, sizeof(ann_buf), "Form validation failed (%u): %.*s: %.*s",
+                                ann_buf, sizeof(ann_buf), "%.*s (%u): %.*s: %.*s",
+                                int(vfail.length), vfail.chars ? vfail.chars : "",
                                 invalid_count,
                                 int(first_invalid_name.length),
                                 first_invalid_name.chars ? first_invalid_name.chars : "",
@@ -2821,7 +2856,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                 first_invalid_err.chars ? first_invalid_err.chars : "");
                         } else {
                             ann_len = std::snprintf(
-                                ann_buf, sizeof(ann_buf), "Form validation failed (%u): %.*s is invalid",
+                                ann_buf, sizeof(ann_buf), "%.*s (%u): %.*s",
+                                int(vfail.length), vfail.chars ? vfail.chars : "",
                                 invalid_count,
                                 int(first_invalid_name.length),
                                 first_invalid_name.chars ? first_invalid_name.chars : "");
@@ -4219,7 +4255,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             };
 
             const EtchStr ph = (cold && cold->placeholder.len > 0u) ? inlay_ui_slice(s, cold->placeholder)
-                             : (n.text.length > 0u ? n.text : ETCH_STR_LIT("Select..."));
+                             : (n.text.length > 0u ? n.text
+                                : inlay_ui_surface_str(s, InlayUiStrSelectPlaceholder, ETCH_STR_LIT("Select...")));
             EtchStr active_label = {};
             if (active_opt_idx >= 0) {
                 const uint32_t oi = opt_nodes[active_opt_idx];

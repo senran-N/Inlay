@@ -2360,6 +2360,7 @@ INLAY_API void inlay_doc_destroy(InlayDoc* d) {
  SDL_free(d->ref_defs);
  SDL_free(d->ref_slots);
  inlay_doc_free_diagram_cache(d);
+ inlay_ui_strings_free(d->ui_strings);
  SDL_free(d);
 }
 

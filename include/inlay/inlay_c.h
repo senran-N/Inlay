@@ -812,6 +812,101 @@ typedef struct InlayPortalGtkOptions {
 INLAY_API InlayPortalGtkOptions inlay_portal_gtk_options_default(void);
 INLAY_API const InlayPortalBackendVTable* inlay_portal_gtk_backend(void);
 INLAY_API const InlayPortalBackendVTable* inlay_portal_native_backend(void);
+
+/* ============================================================================
+ * Internationalization (InlayI18n), CLDR Plurals, OS Formatters & UI Strings
+ * ============================================================================ */
+typedef struct InlayI18n InlayI18n;
+
+typedef enum InlayPluralCategory {
+ INLAY_PLURAL_ZERO  = 0,
+ INLAY_PLURAL_ONE   = 1,
+ INLAY_PLURAL_TWO   = 2,
+ INLAY_PLURAL_FEW   = 3,
+ INLAY_PLURAL_MANY  = 4,
+ INLAY_PLURAL_OTHER = 5
+} InlayPluralCategory;
+
+typedef struct InlayI18nVar {
+ EtchStr name;
+ EtchStr value;
+} InlayI18nVar;
+
+INLAY_API InlayI18n* inlay_i18n_create(void);
+INLAY_API void inlay_i18n_destroy(InlayI18n* i18n);
+INLAY_API bool inlay_i18n_load_json(InlayI18n* i18n, EtchStr locale, EtchStr json_utf8);
+INLAY_API void inlay_i18n_clear_locale(InlayI18n* i18n, EtchStr locale);
+INLAY_API bool inlay_i18n_set_locale(InlayI18n* i18n, EtchStr locale);
+INLAY_API EtchStr inlay_i18n_locale(const InlayI18n* i18n);
+INLAY_API bool inlay_i18n_set_fallback_locale(InlayI18n* i18n, EtchStr locale);
+INLAY_API EtchStr inlay_i18n_fallback_locale(const InlayI18n* i18n);
+INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double count);
+/* Translates key with optional pluralization and {var} interpolation.
+   Writes NUL-terminated UTF-8 when cap > 0 and returns required length excluding NUL. */
+INLAY_API uint32_t inlay_i18n_translate(const InlayI18n* i18n, EtchStr key,
+                                        const InlayI18nVar* vars, uint32_t var_count,
+                                        bool has_count, double count,
+                                        char* out_buf, uint32_t cap);
+
+typedef enum InlayNumberStyle {
+ INLAY_NUMBER_DECIMAL  = 0,
+ INLAY_NUMBER_CURRENCY = 1,
+ INLAY_NUMBER_PERCENT  = 2
+} InlayNumberStyle;
+
+typedef struct InlayNumberFormatDesc {
+ uint32_t struct_size;
+ InlayNumberStyle style;
+ char currency[4];    /* ISO 4217 3-letter code + NUL (e.g. "USD", "EUR", "JPY", "CNY") */
+ int8_t min_fraction; /* -1 = locale/style default, 0..15 */
+ int8_t max_fraction; /* -1 = locale/style default, 0..15 */
+ bool use_grouping;
+} InlayNumberFormatDesc;
+
+typedef enum InlayDateStyle {
+ INLAY_DATE_NONE   = 0,
+ INLAY_DATE_SHORT  = 1,
+ INLAY_DATE_MEDIUM = 2,
+ INLAY_DATE_LONG   = 3
+} InlayDateStyle;
+
+typedef struct InlayDateFormatDesc {
+ uint32_t struct_size;
+ InlayDateStyle date_style;
+ InlayDateStyle time_style;
+ bool utc;
+} InlayDateFormatDesc;
+
+INLAY_API InlayNumberFormatDesc inlay_number_format_desc_default(void);
+INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
+                                       const InlayNumberFormatDesc* desc,
+                                       char* out_buf, uint32_t cap);
+INLAY_API InlayDateFormatDesc inlay_date_format_desc_default(void);
+INLAY_API uint32_t inlay_format_date(EtchStr locale, int64_t unix_ms,
+                                     const InlayDateFormatDesc* desc,
+                                     char* out_buf, uint32_t cap);
+
+typedef struct InlayUiStringsDesc {
+ uint32_t struct_size;
+ EtchStr copy;
+ EtchStr copied;
+ EtchStr select_placeholder;
+ EtchStr menu_label;
+ EtchStr back_label;
+ EtchStr prev_label;
+ EtchStr next_label;
+ EtchStr field_required;
+ EtchStr field_too_short;
+ EtchStr field_too_long;
+ EtchStr form_validation_failed;
+ EtchStr no_results;
+ EtchStr search_placeholder;
+ EtchStr close_label;
+} InlayUiStringsDesc;
+
+INLAY_API InlayUiStringsDesc inlay_ui_strings_desc_default(void);
+INLAY_API void inlay_doc_set_ui_strings(InlayDoc* doc, const InlayUiStringsDesc* desc);
+INLAY_API void inlay_surface_set_ui_strings(InlaySurface* surface, const InlayUiStringsDesc* desc);
 #ifdef __cplusplus
 }
 #endif

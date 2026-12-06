@@ -3108,6 +3108,191 @@ int main(int argc,char** argv) {
   std::fprintf(stderr, "Open code projection differs from a rebuild\n");
   ok = false;
  }
+
+ // InlayI18n catalog, BCP-47 fallback chain, CLDR plurals, OS formatters & Doc UI strings
+ {
+  bool i18n_ok = true;
+  InlayI18n* cat = inlay_i18n_create();
+  i18n_ok &= (cat != nullptr);
+  if (cat) {
+   // Malformed JSON, non-object root, invalid UTF-8, and depth > 16 must fail cleanly
+   i18n_ok &= !inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), ETCH_STR_LIT("{bad}"));
+   i18n_ok &= !inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), ETCH_STR_LIT("[1,2,3]"));
+   i18n_ok &= !inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), ETCH_STR_LIT("{\"a\":\"b\"} trailing"));
+   const char bad_utf8[10] = {'{', '"', 'a', '"', ':', '"', '\xFF', '"', '}', '\0'};
+   i18n_ok &= !inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), {bad_utf8, 9u, false});
+   i18n_ok &= !inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), ETCH_STR_LIT(
+    "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"x\":\"y\"}}}}}}}}}}}}}}}}}}"));
+
+   // Load nested JSON across fallback chain: zh-Hant-TW -> zh-Hant -> zh -> en -> key
+   i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("en"), ETCH_STR_LIT(
+    "{\"nav\":{\"home\":\"Home\",\"only_en\":\"Only English\"},"
+    "\"greet\":\"Hello, {name}! {{literal}}\","
+    "\"files_zero\":\"No files\",\"files_one\":\"{count} file\",\"files_other\":\"{count} files\"}"));
+   i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("zh"), ETCH_STR_LIT(
+    "{\"nav\":{\"home\":\"\xE9\xA6\x96\xE9\xA1\xB5\"},\"files_other\":\"{count} \xE4\xB8\xAA\xE6\x96\x87\xE4\xBB\xB6\"}"));
+   i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("zh_hant"), ETCH_STR_LIT(
+    "{\"nav\":{\"home\":\"\xE9\xA6\x96\xE9\xA0\x81\",\"hant_only\":\"\xE7\xB9\x81\xE9\xAB\x94\"}}"));
+   i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("zh_hant_tw"), ETCH_STR_LIT(
+    "{\"tw_only\":\"\xE5\x8F\xB0\xE7\x81\xA3\"}"));
+
+   // BCP-47 normalization
+   i18n_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("zh_hant_tw"));
+   const EtchStr norm_loc = inlay_i18n_locale(cat);
+   i18n_ok &= norm_loc.length == 10u && std::memcmp(norm_loc.chars, "zh-Hant-TW", 10u) == 0;
+   i18n_ok &= inlay_i18n_set_fallback_locale(cat, ETCH_STR_LIT("en"));
+
+   char buf[128] = {};
+   uint32_t n = inlay_i18n_translate(cat, ETCH_STR_LIT("tw_only"), nullptr, 0u, false, 0.0, buf, sizeof(buf));
+   i18n_ok &= n > 0u && std::strcmp(buf, "\xE5\x8F\xB0\xE7\x81\xA3") == 0;
+   n = inlay_i18n_translate(cat, ETCH_STR_LIT("nav.home"), nullptr, 0u, false, 0.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "\xE9\xA6\x96\xE9\xA0\x81") == 0;
+   n = inlay_i18n_translate(cat, ETCH_STR_LIT("files"), nullptr, 0u, true, 3.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "3 \xE4\xB8\xAA\xE6\x96\x87\xE4\xBB\xB6") == 0;
+   n = inlay_i18n_translate(cat, ETCH_STR_LIT("nav.only_en"), nullptr, 0u, false, 0.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "Only English") == 0;
+   n = inlay_i18n_translate(cat, ETCH_STR_LIT("missing.key"), nullptr, 0u, false, 0.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "missing.key") == 0;
+
+   const InlayI18nVar vars[1] = {{ETCH_STR_LIT("name"), ETCH_STR_LIT("Etch")}};
+   const uint32_t req = inlay_i18n_translate(cat, ETCH_STR_LIT("greet"), vars, 1u, false, 0.0, nullptr, 0u);
+   n = inlay_i18n_translate(cat, ETCH_STR_LIT("greet"), vars, 1u, false, 0.0, buf, sizeof(buf));
+   i18n_ok &= req == n && std::strcmp(buf, "Hello, Etch! {literal}") == 0;
+
+   // CLDR cardinal plural categories across en, fr, ru, pl, cs, ar, zh
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("en"), 0.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("en"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("en"), 2.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("en"), 1.5) == INLAY_PLURAL_OTHER;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("fr"), 0.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("fr"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("fr"), 2.0) == INLAY_PLURAL_OTHER;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 2.0) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 5.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 11.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 21.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 24.0) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ru"), 1.5) == INLAY_PLURAL_OTHER;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("pl"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pl"), 3.0) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("pl"), 12.0) == INLAY_PLURAL_MANY;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("cs"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("cs"), 3.0) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("cs"), 5.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("cs"), 1.5) == INLAY_PLURAL_MANY;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 0.0) == INLAY_PLURAL_ZERO &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 1.0) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 2.0) == INLAY_PLURAL_TWO &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 5.0) == INLAY_PLURAL_FEW &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 15.0) == INLAY_PLURAL_MANY &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 100.0) == INLAY_PLURAL_OTHER;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("zh"), 1.0) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("ja"), 1.0) == INLAY_PLURAL_OTHER;
+
+   i18n_ok &= inlay_i18n_load_json(cat, ETCH_STR_LIT("ru"), ETCH_STR_LIT(
+    "{\"msg_one\":\"{count} \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\","
+    "\"msg_few\":\"{count} \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xB0\","
+    "\"msg_many\":\"{count} \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xBE\xD0\xB2\"}"));
+   i18n_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("ru"));
+   inlay_i18n_translate(cat, ETCH_STR_LIT("msg"), nullptr, 0u, true, 21.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "21 \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB") == 0;
+   inlay_i18n_translate(cat, ETCH_STR_LIT("msg"), nullptr, 0u, true, 22.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "22 \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xB0") == 0;
+   inlay_i18n_translate(cat, ETCH_STR_LIT("msg"), nullptr, 0u, true, 11.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "11 \xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB\xD0\xBE\xD0\xB2") == 0;
+   // Fallback from ru (21 = ONE in ru) to en (21 = OTHER in en) uses fallback locale plural rules
+   inlay_i18n_translate(cat, ETCH_STR_LIT("files"), nullptr, 0u, true, 21.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "21 files") == 0;
+   i18n_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("en"));
+   inlay_i18n_translate(cat, ETCH_STR_LIT("files"), nullptr, 0u, true, 0.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "No files") == 0;
+
+   inlay_i18n_clear_locale(cat, ETCH_STR_LIT("ru"));
+   i18n_ok &= inlay_i18n_set_locale(cat, ETCH_STR_LIT("ru"));
+   inlay_i18n_translate(cat, ETCH_STR_LIT("msg"), nullptr, 0u, true, 1.0, buf, sizeof(buf));
+   i18n_ok &= std::strcmp(buf, "msg") == 0;
+   inlay_i18n_destroy(cat);
+  }
+
+  // OS-native number & date formatters
+  {
+   char nb[128] = {};
+   InlayNumberFormatDesc nfd = inlay_number_format_desc_default();
+   uint32_t nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234567.89, &nfd, nb, sizeof(nb));
+   i18n_ok &= nl > 0u && std::strcmp(nb, "1,234,567.89") == 0;
+
+   nfd.use_grouping = false;
+   nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234567.5, &nfd, nb, sizeof(nb));
+   i18n_ok &= std::strcmp(nb, "1234567.5") == 0;
+
+   nfd = inlay_number_format_desc_default();
+   nfd.style = INLAY_NUMBER_CURRENCY;
+   std::memcpy(nfd.currency, "USD", 4u);
+   nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234.5, &nfd, nb, sizeof(nb));
+   i18n_ok &= nl > 0u && std::strstr(nb, "$") != nullptr && std::strstr(nb, "1,234.50") != nullptr;
+
+   nfd = inlay_number_format_desc_default();
+   nfd.style = INLAY_NUMBER_PERCENT;
+   nfd.min_fraction = 1;
+   nfd.max_fraction = 1;
+   nl = inlay_format_number(ETCH_STR_LIT("en-US"), 0.425, &nfd, nb, sizeof(nb));
+   i18n_ok &= std::strcmp(nb, "42.5%") == 0;
+
+   nfd = inlay_number_format_desc_default();
+   nl = inlay_format_number(ETCH_STR_LIT("xx_INVALID_999"), 1234.5, &nfd, nb, sizeof(nb));
+   i18n_ok &= std::strcmp(nb, "1,234.5") == 0;
+
+   char db[128] = {};
+   InlayDateFormatDesc dfd = inlay_date_format_desc_default();
+   dfd.date_style = INLAY_DATE_SHORT;
+   dfd.time_style = INLAY_DATE_NONE;
+   dfd.utc = true;
+   uint32_t dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
+   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+   dfd.date_style = INLAY_DATE_MEDIUM;
+   dfd.time_style = INLAY_DATE_SHORT;
+   dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
+   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+   dfd.date_style = INLAY_DATE_LONG;
+   dfd.time_style = INLAY_DATE_LONG;
+   dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
+   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+  }
+
+  // Localized InlayDoc UI strings ("Copy" -> "Copier", "Copied" -> "Copie")
+  {
+   InlayDoc* ldoc = inlay_doc_create(ctx, nullptr);
+   i18n_ok &= ldoc && inlay_doc_set_utf8(ldoc, ETCH_STR_LIT("```c\nint x = 1;\n```\n"));
+   if (ldoc) {
+    InlayUiStringsDesc us = inlay_ui_strings_desc_default();
+    us.copy = ETCH_STR_LIT("Copier");
+    us.copied = ETCH_STR_LIT("Copie");
+    inlay_doc_set_ui_strings(ldoc, &us);
+    EtchFrameDesc lf = etch_frame_desc_default();
+    lf.viewport_w = 400;
+    lf.viewport_h = 240;
+    InlayDocViewDesc lv = inlay_doc_view_desc_default();
+    lv.id = etch_id("doc-i18n-copy");
+    lv.width_px = 360.f;
+    lv.height_px = 0.f;
+    etch_begin_frame(ctx, &lf);
+    inlay_doc_view(ldoc, &lv);
+    etch_end_frame(ctx);
+    i18n_ok &= contains_label(ctx, ETCH_STR_LIT("Copier")) && !contains_label(ctx, ETCH_STR_LIT("Copy"));
+    const uint32_t copy_row_id = doc_row_id(ldoc, lv.id, ldoc->views[0].rows[0]);
+    const uint32_t copy_btn_id = etch_id_index(copy_row_id, 1);
+    i18n_ok &= etch_perform_a11y_action(copy_btn_id, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr);
+    etch_begin_frame(ctx, &lf); inlay_doc_view(ldoc, &lv); etch_end_frame(ctx);
+    etch_begin_frame(ctx, &lf); inlay_doc_view(ldoc, &lv); etch_end_frame(ctx);
+    i18n_ok &= contains_label(ctx, ETCH_STR_LIT("Copie"));
+    inlay_doc_destroy(ldoc);
+   }
+  }
+
+  if (!i18n_ok) std::fprintf(stderr, "i18n/format/ui_strings test FAILED\n");
+  ok &= i18n_ok;
+ }
  inlay_doc_destroy(reference);inlay_doc_destroy(streamed);etch_destroy_context(ctx);
  ok &= flow_document(nullptr);
  std::printf("32KB streaming equivalence: %s\n",ok ? "PASS" : "FAIL");return ok ? 0 : 1;

@@ -5684,6 +5684,7 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     SDL_free(s->json_scratch);
     SDL_free(s->edit_buffer);
     inlay_ui_inspector_clear_console(s);
+    inlay_ui_strings_free(storage->ui_strings);
     SDL_free(storage);
 }
 
