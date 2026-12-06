@@ -8,11 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Add native mobile safe-area and keyboard spacing utilities, touch targets, and touch-aware hover styling.
-- Add SafeArea, PullToRefresh, BottomTabBar, and NavigationStack, plus mobile input props, long presses, haptics, and reactive inset and back-button hooks.
+## [0.1.2] - 2026-12-06
+
+Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).
 
 ### Added
 
+- Add native mobile safe-area and keyboard spacing utilities, touch targets, and touch-aware hover styling.
+- Add SafeArea, PullToRefresh, BottomTabBar, and NavigationStack, plus mobile input props, long presses, haptics, and reactive inset and back-button hooks.
 - Native WKWebView underlays on iOS and WebView underlays on Android, with platform-specific CMake switches and desktop stubs.
 - Transactional mobile bundle loading, a public TSX transpiler, and surface and image cache trimming.
 - `inlay-dev bundle` and `inlay-dev serve` for packaging apps and serving updated bundles to mobile development hosts.
