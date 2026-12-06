@@ -525,6 +525,7 @@ struct ColdVisualStyle {
     TextSlice on_text_action;
     uint32_t on_text_handler;
     uint32_t dnd_idx; // Index into InlaySurface::dnd_specs or INLAY_UI_NONE
+    uint8_t dir_override; // 0 = inherit, 1 = ltr, 2 = rtl
 };
 
 // ============================================================================
@@ -1446,7 +1447,7 @@ struct ClsCacheEntry {
     uint32_t last_hit;
     uint16_t str_len;
     uint8_t key_flags; // bit0=init_col, bit1=default_col_kind, bit2=has_cold, bit7=valid
-    uint8_t pad_;
+    uint8_t dir_flags; // bit0=is_rtl, bit1=uses_dir_cls
     NodeStyle style;
     ColdVisualStyle cold;
 };
@@ -1573,7 +1574,8 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2InputBare      = 1u << 0,
     Cef2TabsUnderline  = 1u << 1,
     Cef2ModalHeadless  = 1u << 2,
-    Cef2MenuItemDanger = 1u << 3
+    Cef2MenuItemDanger = 1u << 3,
+    Cef2HasA11y        = 1u << 4
 };
 
 struct MobileInputProps {
@@ -1613,6 +1615,11 @@ struct CoreNodeExtra {
     MobileInputProps mobile_input;
     TextSlice tab_badge;
     uint32_t navigation_actions;
+    TextSlice a11y_label;
+    TextSlice a11y_description;
+    TextSlice a11y_lang;
+    uint8_t a11y_role;
+    bool has_a11y_role;
 };
 
 #define INLAY_FOR_EACH_REBUILD_AUX_POOL(X) \
@@ -1825,7 +1832,7 @@ struct MemoNativeEntry {
     uint8_t bp_bucket;
     bool root_explicit_id;
     bool has_responsive;
-    uint8_t pad_;
+    uint8_t is_rtl;
     uint8_t* blob;
     size_t blob_bytes;
 };
@@ -2055,6 +2062,11 @@ struct HotJsAtoms {
     JSAtom wrap;
 };
 
+struct RegisteredFontFamily {
+    char name[64];
+    uint16_t font_id;
+};
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
     double last_hmr_check_ms;
@@ -2191,6 +2203,23 @@ struct SurfaceStorage {
     uint32_t              active_canvas_spec_idx;
     bool                  in_canvas_paint;
     InlayUiStringsStorage ui_strings;
+    InlayI18n*            i18n;
+    RegisteredFontFamily* registered_fonts;
+    uint32_t              registered_font_count;
+    uint32_t              registered_font_cap;
+    uint8_t               reads_system_prefs;
+    uint64_t              last_locale_hash;
+    uint64_t              last_i18n_rev;
+    EtchLayoutDirection   last_layout_dir;
+    float                 last_text_scale;
+    bool                  last_dark_mode;
+    bool                  last_reduced_motion;
+    bool                  last_high_contrast;
+    bool                  i18n_dirty;
+    char                  staged_locale[32];
+    uint8_t               staged_dir_mode; // 0=none, 1=ltr, 2=rtl, 3=auto
+    bool                  build_is_rtl;
+    bool                  draw_is_rtl;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
 static_assert(offsetof(SurfaceStorage, pub) == 0);
@@ -2439,6 +2468,22 @@ void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
 void inlay_ui_discard_storage_stage(InlaySurface* stage);
 inline constexpr uint8_t kReadsSafeArea = 1u;
 inline constexpr uint8_t kReadsKeyboardInset = 2u;
+inline constexpr uint8_t kReadsPrefsLocale = 1u << 0;
+inline constexpr uint8_t kReadsPrefsDir    = 1u << 1;
+inline constexpr uint8_t kReadsPrefsScale  = 1u << 2;
+inline constexpr uint8_t kReadsPrefsTheme  = 1u << 3;
+inline constexpr uint8_t kReadsPrefsAll    = 0x0Fu;
+
+// i18n, locale/RTL, system preferences, font family & A11y helpers (src/inlay_i18n.cpp & src/inlay_ui_bridge.cpp)
+uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, size_t len) noexcept;
+bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) noexcept;
+bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept;
+EtchStr inlay_ui_effective_locale(const InlaySurface* s, char buf[32]) noexcept;
+bool inlay_ui_check_system_prefs_changed(InlaySurface* s) noexcept;
+void inlay_ui_sync_surface_i18n_locale(InlaySurface* s) noexcept;
+CoreNodeExtra* inlay_ui_ensure_core_extra(InlaySurface* s, uint32_t node_index);
+void inlay_ui_parse_dir_prop(InlaySurface* s, JSValueConst props, NodeStyle& st);
+void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t node_index);
 
 MobileInputProps inlay_ui_parse_mobile_input(InlaySurface* s, JSValueConst props);
 void inlay_ui_parse_widget_icon(InlaySurface* s, JSValueConst props, NodeStyle& st);

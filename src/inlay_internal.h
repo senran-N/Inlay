@@ -619,6 +619,7 @@ void inlay_ui_strings_set(InlayUiStringsStorage& st, const InlayUiStringsDesc* d
 void inlay_ui_strings_copy(InlayUiStringsStorage& dst, const InlayUiStringsStorage& src) noexcept;
 uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept;
 uint64_t inlay_i18n_revision(const InlayI18n* i18n) noexcept;
+InlayI18n* inlay_i18n_clone(const InlayI18n* src) noexcept;
 
 struct InlayDoc {
  EtchContext* context;

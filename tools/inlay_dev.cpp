@@ -222,11 +222,28 @@ bool path_exists_dir(const char* path) noexcept {
     return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY;
 }
 
+bool is_ignored_json_config_name(const char* name) noexcept {
+    if (!name || !name[0]) return true;
+    const char* base = path_basename(name);
+    return str_ieq(base, "tsconfig.json") || str_ieq(base, "package.json") ||
+           str_ieq(base, "package-lock.json") || str_ieq(base, "jsconfig.json");
+}
+
+bool is_json_module_name(const char* name) noexcept {
+    if (!name || !name[0] || !str_ends_with_ci(name, ".json")) return false;
+    if (std::strstr(name, "/.inlay/") != nullptr || std::strstr(name, "\\.inlay\\") != nullptr) return false;
+    if (std::strlen(name) >= 7u && (std::strncmp(name, ".inlay/", 7u) == 0 || std::strncmp(name, ".inlay\\", 7u) == 0)) {
+        return false;
+    }
+    return !is_ignored_json_config_name(name);
+}
+
 bool is_script_module_name(const char* name) noexcept {
     if (!name || !name[0]) return false;
     if (str_ends_with_ci(name, ".d.ts")) return false;
     return str_ends_with_ci(name, ".tsx") || str_ends_with_ci(name, ".ts") ||
-           str_ends_with_ci(name, ".jsx") || str_ends_with_ci(name, ".js");
+           str_ends_with_ci(name, ".jsx") || str_ends_with_ci(name, ".js") ||
+           is_json_module_name(name);
 }
 
 bool is_ignored_dir_name(const char* name) noexcept {
@@ -1838,6 +1855,240 @@ void bind_default_host_surface_api(InlaySurface* surface, InlayDoc* doc,
     (void)inlay_surface_bind_action(surface, ETCH_STR_LIT("reload"), action_reload, host);
 }
 
+bool byte_buf_append_lit(ByteBuf* b, const char* s) noexcept {
+    return s ? byte_buf_append(b, s, std::strlen(s)) : true;
+}
+
+struct JsonDtsCursor {
+    const char* src;
+    size_t len;
+    size_t pos;
+    void skip_ws() noexcept {
+        while (pos < len && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
+    }
+    bool parse_raw_string(size_t* out_start, size_t* out_end) noexcept {
+        skip_ws();
+        if (pos >= len || src[pos] != '"') return false;
+        const size_t st = pos++;
+        while (pos < len) {
+            const unsigned char ch = static_cast<unsigned char>(src[pos]);
+            if (ch < 0x20u) return false;
+            if (ch == '\\') {
+                if (pos + 1u >= len) return false;
+                pos += 2u;
+                continue;
+            }
+            if (ch == '"') {
+                ++pos;
+                if (out_start) *out_start = st;
+                if (out_end) *out_end = pos;
+                return true;
+            }
+            ++pos;
+        }
+        return false;
+    }
+};
+
+bool emit_json_ts_type(JsonDtsCursor& c, ByteBuf* out, uint32_t depth) noexcept {
+    if (depth > 16u) return byte_buf_append_lit(out, "unknown");
+    c.skip_ws();
+    if (c.pos >= c.len) return false;
+    const char ch = c.src[c.pos];
+    if (ch == '"') {
+        if (!c.parse_raw_string(nullptr, nullptr)) return false;
+        return byte_buf_append_lit(out, "string");
+    }
+    if (ch == '{') {
+        ++c.pos;
+        c.skip_ws();
+        if (c.pos < c.len && c.src[c.pos] == '}') {
+            ++c.pos;
+            return byte_buf_append_lit(out, "Record<string, never>");
+        }
+        if (!byte_buf_append_lit(out, "{\n")) return false;
+        for (;;) {
+            size_t ks = 0u, ke = 0u;
+            if (!c.parse_raw_string(&ks, &ke)) return false;
+            c.skip_ws();
+            if (c.pos >= c.len || c.src[c.pos] != ':') return false;
+            ++c.pos;
+            for (uint32_t ind = 0u; ind <= depth + 1u; ++ind) {
+                if (!byte_buf_append_lit(out, "  ")) return false;
+            }
+            if (!byte_buf_append(out, c.src + ks, ke - ks) || !byte_buf_append_lit(out, ": ")) return false;
+            if (!emit_json_ts_type(c, out, depth + 1u)) return false;
+            if (!byte_buf_append_lit(out, ";\n")) return false;
+            c.skip_ws();
+            if (c.pos >= c.len) return false;
+            if (c.src[c.pos] == ',') { ++c.pos; continue; }
+            if (c.src[c.pos] == '}') {
+                ++c.pos;
+                for (uint32_t ind = 0u; ind <= depth; ++ind) {
+                    if (!byte_buf_append_lit(out, "  ")) return false;
+                }
+                return byte_buf_append_lit(out, "}");
+            }
+            return false;
+        }
+    }
+    if (ch == '[') {
+        ++c.pos;
+        c.skip_ws();
+        if (c.pos < c.len && c.src[c.pos] == ']') {
+            ++c.pos;
+            return byte_buf_append_lit(out, "unknown[]");
+        }
+        ByteBuf elem = {};
+        const bool first_ok = emit_json_ts_type(c, &elem, depth + 1u);
+        if (!first_ok) { byte_buf_free(&elem); return false; }
+        for (;;) {
+            c.skip_ws();
+            if (c.pos >= c.len) { byte_buf_free(&elem); return false; }
+            if (c.src[c.pos] == ',') {
+                ++c.pos;
+                ByteBuf discard = {};
+                const bool ok_e = emit_json_ts_type(c, &discard, depth + 1u);
+                byte_buf_free(&discard);
+                if (!ok_e) { byte_buf_free(&elem); return false; }
+                continue;
+            }
+            if (c.src[c.pos] == ']') {
+                ++c.pos;
+                const bool ok_a = byte_buf_append_lit(out, "Array<") &&
+                                  byte_buf_append(out, elem.data, elem.len) &&
+                                  byte_buf_append_lit(out, ">");
+                byte_buf_free(&elem);
+                return ok_a;
+            }
+            byte_buf_free(&elem);
+            return false;
+        }
+    }
+    if (c.pos + 4u <= c.len && std::memcmp(c.src + c.pos, "true", 4u) == 0) {
+        c.pos += 4u;
+        return byte_buf_append_lit(out, "boolean");
+    }
+    if (c.pos + 5u <= c.len && std::memcmp(c.src + c.pos, "false", 5u) == 0) {
+        c.pos += 5u;
+        return byte_buf_append_lit(out, "boolean");
+    }
+    if (c.pos + 4u <= c.len && std::memcmp(c.src + c.pos, "null", 4u) == 0) {
+        c.pos += 4u;
+        return byte_buf_append_lit(out, "null");
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (c.src[c.pos] == '-') ++c.pos;
+        if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
+        while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
+        if (c.pos < c.len && c.src[c.pos] == '.') {
+            ++c.pos;
+            if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
+            while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
+        }
+        if (c.pos < c.len && (c.src[c.pos] == 'e' || c.src[c.pos] == 'E')) {
+            ++c.pos;
+            if (c.pos < c.len && (c.src[c.pos] == '+' || c.src[c.pos] == '-')) ++c.pos;
+            if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
+            while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
+        }
+        return byte_buf_append_lit(out, "number");
+    }
+    return false;
+}
+
+struct JsonDtsList {
+    char (*rel_paths)[kRelPathCap];
+    uint32_t count;
+    uint32_t cap;
+};
+
+struct JsonDtsScanCtx {
+    JsonDtsList* list;
+    const char* rel_prefix;
+    uint32_t depth;
+};
+
+void scan_json_dts_dir(JsonDtsScanCtx* ctx, const char* dir_path, const char* rel_prefix, uint32_t depth) noexcept;
+
+SDL_EnumerationResult SDLCALL scan_json_dts_cb(void* userdata, const char* dirname, const char* fname) {
+    auto* ctx = static_cast<JsonDtsScanCtx*>(userdata);
+    if (!ctx || !fname || !fname[0]) return SDL_ENUM_CONTINUE;
+    char full[kPathCap] = {};
+    if (!join_path(dirname, fname, full, sizeof(full))) return SDL_ENUM_CONTINUE;
+    SDL_PathInfo info = {};
+    if (!SDL_GetPathInfo(full, &info)) return SDL_ENUM_CONTINUE;
+    char rel[kRelPathCap] = {};
+    if (ctx->rel_prefix && ctx->rel_prefix[0]) {
+        const int n = std::snprintf(rel, sizeof(rel), "%s/%s", ctx->rel_prefix, fname);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(rel)) return SDL_ENUM_CONTINUE;
+    } else {
+        if (!copy_cstr(rel, sizeof(rel), fname)) return SDL_ENUM_CONTINUE;
+    }
+    normalize_slashes_forward(rel);
+    if (info.type == SDL_PATHTYPE_DIRECTORY) {
+        if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
+        if (ctx->depth < kMaxScanDepth) scan_json_dts_dir(ctx, full, rel, ctx->depth + 1u);
+        return SDL_ENUM_CONTINUE;
+    }
+    if (info.type == SDL_PATHTYPE_FILE && is_json_module_name(rel)) {
+        auto* list = ctx->list;
+        if (list->count < 256u) {
+            if (list->count == list->cap) {
+                const uint32_t next = list->cap ? list->cap * 2u : 8u;
+                auto* mem = static_cast<char (*)[kRelPathCap]>(SDL_realloc(list->rel_paths, size_t(next) * kRelPathCap));
+                if (!mem) return SDL_ENUM_CONTINUE;
+                list->rel_paths = mem;
+                list->cap = next;
+            }
+            copy_cstr(list->rel_paths[list->count++], kRelPathCap, rel);
+        }
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+void scan_json_dts_dir(JsonDtsScanCtx* ctx, const char* dir_path, const char* rel_prefix, uint32_t depth) noexcept {
+    JsonDtsScanCtx sub = {ctx->list, rel_prefix, depth};
+    SDL_EnumerateDirectory(dir_path, scan_json_dts_cb, &sub);
+}
+
+int compare_rel_path(const void* a, const void* b) noexcept {
+    return std::strcmp(static_cast<const char*>(a), static_cast<const char*>(b));
+}
+
+bool append_discovered_json_dts(ByteBuf* out, const char* project_root) noexcept {
+    JsonDtsList list = {};
+    JsonDtsScanCtx ctx = {&list, "", 0u};
+    scan_json_dts_dir(&ctx, project_root, "", 0u);
+    if (list.count > 1u) {
+        std::qsort(list.rel_paths, list.count, kRelPathCap, compare_rel_path);
+    }
+    bool ok = true;
+    for (uint32_t i = 0u; ok && i < list.count; ++i) {
+        char full[kPathCap] = {};
+        if (!join_path(project_root, list.rel_paths[i], full, sizeof(full))) continue;
+        size_t flen = 0u;
+        auto* fdata = static_cast<char*>(SDL_LoadFile(full, &flen));
+        if (!fdata) continue;
+        ByteBuf ty = {};
+        JsonDtsCursor cur = {fdata, flen, 0u};
+        bool typed = emit_json_ts_type(cur, &ty, 0u);
+        if (typed) {
+            cur.skip_ws();
+            if (cur.pos != cur.len) typed = false;
+        }
+        SDL_free(fdata);
+        ok = byte_buf_append_lit(out, "\ndeclare module \"./") &&
+             byte_buf_append(out, list.rel_paths[i], std::strlen(list.rel_paths[i])) &&
+             byte_buf_append_lit(out, "\" {\n  const value: ") &&
+             (typed ? byte_buf_append(out, ty.data, ty.len) : byte_buf_append_lit(out, "Record<string, unknown>")) &&
+             byte_buf_append_lit(out, ";\n  export default value;\n}\n");
+        byte_buf_free(&ty);
+    }
+    SDL_free(list.rel_paths);
+    return ok;
+}
+
 bool export_dts_from_surface(const InlaySurface* surface, const char* project_root,
                              uint32_t* out_bytes, char* out_path, size_t out_path_cap,
                              bool* out_written = nullptr) noexcept {
@@ -1855,12 +2106,16 @@ bool export_dts_from_surface(const InlaySurface* surface, const char* project_ro
     auto* buf = static_cast<char*>(SDL_malloc(size_t(req) + 1u));
     if (!buf) return false;
     const uint32_t len = inlay_surface_export_dts(surface, buf, req + 1u);
-    const bool ok = (len == req) && save_file_if_changed(dts_path, buf, len, out_written);
+    ByteBuf full_dts = {};
+    bool ok = (len == req) && byte_buf_append(&full_dts, buf, len) &&
+              append_discovered_json_dts(&full_dts, project_root) &&
+              save_file_if_changed(dts_path, full_dts.data, full_dts.len, out_written);
     SDL_free(buf);
     if (ok) {
-        if (out_bytes) *out_bytes = len;
+        if (out_bytes) *out_bytes = static_cast<uint32_t>(full_dts.len);
         if (out_path && out_path_cap > 0u) copy_cstr(out_path, out_path_cap, dts_path);
     }
+    byte_buf_free(&full_dts);
     return ok;
 }
 
@@ -2319,7 +2574,7 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
     char* js = nullptr;
     uint32_t bytes = static_cast<uint32_t>(size);
     const uint32_t name_len = static_cast<uint32_t>(std::strlen(item.name));
-    if (transpile) {
+    if (transpile && !str_ends_with_ci(item.name, ".json")) {
         const EtchStr input = {raw, bytes, true};
         const EtchStr filename = {item.name, name_len, true};
         char error[512] = {};
@@ -2392,7 +2647,8 @@ bool init_bundle_project(BundleProject* project, const char* arg, bool transpile
         if (*entry == '/') ++entry;
     }
     project->transpile = transpile;
-    return is_script_module_name(entry) && copy_cstr(project->entry, sizeof(project->entry), entry);
+    return is_script_module_name(entry) && !str_ends_with_ci(entry, ".json") &&
+           copy_cstr(project->entry, sizeof(project->entry), entry);
 }
 
 void free_bundle_project(BundleProject* project) noexcept {
@@ -3341,6 +3597,86 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          surface_nodes_contain_text(host.surface, "HOT_RELOADED_OK"),
                          "restored valid app.tsx recovers cleanly with HOT_RELOADED_OK intact");
         step_frames(2u);
+    }
+
+    // 5. First-class .json module imports: typed .d.ts generation, HMR reload, malformed JSON safety & bundle round-trip.
+    {
+        char locales_dir[kPathCap] = {};
+        char en_json_path[kPathCap] = {};
+        char zh_json_path[kPathCap] = {};
+        char json_bundle_path[kPathCap] = {};
+        ok &= join_path(dir, "locales", locales_dir, sizeof(locales_dir)) &&
+              join_path(locales_dir, "en.json", en_json_path, sizeof(en_json_path)) &&
+              join_path(locales_dir, "zh.json", zh_json_path, sizeof(zh_json_path)) &&
+              join_path(dir, "app_json.inlaybundle", json_bundle_path, sizeof(json_bundle_path));
+        SDL_CreateDirectory(locales_dir);
+        static constexpr char kEnJson[] = "{\n  \"nav\": { \"home\": \"JSON_HOME_V1\" },\n  \"items_one\": \"{count} item\",\n  \"items_other\": \"{count} items\"\n}\n";
+        static constexpr char kZhJson[] = "{\n  \"nav\": { \"home\": \"JSON_ZH_HOME\" }\n}\n";
+        ok &= test_check(SDL_SaveFile(en_json_path, kEnJson, sizeof(kEnJson) - 1u) &&
+                         SDL_SaveFile(zh_json_path, kZhJson, sizeof(kZhJson) - 1u),
+                         "write locales/en.json and locales/zh.json");
+
+        uint32_t json_dts_bytes = 0u;
+        ok &= test_check(export_dts_from_surface(host.surface, dir, &json_dts_bytes, nullptr, 0u) &&
+                         file_contains(dts_path, "declare module \"*.json\"") &&
+                         file_contains(dts_path, "declare module \"./locales/en.json\"") &&
+                         file_contains(dts_path, "\"home\": string;"),
+                         ".inlay/inlay-env.d.ts emits wildcard and typed .json module declarations");
+
+        static constexpr char kJsonApp[] =
+            "import en from './locales/en.json';\n"
+            "import zh from './locales/zh.json';\n"
+            "registerMessages('en', en);\n"
+            "registerMessages('zh', zh);\n"
+            "setLocale('en');\n"
+            "export function render() {\n"
+            "  return <Col><Text>{en.nav.home}</Text><Text>{t('nav.home')}</Text><Text>{zh.nav.home}</Text></Col>;\n"
+            "}\n";
+        ok &= test_check(SDL_SaveFile(app_path, kJsonApp, sizeof(kJsonApp) - 1u),
+                         "rewrite app.tsx to import locales/en.json and locales/zh.json");
+        const bool reloaded_json = poll_project_watcher(&host, false, true);
+        const InlaySurfaceStats jst = inlay_surface_stats(host.surface);
+        ok &= test_check(reloaded_json && !jst.has_error &&
+                         surface_nodes_contain_text(host.surface, "JSON_HOME_V1") &&
+                         surface_nodes_contain_text(host.surface, "JSON_ZH_HOME"),
+                         "imported .json modules render and register into i18n catalog");
+
+        // Verify .inlaybundle packs .json modules without mangling them and loads from disk.
+        auto* json_bundled = inlay_surface_create(inlay::to_c_context(host.ctx), nullptr);
+        ok &= test_check(write_bundle(dir, json_bundle_path, true) &&
+                         inlay_surface_load_bundle_file(json_bundled, json_bundle_path) &&
+                         surface_nodes_contain_text(json_bundled, "JSON_HOME_V1") &&
+                         surface_nodes_contain_text(json_bundled, "JSON_ZH_HOME"),
+                         "pack transpiled project with .json modules and load from disk");
+        inlay_surface_destroy(json_bundled);
+
+        // Edit locales/en.json -> triggers HMR and updates rendered text.
+        static constexpr char kEnJsonV2[] = "{\n  \"nav\": { \"home\": \"JSON_HOME_V2\" }\n}\n";
+        ok &= test_check(SDL_SaveFile(en_json_path, kEnJsonV2, sizeof(kEnJsonV2) - 1u),
+                         "edit locales/en.json on disk");
+        const bool hmr_json = poll_project_watcher(&host, false, true);
+        const InlaySurfaceStats jst2 = inlay_surface_stats(host.surface);
+        ok &= test_check(hmr_json && !jst2.has_error &&
+                         surface_nodes_contain_text(host.surface, "JSON_HOME_V2"),
+                         ".json file edit triggers HMR reload");
+
+        // Malformed .json rejected safely while preserving live tree.
+        static constexpr char kBadJson[] = "{ \"nav\": alert(1) }\n";
+        ok &= test_check(SDL_SaveFile(en_json_path, kBadJson, sizeof(kBadJson) - 1u),
+                         "write malformed locales/en.json");
+        (void)poll_project_watcher(&host, false, true);
+        const InlaySurfaceStats jerr = inlay_surface_stats(host.surface);
+        ok &= test_check(jerr.has_error && surface_nodes_contain_text(host.surface, "JSON_HOME_V2"),
+                         "malformed .json rejected safely without corrupting live tree");
+
+        // Verify root tsconfig.json was NOT registered as a script module.
+        bool saw_tsconfig = false;
+        for (uint32_t mi = 0u; mi < host.watcher.module_count; ++mi) {
+            if (str_ieq(path_basename(host.watcher.modules[mi].rel_path), "tsconfig.json")) {
+                saw_tsconfig = true;
+            }
+        }
+        ok &= test_check(!saw_tsconfig, "root tsconfig.json excluded from script module catalog");
     }
 
     shutdown_host(&host);

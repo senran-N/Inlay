@@ -2401,6 +2401,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     }
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     const CoreNodeExtra* extra = get_core_extra(s, index);
+    const bool prev_draw_rtl = ext(s)->draw_is_rtl;
+    if (cold && cold->dir_override != 0u) {
+        ext(s)->draw_is_rtl = (cold->dir_override == 2u);
+    }
     const bool dark = inlay_is_dark_theme(theme);
     const bool disabled = (st.flags & NfDisabled) != 0u;
     if (!disabled && extra && has_event(extra->long_press_action, extra->long_press_handler) &&
@@ -2737,6 +2741,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 rev = hash_u64_mix(rev, s->tree_revision);
                 rev = hash_u64_mix(rev, (uint64_t(index) << 32) | uint64_t(id));
                 rev = hash_u64_mix(rev, dark ? 1ULL : 0ULL);
+                rev = hash_u64_mix(rev, ext(s)->draw_is_rtl ? 1ULL : 0ULL);
                 auto pack_col = [](EtchColor c) noexcept -> uint64_t {
                     return uint64_t(c.r) | (uint64_t(c.g) << 8) | (uint64_t(c.b) << 16) | (uint64_t(c.a) << 24);
                 };
@@ -2770,8 +2775,34 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     etch_end_cached_subtree();
                 }
             } else {
-                for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                    inlay_ui_draw_node(s, at, id, theme, events);
+                const bool global_rtl = (etch_active_layout_direction(s->etch) == ETCH_LAYOUT_RTL);
+                const bool local_row_reverse = (box.axis == ETCH_AXIS_ROW) && (ext(s)->draw_is_rtl != global_rtl);
+                if (local_row_reverse && n.first_child != INLAY_UI_NONE) {
+                    uint32_t stack_ch[64];
+                    uint32_t cnt = 0u;
+                    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) ++cnt;
+                    uint32_t* ch_list = stack_ch;
+                    if (cnt > 64u) {
+                        ch_list = static_cast<uint32_t*>(
+                            etch_frame_arena_alloc(s->etch, size_t(cnt) * sizeof(uint32_t), alignof(uint32_t)));
+                    }
+                    if (ch_list) {
+                        uint32_t ci = 0u;
+                        for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                            ch_list[ci++] = at;
+                        }
+                        for (uint32_t ri = ci; ri > 0u; --ri) {
+                            inlay_ui_draw_node(s, ch_list[ri - 1u], id, theme, events);
+                        }
+                    } else {
+                        for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                            inlay_ui_draw_node(s, at, id, theme, events);
+                        }
+                    }
+                } else {
+                    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                        inlay_ui_draw_node(s, at, id, theme, events);
+                    }
                 }
             }
             s->draw_parent_col = prev_col;
@@ -5472,7 +5503,45 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     }
     ext(s)->cur_node_focus_within = prev_focus_within;
 
+    if (extra && (extra->flags2 & Cef2HasA11y) != 0u) {
+        EtchA11yOverrideDesc aov = {};
+        aov.element_id = id;
+        if (extra->has_a11y_role) {
+            aov.role = static_cast<EtchA11yRole>(extra->a11y_role);
+            aov.has_role = true;
+        }
+        const EtchStr albl = inlay_ui_slice(s, extra->a11y_label);
+        const EtchStr adesc = inlay_ui_slice(s, extra->a11y_description);
+        if (albl.length > 0u) {
+            aov.label = inlay_ui_frame_text(s, albl);
+            aov.has_label = true;
+        }
+        if (adesc.length > 0u) {
+            const bool has_live_value =
+                n.kind == INLAY_UI_INPUT || n.kind == INLAY_UI_SLIDER || n.kind == INLAY_UI_PROGRESS ||
+                n.kind == INLAY_UI_CODE_EDITOR || n.kind == INLAY_UI_COMBOBOX || n.kind == INLAY_UI_SELECT ||
+                n.kind == INLAY_UI_TOGGLE || n.kind == INLAY_UI_CHECKBOX;
+            if (!has_live_value) {
+                aov.value_text = inlay_ui_frame_text(s, adesc);
+                aov.has_value_text = true;
+            } else if (albl.length > 0u) {
+                const uint32_t comb_len = albl.length + 3u + adesc.length;
+                if (auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, comb_len, 1u))) {
+                    std::memcpy(buf, albl.chars, albl.length);
+                    std::memcpy(buf + albl.length, " - ", 3u);
+                    std::memcpy(buf + albl.length + 3u, adesc.chars, adesc.length);
+                    aov.label = {buf, comb_len, false};
+                    aov.has_label = true;
+                }
+            }
+        }
+        if (aov.has_role || aov.has_label || aov.has_value_text) {
+            etch_set_a11y_override(&aov);
+        }
+    }
+
     if (use_layer) etch_pop_layer();
+    ext(s)->draw_is_rtl = prev_draw_rtl;
     ext(s)->draw_eb_key = prev_draw_eb;
     ext(s)->draw_path_id = prev_draw_path;
 }

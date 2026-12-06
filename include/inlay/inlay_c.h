@@ -907,6 +907,11 @@ typedef struct InlayUiStringsDesc {
 INLAY_API InlayUiStringsDesc inlay_ui_strings_desc_default(void);
 INLAY_API void inlay_doc_set_ui_strings(InlayDoc* doc, const InlayUiStringsDesc* desc);
 INLAY_API void inlay_surface_set_ui_strings(InlaySurface* surface, const InlayUiStringsDesc* desc);
+INLAY_API bool inlay_surface_load_locale_json(InlaySurface* surface, EtchStr locale, EtchStr json_utf8);
+INLAY_API bool inlay_surface_set_locale(InlaySurface* surface, EtchStr locale);
+INLAY_API EtchStr inlay_surface_locale(const InlaySurface* surface);
+INLAY_API bool inlay_surface_register_font(InlaySurface* surface, EtchStr family, uint16_t etch_font_id);
+INLAY_API uint16_t inlay_surface_load_font_file(InlaySurface* surface, EtchStr family, const char* path);
 #ifdef __cplusplus
 }
 #endif

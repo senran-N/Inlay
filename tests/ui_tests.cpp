@@ -6981,6 +6981,375 @@ export function render(s) {
     return ok;
 }
 } // namespace
+static bool test_i18n_rtl_json_fonts_a11y(EtchContext *ctx) {
+    bool ok = true;
+    EtchFrameDesc frame = etch_frame_desc_default();
+    frame.viewport_w = 800;
+    frame.viewport_h = 600;
+    InlaySurfaceViewDesc view = inlay_surface_view_desc_default();
+    view.id = etch_id("i18n-tier1b-view");
+    view.width_px = 800.f;
+    view.height_px = 600.f;
+
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+
+    auto a11y_has_label = [&](const char *expected) -> bool {
+        const uint32_t cnt = etch_a11y_node_count(ctx, nullptr);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            EtchA11yNode an = {};
+            if (etch_get_a11y_node(i, &an, ctx, nullptr)) {
+                if (str_eq(an.label, expected) || str_eq(an.value_text, expected)) return true;
+            }
+        }
+        return false;
+    };
+
+    // Reset context locale/direction cleanly before & after test
+    etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+    etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+
+    // 1. First-class .json modules, malformed .json rejection, nested i18n, BCP-47 fallback, plurals, formatters, memo & zero idle JS ticks
+    {
+        auto *s = inlay_surface_create(ctx, nullptr);
+        ok &= check(s != nullptr, "i18n surface create");
+        if (s) {
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/en.json"), ETCH_STR_LIT(
+                "{\"nav\":{\"home\":\"Home\",\"onlyEn\":\"English Only\"},"
+                "\"greet\":\"Hi {name}!\","
+                "\"files_one\":\"{count} file\",\"files_other\":\"{count} files\"}")),
+                "register locales/en.json");
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/zh.json"), ETCH_STR_LIT(
+                "{\"nav\":{\"home\":\"ZH_HOME\"},\"files_other\":\"{count} ZH_FILES\"}")),
+                "register locales/zh.json");
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/zh-Hant.json"), ETCH_STR_LIT(
+                "{\"nav\":{\"home\":\"ZH_HANT_HOME\"}}")),
+                "register locales/zh-Hant.json");
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/ru.json"), ETCH_STR_LIT(
+                "{\"files_one\":\"{count} RU1\",\"files_few\":\"{count} RU2\",\"files_many\":\"{count} RU5\"}")),
+                "register locales/ru.json");
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/ar.json"), ETCH_STR_LIT(
+                "{\"files_zero\":\"AR0\",\"files_one\":\"AR1\",\"files_two\":\"AR2\",\"files_few\":\"AR3\",\"files_many\":\"AR11\",\"files_other\":\"AR100\"}")),
+                "register locales/ar.json");
+            ok &= check(inlay_surface_register_module(s, ETCH_STR_LIT("locales/bad.json"), ETCH_STR_LIT(
+                "{ \"boom\": (function(){ return 1; })() }")),
+                "register malformed locales/bad.json");
+
+            // Malformed .json import MUST fail safely
+            ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT(
+                "import bad from './locales/bad.json'; export function render(){ return <Text>{String(bad)}</Text>; }")),
+                "malformed .json module rejected safely");
+
+            static const char kI18nScript[] = R"TSX(
+import en from './locales/en.json';
+import zh from './locales/zh';
+import zhHant from './locales/zh-Hant.json';
+import ru from './locales/ru.json';
+import ar from './locales/ar.json';
+
+registerMessages('en', en);
+registerMessages('zh', zh);
+registerMessages('zh-Hant', zhHant);
+registerMessages('ru', ru);
+registerMessages('ar', ar);
+setFallbackLocale('en');
+
+const MemoLabel = memo(() => (
+  <Text id="memo_home">{useLocale() + ':' + t('nav.home')}</Text>
+));
+
+export function render() {
+  const prefs = useSystemPreferences();
+  const dir = useLayoutDirection();
+  const scale = useTextScale();
+  const numDec = formatNumber(1234567.89, { locale: 'en-US' });
+  const numCur = formatNumber(1234.5, { locale: 'en-US', style: 'currency', currency: 'USD' });
+  const numPct = formatNumber(0.425, { locale: 'en-US', style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const dtStr = formatDate(new Date(1736951400000), { locale: 'en-US', dateStyle: 'short', utc: true });
+  return (
+    <Col gap={4}>
+      <MemoLabel />
+      <Text id="t_only_en">{t('nav.onlyEn')}</Text>
+      <Text id="t_missing">{t('missing.key')}</Text>
+      <Text id="t_greet">{t('greet', { name: 'Inlay' })}</Text>
+      <Text id="t_f1">{t('files', { count: 1 })}</Text>
+      <Text id="t_f2">{t('files', { count: 2 })}</Text>
+      <Text id="t_f5">{t('files', { count: 5 })}</Text>
+      <Text id="t_f11">{t('files', { count: 11 })}</Text>
+      <Text id="t_f21">{t('files', { count: 21 })}</Text>
+      <Text id="t_f0">{t('files', { count: 0 })}</Text>
+      <Text id="t_prefs">{prefs.locale + '|' + prefs.layoutDirection + '|' + dir + '|' + String(scale)}</Text>
+      <Text id="t_fmt">{numDec + '|' + numCur + '|' + numPct + '|' + dtStr}</Text>
+      <Button id="btn_switch" onClick={() => { setLocale('zh-Hant-TW'); setLayoutDirection('rtl'); }}>Switch</Button>
+    </Col>
+  );
+}
+)TSX";
+            ok &= check(inlay_surface_set_script(s, {kI18nScript, uint32_t(sizeof(kI18nScript) - 1u), true}),
+                        "i18n + .json import + formatters script loads");
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const auto node_str = [&](const char *id) -> EtchStr {
+                const auto *n = find_node_by_id(nodes, cnt, id);
+                return n ? n->text : EtchStr{};
+            };
+            ok &= check(str_eq(node_str("memo_home"), "en-US:Home"), "initial en-US memo_home");
+            ok &= check(str_eq(node_str("t_greet"), "Hi Inlay!"), "variable interpolation");
+            ok &= check(str_eq(node_str("t_f1"), "1 file") && str_eq(node_str("t_f2"), "2 files"), "en plurals");
+            ok &= check(str_eq(node_str("t_missing"), "missing.key"), "missing key fallback");
+            const EtchStr fmt_s = node_str("t_fmt");
+            ok &= check(fmt_s.chars && std::strstr(fmt_s.chars, "1,234,567.89") != nullptr &&
+                        std::strstr(fmt_s.chars, "$") != nullptr &&
+                        std::strstr(fmt_s.chars, "42.5%") != nullptr &&
+                        std::strstr(fmt_s.chars, "2025") != nullptr,
+                        "formatNumber (decimal/currency/percent) and formatDate work in JS");
+
+            // Zero QuickJS execution on idle frames!
+            const uint64_t ticks_before_idle = inlay_surface_stats(s).js_ticks;
+            for (int i = 0; i < 6; ++i) step(s);
+            ok &= check(inlay_surface_stats(s).js_ticks == ticks_before_idle,
+                        "zero QuickJS execution on idle frames when observing prefs/locale");
+
+            // Click button -> JS setLocale('zh-Hant-TW') + setLayoutDirection('rtl') invalidates memo & updates fallback chain!
+            const uint32_t sw_eid = find_surface_eid(nodes, cnt, view.id, "btn_switch");
+            ok &= check(etch_perform_a11y_action(sw_eid, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr),
+                        "press switch locale/dir button");
+            step(s);
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("memo_home"), "zh-Hant-TW:ZH_HANT_HOME"),
+                        "memo invalidated on locale switch + BCP-47 fallback zh-Hant-TW -> zh-Hant");
+            ok &= check(str_eq(node_str("t_f2"), "2 ZH_FILES"), "BCP-47 fallback zh-Hant-TW -> zh");
+            ok &= check(str_eq(node_str("t_only_en"), "English Only"), "BCP-47 fallback zh-Hant-TW -> en");
+            ok &= check(str_eq(node_str("t_prefs"), "zh-Hant-TW|rtl|rtl|1"),
+                        "useSystemPreferences & useLayoutDirection reflect rtl + zh-Hant-TW");
+
+            // Idle frames after switch stay at 0 JS ticks
+            const uint64_t ticks_after_sw = inlay_surface_stats(s).js_ticks;
+            for (int i = 0; i < 6; ++i) step(s);
+            ok &= check(inlay_surface_stats(s).js_ticks == ticks_after_sw,
+                        "zero JS ticks on idle frames after locale/dir switch");
+
+            // Host C API locale switch to Russian -> verify Slavic plurals (1/2/5/11/21)
+            ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("ru")), "inlay_surface_set_locale('ru')");
+            ok &= check(str_eq(inlay_surface_locale(s), "ru"), "inlay_surface_locale returns 'ru'");
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("t_f1"), "1 RU1") && str_eq(node_str("t_f2"), "2 RU2") &&
+                        str_eq(node_str("t_f5"), "5 RU5") && str_eq(node_str("t_f11"), "11 RU5") &&
+                        str_eq(node_str("t_f21"), "21 RU1"),
+                        "Russian CLDR plurals (one/few/many)");
+
+            // Host C API locale switch to Arabic -> verify all 6 Arabic plural forms
+            ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("ar")), "inlay_surface_set_locale('ar')");
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            ok &= check(str_eq(node_str("t_f0"), "AR0") && str_eq(node_str("t_f1"), "AR1") &&
+                        str_eq(node_str("t_f2"), "AR2") && str_eq(node_str("t_f5"), "AR3") &&
+                        str_eq(node_str("t_f11"), "AR11"),
+                        "Arabic CLDR plurals (zero/one/two/few/many)");
+
+            // Check .d.ts export includes new globals, props & *.json module declaration
+            const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
+            auto *dts = static_cast<char *>(std::malloc(size_t(dts_req) + 1u));
+            const uint32_t dts_n = dts ? inlay_surface_export_dts(s, dts, dts_req + 1u) : 0u;
+            ok &= check(dts && dts_n == dts_req && dts_n > 0u &&
+                        std::strstr(dts, "declare module \"*.json\"") != nullptr &&
+                        std::strstr(dts, "useSystemPreferences") != nullptr &&
+                        std::strstr(dts, "registerMessages") != nullptr &&
+                        std::strstr(dts, "formatNumber") != nullptr &&
+                        std::strstr(dts, "formatDate") != nullptr &&
+                        std::strstr(dts, "setUiStrings") != nullptr &&
+                        std::strstr(dts, "fontFamily?: string") != nullptr &&
+                        std::strstr(dts, "ariaLabel?: string") != nullptr,
+                        "inlay_surface_export_dts includes i18n, prefs, fontFamily, aria* and *.json");
+            std::free(dts);
+
+            inlay_surface_destroy(s);
+        }
+    }
+
+    // 2. Tailwind rtl:/ltr: + logical utilities (ms-4, ps-3, text-start, border-s-2, rounded-s-md) + local dir="rtl"
+    {
+        etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+        auto *s = inlay_surface_create(ctx, nullptr);
+        ok &= check(s != nullptr, "rtl logical surface create");
+        if (s) {
+            static const char kRtlScript[] = R"TSX(
+export function render() {
+  return (
+    <Col width={400} height={300}>
+      <Box id="log_host" width={300} height={60} cls="ms-4 ps-3 border-s-2 rounded-s-md rtl:bg-accent ltr:bg-elevated">
+        <Box id="log_child" width={80} height={24} cls="text-start" />
+      </Box>
+      <Row id="local_rtl_row" dir="rtl" width={200} height={40} gap={8}>
+        <Box id="lr_first" width={60} height={30} />
+        <Box id="lr_second" width={60} height={30} />
+      </Row>
+      <Box id="self_rtl" dir="rtl" width={200} height={40} cls="ms-4 pe-3">
+        <Box id="self_rtl_ch" width={40} height={20} />
+      </Box>
+    </Col>
+  );
+}
+)TSX";
+            ok &= check(inlay_surface_set_script(s, {kRtlScript, uint32_t(sizeof(kRtlScript) - 1u), true}),
+                        "logical styles & dir script loads");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t host_eid = find_surface_eid(nodes, cnt, view.id, "log_host");
+            const uint32_t child_eid = find_surface_eid(nodes, cnt, view.id, "log_child");
+            const uint32_t first_eid = find_surface_eid(nodes, cnt, view.id, "lr_first");
+            const uint32_t second_eid = find_surface_eid(nodes, cnt, view.id, "lr_second");
+            const uint32_t self_rtl_eid = find_surface_eid(nodes, cnt, view.id, "self_rtl");
+            const uint32_t self_rtl_ch_eid = find_surface_eid(nodes, cnt, view.id, "self_rtl_ch");
+
+            const EtchRect hb_ltr = etch_element_bounds(host_eid);
+            const EtchRect cb_ltr = etch_element_bounds(child_eid);
+            const EtchRect fb_local = etch_element_bounds(first_eid);
+            const EtchRect sb_local = etch_element_bounds(second_eid);
+            const EtchRect srb = etch_element_bounds(self_rtl_eid);
+            const EtchRect srcb = etch_element_bounds(self_rtl_ch_eid);
+            // In LTR: host starts at x >= 16 (ms-4), child starts at host.x + 12 (ps-3)
+            ok &= check(hb_ltr.x >= 15.f && std::fabs((cb_ltr.x - hb_ltr.x) - 12.f) < 1.5f,
+                        "LTR ms-4 and ps-3 apply to left edge");
+            // Local dir="rtl" row inside LTR page flips visual order (first child to the right of second)
+            ok &= check(fb_local.x > sb_local.x + sb_local.w - 1.f,
+                        "local dir='rtl' row places first child to right of second child");
+            // Element carrying both dir="rtl" and cls="ms-4 pe-3" resolves its own logical cls as RTL
+            // (ms-4 -> margin-right so srb.x ~= 0; pe-3 -> padding-left so srcb.x - srb.x ~= 12).
+            ok &= check(srb.x < 1.5f && std::fabs((srcb.x - srb.x) - 12.f) < 1.5f,
+                        "element with dir='rtl' and cls='ms-4 pe-3' resolves logical cls against own dir");
+
+            // Switch global layout direction to RTL -> cls_cache invalidates & ms-4/ps-3 flip to right edge!
+            etch_set_layout_direction(ctx, ETCH_LAYOUT_RTL);
+            step(s);
+            step(s);
+            nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t host_eid_rtl = find_surface_eid(nodes, cnt, view.id, "log_host");
+            const uint32_t child_eid_rtl = find_surface_eid(nodes, cnt, view.id, "log_child");
+            const EtchRect hb_rtl = etch_element_bounds(host_eid_rtl);
+            const EtchRect cb_rtl = etch_element_bounds(child_eid_rtl);
+            const float right_inset_rtl = (hb_rtl.x + hb_rtl.w) - (cb_rtl.x + cb_rtl.w);
+            // In RTL: ms-4 moves to right margin (host.x near 0 or right-aligned), ps-3 moves to right padding (12px)
+            ok &= check(std::fabs(right_inset_rtl - 12.f) < 1.5f &&
+                        std::fabs((cb_rtl.x - hb_rtl.x) - 12.f) > 5.f,
+                        "RTL switch flips ps-3 padding from left edge to right edge");
+            inlay_surface_destroy(s);
+        }
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+    }
+
+    // 3. Custom fontFamily registration + JSX ariaLabel/ariaDescription/role/lang + setUiStrings
+    {
+        auto *s = inlay_surface_create(ctx, nullptr);
+        ok &= check(s != nullptr, "fontFamily/a11y/uiStrings surface create");
+        if (s) {
+            ok &= check(inlay_surface_register_font(s, ETCH_STR_LIT("BrandMono"), uint16_t(ETCH_FONT_MONO)),
+                        "inlay_surface_register_font('BrandMono', MONO)");
+            static const char kCraftScript[] = R"TSX(
+setUiStrings({
+  copy: 'Copier',
+  copied: 'Copie',
+  selectPlaceholder: 'Choisir...',
+  menuLabel: 'Options',
+  backLabel: 'Retour',
+  fieldRequired: 'Champ requis',
+  closeLabel: 'Fermer'
+});
+export function render() {
+  return (
+    <Col width={600} height={500} gap={8}>
+      <Row gap={8}>
+        <Box id="wrap_sans"><Text wrap={false} fontFamily="sans">iiiiii</Text></Box>
+        <Box id="wrap_brand"><Text wrap={false} fontFamily="BrandMono">iiiiii</Text></Box>
+      </Row>
+      <Box id="nav_region" role="navigation" ariaLabel="Primary Navigation" ariaDescription="Top links" lang="fr" width={200} height={32}>
+        <Button id="btn_close" aria-label="Close panel">X</Button>
+      </Box>
+      <Select id="loc_sel" width={160}>
+        <Option value="a" label="Alpha" />
+      </Select>
+      <Menu id="loc_menu" items={['One']} />
+      <NavigationStack id="loc_nav" activeIndex={1} title="Detail" onBack={() => {}}>
+        <Box width={100} height={24} />
+        <Box width={100} height={24} />
+      </NavigationStack>
+      <Doc id="loc_doc" width={360} height={110} markdown={"```c\nint x = 1;\n```\n"} />
+      <Form id="loc_form">
+        <Input id="req_inp" name="email" required value="" width={180} />
+        <Button id="sub_btn" type="submit">Send</Button>
+      </Form>
+    </Col>
+  );
+}
+)TSX";
+            ok &= check(inlay_surface_set_script(s, {kCraftScript, uint32_t(sizeof(kCraftScript) - 1u), true}),
+                        "fontFamily + aria-* + setUiStrings script loads");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+
+            // Custom fontFamily behavioral check: "iiiiii" in BrandMono (mono) is strictly wider than in sans
+            const uint32_t sans_eid = find_surface_eid(nodes, cnt, view.id, "wrap_sans");
+            const uint32_t brand_eid = find_surface_eid(nodes, cnt, view.id, "wrap_brand");
+            const EtchRect sb = etch_element_bounds(sans_eid);
+            const EtchRect bb = etch_element_bounds(brand_eid);
+            ok &= check(sb.w > 0.f && bb.w > sb.w + 4.f,
+                        "fontFamily='BrandMono' resolves to registered monospace font (wider than sans)");
+
+            // JSX ariaLabel + role="navigation" + ariaDescription observable in Etch A11y tree
+            const uint32_t nav_eid = find_surface_eid(nodes, cnt, view.id, "nav_region");
+            const uint32_t close_eid = find_surface_eid(nodes, cnt, view.id, "btn_close");
+            EtchA11yNode nav_node = {};
+            EtchA11yNode close_node = {};
+            ok &= check(etch_find_a11y_node(nav_eid, &nav_node, ctx, nullptr) &&
+                        nav_node.role == ETCH_A11Y_REGION &&
+                        str_eq(nav_node.label, "Primary Navigation") &&
+                        str_eq(nav_node.value_text, "Top links"),
+                        "ariaLabel + role='navigation' + ariaDescription observable in Etch A11y tree");
+            ok &= check(etch_find_a11y_node(close_eid, &close_node, ctx, nullptr) &&
+                        close_node.role == ETCH_A11Y_BUTTON &&
+                        str_eq(close_node.label, "Close panel"),
+                        "aria-label on Button overrides A11y label");
+
+            // setUiStrings localized built-in widget strings ("Copier", "Choisir...", "Options", "Retour")
+            ok &= check(a11y_has_label("Copier") && !a11y_has_label("Copy"),
+                        "setUiStrings replaces Doc code-block Copy button with Copier");
+            ok &= check(a11y_has_label("Choisir...") && !a11y_has_label("Select..."),
+                        "setUiStrings replaces Select placeholder with Choisir...");
+            ok &= check(a11y_has_label("Options"),
+                        "setUiStrings replaces Menu default label with Options");
+            ok &= check(a11y_has_label("Retour") && !a11y_has_label("Back"),
+                        "setUiStrings replaces NavigationStack Back button with Retour");
+
+            // Submit required form -> shows localized "Champ requis" instead of "This field is required"
+            const uint32_t sub_eid = find_surface_eid(nodes, cnt, view.id, "sub_btn");
+            ok &= check(etch_perform_a11y_action(sub_eid, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr),
+                        "submit empty required form");
+            step(s);
+            step(s);
+            ok &= check(a11y_has_label("Champ requis") && !a11y_has_label("This field is required"),
+                        "setUiStrings replaces required form validation message with Champ requis");
+
+            inlay_surface_destroy(s);
+        }
+    }
+
+    etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+    etch_set_layout_direction(ctx, ETCH_LAYOUT_LTR);
+    etch_set_ui_strings(ctx, nullptr);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -7303,6 +7672,7 @@ int main(int argc, char **argv) {
     ok &= test_consumer_ui_wave2(context, functional_desc);
     ok &= test_elastic_pools_and_parity(context);
     ok &= test_passive_children_icons_and_bubbling(context, functional_desc);
+    ok &= test_i18n_rtl_json_fonts_a11y(context);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

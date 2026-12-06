@@ -370,4 +370,19 @@ inline void doc_set_ui_strings(Doc* doc, const UiStringsDesc* desc) noexcept {
 inline void surface_set_ui_strings(Surface* surface, const UiStringsDesc* desc) noexcept {
  inlay_surface_set_ui_strings(surface, desc);
 }
+inline bool surface_load_locale_json(Surface* surface, EtchStr locale, EtchStr json_utf8) noexcept {
+ return inlay_surface_load_locale_json(surface, locale, json_utf8);
+}
+inline bool surface_set_locale(Surface* surface, EtchStr locale) noexcept {
+ return inlay_surface_set_locale(surface, locale);
+}
+inline EtchStr surface_locale(const Surface* surface) noexcept {
+ return inlay_surface_locale(surface);
+}
+inline bool surface_register_font(Surface* surface, EtchStr family, uint16_t etch_font_id) noexcept {
+ return inlay_surface_register_font(surface, family, etch_font_id);
+}
+inline uint16_t surface_load_font_file(Surface* surface, EtchStr family, const char* path) noexcept {
+ return inlay_surface_load_font_file(surface, family, path);
+}
 }

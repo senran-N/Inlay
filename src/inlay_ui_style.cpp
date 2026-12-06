@@ -1718,7 +1718,8 @@ uint64_t cls_hash64(const char* chars, size_t len) noexcept {
 }
 
 void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
-                              InlayUiKind kind, NodeStyle& st, bool* out_saw_responsive) {
+                              InlayUiKind kind, NodeStyle& st, bool is_rtl,
+                              bool* out_saw_responsive, bool* out_saw_dir) {
     int8_t axis_override = -1; // -1 = unchanged, 0 = row, 1 = col
     int8_t pending_items = -1; // -1 = none, 0 = start, 1 = center, 2 = end
     bool saw_gap_x = false;
@@ -1781,6 +1782,19 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             if (out_saw_responsive) *out_saw_responsive = true;
             const float eff_w = is_container_bp ? ct_w : vp_w;
             if (eff_w < min_req_w || len == 0u) continue;
+        }
+
+        // Parse optional direction variant prefix (`rtl:` / `ltr:`).
+        if (starts_with(tok, len, "rtl:")) {
+            if (out_saw_dir) *out_saw_dir = true;
+            if (!is_rtl || len <= 4u) continue;
+            tok += 4u;
+            len -= 4u;
+        } else if (starts_with(tok, len, "ltr:")) {
+            if (out_saw_dir) *out_saw_dir = true;
+            if (is_rtl || len <= 4u) continue;
+            tok += 4u;
+            len -= 4u;
         }
 
         const struct { const char* name; uint32_t flags; } mobile_utilities[] = {
@@ -2156,6 +2170,15 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             else if (starts_with(it, il, "right-"))   { inset_mask = uint8_t(ETCH_INSET_RIGHT); val_s = it + 6u; val_l = il - 6u; }
             else if (starts_with(it, il, "bottom-"))  { inset_mask = uint8_t(ETCH_INSET_BOTTOM); val_s = it + 7u; val_l = il - 7u; }
             else if (starts_with(it, il, "left-"))    { inset_mask = uint8_t(ETCH_INSET_LEFT); val_s = it + 5u; val_l = il - 5u; }
+            else if (starts_with(it, il, "start-"))   {
+                if (out_saw_dir) *out_saw_dir = true;
+                inset_mask = uint8_t(is_rtl ? ETCH_INSET_RIGHT : ETCH_INSET_LEFT);
+                val_s = it + 6u; val_l = il - 6u;
+            } else if (starts_with(it, il, "end-"))   {
+                if (out_saw_dir) *out_saw_dir = true;
+                inset_mask = uint8_t(is_rtl ? ETCH_INSET_LEFT : ETCH_INSET_RIGHT);
+                val_s = it + 4u; val_l = il - 4u;
+            }
             if (inset_mask != 0u) {
                 float px = 0.0f;
                 bool ok_ins = false;
@@ -2448,10 +2471,21 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 else if (tok[1] == 'r') { st.padding.right = px; st.flags |= NfHasPadding; continue; }
                 else if (tok[1] == 'b') { st.padding.bottom = px; st.flags |= NfHasPadding; continue; }
                 else if (tok[1] == 'l') { st.padding.left = px; st.flags |= NfHasPadding; continue; }
+                else if (tok[1] == 's') {
+                    if (out_saw_dir) *out_saw_dir = true;
+                    if (is_rtl) st.padding.right = px; else st.padding.left = px;
+                    st.flags |= NfHasPadding;
+                    continue;
+                } else if (tok[1] == 'e') {
+                    if (out_saw_dir) *out_saw_dir = true;
+                    if (is_rtl) st.padding.left = px; else st.padding.right = px;
+                    st.flags |= NfHasPadding;
+                    continue;
+                }
             }
         }
 
-        // ---- Margin (`m/mx/my/mt/mr/mb/ml-*` and negative `-m*`) ----
+        // ---- Margin (`m/mx/my/mt/mr/mb/ml/ms/me-*` and negative `-m*`) ----
         {
             const bool neg = (len > 3u && tok[0] == '-' && tok[1] == 'm');
             const char* mt = neg ? (tok + 1u) : tok;
@@ -2464,7 +2498,8 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                     side = 'a';
                     ok_m = true;
                 } else if (ml >= 4u && mt[2] == '-' &&
-                           (mt[1] == 'x' || mt[1] == 'y' || mt[1] == 't' || mt[1] == 'r' || mt[1] == 'b' || mt[1] == 'l') &&
+                           (mt[1] == 'x' || mt[1] == 'y' || mt[1] == 't' || mt[1] == 'r' ||
+                            mt[1] == 'b' || mt[1] == 'l' || mt[1] == 's' || mt[1] == 'e') &&
                            parse_spacing_px(mt + 3u, ml - 3u, &px)) {
                     side = mt[1];
                     ok_m = true;
@@ -2480,6 +2515,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                     else if (side == 'r') cold->margin.right = px;
                     else if (side == 'b') cold->margin.bottom = px;
                     else if (side == 'l') cold->margin.left = px;
+                    else if (side == 's') {
+                        if (out_saw_dir) *out_saw_dir = true;
+                        if (is_rtl) cold->margin.right = px; else cold->margin.left = px;
+                    } else if (side == 'e') {
+                        if (out_saw_dir) *out_saw_dir = true;
+                        if (is_rtl) cold->margin.left = px; else cold->margin.right = px;
+                    }
                     cold->cflags |= CfHasMargin;
                     continue;
                 }
@@ -2531,6 +2573,18 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             if (inlay_ui_str_eq(r, rl, "left"))   { st.align_x = uint8_t(ETCH_ALIGN_X_LEFT); st.flags |= NfHasAlignX; continue; }
             if (inlay_ui_str_eq(r, rl, "center")) { st.align_x = uint8_t(ETCH_ALIGN_X_CENTER); st.flags |= NfHasAlignX; continue; }
             if (inlay_ui_str_eq(r, rl, "right"))  { st.align_x = uint8_t(ETCH_ALIGN_X_RIGHT); st.flags |= NfHasAlignX; continue; }
+            if (inlay_ui_str_eq(r, rl, "start"))  {
+                if (out_saw_dir) *out_saw_dir = true;
+                st.align_x = uint8_t(is_rtl ? ETCH_ALIGN_X_RIGHT : ETCH_ALIGN_X_LEFT);
+                st.flags |= NfHasAlignX;
+                continue;
+            }
+            if (inlay_ui_str_eq(r, rl, "end"))    {
+                if (out_saw_dir) *out_saw_dir = true;
+                st.align_x = uint8_t(is_rtl ? ETCH_ALIGN_X_LEFT : ETCH_ALIGN_X_RIGHT);
+                st.flags |= NfHasAlignX;
+                continue;
+            }
             if (inlay_ui_str_eq(r, rl, "2xs"))    { st.font_size = 10.0f; st.flags |= NfHasSize; continue; }
             if (inlay_ui_str_eq(r, rl, "xs"))     { st.font_size = 12.0f; st.flags |= NfHasSize; continue; }
             if (inlay_ui_str_eq(r, rl, "sm"))     { st.font_size = 13.0f; st.flags |= NfHasSize; continue; }
@@ -2572,8 +2626,9 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 st.flags |= NfHasBorderWidth;
                 continue;
             }
-            // Side-specific widths (`border-t`, `border-r`, `border-b`, `border-l`, `border-x`, `border-y`, optional `-N`).
-            if (rl >= 1u && (r[0] == 't' || r[0] == 'r' || r[0] == 'b' || r[0] == 'l' || r[0] == 'x' || r[0] == 'y')) {
+            // Side-specific widths (`border-t/r/b/l/s/e/x/y`, optional `-N`).
+            if (rl >= 1u && (r[0] == 't' || r[0] == 'r' || r[0] == 'b' || r[0] == 'l' ||
+                             r[0] == 's' || r[0] == 'e' || r[0] == 'x' || r[0] == 'y')) {
                 float sw = 1.0f;
                 if (parse_cls_border_side_width(r + 1u, rl - 1u, &sw)) {
                     ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
@@ -2582,6 +2637,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                     else if (r[0] == 'r') cold->border_sides.right = sw;
                     else if (r[0] == 'b') cold->border_sides.bottom = sw;
                     else if (r[0] == 'l') cold->border_sides.left = sw;
+                    else if (r[0] == 's') {
+                        if (out_saw_dir) *out_saw_dir = true;
+                        if (is_rtl) cold->border_sides.right = sw; else cold->border_sides.left = sw;
+                    } else if (r[0] == 'e') {
+                        if (out_saw_dir) *out_saw_dir = true;
+                        if (is_rtl) cold->border_sides.left = sw; else cold->border_sides.right = sw;
+                    }
                     else if (r[0] == 'x') cold->border_sides.left = cold->border_sides.right = sw;
                     else if (r[0] == 'y') cold->border_sides.top = cold->border_sides.bottom = sw;
                     cold->cflags |= CfHasBorderSides;
@@ -2635,6 +2697,25 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             else if (inlay_ui_str_eq(r, rl, "r") || starts_with(r, rl, "r-"))   { mask = 6u;  val_s = rl > 1u ? r + 2u : r + 1u; val_l = rl > 1u ? rl - 2u : 0u; }
             else if (inlay_ui_str_eq(r, rl, "b") || starts_with(r, rl, "b-"))   { mask = 12u; val_s = rl > 1u ? r + 2u : r + 1u; val_l = rl > 1u ? rl - 2u : 0u; }
             else if (inlay_ui_str_eq(r, rl, "l") || starts_with(r, rl, "l-"))   { mask = 9u;  val_s = rl > 1u ? r + 2u : r + 1u; val_l = rl > 1u ? rl - 2u : 0u; }
+            else if (inlay_ui_str_eq(r, rl, "s") || starts_with(r, rl, "s-"))   {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 6u : 9u; val_s = rl > 1u ? r + 2u : r + 1u; val_l = rl > 1u ? rl - 2u : 0u;
+            } else if (inlay_ui_str_eq(r, rl, "e") || starts_with(r, rl, "e-")) {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 9u : 6u; val_s = rl > 1u ? r + 2u : r + 1u; val_l = rl > 1u ? rl - 2u : 0u;
+            } else if (inlay_ui_str_eq(r, rl, "ss") || starts_with(r, rl, "ss-")) {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 2u : 1u; val_s = rl > 2u ? r + 3u : r + 2u; val_l = rl > 2u ? rl - 3u : 0u;
+            } else if (inlay_ui_str_eq(r, rl, "se") || starts_with(r, rl, "se-")) {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 1u : 2u; val_s = rl > 2u ? r + 3u : r + 2u; val_l = rl > 2u ? rl - 3u : 0u;
+            } else if (inlay_ui_str_eq(r, rl, "es") || starts_with(r, rl, "es-")) {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 4u : 8u; val_s = rl > 2u ? r + 3u : r + 2u; val_l = rl > 2u ? rl - 3u : 0u;
+            } else if (inlay_ui_str_eq(r, rl, "ee") || starts_with(r, rl, "ee-")) {
+                if (out_saw_dir) *out_saw_dir = true;
+                mask = is_rtl ? 8u : 4u; val_s = rl > 2u ? r + 3u : r + 2u; val_l = rl > 2u ? rl - 3u : 0u;
+            }
 
             if (mask != 0u) {
                 float rpx = 0.0f;
@@ -3153,15 +3234,25 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     const float ct_w = (s->current_container_width_px > 0.0f) ? s->current_container_width_px : s->last_view_width_px;
     const uint8_t vp_bp = responsive_width_bucket(vp_w);
     const uint8_t ct_bp = responsive_width_bucket(ct_w);
+    bool is_rtl = inlay_ui_ext(s)->build_is_rtl;
+    if (const ColdVisualStyle* own_cold = inlay_ui_get_cold(s, st)) {
+        if (own_cold->dir_override == 1u) is_rtl = false;
+        else if (own_cold->dir_override == 2u) is_rtl = true;
+    }
+    const auto note_dir_cls = [&]() noexcept {
+        auto* e = inlay_ui_ext(s);
+        e->reads_system_prefs |= kReadsPrefsDir;
+        e->last_layout_dir = inlay_ui_effective_is_rtl(s) ? ETCH_LAYOUT_RTL : ETCH_LAYOUT_LTR;
+    };
 
     // Bypass cache if node already carries cold state, container width diverges from viewport bucket,
     // or string exceeds cache cap.
     if (st.cold_idx != INLAY_UI_NONE || cls_len > kClsCacheMaxStrLen || vp_bp != ct_bp) {
         bool saw_responsive = false;
-        inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, &saw_responsive);
-        if (saw_responsive) {
-            inlay_ui_note_responsive_cls(s);
-        }
+        bool saw_dir = false;
+        inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, is_rtl, &saw_responsive, &saw_dir);
+        if (saw_responsive) inlay_ui_note_responsive_cls(s);
+        if (saw_dir) note_dir_cls();
         return;
     }
 
@@ -3174,14 +3265,15 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     const uint8_t key_bits = static_cast<uint8_t>(((st.flags & NfColumn) != 0u ? 1u : 0u) |
                                                   (default_col_kind ? 2u : 0u) |
                                                   ((ct_bp & 0x07u) << 3));
-    const uint64_t h = cls_hash64(cls, cls_len);
+    const uint8_t rtl_bit = is_rtl ? 1u : 0u;
+    const uint64_t h = cls_hash64(cls, cls_len) ^ (is_rtl ? 0x9E3779B97F4A7C15ULL : 0ULL);
     const uint32_t base_slot = static_cast<uint32_t>(h & (kClsCacheSets - 1u)) * kClsCacheWays;
 
     if (s->cls_cache && s->cls_cache_strs) {
         for (uint32_t w = 0u; w < kClsCacheWays; ++w) {
             auto& e = s->cls_cache[base_slot + w];
             if ((e.key_flags & 0x80u) != 0u && e.hash == h && e.str_len == uint16_t(cls_len) &&
-                (e.key_flags & 0x3Bu) == key_bits &&
+                (e.key_flags & 0x3Bu) == key_bits && (e.dir_flags & 0x01u) == rtl_bit &&
                 std::memcmp(s->cls_cache_strs + e.str_off, cls, cls_len) == 0)
             {
                 e.last_hit = ++s->cls_cache_clock;
@@ -3189,6 +3281,9 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
                 st.cold_idx = INLAY_UI_NONE;
                 if ((e.key_flags & 0x40u) != 0u) {
                     inlay_ui_note_responsive_cls(s);
+                }
+                if ((e.dir_flags & 0x02u) != 0u) {
+                    note_dir_cls();
                 }
                 if ((e.key_flags & 0x04u) != 0u) {
                     ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
@@ -3204,10 +3299,10 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     const uint32_t prev_grads = s->tree.gradient_pool_count;
     const uint32_t prev_grid_tracks = s->tree.grid_track_count;
     bool saw_responsive = false;
-    inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, &saw_responsive);
-    if (saw_responsive) {
-        inlay_ui_note_responsive_cls(s);
-    }
+    bool saw_dir = false;
+    inlay_ui_apply_cls_parse(s, cls, cls_len, kind, st, is_rtl, &saw_responsive, &saw_dir);
+    if (saw_responsive) inlay_ui_note_responsive_cls(s);
+    if (saw_dir) note_dir_cls();
     if (JS_HasException(s->js) || s->tree.shadow_pool_count != prev_shadows ||
         s->tree.gradient_pool_count != prev_grads || s->tree.grid_track_count != prev_grid_tracks) {
         return;
@@ -3248,6 +3343,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     s->cls_cache_str_used += uint32_t(cls_len);
     dst.style = st;
     dst.style.cold_idx = INLAY_UI_NONE;
+    dst.dir_flags = static_cast<uint8_t>(rtl_bit | (saw_dir ? 0x02u : 0x00u));
     const uint8_t resp_bit = saw_responsive ? 0x40u : 0x00u;
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     if (cold) {

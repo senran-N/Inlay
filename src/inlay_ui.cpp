@@ -1463,6 +1463,14 @@ void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
 
 void parse_font_props(InlaySurface* s, JSValueConst props, NodeStyle& st) {
     uint16_t fid = ETCH_FONT_SANS;
+    if (peek_str_prop(s, props, "fontFamily", [&](const char* c, size_t n) noexcept {
+            const uint16_t r = inlay_ui_resolve_font_family(s, c, n);
+            if (r != uint16_t(ETCH_INVALID_FONT)) { fid = r; return true; }
+            return false;
+        })) {
+        st.font_id = fid;
+        st.flags |= NfHasFontId;
+    }
     if (peek_str_prop(s, props, "fontWeight", [&](const char* c, size_t n) noexcept {
             return parse_font_weight_token(c, n, &fid);
         })) {
@@ -1609,7 +1617,8 @@ enum StylePropMask : uint32_t {
     PmDisabled    = 1u << 11,
     PmClick       = 1u << 12,
     PmDndKeys     = 1u << 13,
-    PmAll         = 0x3FFFu
+    PmA11y        = 1u << 14,
+    PmAll         = 0x7FFFu
 };
 
 struct PropsSummary {
@@ -1658,6 +1667,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 else if (sw(k, "active") || sw(k, "aspect") || sw(k, "attach") ||
                          sw(k, "anchor") || std::strcmp(k, "animateLayout") == 0 ||
                          std::strcmp(k, "animateChildren") == 0) mask |= PmVisualCraft;
+                else if (sw(k, "aria")) mask |= PmA11y;
                 break;
             case 'b':
                 if (std::strcmp(k, "bg") == 0 || std::strcmp(k, "background") == 0) mask |= PmSizing;
@@ -1677,6 +1687,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 break;
             case 'd':
                 if (std::strcmp(k, "disabled") == 0) mask |= PmDisabled;
+                else if (std::strcmp(k, "dir") == 0) mask |= PmAxis;
                 else if (sw(k, "drag") || sw(k, "drop")) mask |= PmDndKeys;
                 break;
             case 'e':
@@ -1685,7 +1696,8 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 break;
             case 'f':
                 if (std::strcmp(k, "fontSize") == 0) mask |= PmSizing | PmTextExtras;
-                else if (std::strcmp(k, "fontWeight") == 0 || std::strcmp(k, "fontFeatures") == 0) mask |= PmFont | PmTextExtras;
+                else if (std::strcmp(k, "fontWeight") == 0 || std::strcmp(k, "fontFeatures") == 0 ||
+                         std::strcmp(k, "fontFamily") == 0) mask |= PmFont | PmTextExtras;
                 else if (std::strcmp(k, "flexGrow") == 0) mask |= PmSizing | PmVisualCraft | PmTextExtras;
                 else if (std::strcmp(k, "flexShrink") == 0) mask |= PmSizing | PmVisualCraft;
                 else if (sw(k, "focus") || std::strcmp(k, "flipOnOverflow") == 0) mask |= PmVisualCraft;
@@ -1709,6 +1721,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
             case 'l':
                 if (std::strcmp(k, "lineHeight") == 0 || std::strcmp(k, "letterSpacing") == 0) mask |= PmTextExtras;
                 else if (std::strcmp(k, "left") == 0) mask |= PmVisualCraft;
+                else if (std::strcmp(k, "lang") == 0) mask |= PmA11y;
                 break;
             case 'm':
                 if (sw(k, "margin")) mask |= PmSizing | PmTextExtras;
@@ -1739,6 +1752,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 if (std::strcmp(k, "radius") == 0 || std::strcmp(k, "rowGap") == 0) mask |= PmBorderPad;
                 else if (sw(k, "rotate")) mask |= PmTransform;
                 else if (std::strcmp(k, "rowSpan") == 0 || std::strcmp(k, "right") == 0) mask |= PmVisualCraft;
+                else if (std::strcmp(k, "role") == 0) mask |= PmA11y;
                 break;
             case 's':
                 if (std::strcmp(k, "stopPropagation") == 0) mask |= PmOpacity;
@@ -1783,13 +1797,14 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     if (default_col) st.flags |= NfColumn;
     if (pm == PmNone && (kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL)) return;
 
-    // Pre-apply explicit `axis` before `cls` so axis-dependent utilities (`items-*`, `gap-y-*`) resolve accurately.
+    // Pre-apply explicit `axis` and `dir` before `cls` so axis/direction utilities resolve accurately.
     if (pm & PmAxis) {
         peek_str_prop(s, props, "axis", [&](const char* c, size_t n) noexcept {
             if (inlay_ui_str_eq(c, n, "row")) st.flags &= ~NfColumn;
             else if (inlay_ui_str_eq(c, n, "column") || inlay_ui_str_eq(c, n, "col")) st.flags |= NfColumn;
             return true;
         });
+        inlay_ui_parse_dir_prop(s, props, st);
     }
 
     // 1. Utility classes (`cls` / `className`) run FIRST so explicit props override them.
@@ -1806,7 +1821,11 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
     }
     if (JS_HasException(s->js)) return;
-    if ((kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX) && (pm & ~(PmAxis | PmCls)) == 0u) return;
+    if (pm & PmA11y) {
+        inlay_ui_parse_a11y_props(s, props, node_index);
+        if (JS_HasException(s->js)) return;
+    }
+    if ((kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX) && (pm & ~(PmAxis | PmCls | PmA11y)) == 0u) return;
 
     // 2. Shared opacity, transforms, compositing, transitions & event scoping
     if (pm & PmOpacity) {
@@ -2484,7 +2503,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
 
     // Widget-specific properties
     if ((pm & PmFont) &&
-        (kind == INLAY_UI_BUTTON || kind == INLAY_UI_BADGE || kind == INLAY_UI_INPUT ||
+        (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_SCROLL ||
+         kind == INLAY_UI_BUTTON || kind == INLAY_UI_BADGE || kind == INLAY_UI_INPUT ||
          kind == INLAY_UI_CHECKBOX || kind == INLAY_UI_TOGGLE || kind == INLAY_UI_TABS ||
          kind == INLAY_UI_TAB || kind == INLAY_UI_SELECT || kind == INLAY_UI_OPTION ||
          kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_TABLE_HEADER ||
@@ -3860,7 +3880,8 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
     if (e->memo_cache) {
         for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {
             auto& ent = e->memo_cache[i];
-            if (ent.blob && ent.memo_key == memo_key && ent.memo_rev == memo_rev && ent.bp_bucket == bp) {
+            if (ent.blob && ent.memo_key == memo_key && ent.memo_rev == memo_rev &&
+                ent.bp_bucket == bp && ent.is_rtl == static_cast<uint8_t>(ext(s)->build_is_rtl)) {
                 hit = &ent;
                 break;
             }
@@ -4181,7 +4202,7 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         current_bp_bucket(s),
         root_explicit_id,
         s->tree.responsive_cls_hits > resp_hits_start,
-        0u,
+        static_cast<uint8_t>(ext(s)->build_is_rtl),
         blob,
         o.total
     };
@@ -4472,6 +4493,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     const float prev_container_w = s->current_container_width_px;
+    const bool prev_build_rtl = ext(s)->build_is_rtl;
     ContainerWidthEntry* cw_entry = stg->container_width_count > 0u ? find_container_width(s, path_id) : nullptr;
     if (cw_entry && cw_entry->measured && cw_entry->width_px > 1.0f) {
         s->current_container_width_px = cw_entry->width_px;
@@ -4521,6 +4543,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
+        ext(s)->build_is_rtl = prev_build_rtl;
         s->tree.cur_eb_key = prev_eb_key;
         if (props_owned) JS_FreeValue(s->js, props);
         return INLAY_UI_NONE;
@@ -4709,6 +4732,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     if (props_owned) JS_FreeValue(s->js, props);
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
+        ext(s)->build_is_rtl = prev_build_rtl;
         s->tree.cur_eb_key = prev_eb_key;
         return INLAY_UI_NONE;
     }
@@ -4792,6 +4816,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         }
     }
     s->current_container_width_px = prev_container_w;
+    ext(s)->build_is_rtl = prev_build_rtl;
     s->tree.cur_eb_key = prev_eb_key;
     if (kind == INLAY_UI_INPUT) {
         const auto* input = get_core_extra(s, index);
@@ -4996,6 +5021,8 @@ bool rebuild(InlaySurface* s, bool eager_state) {
         s->back_handler_count = 0u;
         s->back_handlers = JS_UNDEFINED;
         s->reads_mobile_insets = 0u;
+        ext(s)->reads_system_prefs = 0u;
+        ext(s)->build_is_rtl = inlay_ui_effective_is_rtl(s);
         s->rendering_script = true;
         const JSValue tree =
             JS_HasException(s->js) ? JS_EXCEPTION : JS_Call(s->js, render, global, 1, &state);
@@ -5218,6 +5245,7 @@ void clear_context(InlaySurface* s) {
         if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
         s->back_handler_count = 0u;
         s->reads_mobile_insets = 0u;
+        ext(s)->reads_system_prefs = 0u;
         clear_handlers(s);
         for (uint32_t i = 0u; i < s->rejection_count; ++i) {
             JS_FreeValue(s->js, s->rejections[i]);
@@ -5516,6 +5544,10 @@ bool inlay_ui_parse_event_prop(InlaySurface* s, JSValueConst props, const char* 
     return true;
 }
 
+CoreNodeExtra* inlay_ui_ensure_core_extra(InlaySurface* s, uint32_t node_index) {
+    return ensure_core_extra(s, node_index);
+}
+
 bool inlay_ui_check_watchdog(InlaySurface* s) noexcept {
     return interrupt(s->js, s) != 0;
 }
@@ -5616,6 +5648,8 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
     storage->inspector_selected_node = INLAY_UI_NONE;
     storage->inspector_hovered_node = INLAY_UI_NONE;
     storage->inspector_pick_down_node = INLAY_UI_NONE;
+    storage->i18n = inlay_i18n_create();
+    inlay_ui_sync_surface_i18n_locale(s);
 
     const uint32_t init_nodes = d.max_nodes < 256u ? d.max_nodes : 256u;
     const uint32_t init_text = d.max_text_bytes < kInitTextBytes ? d.max_text_bytes : kInitTextBytes;
@@ -5685,6 +5719,8 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     SDL_free(s->edit_buffer);
     inlay_ui_inspector_clear_console(s);
     inlay_ui_strings_free(storage->ui_strings);
+    inlay_i18n_destroy(storage->i18n);
+    SDL_free(storage->registered_fonts);
     SDL_free(storage);
 }
 
@@ -5965,7 +6001,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         (((s->reads_mobile_insets & kReadsSafeArea) &&
           changed(s->last_safe_area, etch_window_safe_area_insets(s->etch, nullptr))) ||
          ((s->reads_mobile_insets & kReadsKeyboardInset) &&
-          changed(s->last_keyboard_inset, etch_window_keyboard_insets(s->etch, nullptr))))) {
+          changed(s->last_keyboard_inset, etch_window_keyboard_insets(s->etch, nullptr))) ||
+         inlay_ui_check_system_prefs_changed(s))) {
         run_update(s, {}, {});
     }
 
@@ -6006,6 +6043,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             ext(s)->draw_eb_key = {};
             ext(s)->event_eb_tag_count = 0u;
             ext(s)->needs_container_rebuild = false;
+            ext(s)->draw_is_rtl = inlay_ui_effective_is_rtl(s);
             inlay_ui_draw_node(s, 0u, input.id, theme, &events);
             s->drawing = false;
         }

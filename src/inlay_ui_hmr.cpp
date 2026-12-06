@@ -23,6 +23,18 @@ static const RegisteredModule* find_registered_module(const SurfaceStorage* stg,
     return nullptr;
 }
 
+static bool module_name_is_json(const char* name) noexcept {
+    if (!name) return false;
+    const size_t n = std::strlen(name);
+    if (n < 5u) return false;
+    const char* ext_p = name + (n - 5u);
+    auto lo = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return ext_p[0] == '.' && lo(ext_p[1]) == 'j' && lo(ext_p[2]) == 's' &&
+           lo(ext_p[3]) == 'o' && lo(ext_p[4]) == 'n';
+}
+
 char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const char* name, void* opaque) {
     auto* s = static_cast<InlaySurface*>(opaque);
     const auto* stg = s ? ext(s) : nullptr;
@@ -108,7 +120,7 @@ char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const 
     if (find_registered_module(stg, resolved, res_len)) {
         return js_strdup(ctx, resolved);
     }
-    static constexpr const char* kExts[] = {".tsx", ".ts", ".jsx", ".js"};
+    static constexpr const char* kExts[] = {".tsx", ".ts", ".jsx", ".js", ".json"};
     for (const char* ex : kExts) {
         const size_t elen = std::strlen(ex);
         if (res_len + elen < sizeof(resolved)) {
@@ -137,6 +149,31 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
     }
     const char* src = mod->source;
     size_t src_len = mod->length;
+    if (module_name_is_json(module_name)) {
+        const JSValue parsed = JS_ParseJSON(ctx, src, src_len, module_name);
+        if (JS_IsException(parsed)) return nullptr;
+        JS_FreeValue(ctx, parsed);
+        static constexpr char kJsonPre[] = "export default (";
+        static constexpr char kJsonSuf[] = ");\n";
+        const size_t pre_len = sizeof(kJsonPre) - 1u;
+        const size_t suf_len = sizeof(kJsonSuf) - 1u;
+        const size_t wrapped_len = pre_len + src_len + suf_len;
+        auto* wrapped = static_cast<char*>(SDL_malloc(wrapped_len + 1u));
+        if (!wrapped) {
+            JS_ThrowOutOfMemory(ctx);
+            return nullptr;
+        }
+        std::memcpy(wrapped, kJsonPre, pre_len);
+        if (src_len > 0u) std::memcpy(wrapped + pre_len, src, src_len);
+        std::memcpy(wrapped + pre_len + src_len, kJsonSuf, suf_len + 1u);
+        const JSValue func_val = JS_Eval(ctx, wrapped, wrapped_len, module_name,
+                                         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        SDL_free(wrapped);
+        if (JS_IsException(func_val)) return nullptr;
+        auto* def = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func_val));
+        JS_FreeValue(ctx, func_val);
+        return def;
+    }
     char* jsx_tmp = nullptr;
     size_t jsx_cap = 0u;
     if (!mod->pretranspiled && !s->desc.disable_jsx && src_len > 0u) {
@@ -1120,7 +1157,11 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         (() => {
             const G = globalThis;
             // These helpers must run on each render that visits a memoized component.
-            for (const name of ['getSafeArea', 'useSafeArea', 'getKeyboardInset', 'useKeyboardInset', 'useBackHandler']) {
+            for (const name of [
+                'getSafeArea', 'useSafeArea', 'getKeyboardInset', 'useKeyboardInset', 'useBackHandler',
+                'getSystemPreferences', 'useSystemPreferences', 'getLocale', 'useLocale',
+                'getLayoutDirection', 'useLayoutDirection', 'getTextScale', 'useTextScale', 't'
+            ]) {
                 const helper = G[name];
                 G[name] = (...args) => {
                     const stack = G.__inlay_stk;
@@ -1475,6 +1516,10 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->bootstrap_bc_len = live_ext->bootstrap_bc_len;
     staged->bootstrap_globals_bc = live_ext->bootstrap_globals_bc;
     staged->bootstrap_globals_bc_len = live_ext->bootstrap_globals_bc_len;
+    staged->registered_fonts = live_ext->registered_fonts;
+    staged->registered_font_count = live_ext->registered_font_count;
+    staged->registered_font_cap = live_ext->registered_font_cap;
+    staged->i18n = inlay_i18n_clone(live_ext->i18n);
 
     bool borrowed_released = false;
     auto release_borrowed = [&]() noexcept {
@@ -1522,10 +1567,15 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         staged->bootstrap_bc_len = 0u;
         staged->bootstrap_globals_bc = nullptr;
         staged->bootstrap_globals_bc_len = 0u;
+        staged->registered_fonts = nullptr;
+        staged->registered_font_count = 0u;
+        staged->registered_font_cap = 0u;
     };
 
     auto destroy_staged = [&]() noexcept {
         release_borrowed();
+        inlay_i18n_destroy(staged->i18n);
+        staged->i18n = nullptr;
         inlay_ui_discard_storage_stage(st);
         inlay_ui_discard_host_effects(st);
         SDL_free(staged->command_names);
@@ -1716,6 +1766,17 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     s->reads_mobile_insets = st->reads_mobile_insets;
     s->last_safe_area = st->last_safe_area;
     s->last_keyboard_inset = st->last_keyboard_inset;
+    inlay_i18n_destroy(live_ext->i18n);
+    live_ext->i18n = staged->i18n;
+    staged->i18n = nullptr;
+    live_ext->reads_system_prefs = staged->reads_system_prefs;
+    live_ext->last_locale_hash = staged->last_locale_hash;
+    live_ext->last_i18n_rev = staged->last_i18n_rev;
+    live_ext->last_layout_dir = staged->last_layout_dir;
+    live_ext->last_text_scale = staged->last_text_scale;
+    live_ext->last_dark_mode = staged->last_dark_mode;
+    live_ext->last_reduced_motion = staged->last_reduced_motion;
+    live_ext->last_high_contrast = staged->last_high_contrast;
     live_ext->atom_memo_key = staged->atom_memo_key; staged->atom_memo_key = JS_ATOM_NULL;
     live_ext->atom_memo_rev = staged->atom_memo_rev; staged->atom_memo_rev = JS_ATOM_NULL;
     live_ext->atom_eb_key = staged->atom_eb_key;     staged->atom_eb_key = JS_ATOM_NULL;
@@ -1787,6 +1848,7 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     }
     inlay_ui_commit_storage_stage(s, st);
     inlay_ui_commit_host_effects(s, st);
+    live_ext->i18n_dirty = false;
     destroy_staged();
     etch_request_redraw(s->etch);
     return true;

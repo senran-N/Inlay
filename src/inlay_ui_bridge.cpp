@@ -1918,7 +1918,699 @@ static JSValue js_mobile_helper(JSContext* js, JSValueConst, int argc, JSValueCo
     return object;
 }
 
+// ============================================================================
+// System Preferences, Locale, RTL, i18n, Formatters & Localized UI Strings
+// ============================================================================
+
+struct PrefsSnapshot {
+    uint64_t locale_hash;
+    uint64_t i18n_rev;
+    EtchLayoutDirection layout_dir;
+    float text_scale;
+    bool dark_mode;
+    bool reduced_motion;
+    bool high_contrast;
+};
+
+static PrefsSnapshot sample_system_prefs(const InlaySurface* s, char loc_buf[32], uint32_t* out_loc_len) noexcept {
+    PrefsSnapshot snap = {};
+    const EtchSystemPreferences ep = s && s->etch ? etch_system_preferences(s->etch) : EtchSystemPreferences{};
+    const EtchStr loc = inlay_ui_effective_locale(s, loc_buf);
+    if (out_loc_len) *out_loc_len = loc.length;
+    snap.locale_hash = inlay_fnv1a_64(loc.chars, loc.length);
+    snap.i18n_rev = (s && ext(s)->i18n) ? inlay_i18n_revision(ext(s)->i18n) : 0u;
+    snap.layout_dir = inlay_ui_effective_is_rtl(s) ? ETCH_LAYOUT_RTL : ETCH_LAYOUT_LTR;
+    const float active_scale = (s && s->etch) ? etch_active_text_scale(s->etch) : 1.0f;
+    snap.text_scale = (std::isfinite(active_scale) && active_scale > 0.0f)
+        ? active_scale
+        : ((std::isfinite(ep.text_scale) && ep.text_scale > 0.0f) ? ep.text_scale : 1.0f);
+    if (ep.theme == ETCH_SYSTEM_THEME_DARK) snap.dark_mode = true;
+    else if (ep.theme == ETCH_SYSTEM_THEME_LIGHT) snap.dark_mode = false;
+    else snap.dark_mode = (s && s->etch) ? inlay_is_dark_theme(etch_get_theme(s->etch)) : false;
+    snap.reduced_motion = ep.reduced_motion;
+    snap.high_contrast = ep.high_contrast;
+    return snap;
+}
+
+static void record_prefs_read(InlaySurface* s, uint8_t bits, const PrefsSnapshot& snap) noexcept {
+    auto* e = ext(s);
+    if (!s->rendering_script && !e->validating_candidate) return;
+    e->reads_system_prefs |= bits;
+    if (bits & kReadsPrefsLocale) {
+        e->last_locale_hash = snap.locale_hash;
+        e->last_i18n_rev = snap.i18n_rev;
+    }
+    if (bits & kReadsPrefsDir) e->last_layout_dir = snap.layout_dir;
+    if (bits & kReadsPrefsScale) e->last_text_scale = snap.text_scale;
+    if (bits & kReadsPrefsTheme) {
+        e->last_dark_mode = snap.dark_mode;
+        e->last_reduced_motion = snap.reduced_motion;
+        e->last_high_contrast = snap.high_contrast;
+    }
+}
+
+bool inlay_ui_check_system_prefs_changed(InlaySurface* s) noexcept {
+    if (!s || !s->loaded || s->stats.has_error) return false;
+    auto* e = ext(s);
+    bool changed = e->i18n_dirty;
+    if (!changed && e->reads_system_prefs == 0u) return false;
+    char lbuf[32] = {};
+    const PrefsSnapshot cur = sample_system_prefs(s, lbuf, nullptr);
+    if (!changed && (e->reads_system_prefs & kReadsPrefsLocale)) {
+        if (cur.locale_hash != e->last_locale_hash || cur.i18n_rev != e->last_i18n_rev) changed = true;
+    }
+    if (!changed && (e->reads_system_prefs & kReadsPrefsDir)) {
+        if (cur.layout_dir != e->last_layout_dir) changed = true;
+    }
+    if (!changed && (e->reads_system_prefs & kReadsPrefsScale)) {
+        if (std::fabs(cur.text_scale - e->last_text_scale) > 1e-4f) changed = true;
+    }
+    if (!changed && (e->reads_system_prefs & kReadsPrefsTheme)) {
+        if (cur.dark_mode != e->last_dark_mode ||
+            cur.reduced_motion != e->last_reduced_motion ||
+            cur.high_contrast != e->last_high_contrast) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        inlay_ui_sync_surface_i18n_locale(s);
+        e->i18n_dirty = false;
+    }
+    return changed;
+}
+
+void inlay_ui_parse_dir_prop(InlaySurface* s, JSValueConst props, NodeStyle& st) {
+    peek_str_prop(s, props, "dir", [&](const char* c, size_t n) {
+        if (inlay_ui_str_eq(c, n, "rtl")) {
+            ext(s)->build_is_rtl = true;
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 2u;
+            return true;
+        }
+        if (inlay_ui_str_eq(c, n, "ltr")) {
+            ext(s)->build_is_rtl = false;
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 1u;
+            return true;
+        }
+        if (inlay_ui_str_eq(c, n, "auto")) {
+            ext(s)->build_is_rtl = inlay_ui_effective_is_rtl(s);
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 0u;
+            return true;
+        }
+        return false;
+    });
+}
+
+void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t node_index) {
+    TextSlice lbl = inlay_ui_string_slice_prop(s, props, "ariaLabel");
+    if (lbl.len == 0u && !JS_HasException(s->js)) lbl = inlay_ui_string_slice_prop(s, props, "aria-label");
+
+    TextSlice desc = inlay_ui_string_slice_prop(s, props, "ariaDescription");
+    if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "aria-description");
+    if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "ariaDescribedBy");
+    if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "aria-describedby");
+
+    TextSlice lang = inlay_ui_string_slice_prop(s, props, "lang");
+
+    EtchA11yRole role = ETCH_A11Y_NONE;
+    bool has_role = false;
+    if (!JS_HasException(s->js)) {
+        has_role = peek_str_prop(s, props, "role", [&](const char* c, size_t n) noexcept {
+            return inlay_ui_parse_a11y_role(c, n, &role);
+        });
+    }
+    if (JS_HasException(s->js)) return;
+    if (lbl.len > 0u || desc.len > 0u || lang.len > 0u || has_role) {
+        if (auto* cx = inlay_ui_ensure_core_extra(s, node_index)) {
+            cx->flags2 |= Cef2HasA11y;
+            if (lbl.len > 0u) cx->a11y_label = lbl;
+            if (desc.len > 0u) cx->a11y_description = desc;
+            if (lang.len > 0u) cx->a11y_lang = lang;
+            if (has_role) {
+                cx->a11y_role = static_cast<uint8_t>(role);
+                cx->has_a11y_role = true;
+            }
+        }
+    }
+}
+
+enum PrefsHelperMagic {
+    PrefsGetAll = 0,
+    PrefsGetLocale,
+    PrefsGetDir,
+    PrefsGetTextScale
+};
+
+static JSValue js_prefs_helper(JSContext* js, JSValueConst, int, JSValueConst*, int magic) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s) return JS_UNDEFINED;
+    char lbuf[32] = {};
+    uint32_t llen = 0u;
+    const PrefsSnapshot snap = sample_system_prefs(s, lbuf, &llen);
+    if (magic == PrefsGetLocale) {
+        record_prefs_read(s, kReadsPrefsLocale, snap);
+        return JS_NewStringLen(js, lbuf, llen);
+    }
+    if (magic == PrefsGetDir) {
+        record_prefs_read(s, kReadsPrefsDir, snap);
+        return JS_NewString(js, snap.layout_dir == ETCH_LAYOUT_RTL ? "rtl" : "ltr");
+    }
+    if (magic == PrefsGetTextScale) {
+        record_prefs_read(s, kReadsPrefsScale, snap);
+        return JS_NewFloat64(js, double(snap.text_scale));
+    }
+    record_prefs_read(s, kReadsPrefsAll, snap);
+    const JSValue obj = JS_NewObject(js);
+    if (JS_IsException(obj)) return obj;
+    if (JS_SetPropertyStr(js, obj, "darkMode", JS_NewBool(js, snap.dark_mode)) < 0 ||
+        JS_SetPropertyStr(js, obj, "reducedMotion", JS_NewBool(js, snap.reduced_motion)) < 0 ||
+        JS_SetPropertyStr(js, obj, "highContrast", JS_NewBool(js, snap.high_contrast)) < 0 ||
+        JS_SetPropertyStr(js, obj, "textScale", JS_NewFloat64(js, double(snap.text_scale))) < 0 ||
+        JS_SetPropertyStr(js, obj, "layoutDirection", JS_NewString(js, snap.layout_dir == ETCH_LAYOUT_RTL ? "rtl" : "ltr")) < 0 ||
+        JS_SetPropertyStr(js, obj, "locale", JS_NewStringLen(js, lbuf, llen)) < 0) {
+        JS_FreeValue(js, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
+struct LocaleEffect { char tag[32]; uint32_t len; };
+static void apply_locale_effect(InlaySurface* live, const LocaleEffect& eff) {
+    if (!live || !live->etch) return;
+    etch_set_locale(live->etch, EtchStr{eff.tag, eff.len, false});
+    etch_request_redraw(live->etch);
+}
+
+static JSValue js_set_locale(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    size_t slen = 0u;
+    const char* str = JS_ToCStringLen(js, &slen, argv[0]);
+    if (!str) return JS_EXCEPTION;
+    char norm[32] = {};
+    const uint32_t nlen = inlay_i18n_normalize_locale(EtchStr{str, static_cast<uint32_t>(slen), false}, norm);
+    JS_FreeCString(js, str);
+    if (nlen == 0u) return JS_FALSE;
+
+    auto* e = ext(s);
+    if (!e->i18n) e->i18n = inlay_i18n_create();
+    if (e->i18n) inlay_i18n_set_locale(e->i18n, EtchStr{norm, nlen, false});
+    if (e->host_surface) {
+        std::memcpy(e->staged_locale, norm, nlen + 1u);
+        if (auto* eff = stage_effect<LocaleEffect, apply_locale_effect>(s)) {
+            std::memcpy(eff->tag, norm, nlen + 1u);
+            eff->len = nlen;
+        }
+    } else if (s->etch) {
+        etch_set_locale(s->etch, EtchStr{norm, nlen, false});
+        e->i18n_dirty = true;
+        etch_request_redraw(s->etch);
+    }
+    return JS_TRUE;
+}
+
+struct DirEffect { uint8_t mode; }; // 1=ltr, 2=rtl, 3=auto
+static void apply_dir_effect(InlaySurface* live, const DirEffect& eff) {
+    if (!live || !live->etch) return;
+    if (eff.mode == 1u) etch_set_layout_direction(live->etch, ETCH_LAYOUT_LTR);
+    else if (eff.mode == 2u) etch_set_layout_direction(live->etch, ETCH_LAYOUT_RTL);
+    else if (eff.mode == 3u) etch_reset_layout_direction(live->etch);
+    etch_request_redraw(live->etch);
+}
+
+static JSValue js_set_layout_direction(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1 || !JS_IsString(argv[0])) {
+        return JS_ThrowTypeError(js, "setLayoutDirection expects 'ltr', 'rtl', or 'auto'");
+    }
+    size_t len = 0u;
+    const char* str = JS_ToCStringLen(js, &len, argv[0]);
+    if (!str) return JS_EXCEPTION;
+    uint8_t mode = 0u;
+    if (inlay_ui_str_eq(str, len, "ltr")) mode = 1u;
+    else if (inlay_ui_str_eq(str, len, "rtl")) mode = 2u;
+    else if (inlay_ui_str_eq(str, len, "auto")) mode = 3u;
+    JS_FreeCString(js, str);
+    if (mode == 0u) {
+        return JS_ThrowRangeError(js, "Unknown layout direction; expected 'ltr', 'rtl', or 'auto'");
+    }
+    auto* e = ext(s);
+    if (e->host_surface) {
+        e->staged_dir_mode = mode;
+        if (auto* eff = stage_effect<DirEffect, apply_dir_effect>(s)) eff->mode = mode;
+    } else if (s->etch) {
+        if (mode == 1u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_LTR);
+        else if (mode == 2u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_RTL);
+        else etch_reset_layout_direction(s->etch);
+        e->i18n_dirty = true;
+        etch_request_redraw(s->etch);
+    }
+    return JS_TRUE;
+}
+
+static JSValue js_register_messages(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 2 || !JS_IsString(argv[0])) return JS_FALSE;
+    size_t loc_len = 0u;
+    const char* loc = JS_ToCStringLen(js, &loc_len, argv[0]);
+    if (!loc) return JS_EXCEPTION;
+    JSValue json_val = JS_UNDEFINED;
+    bool owned = false;
+    if (JS_IsString(argv[1])) {
+        json_val = argv[1];
+    } else if (JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+        json_val = JS_JSONStringify(js, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsException(json_val)) {
+            JS_FreeCString(js, loc);
+            return JS_EXCEPTION;
+        }
+        owned = true;
+    } else {
+        JS_FreeCString(js, loc);
+        return JS_FALSE;
+    }
+    size_t json_len = 0u;
+    const char* json_str = JS_ToCStringLen(js, &json_len, json_val);
+    if (!json_str) {
+        if (owned) JS_FreeValue(js, json_val);
+        JS_FreeCString(js, loc);
+        return JS_EXCEPTION;
+    }
+    auto* e = ext(s);
+    if (!e->i18n) e->i18n = inlay_i18n_create();
+    const bool ok = e->i18n && inlay_i18n_load_json(
+        e->i18n,
+        EtchStr{loc, static_cast<uint32_t>(loc_len), false},
+        EtchStr{json_str, static_cast<uint32_t>(json_len), false});
+    JS_FreeCString(js, json_str);
+    if (owned) JS_FreeValue(js, json_val);
+    JS_FreeCString(js, loc);
+    if (ok && !e->host_surface && !s->rendering_script) {
+        e->i18n_dirty = true;
+        if (s->etch) etch_request_redraw(s->etch);
+    }
+    return JS_NewBool(js, ok);
+}
+
+static JSValue js_set_fallback_locale(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1) return JS_FALSE;
+    auto* e = ext(s);
+    if (!e->i18n) e->i18n = inlay_i18n_create();
+    if (!e->i18n) return JS_FALSE;
+    bool ok = false;
+    if (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
+        ok = inlay_i18n_set_fallback_locale(e->i18n, EtchStr{});
+    } else if (JS_IsString(argv[0])) {
+        size_t len = 0u;
+        const char* str = JS_ToCStringLen(js, &len, argv[0]);
+        if (!str) return JS_EXCEPTION;
+        ok = inlay_i18n_set_fallback_locale(e->i18n, EtchStr{str, static_cast<uint32_t>(len), false});
+        JS_FreeCString(js, str);
+    }
+    if (ok && !e->host_surface && !s->rendering_script) {
+        e->i18n_dirty = true;
+        if (s->etch) etch_request_redraw(s->etch);
+    }
+    return JS_NewBool(js, ok);
+}
+
+static JSValue js_translate(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1) return JS_NewString(js, "");
+    size_t klen = 0u;
+    const char* key = JS_ToCStringLen(js, &klen, argv[0]);
+    if (!key) return JS_EXCEPTION;
+
+    auto* e = ext(s);
+    inlay_ui_sync_surface_i18n_locale(s);
+    char lbuf[32] = {};
+    const PrefsSnapshot snap = sample_system_prefs(s, lbuf, nullptr);
+    record_prefs_read(s, kReadsPrefsLocale, snap);
+
+    InlayI18nVar stack_vars[16] = {};
+    const char* stack_names[16] = {};
+    const char* stack_vals[16] = {};
+    InlayI18nVar* vars = stack_vars;
+    const char** c_names = stack_names;
+    const char** c_vals = stack_vals;
+    uint32_t var_count = 0u;
+    uint32_t var_cap = 16u;
+    bool dyn_vars = false;
+    bool has_count = false;
+    double count = 0.0;
+
+    if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+        JSPropertyEnum* props = nullptr;
+        uint32_t pcnt = 0u;
+        if (JS_GetOwnPropertyNames(js, &props, &pcnt, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+            if (pcnt > var_cap) {
+                const uint32_t clamped = pcnt > 256u ? 256u : pcnt;
+                auto* vmem = static_cast<InlayI18nVar*>(SDL_malloc(size_t(clamped) * sizeof(InlayI18nVar)));
+                auto* nmem = static_cast<const char**>(SDL_malloc(size_t(clamped) * sizeof(const char*)));
+                auto* smem = static_cast<const char**>(SDL_malloc(size_t(clamped) * sizeof(const char*)));
+                if (vmem && nmem && smem) {
+                    vars = vmem;
+                    c_names = nmem;
+                    c_vals = smem;
+                    var_cap = clamped;
+                    dyn_vars = true;
+                } else {
+                    SDL_free(vmem);
+                    SDL_free(nmem);
+                    SDL_free(smem);
+                }
+            }
+            for (uint32_t i = 0u; i < pcnt && var_count < var_cap; ++i) {
+                const char* pn = JS_AtomToCString(js, props[i].atom);
+                if (!pn) continue;
+                const JSValue pv = JS_GetProperty(js, argv[1], props[i].atom);
+                if (JS_IsException(pv)) {
+                    JS_FreeCString(js, pn);
+                    continue;
+                }
+                if (std::strcmp(pn, "count") == 0 && JS_IsNumber(pv)) {
+                    double dv = 0.0;
+                    if (JS_ToFloat64(js, &dv, pv) == 0 && std::isfinite(dv)) {
+                        has_count = true;
+                        count = dv;
+                    }
+                }
+                size_t pv_len = 0u;
+                const char* ps = JS_ToCStringLen(js, &pv_len, pv);
+                JS_FreeValue(js, pv);
+                if (!ps) {
+                    JS_FreeCString(js, pn);
+                    continue;
+                }
+                c_names[var_count] = pn;
+                c_vals[var_count] = ps;
+                vars[var_count] = {
+                    EtchStr{pn, static_cast<uint32_t>(std::strlen(pn)), false},
+                    EtchStr{ps, static_cast<uint32_t>(pv_len), false}
+                };
+                ++var_count;
+            }
+            JS_FreePropertyEnum(js, props, pcnt);
+        }
+    }
+
+    char sbuf[512];
+    const EtchStr kstr{key, static_cast<uint32_t>(klen), false};
+    const uint32_t need = inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, sbuf, sizeof(sbuf));
+    JSValue out = JS_UNDEFINED;
+    if (need < sizeof(sbuf)) {
+        out = JS_NewStringLen(js, sbuf, need);
+    } else {
+        auto* big = static_cast<char*>(SDL_malloc(size_t(need) + 1u));
+        if (big) {
+            inlay_i18n_translate(e->i18n, kstr, vars, var_count, has_count, count, big, need + 1u);
+            out = JS_NewStringLen(js, big, need);
+            SDL_free(big);
+        } else {
+            out = JS_ThrowOutOfMemory(js);
+        }
+    }
+
+    for (uint32_t i = 0u; i < var_count; ++i) {
+        JS_FreeCString(js, c_names[i]);
+        JS_FreeCString(js, c_vals[i]);
+    }
+    if (dyn_vars) {
+        SDL_free(vars);
+        SDL_free(c_names);
+        SDL_free(c_vals);
+    }
+    JS_FreeCString(js, key);
+    return out;
+}
+
+static JSValue js_format_number(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1) return JS_NewString(js, "");
+    double val = 0.0;
+    if (JS_ToFloat64(js, &val, argv[0]) < 0) return JS_EXCEPTION;
+
+    char loc_buf[32] = {};
+    EtchStr loc = inlay_ui_effective_locale(s, loc_buf);
+    InlayNumberFormatDesc d = inlay_number_format_desc_default();
+    if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+        peek_str_prop(s, argv[1], "locale", [&](const char* c, size_t n) noexcept {
+            const uint32_t nl = inlay_i18n_normalize_locale(EtchStr{c, static_cast<uint32_t>(n), false}, loc_buf);
+            if (nl > 0u) loc = EtchStr{loc_buf, nl, false};
+            return nl > 0u;
+        });
+        peek_str_prop(s, argv[1], "style", [&](const char* c, size_t n) noexcept {
+            if (inlay_ui_str_eq(c, n, "currency")) d.style = INLAY_NUMBER_CURRENCY;
+            else if (inlay_ui_str_eq(c, n, "percent")) d.style = INLAY_NUMBER_PERCENT;
+            else if (inlay_ui_str_eq(c, n, "decimal")) d.style = INLAY_NUMBER_DECIMAL;
+            return true;
+        });
+        peek_str_prop(s, argv[1], "currency", [&](const char* c, size_t n) noexcept {
+            if (n >= 3u) {
+                d.currency[0] = c[0]; d.currency[1] = c[1]; d.currency[2] = c[2]; d.currency[3] = '\0';
+            }
+            return true;
+        });
+        int32_t iv = 0;
+        if (inlay_ui_opt_int_prop(s, argv[1], "minimumFractionDigits", 0, 15, &iv) ||
+            inlay_ui_opt_int_prop(s, argv[1], "minFractionDigits", 0, 15, &iv)) {
+            d.min_fraction = static_cast<int8_t>(iv);
+        }
+        if (inlay_ui_opt_int_prop(s, argv[1], "maximumFractionDigits", 0, 15, &iv) ||
+            inlay_ui_opt_int_prop(s, argv[1], "maxFractionDigits", 0, 15, &iv)) {
+            d.max_fraction = static_cast<int8_t>(iv);
+        }
+        bool grp = true;
+        if (inlay_ui_opt_bool_prop(s, argv[1], "useGrouping", &grp)) d.use_grouping = grp;
+    }
+    char out[256] = {};
+    const uint32_t len = inlay_format_number(loc, val, &d, out, sizeof(out));
+    return JS_NewStringLen(js, out, len < sizeof(out) ? len : (sizeof(out) - 1u));
+}
+
+static InlayDateStyle parse_date_style_token(const char* c, size_t n, InlayDateStyle fallback) noexcept {
+    if (inlay_ui_str_eq(c, n, "none")) return INLAY_DATE_NONE;
+    if (inlay_ui_str_eq(c, n, "short")) return INLAY_DATE_SHORT;
+    if (inlay_ui_str_eq(c, n, "medium")) return INLAY_DATE_MEDIUM;
+    if (inlay_ui_str_eq(c, n, "long") || inlay_ui_str_eq(c, n, "full")) return INLAY_DATE_LONG;
+    return fallback;
+}
+
+static JSValue js_format_date(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s || argc < 1) return JS_NewString(js, "");
+    double ms_f = 0.0;
+    if (JS_ToFloat64(js, &ms_f, argv[0]) < 0) return JS_EXCEPTION;
+    if (!std::isfinite(ms_f)) return JS_NewString(js, "");
+
+    char loc_buf[32] = {};
+    EtchStr loc = inlay_ui_effective_locale(s, loc_buf);
+    InlayDateFormatDesc d = inlay_date_format_desc_default();
+    if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+        peek_str_prop(s, argv[1], "locale", [&](const char* c, size_t n) noexcept {
+            const uint32_t nl = inlay_i18n_normalize_locale(EtchStr{c, static_cast<uint32_t>(n), false}, loc_buf);
+            if (nl > 0u) loc = EtchStr{loc_buf, nl, false};
+            return nl > 0u;
+        });
+        bool has_date = false;
+        bool has_time = false;
+        peek_str_prop(s, argv[1], "dateStyle", [&](const char* c, size_t n) noexcept {
+            d.date_style = parse_date_style_token(c, n, d.date_style);
+            has_date = true;
+            return true;
+        });
+        peek_str_prop(s, argv[1], "timeStyle", [&](const char* c, size_t n) noexcept {
+            d.time_style = parse_date_style_token(c, n, d.time_style);
+            has_time = true;
+            return true;
+        });
+        if (has_time && !has_date) d.date_style = INLAY_DATE_NONE;
+        bool utc = false;
+        if (inlay_ui_opt_bool_prop(s, argv[1], "utc", &utc)) d.utc = utc;
+        peek_str_prop(s, argv[1], "timeZone", [&](const char* c, size_t n) noexcept {
+            if (inlay_ui_str_eq(c, n, "UTC") || inlay_ui_str_eq(c, n, "utc") || inlay_ui_str_eq(c, n, "GMT")) {
+                d.utc = true;
+            }
+            return true;
+        });
+    }
+    char out[256] = {};
+    const uint32_t len = inlay_format_date(loc, static_cast<int64_t>(ms_f), &d, out, sizeof(out));
+    return JS_NewStringLen(js, out, len < sizeof(out) ? len : (sizeof(out) - 1u));
+}
+
+struct UiStringsEffect {
+    InlayUiStringsDesc inlay_desc;
+    EtchUiStringsDesc etch_desc;
+    bool has_etch;
+};
+
+static void apply_ui_strings_effect(InlaySurface* live, const UiStringsEffect& eff) {
+    if (!live) return;
+    inlay_surface_set_ui_strings(live, &eff.inlay_desc);
+    if (eff.has_etch && live->etch) etch_set_ui_strings(live->etch, &eff.etch_desc);
+}
+
+static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s) return JS_UNDEFINED;
+    if (argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
+        if (ext(s)->host_surface) {
+            if (auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s)) {
+                eff->inlay_desc = inlay_ui_strings_desc_default();
+                eff->etch_desc = etch_ui_strings_desc_default();
+                eff->has_etch = true;
+            }
+        } else {
+            inlay_surface_set_ui_strings(s, nullptr);
+            if (s->etch) etch_set_ui_strings(s->etch, nullptr);
+        }
+        return JS_UNDEFINED;
+    }
+    if (!JS_IsObject(argv[0])) return JS_ThrowTypeError(js, "setUiStrings expects an object or null");
+
+    struct StrSlot { const char* camel; const char* snake; const char* cstr; size_t len; };
+    StrSlot slots[] = {
+        {"copy", "copy", nullptr, 0u},
+        {"copied", "copied", nullptr, 0u},
+        {"selectPlaceholder", "select_placeholder", nullptr, 0u},
+        {"menuLabel", "menu_label", nullptr, 0u},
+        {"backLabel", "back_label", nullptr, 0u},
+        {"prevLabel", "prev_label", nullptr, 0u},
+        {"nextLabel", "next_label", nullptr, 0u},
+        {"fieldRequired", "field_required", nullptr, 0u},
+        {"fieldTooShort", "field_too_short", nullptr, 0u},
+        {"fieldTooLong", "field_too_long", nullptr, 0u},
+        {"formValidationFailed", "form_validation_failed", nullptr, 0u},
+        {"noResults", "no_results", nullptr, 0u},
+        {"searchPlaceholder", "search_placeholder", nullptr, 0u},
+        {"closeLabel", "close_label", nullptr, 0u},
+        // Etch shared UI strings (indices 14..22)
+        {"cut", "cut", nullptr, 0u},
+        {"paste", "paste", nullptr, 0u},
+        {"selectAll", "select_all", nullptr, 0u},
+        {"undo", "undo", nullptr, 0u},
+        {"redo", "redo", nullptr, 0u},
+        {"on", "on", nullptr, 0u},
+        {"off", "off", nullptr, 0u},
+        {"increase", "increase", nullptr, 0u},
+        {"decrease", "decrease", nullptr, 0u}
+    };
+    size_t extra_bytes = 0u;
+    for (auto& sl : slots) {
+        JSValue v = JS_GetPropertyStr(js, argv[0], sl.camel);
+        if ((JS_IsUndefined(v) || JS_IsNull(v)) && std::strcmp(sl.camel, sl.snake) != 0) {
+            JS_FreeValue(js, v);
+            v = JS_GetPropertyStr(js, argv[0], sl.snake);
+        }
+        if (JS_IsString(v)) {
+            sl.cstr = JS_ToCStringLen(js, &sl.len, v);
+            if (sl.cstr) extra_bytes += sl.len + 1u;
+        }
+        JS_FreeValue(js, v);
+    }
+
+    auto make_str = [](const StrSlot& sl) noexcept -> EtchStr {
+        return sl.cstr ? EtchStr{sl.cstr, static_cast<uint32_t>(sl.len), false} : EtchStr{};
+    };
+    bool has_etch = (slots[0].cstr != nullptr);
+    for (size_t i = 14u; i < SDL_arraysize(slots); ++i) {
+        if (slots[i].cstr) has_etch = true;
+    }
+
+    if (ext(s)->host_surface) {
+        if (auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s, extra_bytes)) {
+            char* dst = reinterpret_cast<char*>(eff + 1);
+            auto copy_sl = [&](const StrSlot& sl) noexcept -> EtchStr {
+                return sl.cstr ? copy_effect_text(dst, make_str(sl)) : EtchStr{};
+            };
+            eff->inlay_desc = inlay_ui_strings_desc_default();
+            eff->inlay_desc.copy = copy_sl(slots[0]);
+            eff->inlay_desc.copied = copy_sl(slots[1]);
+            eff->inlay_desc.select_placeholder = copy_sl(slots[2]);
+            eff->inlay_desc.menu_label = copy_sl(slots[3]);
+            eff->inlay_desc.back_label = copy_sl(slots[4]);
+            eff->inlay_desc.prev_label = copy_sl(slots[5]);
+            eff->inlay_desc.next_label = copy_sl(slots[6]);
+            eff->inlay_desc.field_required = copy_sl(slots[7]);
+            eff->inlay_desc.field_too_short = copy_sl(slots[8]);
+            eff->inlay_desc.field_too_long = copy_sl(slots[9]);
+            eff->inlay_desc.form_validation_failed = copy_sl(slots[10]);
+            eff->inlay_desc.no_results = copy_sl(slots[11]);
+            eff->inlay_desc.search_placeholder = copy_sl(slots[12]);
+            eff->inlay_desc.close_label = copy_sl(slots[13]);
+
+            eff->etch_desc = etch_ui_strings_desc_default();
+            eff->etch_desc.copy = eff->inlay_desc.copy;
+            eff->etch_desc.cut = copy_sl(slots[14]);
+            eff->etch_desc.paste = copy_sl(slots[15]);
+            eff->etch_desc.select_all = copy_sl(slots[16]);
+            eff->etch_desc.undo = copy_sl(slots[17]);
+            eff->etch_desc.redo = copy_sl(slots[18]);
+            eff->etch_desc.on = copy_sl(slots[19]);
+            eff->etch_desc.off = copy_sl(slots[20]);
+            eff->etch_desc.increase = copy_sl(slots[21]);
+            eff->etch_desc.decrease = copy_sl(slots[22]);
+            eff->has_etch = has_etch;
+        }
+    } else {
+        InlayUiStringsDesc id = inlay_ui_strings_desc_default();
+        id.copy = make_str(slots[0]);
+        id.copied = make_str(slots[1]);
+        id.select_placeholder = make_str(slots[2]);
+        id.menu_label = make_str(slots[3]);
+        id.back_label = make_str(slots[4]);
+        id.prev_label = make_str(slots[5]);
+        id.next_label = make_str(slots[6]);
+        id.field_required = make_str(slots[7]);
+        id.field_too_short = make_str(slots[8]);
+        id.field_too_long = make_str(slots[9]);
+        id.form_validation_failed = make_str(slots[10]);
+        id.no_results = make_str(slots[11]);
+        id.search_placeholder = make_str(slots[12]);
+        id.close_label = make_str(slots[13]);
+        inlay_surface_set_ui_strings(s, &id);
+        if (has_etch && s->etch) {
+            EtchUiStringsDesc ed = etch_ui_strings_desc_default();
+            ed.copy = id.copy;
+            ed.cut = make_str(slots[14]);
+            ed.paste = make_str(slots[15]);
+            ed.select_all = make_str(slots[16]);
+            ed.undo = make_str(slots[17]);
+            ed.redo = make_str(slots[18]);
+            ed.on = make_str(slots[19]);
+            ed.off = make_str(slots[20]);
+            ed.increase = make_str(slots[21]);
+            ed.decrease = make_str(slots[22]);
+            etch_set_ui_strings(s->etch, &ed);
+        }
+    }
+    for (auto& sl : slots) {
+        if (sl.cstr) JS_FreeCString(js, sl.cstr);
+    }
+    return JS_UNDEFINED;
+}
+
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
+    const struct { const char* name; int magic; int argc; } prefs_helpers[] = {
+        {"getSystemPreferences", PrefsGetAll, 0}, {"useSystemPreferences", PrefsGetAll, 0},
+        {"getLocale", PrefsGetLocale, 0}, {"useLocale", PrefsGetLocale, 0},
+        {"getLayoutDirection", PrefsGetDir, 0}, {"useLayoutDirection", PrefsGetDir, 0},
+        {"getTextScale", PrefsGetTextScale, 0}, {"useTextScale", PrefsGetTextScale, 0}
+    };
+    for (const auto& helper : prefs_helpers) {
+        JS_SetPropertyStr(s->js, global, helper.name,
+                          JS_NewCFunctionMagic(s->js, js_prefs_helper, helper.name, helper.argc,
+                                               JS_CFUNC_generic_magic, helper.magic));
+    }
+    JS_SetPropertyStr(s->js, global, "setLocale", JS_NewCFunction(s->js, js_set_locale, "setLocale", 1));
+    JS_SetPropertyStr(s->js, global, "setLayoutDirection", JS_NewCFunction(s->js, js_set_layout_direction, "setLayoutDirection", 1));
+    JS_SetPropertyStr(s->js, global, "registerMessages", JS_NewCFunction(s->js, js_register_messages, "registerMessages", 2));
+    JS_SetPropertyStr(s->js, global, "setFallbackLocale", JS_NewCFunction(s->js, js_set_fallback_locale, "setFallbackLocale", 1));
+    JS_SetPropertyStr(s->js, global, "t", JS_NewCFunction(s->js, js_translate, "t", 2));
+    JS_SetPropertyStr(s->js, global, "formatNumber", JS_NewCFunction(s->js, js_format_number, "formatNumber", 2));
+    JS_SetPropertyStr(s->js, global, "formatDate", JS_NewCFunction(s->js, js_format_date, "formatDate", 2));
+    JS_SetPropertyStr(s->js, global, "setUiStrings", JS_NewCFunction(s->js, js_set_ui_strings, "setUiStrings", 1));
     const struct { const char* name; int magic; int argc; } mobile_helpers[] = {
         {"haptic", MobileHaptic, 1}, {"getSafeArea", MobileSafeArea, 0}, {"useSafeArea", MobileSafeArea, 0},
         {"getKeyboardInset", MobileKeyboardInset, 0}, {"useKeyboardInset", MobileKeyboardInset, 0},
@@ -2389,6 +3081,12 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  onDragHover?: Ev<boolean>;\n"
         "  onKeyDown?: Ev<{ key: string; keyCode: number; ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; repeat: boolean }>;\n"
         "  onTextInput?: Ev<string>;\n"
+        "  dir?: 'ltr'|'rtl'|'auto';\n"
+        "  fontFamily?: string;\n"
+        "  ariaLabel?: string; 'aria-label'?: string;\n"
+        "  ariaDescribedBy?: string; 'aria-describedby'?: string;\n"
+        "  ariaDescription?: string; 'aria-description'?: string;\n"
+        "  role?: string; lang?: string;\n"
         "  [key: string]: unknown;\n"
         "}\n"
         "export interface ButtonProps extends CommonProps { variant?: 'default'|'primary'|'ghost'|'danger'; type?: 'button'|'submit'; icon?: IconName; iconId?: number; text?: string; }\n"
@@ -2666,6 +3364,20 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function getKeyboardInset(): MobileInsets; function useKeyboardInset(): MobileInsets;\n"
         "  function isMobile(): boolean; function isTouchDensity(): boolean;\n"
         "  function useBackHandler(handler: () => boolean | void): void;\n"
+        "  interface SystemPreferences { darkMode: boolean; reducedMotion: boolean; highContrast: boolean; textScale: number; layoutDirection: 'ltr'|'rtl'; locale: string; }\n"
+        "  interface NumberFormatOptions { locale?: string; style?: 'decimal'|'currency'|'percent'; currency?: string; minimumFractionDigits?: number; maximumFractionDigits?: number; useGrouping?: boolean; }\n"
+        "  interface DateFormatOptions { locale?: string; dateStyle?: 'none'|'short'|'medium'|'long'; timeStyle?: 'none'|'short'|'medium'|'long'; utc?: boolean; timeZone?: string; }\n"
+        "  interface UiStringsDesc { copy?: string; copied?: string; selectPlaceholder?: string; menuLabel?: string; backLabel?: string; prevLabel?: string; nextLabel?: string; fieldRequired?: string; fieldTooShort?: string; fieldTooLong?: string; formValidationFailed?: string; noResults?: string; searchPlaceholder?: string; closeLabel?: string; cut?: string; paste?: string; selectAll?: string; undo?: string; redo?: string; on?: string; off?: string; increase?: string; decrease?: string; }\n"
+        "  function getSystemPreferences(): SystemPreferences; function useSystemPreferences(): SystemPreferences;\n"
+        "  function getLocale(): string; function useLocale(): string; function setLocale(tag: string): boolean;\n"
+        "  function getLayoutDirection(): 'ltr'|'rtl'; function useLayoutDirection(): 'ltr'|'rtl'; function setLayoutDirection(dir: 'ltr'|'rtl'|'auto'): boolean;\n"
+        "  function getTextScale(): number; function useTextScale(): number;\n"
+        "  function registerMessages(locale: string, messages: Record<string, unknown> | string): boolean;\n"
+        "  function setFallbackLocale(locale: string | null): boolean;\n"
+        "  function t(key: string, params?: Record<string, string | number | boolean>): string;\n"
+        "  function formatNumber(value: number, options?: NumberFormatOptions): string;\n"
+        "  function formatDate(unixMsOrDate: number | Date, options?: DateFormatOptions): string;\n"
+        "  function setUiStrings(strings: UiStringsDesc | null): void;\n"
         "  function useState<T>(init: T|(() => T)): [T, (next: T|((prev: T) => T)) => void];\n"
         "  function useReducer<S, A>(r: (s: S, a: A) => S, init: S): [S, (a: A) => void];\n"
         "  function useReducer<S, I, A>(r: (s: S, a: A) => S, arg: I, init: (a: I) => S): [S, (a: A) => void];\n"
@@ -2697,6 +3409,11 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  function encodeTerminalKey(k: number, m?: number, a?: boolean): string; function encodeTerminalMouseSgr(b: number, c: number, r: number, m: number, p: boolean, mv: boolean): string;\n"
         "  function pushFocusRestorePoint(): boolean; function popFocusRestorePoint(): number; function setUiZoom(z: number): number; function getUiZoom(): number;\n"
         "  const Canvas: ((p?: CanvasProps, ...c: _N[]) => _N) & { Line: string; Polyline: string; Area: string; Bezier: string; Path: string; Polygon: string; Ring: string; Rect: string; Circle: string; Text: string; Icon: string };\n"
+        "}\n"
+        "\n"
+        "declare module \"*.json\" {\n"
+        "  const value: Record<string, unknown>;\n"
+        "  export default value;\n"
         "}\n");
 
     if (out_buf && cap > 0u) {

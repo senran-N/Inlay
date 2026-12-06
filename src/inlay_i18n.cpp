@@ -899,6 +899,197 @@ uint64_t inlay_i18n_revision(const InlayI18n* i18n) noexcept {
     return i18n ? i18n->revision : 0u;
 }
 
+InlayI18n* inlay_i18n_clone(const InlayI18n* src) noexcept {
+    InlayI18n* dst = inlay_i18n_create();
+    if (!dst || !src) return dst;
+    std::memcpy(dst->active_locale, src->active_locale, sizeof(dst->active_locale));
+    dst->active_locale_len = src->active_locale_len;
+    std::memcpy(dst->fallback_locale, src->fallback_locale, sizeof(dst->fallback_locale));
+    dst->fallback_locale_len = src->fallback_locale_len;
+    dst->revision = src->revision;
+    if (src->locale_count > 0u) {
+        if (!inlay_grow_pod(dst->locales, dst->locale_cap, src->locale_count, 4u, kMaxI18nLocales)) {
+            inlay_i18n_destroy(dst);
+            return nullptr;
+        }
+        for (uint32_t i = 0u; i < src->locale_count; ++i) {
+            const auto& sc = src->locales[i];
+            auto& dc = dst->locales[dst->locale_count];
+            dc = {};
+            std::memcpy(dc.tag, sc.tag, sizeof(dc.tag));
+            dc.tag_len = sc.tag_len;
+            dc.tag_hash = sc.tag_hash;
+            for (uint32_t j = 0u; j < sc.entry_count; ++j) {
+                if (!catalog_upsert(dc, sc.entries[j].key, sc.entries[j].key_len,
+                                    sc.entries[j].value, sc.entries[j].val_len, true)) {
+                    catalog_destroy(dc);
+                    inlay_i18n_destroy(dst);
+                    return nullptr;
+                }
+            }
+            ++dst->locale_count;
+        }
+    }
+    return dst;
+}
+
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+namespace {
+
+bool ascii_ieq_str(const char* a, size_t a_len, const char* lit) noexcept {
+    const size_t n = std::strlen(lit);
+    if (a_len != n) return false;
+    for (size_t i = 0u; i < n; ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(lit[i])) return false;
+    }
+    return true;
+}
+
+bool locale_tag_is_rtl(EtchStr loc) noexcept {
+    if (!loc.chars || loc.length < 2u) return false;
+    uint32_t lang_len = 0u;
+    while (lang_len < loc.length && loc.chars[lang_len] != '-' && loc.chars[lang_len] != '_') ++lang_len;
+    static constexpr const char* kRtlLangs[] = {
+        "ar", "he", "iw", "fa", "ur", "ps", "sd", "yi", "ug", "dv", "ku"
+    };
+    for (const char* rl : kRtlLangs) {
+        if (ascii_ieq_str(loc.chars, lang_len, rl)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, size_t len) noexcept {
+    if (!name || len == 0u) return uint16_t(ETCH_INVALID_FONT);
+    if (s) {
+        const auto* e = inlay_ui_ext(s);
+        for (uint32_t i = 0u; i < e->registered_font_count; ++i) {
+            if (ascii_ieq_str(name, len, e->registered_fonts[i].name)) {
+                return e->registered_fonts[i].font_id;
+            }
+        }
+    }
+    if (ascii_ieq_str(name, len, "sans") || ascii_ieq_str(name, len, "system") || ascii_ieq_str(name, len, "regular")) {
+        return uint16_t(ETCH_FONT_SANS);
+    }
+    if (ascii_ieq_str(name, len, "mono") || ascii_ieq_str(name, len, "monospace")) return uint16_t(ETCH_FONT_MONO);
+    if (ascii_ieq_str(name, len, "bold")) return uint16_t(ETCH_FONT_BOLD);
+    if (ascii_ieq_str(name, len, "semibold")) return uint16_t(ETCH_FONT_SEMIBOLD);
+    if (ascii_ieq_str(name, len, "medium")) return uint16_t(ETCH_FONT_MEDIUM);
+    if (ascii_ieq_str(name, len, "italic")) return uint16_t(ETCH_FONT_ITALIC);
+    return uint16_t(ETCH_INVALID_FONT);
+}
+
+bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) noexcept {
+    if (!name || len == 0u || !out) return false;
+    struct RoleMap { const char* name; EtchA11yRole role; };
+    static constexpr RoleMap kRoles[] = {
+        {"none", ETCH_A11Y_NONE}, {"presentation", ETCH_A11Y_NONE},
+        {"window", ETCH_A11Y_WINDOW},
+        {"group", ETCH_A11Y_GROUP}, {"article", ETCH_A11Y_GROUP}, {"section", ETCH_A11Y_GROUP},
+        {"region", ETCH_A11Y_REGION}, {"navigation", ETCH_A11Y_REGION}, {"main", ETCH_A11Y_REGION},
+        {"banner", ETCH_A11Y_REGION}, {"contentinfo", ETCH_A11Y_REGION}, {"complementary", ETCH_A11Y_REGION},
+        {"search", ETCH_A11Y_REGION}, {"form", ETCH_A11Y_REGION},
+        {"toolbar", ETCH_A11Y_TOOLBAR},
+        {"menubar", ETCH_A11Y_MENU_BAR},
+        {"menu", ETCH_A11Y_MENU},
+        {"menuitem", ETCH_A11Y_MENU_ITEM},
+        {"tablist", ETCH_A11Y_TAB_LIST},
+        {"tab", ETCH_A11Y_TAB},
+        {"dialog", ETCH_A11Y_DIALOG}, {"alertdialog", ETCH_A11Y_DIALOG},
+        {"scrollarea", ETCH_A11Y_SCROLL_AREA},
+        {"list", ETCH_A11Y_LIST},
+        {"listitem", ETCH_A11Y_LIST_ITEM},
+        {"table", ETCH_A11Y_TABLE}, {"grid", ETCH_A11Y_TABLE},
+        {"tree", ETCH_A11Y_TREE},
+        {"treeitem", ETCH_A11Y_TREE_ITEM},
+        {"text", ETCH_A11Y_STATIC_TEXT}, {"statictext", ETCH_A11Y_STATIC_TEXT},
+        {"button", ETCH_A11Y_BUTTON},
+        {"checkbox", ETCH_A11Y_CHECKBOX},
+        {"switch", ETCH_A11Y_SWITCH},
+        {"slider", ETCH_A11Y_SLIDER},
+        {"spinbutton", ETCH_A11Y_SPIN_BUTTON},
+        {"progressbar", ETCH_A11Y_PROGRESS_BAR},
+        {"combobox", ETCH_A11Y_COMBO_BOX},
+        {"textbox", ETCH_A11Y_TEXT_INPUT}, {"searchbox", ETCH_A11Y_TEXT_INPUT},
+        {"codeeditor", ETCH_A11Y_CODE_EDITOR},
+        {"canvas", ETCH_A11Y_CANVAS},
+        {"tooltip", ETCH_A11Y_TOOLTIP},
+        {"heading", ETCH_A11Y_HEADING},
+        {"link", ETCH_A11Y_LINK},
+        {"document", ETCH_A11Y_DOCUMENT},
+        {"math", ETCH_A11Y_MATH},
+        {"figure", ETCH_A11Y_FIGURE}, {"img", ETCH_A11Y_FIGURE}, {"image", ETCH_A11Y_FIGURE},
+        {"alert", ETCH_A11Y_ALERT},
+        {"status", ETCH_A11Y_STATUS}, {"log", ETCH_A11Y_STATUS}
+    };
+    for (const auto& r : kRoles) {
+        if (ascii_ieq_str(name, len, r.name)) {
+            *out = r.role;
+            return true;
+        }
+    }
+    return false;
+}
+
+EtchStr inlay_ui_effective_locale(const InlaySurface* s, char buf[32]) noexcept {
+    if (!buf) return EtchStr{};
+    buf[0] = '\0';
+    if (!s) {
+        std::memcpy(buf, "en", 3u);
+        return EtchStr{buf, 2u, false};
+    }
+    const auto* e = inlay_ui_ext(s);
+    if (e->staged_locale[0] != '\0') {
+        const uint32_t n = static_cast<uint32_t>(std::strlen(e->staged_locale));
+        std::memcpy(buf, e->staged_locale, n + 1u);
+        return EtchStr{buf, n, false};
+    }
+    const EtchStr etch_loc = s->etch ? etch_active_locale(s->etch) : EtchStr{};
+    if (etch_loc.chars && etch_loc.length > 0u) {
+        const uint32_t n = inlay_i18n_normalize_locale(etch_loc, buf);
+        if (n > 0u) return EtchStr{buf, n, false};
+    }
+    if (e->i18n) {
+        const EtchStr iloc = inlay_i18n_locale(e->i18n);
+        if (iloc.chars && iloc.length > 0u && iloc.length < 32u) {
+            std::memcpy(buf, iloc.chars, iloc.length);
+            buf[iloc.length] = '\0';
+            return EtchStr{buf, iloc.length, false};
+        }
+    }
+    std::memcpy(buf, "en", 3u);
+    return EtchStr{buf, 2u, false};
+}
+
+bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept {
+    if (!s) return false;
+    const auto* e = inlay_ui_ext(s);
+    if (e->staged_dir_mode == 1u) return false;
+    if (e->staged_dir_mode == 2u) return true;
+    if (e->staged_dir_mode == 3u) {
+        char lbuf[32] = {};
+        return locale_tag_is_rtl(inlay_ui_effective_locale(s, lbuf));
+    }
+    return s->etch && etch_active_layout_direction(s->etch) == ETCH_LAYOUT_RTL;
+}
+
+void inlay_ui_sync_surface_i18n_locale(InlaySurface* s) noexcept {
+    if (!s) return;
+    auto* e = inlay_ui_ext(s);
+    if (!e->i18n) return;
+    char lbuf[32] = {};
+    const EtchStr eff = inlay_ui_effective_locale(s, lbuf);
+    if (eff.length > 0u) {
+        const EtchStr cur = inlay_i18n_locale(e->i18n);
+        if (cur.length != eff.length || std::memcmp(cur.chars, eff.chars, eff.length) != 0) {
+            inlay_i18n_set_locale(e->i18n, eff);
+        }
+    }
+}
+#endif // INLAY_ENABLE_SCRIPT
+
 void inlay_ui_strings_free(InlayUiStringsStorage& st) noexcept {
     SDL_free(st.buf);
     st = {};
@@ -1616,6 +1807,122 @@ INLAY_API void inlay_surface_set_ui_strings(InlaySurface* surface, const InlayUi
 #else
     (void)surface;
     (void)desc;
+#endif
+}
+
+INLAY_API bool inlay_surface_load_locale_json(InlaySurface* surface, EtchStr locale, EtchStr json_utf8) {
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+    if (!surface || surface->running || surface->drawing) return false;
+    auto* e = inlay_ui_ext(surface);
+    if (!e->i18n) {
+        e->i18n = inlay_i18n_create();
+        if (!e->i18n) return false;
+        inlay_ui_sync_surface_i18n_locale(surface);
+    }
+    if (!inlay_i18n_load_json(e->i18n, locale, json_utf8)) return false;
+    e->i18n_dirty = true;
+    if (surface->etch) etch_request_redraw(surface->etch);
+    return true;
+#else
+    (void)surface;
+    (void)locale;
+    (void)json_utf8;
+    return false;
+#endif
+}
+
+INLAY_API bool inlay_surface_set_locale(InlaySurface* surface, EtchStr locale) {
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+    if (!surface || surface->running || surface->drawing) return false;
+    char norm[32] = {};
+    const uint32_t nlen = inlay_i18n_normalize_locale(locale, norm);
+    if (nlen == 0u) return false;
+    auto* e = inlay_ui_ext(surface);
+    if (!e->i18n) {
+        e->i18n = inlay_i18n_create();
+        if (!e->i18n) return false;
+    }
+    const EtchStr norm_str{norm, nlen, false};
+    if (!inlay_i18n_set_locale(e->i18n, norm_str)) return false;
+    if (surface->etch) {
+        etch_set_locale(surface->etch, norm_str);
+        etch_request_redraw(surface->etch);
+    }
+    e->i18n_dirty = true;
+    return true;
+#else
+    (void)surface;
+    (void)locale;
+    return false;
+#endif
+}
+
+INLAY_API EtchStr inlay_surface_locale(const InlaySurface* surface) {
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+    if (!surface) return EtchStr{};
+    auto* e = inlay_ui_ext(const_cast<InlaySurface*>(surface));
+    if (e->i18n) {
+        inlay_ui_sync_surface_i18n_locale(const_cast<InlaySurface*>(surface));
+        return inlay_i18n_locale(e->i18n);
+    }
+    return surface->etch ? etch_active_locale(surface->etch) : EtchStr{};
+#else
+    (void)surface;
+    return EtchStr{};
+#endif
+}
+
+INLAY_API bool inlay_surface_register_font(InlaySurface* surface, EtchStr family, uint16_t etch_font_id) {
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+    if (!surface || surface->running || surface->drawing || !family.chars || family.length == 0u ||
+        family.length >= sizeof(RegisteredFontFamily::name) ||
+        std::memchr(family.chars, 0, family.length) ||
+        etch_font_id == uint16_t(ETCH_INVALID_FONT) || etch_font_id >= uint16_t(ETCH_MAX_FONT_SLOTS)) {
+        return false;
+    }
+    auto* e = inlay_ui_ext(surface);
+    for (uint32_t i = 0u; i < e->registered_font_count; ++i) {
+        if (ascii_ieq_str(family.chars, family.length, e->registered_fonts[i].name)) {
+            e->registered_fonts[i].font_id = etch_font_id;
+            if (surface->etch) etch_request_redraw(surface->etch);
+            return true;
+        }
+    }
+    if (!inlay_grow_pod(e->registered_fonts, e->registered_font_cap, e->registered_font_count + 1u,
+                        8u, uint32_t(ETCH_MAX_FONT_SLOTS))) {
+        return false;
+    }
+    auto& dst = e->registered_fonts[e->registered_font_count++];
+    dst = {};
+    std::memcpy(dst.name, family.chars, family.length);
+    dst.name[family.length] = '\0';
+    dst.font_id = etch_font_id;
+    if (surface->etch) etch_request_redraw(surface->etch);
+    return true;
+#else
+    (void)surface;
+    (void)family;
+    (void)etch_font_id;
+    return false;
+#endif
+}
+
+INLAY_API uint16_t inlay_surface_load_font_file(InlaySurface* surface, EtchStr family, const char* path) {
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+    if (!surface || surface->running || surface->drawing || !surface->etch ||
+        !family.chars || family.length == 0u || family.length >= sizeof(RegisteredFontFamily::name) ||
+        !path || !path[0]) {
+        return uint16_t(ETCH_INVALID_FONT);
+    }
+    const uint16_t fid = etch_load_font_file(surface->etch, path, uint16_t(ETCH_INVALID_FONT), 0);
+    if (fid == uint16_t(ETCH_INVALID_FONT)) return uint16_t(ETCH_INVALID_FONT);
+    if (!inlay_surface_register_font(surface, family, fid)) return uint16_t(ETCH_INVALID_FONT);
+    return fid;
+#else
+    (void)surface;
+    (void)family;
+    (void)path;
+    return uint16_t(ETCH_INVALID_FONT);
 #endif
 }
 

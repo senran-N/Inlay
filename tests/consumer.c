@@ -147,6 +147,11 @@ int main(void) {
    inlay_i18n_destroy(i18n);
    inlay_doc_set_ui_strings(NULL,&us);
    inlay_surface_set_ui_strings(NULL,&us);
+   if(inlay_surface_load_locale_json(NULL,ETCH_STR_LIT("en"),ETCH_STR_LIT("{}")) ||
+      inlay_surface_set_locale(NULL,ETCH_STR_LIT("en")) ||
+      inlay_surface_locale(NULL).length!=0u ||
+      inlay_surface_register_font(NULL,ETCH_STR_LIT("Brand"),ETCH_FONT_MONO) ||
+      inlay_surface_load_font_file(NULL,ETCH_STR_LIT("Brand"),"missing.ttf")!=ETCH_INVALID_FONT)return 1;
   }
   (void)inlay_portal_native_backend();
   EtchRect dummy_rect={0};
