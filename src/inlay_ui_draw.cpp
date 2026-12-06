@@ -3,6 +3,7 @@
 #include <SDL3/SDL_keycode.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -354,6 +355,65 @@ uint32_t utf8_codepoint_count(const char* chars, uint32_t byte_len) noexcept {
     return count;
 }
 
+bool validate_email_str(const char* val, uint32_t len) noexcept {
+    uint32_t at_pos = UINT32_MAX;
+    for (uint32_t i = 0u; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(val[i]);
+        if (c <= 32u || c == 127u) return false;
+        if (c == '@') {
+            if (at_pos != UINT32_MAX) return false;
+            at_pos = i;
+        }
+    }
+    if (at_pos == UINT32_MAX || at_pos == 0u || at_pos + 3u >= len) return false;
+    const uint32_t dom_start = at_pos + 1u;
+    if (val[dom_start] == '.' || val[len - 1u] == '.') return false;
+    bool has_dot = false;
+    for (uint32_t i = dom_start; i < len; ++i) {
+        if (val[i] == '.') {
+            if (i > dom_start && val[i - 1u] == '.') return false;
+            has_dot = true;
+        }
+    }
+    return has_dot;
+}
+
+bool validate_number_str(const char* val, uint32_t len) noexcept {
+    uint32_t lo = 0u;
+    while (lo < len && (val[lo] == ' ' || val[lo] == '\t' || val[lo] == '\r' || val[lo] == '\n')) ++lo;
+    uint32_t hi = len;
+    while (hi > lo && (val[hi - 1u] == ' ' || val[hi - 1u] == '\t' || val[hi - 1u] == '\r' || val[hi - 1u] == '\n')) --hi;
+    if (lo >= hi || hi - lo >= 128u) return false;
+    char tmp[128] = {};
+    std::memcpy(tmp, val + lo, hi - lo);
+    char* end = nullptr;
+    const double d = std::strtod(tmp, &end);
+    return end == tmp + (hi - lo) && std::isfinite(d);
+}
+
+bool validate_url_str(const char* val, uint32_t len) noexcept {
+    for (uint32_t i = 0u; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(val[i]);
+        if (c <= 32u || c == 127u) return false;
+    }
+    auto ci_eq = [](char a, char b) noexcept {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+        return a == b;
+    };
+    uint32_t host_off = 0u;
+    if (len > 7u && ci_eq(val[0], 'h') && ci_eq(val[1], 't') && ci_eq(val[2], 't') &&
+        ci_eq(val[3], 'p') && val[4] == ':' && val[5] == '/' && val[6] == '/') {
+        host_off = 7u;
+    } else if (len > 8u && ci_eq(val[0], 'h') && ci_eq(val[1], 't') && ci_eq(val[2], 't') &&
+               ci_eq(val[3], 'p') && ci_eq(val[4], 's') && val[5] == ':' && val[6] == '/' && val[7] == '/') {
+        host_off = 8u;
+    } else {
+        return false;
+    }
+    if (host_off >= len || val[host_off] == '/' || val[host_off] == '.') return false;
+    return true;
+}
+
 bool validate_input_field(const InlaySurface* s, const CoreNodeExtra* extra,
                           const char* val, uint32_t byte_len,
                           char out_err[96], EtchStr* out_err_str) noexcept {
@@ -365,7 +425,12 @@ bool validate_input_field(const InlaySurface* s, const CoreNodeExtra* extra,
     const bool req = (extra->flags & CefInputRequired) != 0u;
     const bool has_min = (extra->flags & CefInputHasMinLen) != 0u;
     const bool has_max = (extra->flags & CefInputHasMaxLen) != 0u;
-    if (!req && !has_min && !has_max) return true;
+    const bool has_pat = extra->field_pattern.len > 0u;
+    const EtchTextInputKind kind = extra->mobile_input.kind;
+    const bool has_kind_check = (kind == ETCH_TEXT_INPUT_KIND_EMAIL ||
+                                 kind == ETCH_TEXT_INPUT_KIND_NUMBER ||
+                                 kind == ETCH_TEXT_INPUT_KIND_URL);
+    if (!req && !has_min && !has_max && !has_pat && !has_kind_check) return true;
 
     bool non_ws = false;
     for (uint32_t i = 0u; i < byte_len; ++i) {
@@ -422,6 +487,24 @@ bool validate_input_field(const InlaySurface* s, const CoreNodeExtra* extra,
                                       "Maximum %u characters", "Too long", extra->max_length, out_err);
         return false;
     }
+    if (non_ws) {
+        if (kind == ETCH_TEXT_INPUT_KIND_EMAIL && !validate_email_str(val, byte_len)) {
+            *out_err_str = ETCH_STR_LIT("Please enter a valid email address");
+            return false;
+        }
+        if (kind == ETCH_TEXT_INPUT_KIND_NUMBER && !validate_number_str(val, byte_len)) {
+            *out_err_str = ETCH_STR_LIT("Please enter a valid number");
+            return false;
+        }
+        if (kind == ETCH_TEXT_INPUT_KIND_URL && !validate_url_str(val, byte_len)) {
+            *out_err_str = ETCH_STR_LIT("Please enter a valid URL");
+            return false;
+        }
+        if (has_pat && !inlay_ui_pattern_match(inlay_ui_slice(s, extra->field_pattern), {val, byte_len, false})) {
+            *out_err_str = ETCH_STR_LIT("Value does not match the required pattern");
+            return false;
+        }
+    }
     return true;
 }
 
@@ -433,7 +516,7 @@ struct ArenaJsonWriter {
 };
 
 ArenaJsonWriter arena_json_begin(EtchContext* ctx, uint32_t cap) noexcept {
-    if (cap > 65536u) cap = 65536u;
+    if (cap > 262144u) cap = 262144u;
     char* mem = static_cast<char*>(etch_frame_arena_alloc(ctx, cap, 1u));
     return {mem, 0u, mem ? cap : 0u, mem == nullptr};
 }
@@ -1465,6 +1548,11 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
             cx.password_text = {};
             cx.field_name = copy_slice(cx.field_name);
             cx.field_error = copy_slice(cx.field_error);
+            cx.field_pattern = {};
+            cx.default_val_str = {};
+            cx.a11y_label = {};
+            cx.a11y_description = {};
+            cx.a11y_lang = {};
             cx.slot_props_json = copy_slice(cx.slot_props_json);
             dst_xidx[i] = extra_cur;
             dst_extras[extra_cur++] = cx;
@@ -1862,7 +1950,10 @@ SelectStateSlot* inlay_ui_find_or_add_select_state(InlaySurface* s, uint32_t ele
     } else {
         return nullptr;
     }
-    *slot = {element_id, false, -1, s->frame_counter};
+    *slot = {};
+    slot->element_id = element_id;
+    slot->highlight_idx = -1;
+    slot->last_used_frame = s->frame_counter;
     return slot;
 }
 
@@ -2693,7 +2784,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
 
         FormStateEntry* form_state = nullptr;
-        ActiveFormField form_fields[64] = {};
         ActiveFormCtx form_ctx = {};
         ActiveFormCtx* prev_form = ext(s)->active_form;
         if (n.kind == INLAY_UI_FORM) {
@@ -2705,19 +2795,23 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 form_state->reset_key_hash = rhash;
                 form_state->show_errors = false;
             }
-            form_ctx = {id, form_state ? form_state->show_errors : false, false, form_fields, 0u, 64u};
+            form_ctx = {id, form_state ? form_state->show_errors : false, false, ext(s)->form_field_pool_used, 0u};
             ext(s)->active_form = &form_ctx;
         }
 
         const bool open_sel_group = (n.kind == INLAY_UI_SELECTION_GROUP) ||
                                     (cold && (cold->cflags3 & Cf3SelectionGroup) != 0u);
         const uint32_t sg_id = (cold && cold->selection_group_id != 0u) ? cold->selection_group_id : id;
+        const bool trap_popover = (n.kind == INLAY_UI_POPOVER && !pres.exiting);
+        const bool track_safe_top = (n.kind == INLAY_UI_SAFE_AREA && cold && (cold->cflags3 & Cf3SafePadTop) != 0u);
 
         const uint8_t parent_consumed_before = ext(s)->child_consumed_mask;
         const uint8_t parent_bubbled_before = ext(s)->child_bubbled_mask;
         ext(s)->child_consumed_mask = 0u;
         ext(s)->child_bubbled_mask = 0u;
         etch_begin_box(&box);
+        if (trap_popover) etch_begin_focus_scope(etch_id_index(id, 0xF0C1u), true);
+        if (track_safe_top) ++ext(s)->safe_area_top_depth;
         if (open_sel_group) {
             etch_begin_selection_group(sg_id);
             ++ext(s)->selection_group_depth;
@@ -2811,6 +2905,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (ext(s)->selection_group_depth > 0u) --ext(s)->selection_group_depth;
             etch_end_selection_group();
         }
+        if (track_safe_top && ext(s)->safe_area_top_depth > 0u) --ext(s)->safe_area_top_depth;
+        if (trap_popover) etch_end_focus_scope();
         etch_end_box();
         const uint8_t descendants_consumed = ext(s)->child_consumed_mask;
         const uint8_t descendants_bubbled = ext(s)->child_bubbled_mask;
@@ -2822,14 +2918,18 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (n.kind == INLAY_UI_FORM) {
             ext(s)->active_form = prev_form;
             if (form_ctx.submit_requested) {
+                const ActiveFormField* fields = (form_ctx.field_count > 0u && ext(s)->form_field_pool)
+                    ? (ext(s)->form_field_pool + form_ctx.field_offset)
+                    : nullptr;
+                const uint32_t fcnt = fields ? form_ctx.field_count : 0u;
                 bool all_valid = true;
                 uint32_t est_bytes = 16u;
                 uint32_t invalid_bytes = 16u;
-                for (uint32_t fi = 0u; fi < form_ctx.field_count; ++fi) {
-                    est_bytes += (form_ctx.fields[fi].name.length + form_ctx.fields[fi].value.length) * 6u + 8u;
-                    if (!form_ctx.fields[fi].valid) {
+                for (uint32_t fi = 0u; fi < fcnt; ++fi) {
+                    est_bytes += (fields[fi].name.length + fields[fi].value.length) * 6u + 8u;
+                    if (!fields[fi].valid) {
                         all_valid = false;
-                        invalid_bytes += form_ctx.fields[fi].name.length * 6u + 4u;
+                        invalid_bytes += fields[fi].name.length * 6u + 4u;
                     }
                 }
                 if (all_valid) {
@@ -2837,11 +2937,15 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     if (has_event(st.action, st.handler)) {
                         auto jw = arena_json_begin(s->etch, est_bytes);
                         arena_json_raw(jw, "{", 1u);
-                        for (uint32_t fi = 0u; fi < form_ctx.field_count; ++fi) {
+                        for (uint32_t fi = 0u; fi < fcnt; ++fi) {
                             if (fi > 0u) arena_json_raw(jw, ",", 1u);
-                            arena_json_quoted(jw, form_ctx.fields[fi].name);
+                            arena_json_quoted(jw, fields[fi].name);
                             arena_json_raw(jw, ":", 1u);
-                            arena_json_quoted(jw, form_ctx.fields[fi].value);
+                            if (fields[fi].is_raw_json) {
+                                arena_json_raw(jw, fields[fi].value.chars, fields[fi].value.length);
+                            } else {
+                                arena_json_quoted(jw, fields[fi].value);
+                            }
                         }
                         arena_json_raw(jw, "}", 1u);
                         const EtchStr payload = arena_json_finish(jw);
@@ -2856,16 +2960,16 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     EtchStr first_invalid_name = {};
                     EtchStr first_invalid_err = {};
                     uint32_t invalid_count = 0u;
-                    for (uint32_t fi = 0u; fi < form_ctx.field_count; ++fi) {
-                        if (!form_ctx.fields[fi].valid) {
+                    for (uint32_t fi = 0u; fi < fcnt; ++fi) {
+                        if (!fields[fi].valid) {
                             if (first_invalid_id == 0u) {
-                                first_invalid_id = form_ctx.fields[fi].element_id;
-                                first_invalid_name = form_ctx.fields[fi].name;
-                                first_invalid_err = form_ctx.fields[fi].error;
+                                first_invalid_id = fields[fi].element_id;
+                                first_invalid_name = fields[fi].name;
+                                first_invalid_err = fields[fi].error;
                             }
                             ++invalid_count;
                             EtchA11yOverrideDesc inv_ov = {};
-                            inv_ov.element_id = form_ctx.fields[fi].element_id;
+                            inv_ov.element_id = fields[fi].element_id;
                             inv_ov.add_states = uint32_t(ETCH_A11Y_STATE_INVALID);
                             etch_set_a11y_override(&inv_ov);
                         }
@@ -2904,10 +3008,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         auto jw = arena_json_begin(s->etch, invalid_bytes);
                         arena_json_raw(jw, "[", 1u);
                         bool first_inv = true;
-                        for (uint32_t fi = 0u; fi < form_ctx.field_count; ++fi) {
-                            if (form_ctx.fields[fi].valid) continue;
+                        for (uint32_t fi = 0u; fi < fcnt; ++fi) {
+                            if (fields[fi].valid) continue;
                             if (!first_inv) arena_json_raw(jw, ",", 1u);
-                            arena_json_quoted(jw, form_ctx.fields[fi].name);
+                            arena_json_quoted(jw, fields[fi].name);
                             first_inv = false;
                         }
                         arena_json_raw(jw, "]", 1u);
@@ -2919,6 +3023,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     }
                 }
             }
+            ext(s)->form_field_pool_used = form_ctx.field_offset;
         } else if (n.kind == INLAY_UI_POPOVER) {
             if (!pres.exiting && etch_back_button_pressed(s->etch) && has_event(st.action, st.handler)) {
                 inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, box.z_index);
@@ -3660,7 +3765,25 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         input.submit_on_enter = (extra && (extra->flags & CefInputHasSubmitEnter))
             ? ((extra->flags & CefInputSubmitEnterVal) != 0u)
             : (has_own_submit || (active_form != nullptr && !input.multiline));
-        const EtchStr edit_text = input.password ? inlay_ui_slice(s, extra->password_text) : n.text;
+        const bool inp_controlled = extra && (extra->flags2 & Cef2ControlledVal) != 0u;
+        UncontrolledControlSlot* inp_us = nullptr;
+        EtchStr edit_text = {};
+        if (inp_controlled) {
+            edit_text = input.password ? inlay_ui_slice(s, extra->password_text) : n.text;
+        } else {
+            inp_us = inlay_ui_find_or_add_uncontrolled(s, id);
+            if (inp_us) {
+                if (!inp_us->initialized) {
+                    inp_us->initialized = true;
+                    const EtchStr def_s = (extra && (extra->flags2 & Cef2HasDefaultVal))
+                        ? inlay_ui_slice(s, extra->default_val_str) : EtchStr{};
+                    inlay_ui_uncontrolled_set_str(inp_us, def_s);
+                }
+                if (inp_us->str_val && inp_us->str_len > 0u) {
+                    edit_text = {inp_us->str_val, inp_us->str_len, false};
+                }
+            }
+        }
         uint32_t length = edit_text.length;
         uint32_t want_cap = length + 1u;
         if (etch_focused(id)) {
@@ -3783,10 +3906,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             }
             etch_end_box();
         }
+        if (edit.changed && inp_us) {
+            inlay_ui_uncontrolled_set_str(inp_us, {s->edit_buffer, edit.byte_length, false});
+        }
         if (edit.changed || edit.submitted || etch_clicked(id)) {
             ext(s)->child_consumed_mask |= ConsumeClick;
         }
-        if (active_form && active_form->field_count < active_form->field_cap) {
+        if (active_form) {
             char post_err_buf[96] = {};
             EtchStr post_err_str = {};
             const bool post_valid = validate_input_field(s, extra, s->edit_buffer, edit.byte_length, post_err_buf, &post_err_str);
@@ -3802,7 +3928,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const EtchStr field_err = (!post_valid && post_err_str.length > 0u)
                 ? inlay_ui_frame_text(s, post_err_str)
                 : EtchStr{};
-            active_form->fields[active_form->field_count++] = {id, field_key, field_val, field_err, post_valid};
+            (void)inlay_ui_form_push_field(s, active_form, {id, field_key, field_val, field_err, post_valid, false});
         }
         if (edit.changed && has_event(st.action, st.handler)) {
             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
@@ -3846,7 +3972,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
     } else if (n.kind == INLAY_UI_TOGGLE) {
         auto toggle = etch_toggle_switch_desc_default();
-        bool checked = (st.flags & NfChecked) != 0u;
+        const bool tog_ctrl = extra && (extra->flags2 & Cef2ControlledVal) != 0u;
+        UncontrolledControlSlot* tog_us = tog_ctrl ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
+        if (tog_us && !tog_us->initialized) {
+            tog_us->initialized = true;
+            tog_us->checked_val = extra && (extra->flags2 & Cef2DefaultChecked) != 0u;
+        }
+        bool checked = tog_ctrl ? ((st.flags & NfChecked) != 0u) : (tog_us ? tog_us->checked_val : false);
         toggle.id = id;
         toggle.label = inlay_ui_frame_text(s, n.text);
         toggle.value = &checked;
@@ -3879,13 +4011,28 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             toggle.track_width_px = std::fmax(toggle.track_width_px, toggle.track_height_px * 1.5f);
         }
         if (etch_toggle_switch(&toggle)) {
+            if (tog_us) tog_us->checked_val = checked;
             ext(s)->child_consumed_mask |= ConsumeClick;
             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
                                  checked ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
         }
+        if (ext(s)->active_form && extra && extra->field_name.len > 0u) {
+            const bool valid = !(extra->flags & CefInputRequired) || checked;
+            const EtchStr err = valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
+            (void)inlay_ui_form_push_field(s, ext(s)->active_form, {
+                id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
+                checked ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"), err, valid, true
+            });
+        }
     } else if (n.kind == INLAY_UI_CHECKBOX) {
         auto cb = etch_checkbox_desc_default();
-        bool checked = (st.flags & NfChecked) != 0u;
+        const bool cb_ctrl = extra && (extra->flags2 & Cef2ControlledVal) != 0u;
+        UncontrolledControlSlot* cb_us = cb_ctrl ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
+        if (cb_us && !cb_us->initialized) {
+            cb_us->initialized = true;
+            cb_us->checked_val = extra && (extra->flags2 & Cef2DefaultChecked) != 0u;
+        }
+        bool checked = cb_ctrl ? ((st.flags & NfChecked) != 0u) : (cb_us ? cb_us->checked_val : false);
         cb.id = id;
         cb.label = inlay_ui_frame_text(s, n.text);
         cb.checked = &checked;
@@ -3901,9 +4048,18 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 : std::fmax(cb.box_size_px, explicit_target ? 44.f : 36.f);
         }
         if (etch_checkbox(&cb)) {
+            if (cb_us) cb_us->checked_val = checked;
             ext(s)->child_consumed_mask |= ConsumeClick;
             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
                                  checked ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
+        }
+        if (ext(s)->active_form && extra && extra->field_name.len > 0u) {
+            const bool valid = !(extra->flags & CefInputRequired) || checked;
+            const EtchStr err = valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
+            (void)inlay_ui_form_push_field(s, ext(s)->active_form, {
+                id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
+                checked ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"), err, valid, true
+            });
         }
     } else if (n.kind == INLAY_UI_TABS) {
         const bool is_underline = extra && (extra->flags2 & Cef2TabsUnderline) != 0u;
@@ -4184,354 +4340,504 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
         etch_end_box();
     } else if (n.kind == INLAY_UI_COMBOBOX || n.kind == INLAY_UI_SELECT) {
-        const bool composable_select = (n.kind == INLAY_UI_SELECT) || (n.first_child != INLAY_UI_NONE);
-        if (!composable_select) {
-            auto cb = etch_combo_box_desc_default();
-            cb.id = id;
-            const EtchStr ph = (cold && cold->placeholder.len > 0u) ? inlay_ui_slice(s, cold->placeholder) : n.text;
-            cb.label = inlay_ui_frame_text(s, ph);
-            int selected = st.int_value;
-            cb.selected_index = &selected;
-            const uint32_t item_cnt = (cold && (cold->cflags3 & Cf3HasItemCount)) ? cold->item_count : 0u;
-            if (item_cnt > 0u && cold && cold->item_offset + item_cnt <= s->tree.item_pool_count) {
-                auto* items = static_cast<EtchStr*>(
-                    etch_frame_arena_alloc(s->etch, size_t(item_cnt) * sizeof(EtchStr), alignof(EtchStr)));
-                if (items) {
-                    for (uint32_t i = 0u; i < item_cnt; ++i) {
-                        items[i] = inlay_ui_frame_text(s, s->tree.item_pool[cold->item_offset + i]);
-                    }
-                    cb.items = items;
-                    cb.item_count = item_cnt;
-                }
+        // Unified composable <Select> / searchable <Combobox> supporting JSX <Option> children and items={[...]}.
+        const bool is_searchable = (extra && (extra->flags2 & Cef2Searchable)) ? true
+                                 : (extra && (extra->flags2 & Cef2NotSearchable)) ? false
+                                 : (n.kind == INLAY_UI_COMBOBOX);
+        uint32_t custom_trigger = INLAY_UI_NONE;
+        uint32_t opt_total = 0u;
+        for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            if (s->tree.nodes[at].kind == INLAY_UI_SELECT_TRIGGER) custom_trigger = at;
+            else if (s->tree.nodes[at].kind == INLAY_UI_OPTION) ++opt_total;
+        }
+        const bool use_items_pool = (opt_total == 0u);
+        const uint32_t pool_item_cnt = (use_items_pool && cold && (cold->cflags3 & Cf3HasItemCount) &&
+                                        cold->item_offset + cold->item_count <= s->tree.item_pool_count)
+            ? cold->item_count : 0u;
+        const uint32_t total_opts = use_items_pool ? pool_item_cnt : opt_total;
+
+        uint32_t stack_opts[64] = {};
+        uint32_t* opt_nodes = stack_opts;
+        uint32_t opt_cap = 64u;
+        if (!use_items_pool && opt_total > 64u) {
+            if (auto* arena_opts = static_cast<uint32_t*>(
+                    etch_frame_arena_alloc(s->etch, size_t(opt_total) * sizeof(uint32_t), alignof(uint32_t)))) {
+                opt_nodes = arena_opts;
+                opt_cap = opt_total;
             }
-            if (has_sizing_override(s, st, cold, false)) {
-                cb.width = inlay_ui_resolve_sizing(s, st, cold, false, cb.width);
-            }
-            if ((st.flags2 & Nf2HExplicit) && st.h_kind == uint8_t(ETCH_SIZING_FIXED) && st.h_val > 0.f) {
-                cb.height_px = st.h_val;
-            }
-            cb.disabled = disabled;
-            if (st.bg.set) cb.background = inlay_ui_resolve_color(st.bg, theme, cb.background);
-            if (allows_hover(s) && cold && cold->hover_bg.set) cb.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, cb.hover_bg);
-            if (st.color.set) cb.text_color = inlay_ui_resolve_color(st.color, theme, cb.text_color);
-            if (st.border_color.set) cb.border_color = inlay_ui_resolve_color(st.border_color, theme, cb.border_color);
-            if (cold && cold->focus_border_color.set) {
-                cb.focus_border_color = inlay_ui_resolve_color(cold->focus_border_color, theme, cb.focus_border_color);
-            }
-            if (st.flags & NfHasBorderWidth) cb.border_width = std::fmax(0.f, st.border_width);
-            if (cb.item_count > 0u && etch_combo_box(&cb)) {
-                ext(s)->child_consumed_mask |= ConsumeClick;
-                emit_selection_value_event(s, events, st, nullptr, selected);
+        }
+        uint32_t opt_count = 0u;
+        if (!use_items_pool) {
+            for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+                if (s->tree.nodes[at].kind == INLAY_UI_OPTION && opt_count < opt_cap) opt_nodes[opt_count++] = at;
             }
         } else {
-            // Composable <Select> / <Combobox> with rich JSX <Option> children, keyboard nav & <Presence> popover.
-            uint32_t custom_trigger = INLAY_UI_NONE;
-            uint32_t opt_total = 0u;
-            for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                if (s->tree.nodes[at].kind == INLAY_UI_SELECT_TRIGGER) custom_trigger = at;
-                else if (s->tree.nodes[at].kind == INLAY_UI_OPTION) ++opt_total;
-            }
-            uint32_t stack_opts[64] = {};
-            uint32_t* opt_nodes = stack_opts;
-            uint32_t opt_cap = 64u;
-            if (opt_total > 64u) {
-                if (auto* arena_opts = static_cast<uint32_t*>(
-                        etch_frame_arena_alloc(s->etch, size_t(opt_total) * sizeof(uint32_t), alignof(uint32_t)))) {
-                    opt_nodes = arena_opts;
-                    opt_cap = opt_total;
+            opt_count = total_opts;
+        }
+
+        const bool sel_ctrl = (st.flags2 & Nf2HasValue) != 0u || (cold && (cold->cflags2 & Cf2HasValueStr) != 0u);
+        UncontrolledControlSlot* sel_us = sel_ctrl ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
+        if (sel_us && !sel_us->initialized) {
+            sel_us->initialized = true;
+            sel_us->int_val = -1;
+            if (extra && (extra->flags2 & Cef2HasDefaultVal)) {
+                if (extra->flags2 & Cef2DefaultChecked) {
+                    inlay_ui_uncontrolled_set_str(sel_us, inlay_ui_slice(s, extra->default_val_str));
+                } else {
+                    sel_us->int_val = st.int_value;
                 }
             }
-            uint32_t opt_count = 0u;
-            int32_t active_opt_idx = -1;
-            const bool parent_has_str = cold && (cold->cflags2 & Cf2HasValueStr) != 0u;
-            const EtchStr parent_str = parent_has_str ? inlay_ui_slice(s, cold->value_str) : EtchStr{};
+        }
+        const bool cur_has_str = sel_ctrl ? (cold && (cold->cflags2 & Cf2HasValueStr) != 0u)
+                                          : (sel_us && sel_us->has_str_val);
+        const EtchStr cur_str = sel_ctrl ? (cur_has_str ? inlay_ui_slice(s, cold->value_str) : EtchStr{})
+                                         : (cur_has_str ? EtchStr{sel_us->str_val, sel_us->str_len, false} : EtchStr{});
+        const bool cur_has_int = sel_ctrl ? ((st.flags2 & Nf2HasValue) != 0u)
+                                          : (sel_us && !sel_us->has_str_val && sel_us->int_val >= 0);
+        const int32_t cur_int = sel_ctrl ? st.int_value : (sel_us ? sel_us->int_val : -1);
 
-            for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                if (s->tree.nodes[at].kind == INLAY_UI_OPTION && opt_count < opt_cap) {
-                    const auto& ost = s->tree.styles[at];
-                    const ColdVisualStyle* ocold = inlay_ui_get_cold(s, ost);
-                    bool match = false;
-                    if (parent_has_str && ocold && (ocold->cflags2 & Cf2HasValueStr)) {
-                        const EtchStr ov = inlay_ui_slice(s, ocold->value_str);
-                        match = (ov.length == parent_str.length) &&
-                                (ov.length == 0u || std::memcmp(ov.chars, parent_str.chars, ov.length) == 0);
-                    } else if (ost.flags2 & Nf2HasValue) {
-                        match = (ost.int_value == st.int_value);
-                    } else if (st.flags2 & Nf2HasValue) {
-                        match = (int32_t(opt_count) == st.int_value);
+        auto option_label = [&](uint32_t oi) noexcept -> EtchStr {
+            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi];
+            const uint32_t ni = opt_nodes[oi];
+            const ColdVisualStyle* oc = inlay_ui_get_cold(s, s->tree.styles[ni]);
+            if (oc && (oc->cflags2 & Cf2HasLabelStr) && oc->label_str.len > 0u) return inlay_ui_slice(s, oc->label_str);
+            if (s->tree.nodes[ni].text.length > 0u) return s->tree.nodes[ni].text;
+            return find_subtree_label(s, s->tree.nodes[ni].first_child);
+        };
+        auto option_value_str = [&](uint32_t oi) noexcept -> EtchStr {
+            if (use_items_pool) return s->tree.item_pool[cold->item_offset + oi];
+            const uint32_t ni = opt_nodes[oi];
+            const ColdVisualStyle* oc = inlay_ui_get_cold(s, s->tree.styles[ni]);
+            if (oc && (oc->cflags2 & Cf2HasValueStr)) return inlay_ui_slice(s, oc->value_str);
+            return option_label(oi);
+        };
+
+        int32_t active_opt_idx = -1;
+        for (uint32_t oi = 0u; oi < opt_count; ++oi) {
+            bool match = false;
+            if (use_items_pool) {
+                if (cur_has_str) {
+                    const EtchStr ov = s->tree.item_pool[cold->item_offset + oi];
+                    match = (ov.length == cur_str.length) && (ov.length == 0u || std::memcmp(ov.chars, cur_str.chars, ov.length) == 0);
+                } else if (cur_has_int) {
+                    match = (int32_t(oi) == cur_int);
+                }
+            } else {
+                const uint32_t ni = opt_nodes[oi];
+                const auto& ost = s->tree.styles[ni];
+                const ColdVisualStyle* ocold = inlay_ui_get_cold(s, ost);
+                if (cur_has_str && ocold && (ocold->cflags2 & Cf2HasValueStr)) {
+                    const EtchStr ov = inlay_ui_slice(s, ocold->value_str);
+                    match = (ov.length == cur_str.length) && (ov.length == 0u || std::memcmp(ov.chars, cur_str.chars, ov.length) == 0);
+                } else if (cur_has_int && (ost.flags2 & Nf2HasValue)) {
+                    match = (ost.int_value == cur_int);
+                } else if (cur_has_int) {
+                    match = (int32_t(oi) == cur_int);
+                }
+            }
+            if (match) { active_opt_idx = int32_t(oi); break; }
+        }
+
+        SelectStateSlot* sslot = inlay_ui_find_or_add_select_state(s, id);
+        const bool controlled_open = (st.flags2 & Nf2HasOpen) != 0u;
+        bool is_open = controlled_open ? ((st.flags & NfOpen) != 0u) : (sslot && sslot->open);
+        if (!is_open && sslot && sslot->filter_len > 0u) {
+            sslot->filter[0] = '\0';
+            sslot->filter_len = 0u;
+        }
+
+        const uint32_t trigger_id = etch_id_index(id, 0x5E01u);
+        const uint32_t popup_id = etch_id_index(id, 0x5E02u);
+        const uint32_t filter_id = etch_id_index(popup_id, 0x5E04u);
+        const auto emit_open_change = [&](bool next_open) {
+            if (sslot) {
+                sslot->filter[0] = '\0';
+                sslot->filter_len = 0u;
+            }
+            if (!controlled_open && sslot) {
+                sslot->open = next_open;
+                if (next_open) sslot->highlight_idx = active_opt_idx >= 0 ? active_opt_idx : 0;
+                etch_request_redraw(s->etch);
+            }
+            if (cold && has_event(cold->on_text_action, cold->on_text_handler)) {
+                inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_text_action),
+                                     cold->on_text_handler,
+                                     next_open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
+            }
+            is_open = controlled_open ? is_open : next_open;
+        };
+
+        const EtchStr ph = (cold && cold->placeholder.len > 0u) ? inlay_ui_slice(s, cold->placeholder)
+                         : (n.text.length > 0u ? n.text
+                            : inlay_ui_surface_str(s, InlayUiStrSelectPlaceholder, ETCH_STR_LIT("Select...")));
+        const EtchStr active_label = (active_opt_idx >= 0) ? option_label(uint32_t(active_opt_idx)) : EtchStr{};
+        const EtchStr active_val = (active_opt_idx >= 0) ? option_value_str(uint32_t(active_opt_idx)) : EtchStr{};
+
+        ActiveFormCtx* sel_form = ext(s)->active_form;
+        const bool sel_valid = !(extra && (extra->flags & CefInputRequired)) || (active_opt_idx >= 0 && active_val.length > 0u);
+        const bool sel_show_err = !sel_valid && sel_form && sel_form->show_errors;
+
+        // Outer wrapper retains `id` so etch_element_bounds(id) matches trigger bounds.
+        auto wrap = etch_box_desc_default();
+        wrap.id = id;
+        wrap.axis = ETCH_AXIS_ROW;
+        wrap.hitbox_behavior = ETCH_HITBOX_PASSIVE;
+        if (custom_trigger == INLAY_UI_NONE) {
+            wrap.width = has_sizing_override(s, st, cold, false)
+                ? inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_fit(140.f, 0.f))
+                : etch_sizing_fit(140.f, 0.f);
+            wrap.height = has_sizing_override(s, st, cold, true)
+                ? inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(32.f))
+                : etch_sizing_fixed(32.f);
+        } else {
+            wrap.width = etch_sizing_fit(0.f, 0.f);
+            wrap.height = etch_sizing_fit(0.f, 0.f);
+        }
+        if (st.flags & NfHasFlexGrow) wrap.flex_grow = st.flex_grow;
+        if (st.flags & NfHasAlignSelf) wrap.align_self = static_cast<EtchAlignSelf>(st.align_self);
+        if (cold && (cold->cflags & CfHasMargin)) wrap.margin = cold->margin;
+        etch_begin_box(&wrap);
+
+        // Trigger control
+        auto trig = etch_box_desc_default();
+        trig.axis = ETCH_AXIS_ROW;
+        trig.align_y = ETCH_ALIGN_Y_CENTER;
+        trig.justify = ETCH_JUSTIFY_SPACE_BETWEEN;
+        trig.gap = 8.f;
+        if (custom_trigger == INLAY_UI_NONE) {
+            trig.width = etch_sizing_fit(140.f, 0.f);
+            trig.height = etch_sizing_fixed(32.f);
+            trig.padding = etch_padding_xy(10.f, 0.f);
+            trig.background = disabled ? theme.surface_disabled : theme.surface_control;
+            trig.border_width = 1.f;
+            trig.border_color = sel_show_err ? theme.danger
+                              : (is_open ? theme.accent : (theme.border_control.a ? theme.border_control : theme.border_subtle));
+            trig.radius = etch_corners_all(theme.radius_control_px);
+            trig.continuous_corners = true;
+            if (!disabled) trig.hover_background = theme.surface_hover;
+        }
+        trig.focusable = !disabled;
+        inlay_ui_populate_box_desc(s, st, theme, trigger_id, trig, use_layer);
+        trig.margin = {};
+        if (custom_trigger == INLAY_UI_NONE) {
+            if (wrap.width.kind != ETCH_SIZING_FIT) trig.width = etch_sizing_grow(0.f, 0.f);
+            if (wrap.height.kind != ETCH_SIZING_FIT) trig.height = etch_sizing_grow(0.f, 0.f);
+            if (sel_show_err) trig.border_color = theme.danger;
+        }
+        etch_begin_box(&trig);
+        if (custom_trigger != INLAY_UI_NONE) {
+            const bool prev_col = s->draw_parent_col;
+            s->draw_parent_col = (trig.axis == ETCH_AXIS_COL);
+            for (uint32_t ch = s->tree.nodes[custom_trigger].first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
+                inlay_ui_draw_node(s, ch, trigger_id, theme, events);
+            }
+            s->draw_parent_col = prev_col;
+        } else {
+            auto td = etch_text_desc_default();
+            td.font_size_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
+            td.font_id = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
+            td.color = disabled ? theme.text_disabled
+                                : (active_label.length > 0u ? resolve_live_text_color(s, st, cold, trigger_id, theme, theme.text_primary)
+                                                            : theme.text_muted);
+            td.wrap = false;
+            td.ellipsis = true;
+            etch_text(inlay_ui_frame_text(s, active_label.length > 0u ? active_label : ph), &td);
+
+            const uint16_t chev = etch_builtin_icon(s->etch, ETCH_STR_LIT("chevrons-up-down"));
+            if (chev != ETCH_INVALID_ICON) {
+                auto ic = etch_icon_desc_default();
+                ic.icon_id = chev;
+                ic.size_px = 14.f;
+                ic.color = theme.text_muted;
+                etch_icon(&ic);
+            }
+        }
+        etch_end_box();
+        etch_end_box();
+
+        if (!disabled) {
+            if (etch_hovered(trigger_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+            if (is_activated(trigger_id)) {
+                ext(s)->child_consumed_mask |= ConsumeClick;
+                emit_open_change(!is_open);
+            } else if (!is_open && etch_focused(trigger_id) &&
+                       (etch_key_pressed(SDLK_DOWN, false) || etch_key_pressed(SDLK_UP, false))) {
+                emit_open_change(true);
+            }
+        }
+
+        int32_t commit_opt_idx = -1;
+        const EtchPresenceResult spres = etch_presence(etch_id_index(id, 0x5E03u), is_open, etch_spring_spec_snappy());
+        if (spres.visible) {
+            auto ci_contains = [](EtchStr hay, const char* needle, uint32_t nlen) noexcept -> bool {
+                if (nlen == 0u) return true;
+                if (!hay.chars || hay.length < nlen) return false;
+                auto lo = [](char c) noexcept -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; };
+                for (uint32_t i = 0u; i + nlen <= hay.length; ++i) {
+                    bool ok = true;
+                    for (uint32_t j = 0u; j < nlen; ++j) {
+                        if (lo(hay.chars[i + j]) != lo(needle[j])) { ok = false; break; }
                     }
-                    if (match && active_opt_idx < 0) active_opt_idx = int32_t(opt_count);
-                    opt_nodes[opt_count++] = at;
+                    if (ok) return true;
                 }
-            }
-
-            SelectStateSlot* sslot = inlay_ui_find_or_add_select_state(s, id);
-            const bool controlled_open = (st.flags2 & Nf2HasOpen) != 0u;
-            bool is_open = controlled_open ? ((st.flags & NfOpen) != 0u) : (sslot && sslot->open);
-
-            const uint32_t trigger_id = etch_id_index(id, 0x5E01u);
-            const uint32_t popup_id = etch_id_index(id, 0x5E02u);
-            const auto emit_open_change = [&](bool next_open) {
-                if (!controlled_open && sslot) {
-                    sslot->open = next_open;
-                    if (next_open) sslot->highlight_idx = active_opt_idx >= 0 ? active_opt_idx : 0;
-                    etch_request_redraw(s->etch);
-                }
-                if (cold && has_event(cold->on_text_action, cold->on_text_handler)) {
-                    inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_text_action),
-                                         cold->on_text_handler,
-                                         next_open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
-                }
-                is_open = controlled_open ? is_open : next_open;
+                return false;
             };
 
-            const EtchStr ph = (cold && cold->placeholder.len > 0u) ? inlay_ui_slice(s, cold->placeholder)
-                             : (n.text.length > 0u ? n.text
-                                : inlay_ui_surface_str(s, InlayUiStrSelectPlaceholder, ETCH_STR_LIT("Select...")));
-            EtchStr active_label = {};
-            if (active_opt_idx >= 0) {
-                const uint32_t oi = opt_nodes[active_opt_idx];
-                const ColdVisualStyle* oc = inlay_ui_get_cold(s, s->tree.styles[oi]);
-                if (oc && (oc->cflags2 & Cf2HasLabelStr) && oc->label_str.len > 0u) {
-                    active_label = inlay_ui_slice(s, oc->label_str);
-                } else if (s->tree.nodes[oi].text.length > 0u) {
-                    active_label = s->tree.nodes[oi].text;
-                } else {
-                    active_label = find_subtree_label(s, s->tree.nodes[oi].first_child);
+            uint32_t stack_vis[64] = {};
+            uint32_t* vis_opts = stack_vis;
+            uint32_t vis_cap = 64u;
+            if (opt_count > 64u) {
+                if (auto* av = static_cast<uint32_t*>(
+                        etch_frame_arena_alloc(s->etch, size_t(opt_count) * sizeof(uint32_t), alignof(uint32_t)))) {
+                    vis_opts = av;
+                    vis_cap = opt_count;
+                }
+            }
+            const uint32_t flen = (is_searchable && sslot) ? sslot->filter_len : 0u;
+            const char* fstr = (is_searchable && sslot) ? sslot->filter : nullptr;
+            uint32_t vis_count = 0u;
+            for (uint32_t oi = 0u; oi < opt_count && vis_count < vis_cap; ++oi) {
+                if (flen == 0u || ci_contains(option_label(oi), fstr, flen) || ci_contains(option_value_str(oi), fstr, flen)) {
+                    vis_opts[vis_count++] = oi;
                 }
             }
 
-            // Trigger control
-            auto trig = etch_box_desc_default();
-            trig.axis = ETCH_AXIS_ROW;
-            trig.align_y = ETCH_ALIGN_Y_CENTER;
-            trig.justify = ETCH_JUSTIFY_SPACE_BETWEEN;
-            trig.gap = 8.f;
-            if (custom_trigger == INLAY_UI_NONE) {
-                trig.width = etch_sizing_fit(140.f, 0.f);
-                trig.height = etch_sizing_fixed(32.f);
-                trig.padding = etch_padding_xy(10.f, 0.f);
-                trig.background = disabled ? theme.surface_disabled : theme.surface_control;
-                trig.border_width = 1.f;
-                trig.border_color = is_open ? theme.accent : (theme.border_control.a ? theme.border_control : theme.border_subtle);
-                trig.radius = etch_corners_all(theme.radius_control_px);
-                trig.continuous_corners = true;
-                if (!disabled) {
-                    trig.hover_background = theme.surface_hover;
-                }
-            }
-            trig.focusable = !disabled;
-            inlay_ui_populate_box_desc(s, st, theme, trigger_id, trig, use_layer);
-            etch_begin_box(&trig);
-            if (custom_trigger != INLAY_UI_NONE) {
-                const bool prev_col = s->draw_parent_col;
-                s->draw_parent_col = (trig.axis == ETCH_AXIS_COL);
-                for (uint32_t ch = s->tree.nodes[custom_trigger].first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
-                    inlay_ui_draw_node(s, ch, trigger_id, theme, events);
-                }
-                s->draw_parent_col = prev_col;
-            } else {
-                auto td = etch_text_desc_default();
-                td.font_size_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
-                td.font_id = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
-                td.color = disabled ? theme.text_disabled
-                                    : (active_label.length > 0u ? resolve_live_text_color(s, st, cold, trigger_id, theme, theme.text_primary)
-                                                                : theme.text_muted);
-                td.wrap = false;
-                td.ellipsis = true;
-                etch_text(inlay_ui_frame_text(s, active_label.length > 0u ? active_label : ph), &td);
+            auto opt_disabled = [&](uint32_t oi) noexcept -> bool {
+                return !use_items_pool && (s->tree.styles[opt_nodes[oi]].flags & NfDisabled) != 0u;
+            };
 
-                const uint16_t chev = etch_builtin_icon(s->etch, ETCH_STR_LIT("chevrons-up-down"));
-                if (chev != ETCH_INVALID_ICON) {
-                    auto ic = etch_icon_desc_default();
-                    ic.icon_id = chev;
-                    ic.size_px = 14.f;
-                    ic.color = theme.text_muted;
-                    etch_icon(&ic);
-                }
-            }
-            etch_end_box();
-
-            if (!disabled) {
-                if (etch_hovered(trigger_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-                if (is_activated(trigger_id)) {
-                    ext(s)->child_consumed_mask |= ConsumeClick;
-                    emit_open_change(!is_open);
-                } else if (!is_open && etch_focused(trigger_id) &&
-                           (etch_key_pressed(SDLK_DOWN, false) || etch_key_pressed(SDLK_UP, false))) {
-                    emit_open_change(true);
-                }
-            }
-
-            // Keyboard navigation while open (0 JS ticks for highlight movement!)
-            int32_t commit_opt_idx = -1;
-            if (is_open && opt_count > 0u && sslot) {
-                if (sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(opt_count)) {
-                    sslot->highlight_idx = active_opt_idx >= 0 ? active_opt_idx : 0;
+            // Keyboard navigation over visible filtered options (0 JS ticks)
+            if (is_open && vis_count > 0u && sslot) {
+                if (sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(vis_count)) {
+                    int32_t def_hl = 0;
+                    for (uint32_t vi = 0u; vi < vis_count; ++vi) {
+                        if (int32_t(vis_opts[vi]) == active_opt_idx) { def_hl = int32_t(vi); break; }
+                    }
+                    sslot->highlight_idx = def_hl;
                 }
                 if (etch_key_pressed(SDLK_DOWN, true)) {
-                    for (uint32_t step = 1u; step <= opt_count; ++step) {
-                        const int32_t cand = (sslot->highlight_idx + int32_t(step)) % int32_t(opt_count);
-                        if ((s->tree.styles[opt_nodes[cand]].flags & NfDisabled) == 0u) {
+                    for (uint32_t step = 1u; step <= vis_count; ++step) {
+                        const int32_t cand = (sslot->highlight_idx + int32_t(step)) % int32_t(vis_count);
+                        if (!opt_disabled(vis_opts[cand])) {
                             sslot->highlight_idx = cand;
                             etch_request_redraw(s->etch);
                             break;
                         }
                     }
                 } else if (etch_key_pressed(SDLK_UP, true)) {
-                    for (uint32_t step = 1u; step <= opt_count; ++step) {
-                        const int32_t cand = (sslot->highlight_idx - int32_t(step) + int32_t(opt_count) * 4) % int32_t(opt_count);
-                        if ((s->tree.styles[opt_nodes[cand]].flags & NfDisabled) == 0u) {
+                    for (uint32_t step = 1u; step <= vis_count; ++step) {
+                        const int32_t cand = (sslot->highlight_idx - int32_t(step) + int32_t(vis_count) * 4) % int32_t(vis_count);
+                        if (!opt_disabled(vis_opts[cand])) {
                             sslot->highlight_idx = cand;
                             etch_request_redraw(s->etch);
                             break;
                         }
                     }
-                } else if (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false)) {
-                    if (sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(opt_count) &&
-                        (s->tree.styles[opt_nodes[sslot->highlight_idx]].flags & NfDisabled) == 0u) {
-                        commit_opt_idx = sslot->highlight_idx;
+                } else if ((!is_searchable || !etch_focused(filter_id)) &&
+                           (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false))) {
+                    if (sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(vis_count) &&
+                        !opt_disabled(vis_opts[sslot->highlight_idx])) {
+                        commit_opt_idx = int32_t(vis_opts[sslot->highlight_idx]);
                     }
                 }
             }
 
-            const EtchPresenceResult spres = etch_presence(etch_id_index(id, 0x5E03u), is_open, etch_spring_spec_snappy());
-            if (spres.visible) {
-                const bool anim = spres.opacity < 0.999f || spres.exiting;
-                if (anim) {
-                    auto pl = etch_layer_desc_default();
-                    pl.opacity = spres.opacity;
-                    const float psc = 0.96f + 0.04f * spres.opacity;
-                    pl.scale = {psc, psc};
-                    pl.translate = {0.f, (1.f - spres.opacity) * 4.f};
-                    pl.animating = true;
-                    etch_push_layer(&pl);
+            const bool anim = spres.opacity < 0.999f || spres.exiting;
+            if (anim) {
+                auto pl = etch_layer_desc_default();
+                pl.opacity = spres.opacity;
+                const float psc = 0.96f + 0.04f * spres.opacity;
+                pl.scale = {psc, psc};
+                pl.translate = {0.f, (1.f - spres.opacity) * 4.f};
+                pl.animating = true;
+                etch_push_layer(&pl);
+            }
+            const EtchRect tb = etch_element_bounds(trigger_id);
+            const float pop_min_w = std::fmax(180.f, tb.w);
+            auto pop = etch_box_desc_default();
+            pop.id = popup_id;
+            pop.axis = ETCH_AXIS_COL;
+            pop.width = etch_sizing_fit(pop_min_w, 380.f);
+            pop.height = etch_sizing_fit(0.f, 340.f);
+            pop.scroll_y = true;
+            pop.clip_children = true;
+            pop.padding = etch_padding_all(4.f);
+            pop.gap = 2.f;
+            pop.background = theme.bg_popup;
+            pop.border_width = 1.f;
+            pop.border_color = theme.border_control.a ? theme.border_control : theme.border_subtle;
+            pop.radius = etch_corners_all(theme.radius_panel_px);
+            pop.continuous_corners = true;
+            pop.elevation = ETCH_ELEVATION_LG;
+            pop.backdrop_blur = (cold && cold->backdrop_blur > 0.f) ? cold->backdrop_blur : 14.f;
+            pop.attach_to = ETCH_ATTACH_ELEMENT;
+            pop.attach_element_id = trigger_id;
+            pop.anchor_parent = ETCH_ANCHOR_BOTTOM_LEFT;
+            pop.anchor_element = ETCH_ANCHOR_TOP_LEFT;
+            pop.floating_offset = {0.f, 4.f};
+            pop.flip_on_overflow = true;
+            pop.clamp_to_viewport = true;
+            pop.z_index = 140;
+            pop.pointer_passthrough = spres.exiting;
+            etch_begin_box(&pop);
+            if (!spres.exiting) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C2u), true);
+
+            if (is_searchable && sslot && !spres.exiting) {
+                auto finput = etch_text_input_desc_default();
+                finput.id = filter_id;
+                finput.buffer = sslot->filter;
+                finput.capacity = sizeof(sslot->filter);
+                finput.placeholder = inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrSearchPlaceholder, ETCH_STR_LIT("Search...")));
+                finput.width = etch_sizing_grow(0.f, 0.f);
+                finput.height = etch_sizing_fixed(28.f);
+                finput.font_size_px = 12.5f;
+                finput.submit_on_enter = true;
+                const auto fedit = etch_text_input(&finput);
+                if (fedit.changed) {
+                    sslot->filter_len = fedit.byte_length;
+                    sslot->highlight_idx = 0;
+                    etch_request_redraw(s->etch);
                 }
-                const EtchRect tb = etch_element_bounds(trigger_id);
-                const float pop_min_w = std::fmax(180.f, tb.w);
-                auto pop = etch_box_desc_default();
-                pop.id = popup_id;
-                pop.axis = ETCH_AXIS_COL;
-                pop.width = etch_sizing_fit(pop_min_w, 380.f);
-                pop.height = etch_sizing_fit(0.f, 340.f);
-                pop.scroll_y = true;
-                pop.clip_children = true;
-                pop.padding = etch_padding_all(4.f);
-                pop.gap = 2.f;
-                pop.background = theme.bg_popup;
-                pop.border_width = 1.f;
-                pop.border_color = theme.border_control.a ? theme.border_control : theme.border_subtle;
-                pop.radius = etch_corners_all(theme.radius_panel_px);
-                pop.continuous_corners = true;
-                pop.elevation = ETCH_ELEVATION_LG;
-                pop.backdrop_blur = (cold && cold->backdrop_blur > 0.f) ? cold->backdrop_blur : 14.f;
-                pop.attach_to = ETCH_ATTACH_ELEMENT;
-                pop.attach_element_id = trigger_id;
-                pop.anchor_parent = ETCH_ANCHOR_BOTTOM_LEFT;
-                pop.anchor_element = ETCH_ANCHOR_TOP_LEFT;
-                pop.floating_offset = {0.f, 4.f};
-                pop.flip_on_overflow = true;
-                pop.clamp_to_viewport = true;
-                pop.z_index = 140;
-                pop.pointer_passthrough = spres.exiting;
-                etch_begin_box(&pop);
+                if (fedit.submitted && vis_count > 0u &&
+                    sslot->highlight_idx >= 0 && sslot->highlight_idx < int32_t(vis_count) &&
+                    !opt_disabled(vis_opts[sslot->highlight_idx])) {
+                    commit_opt_idx = int32_t(vis_opts[sslot->highlight_idx]);
+                }
+            }
 
-                const uint16_t chk_icon = etch_builtin_icon(s->etch, ETCH_STR_LIT("check"));
-                for (uint32_t oi = 0u; oi < opt_count; ++oi) {
-                    const uint32_t on_idx = opt_nodes[oi];
-                    const auto& onode = s->tree.nodes[on_idx];
-                    const auto& ost = s->tree.styles[on_idx];
-                    const bool odis = (ost.flags & NfDisabled) != 0u;
-                    const bool oactive = (int32_t(oi) == active_opt_idx);
-                    const bool ohl = sslot && (int32_t(oi) == sslot->highlight_idx);
-                    const uint32_t oid = etch_id_index(popup_id, onode.id);
-                    inlay_ui_stamp_drawn(s, on_idx, oid);
+            if (vis_count == 0u) {
+                auto empty_row = etch_box_desc_default();
+                empty_row.width = etch_sizing_grow(0.f, 0.f);
+                empty_row.height = etch_sizing_fit(28.f, 0.f);
+                empty_row.align_x = ETCH_ALIGN_X_CENTER;
+                empty_row.align_y = ETCH_ALIGN_Y_CENTER;
+                empty_row.padding = etch_padding_xy(8.f, 6.f);
+                etch_begin_box(&empty_row);
+                auto etd = etch_text_desc_default();
+                etd.font_size_px = 12.5f;
+                etd.color = theme.text_muted;
+                etd.wrap = false;
+                etch_text(inlay_ui_frame_text(s, inlay_ui_surface_str(s, InlayUiStrNoResults, ETCH_STR_LIT("No results"))), &etd);
+                etch_end_box();
+            }
 
-                    auto row = etch_box_desc_default();
-                    row.axis = ETCH_AXIS_ROW;
-                    row.width = etch_sizing_grow(0.f, 0.f);
-                    row.height = etch_sizing_fit(0.f, 0.f);
-                    row.align_y = ETCH_ALIGN_Y_CENTER;
-                    row.justify = ETCH_JUSTIFY_SPACE_BETWEEN;
-                    row.padding = etch_padding_xy(8.f, 6.f);
-                    row.gap = 8.f;
-                    row.radius = etch_corners_all(theme.radius_small_px);
-                    row.continuous_corners = true;
-                    row.background = ohl ? theme.surface_hover
-                                   : (oactive ? theme.surface_selected : etch_color_transparent());
-                    if (!odis && !spres.exiting) {
-                        row.hover_background = theme.surface_hover;
-                    }
-                    row.focusable = !odis && !spres.exiting;
-                    inlay_ui_populate_box_desc(s, ost, theme, oid, row, false);
-                    etch_begin_box(&row);
+            const uint16_t chk_icon = etch_builtin_icon(s->etch, ETCH_STR_LIT("check"));
+            for (uint32_t vi = 0u; vi < vis_count; ++vi) {
+                const uint32_t oi = vis_opts[vi];
+                const bool odis = opt_disabled(oi);
+                const bool oactive = (int32_t(oi) == active_opt_idx);
+                const bool ohl = sslot && (int32_t(vi) == sslot->highlight_idx);
+                const uint32_t oid = use_items_pool ? etch_id_index(popup_id, 0x5E10u + oi)
+                                                    : etch_id_index(popup_id, s->tree.nodes[opt_nodes[oi]].id);
+                if (!use_items_pool) inlay_ui_stamp_drawn(s, opt_nodes[oi], oid);
 
-                    auto content = etch_box_desc_default();
-                    content.axis = ETCH_AXIS_ROW;
-                    content.align_y = ETCH_ALIGN_Y_CENTER;
-                    content.gap = 8.f;
-                    content.width = etch_sizing_grow(0.f, 0.f);
-                    content.height = etch_sizing_fit(0.f, 0.f);
-                    etch_begin_box(&content);
+                auto row = etch_box_desc_default();
+                row.id = oid;
+                row.axis = ETCH_AXIS_ROW;
+                row.width = etch_sizing_grow(0.f, 0.f);
+                row.height = etch_sizing_fit(0.f, 0.f);
+                row.align_y = ETCH_ALIGN_Y_CENTER;
+                row.justify = ETCH_JUSTIFY_SPACE_BETWEEN;
+                row.padding = etch_padding_xy(8.f, 6.f);
+                row.gap = 8.f;
+                row.radius = etch_corners_all(theme.radius_small_px);
+                row.continuous_corners = true;
+                row.background = ohl ? theme.surface_hover
+                               : (oactive ? theme.surface_selected : etch_color_transparent());
+                if (!odis && !spres.exiting) row.hover_background = theme.surface_hover;
+                row.focusable = !odis && !spres.exiting;
+                if (!use_items_pool) inlay_ui_populate_box_desc(s, s->tree.styles[opt_nodes[oi]], theme, oid, row, false);
+                etch_begin_box(&row);
+
+                auto content = etch_box_desc_default();
+                content.axis = ETCH_AXIS_ROW;
+                content.align_y = ETCH_ALIGN_Y_CENTER;
+                content.gap = 8.f;
+                content.width = etch_sizing_grow(0.f, 0.f);
+                content.height = etch_sizing_fit(0.f, 0.f);
+                etch_begin_box(&content);
+                if (!use_items_pool && s->tree.nodes[opt_nodes[oi]].first_child != INLAY_UI_NONE) {
                     const bool prev_col = s->draw_parent_col;
                     s->draw_parent_col = false;
-                    if (onode.first_child != INLAY_UI_NONE) {
-                        for (uint32_t ch = onode.first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
-                            inlay_ui_draw_node(s, ch, oid, theme, events);
-                        }
-                    } else if (onode.text.length > 0u) {
+                    for (uint32_t ch = s->tree.nodes[opt_nodes[oi]].first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
+                        inlay_ui_draw_node(s, ch, oid, theme, events);
+                    }
+                    s->draw_parent_col = prev_col;
+                } else {
+                    const EtchStr olbl = option_label(oi);
+                    if (olbl.length > 0u) {
                         auto td = etch_text_desc_default();
                         td.font_size_px = 13.f;
                         td.color = odis ? theme.text_disabled : theme.text_primary;
                         td.wrap = false;
-                        etch_text(inlay_ui_frame_text(s, onode.text), &td);
-                    }
-                    s->draw_parent_col = prev_col;
-                    etch_end_box();
-
-                    if (oactive && chk_icon != ETCH_INVALID_ICON) {
-                        auto cic = etch_icon_desc_default();
-                        cic.icon_id = chk_icon;
-                        cic.size_px = 14.f;
-                        cic.color = theme.accent;
-                        etch_icon(&cic);
-                    }
-                    etch_end_box();
-
-                    if (!odis && !spres.exiting) {
-                        if (etch_hovered(oid)) {
-                            etch_set_cursor(ETCH_CURSOR_HAND);
-                            if (sslot) sslot->highlight_idx = int32_t(oi);
-                        }
-                        if (is_activated(oid)) {
-                            commit_opt_idx = int32_t(oi);
-                        }
+                        etch_text(inlay_ui_frame_text(s, olbl), &td);
                     }
                 }
                 etch_end_box();
-                if (anim) etch_pop_layer();
 
-                if (!spres.exiting && is_open && etch_back_button_pressed(s->etch)) {
-                    inlay_ui_set_overlay_back(events, cold ? inlay_ui_slice(s, cold->on_text_action) : EtchStr{},
-                        cold ? cold->on_text_handler : INLAY_UI_NONE, pop.z_index,
-                        !controlled_open && sslot ? id : 0u);
+                if (oactive && chk_icon != ETCH_INVALID_ICON) {
+                    auto cic = etch_icon_desc_default();
+                    cic.icon_id = chk_icon;
+                    cic.size_px = 14.f;
+                    cic.color = theme.accent;
+                    etch_icon(&cic);
                 }
-                if (commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
-                    const uint32_t on_idx = opt_nodes[commit_opt_idx];
-                    ext(s)->child_consumed_mask |= ConsumeClick;
-                    emit_selection_value_event(s, events, st, &s->tree.styles[on_idx], commit_opt_idx);
-                    emit_open_change(false);
-                } else if (!spres.exiting && is_open && !etch_back_button_pressed(s->etch) &&
-                           etch_should_close_popover(popup_id, trigger_id)) {
-                    emit_open_change(false);
-                    ext(s)->child_consumed_mask |= ConsumeEscape;
+                etch_end_box();
+
+                if (!odis && !spres.exiting) {
+                    if (etch_hovered(oid)) {
+                        etch_set_cursor(ETCH_CURSOR_HAND);
+                        if (sslot) sslot->highlight_idx = int32_t(vi);
+                    }
+                    if (is_activated(oid)) commit_opt_idx = int32_t(oi);
                 }
             }
+            if (!spres.exiting) etch_end_focus_scope();
+            etch_end_box();
+            if (anim) etch_pop_layer();
+
+            if (!spres.exiting && is_open && etch_back_button_pressed(s->etch)) {
+                inlay_ui_set_overlay_back(events, cold ? inlay_ui_slice(s, cold->on_text_action) : EtchStr{},
+                    cold ? cold->on_text_handler : INLAY_UI_NONE, pop.z_index,
+                    !controlled_open && sslot ? id : 0u);
+            }
+            if (commit_opt_idx >= 0 && commit_opt_idx < int32_t(opt_count)) {
+                ext(s)->child_consumed_mask |= ConsumeClick;
+                const NodeStyle* chosen_st = use_items_pool ? nullptr : &s->tree.styles[opt_nodes[commit_opt_idx]];
+                if (sel_us) {
+                    const ColdVisualStyle* icold = chosen_st ? inlay_ui_get_cold(s, *chosen_st) : nullptr;
+                    if (icold && (icold->cflags2 & Cf2HasValueStr)) {
+                        inlay_ui_uncontrolled_set_str(sel_us, inlay_ui_slice(s, icold->value_str));
+                    } else if (chosen_st && (chosen_st->flags2 & Nf2HasValue)) {
+                        sel_us->has_str_val = false;
+                        sel_us->int_val = chosen_st->int_value;
+                    } else {
+                        sel_us->has_str_val = false;
+                        sel_us->int_val = commit_opt_idx;
+                    }
+                }
+                emit_selection_value_event(s, events, st, chosen_st, commit_opt_idx);
+                emit_open_change(false);
+            } else if (!spres.exiting && is_open && !etch_back_button_pressed(s->etch) &&
+                       etch_should_close_popover(popup_id, trigger_id)) {
+                emit_open_change(false);
+                ext(s)->child_consumed_mask |= ConsumeEscape;
+            }
+        }
+        if (sel_form && extra && extra->field_name.len > 0u) {
+            const EtchStr err = sel_valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
+            (void)inlay_ui_form_push_field(s, sel_form, {
+                trigger_id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
+                inlay_ui_frame_text(s, active_val), err, sel_valid, false
+            });
         }
     } else if (n.kind == INLAY_UI_MODAL) {
         const bool headless_modal = (extra && (extra->flags2 & Cef2ModalHeadless) != 0u) || n.text.length == 0u;
         const bool modal_anim = pres.opacity < 0.999f || pres.exiting;
         const float mscale = pres_exit_scale + (1.0f - pres_exit_scale) * pres.opacity;
+        const float max_modal_w = (s->last_view_width_px > 0.f)
+            ? std::fmax(std::fmin(200.f, s->last_view_width_px - 16.f), s->last_view_width_px - 32.f)
+            : 0.f;
         if (headless_modal) {
             const uint32_t backdrop_id = etch_id_index(id, 0xDA01u);
             const uint32_t card_id = id;
@@ -4569,9 +4875,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             card.elevation = ETCH_ELEVATION_XL;
             card.top_rim_alpha = dark ? 0.08f : 0.0f;
             inlay_ui_populate_box_desc(s, st, theme, card_id, card, use_layer);
+            if (max_modal_w > 0.f && card.width.kind == ETCH_SIZING_FIXED && card.width.value > max_modal_w) {
+                card.width.value = max_modal_w;
+            }
             card.attach_to = ETCH_ATTACH_NONE;
             if (pres.exiting) card.pointer_passthrough = true;
             etch_begin_box(&card);
+            if (!pres.exiting) etch_begin_focus_scope(card_id, true);
             {
                 const uint8_t modal_parent_consumed = ext(s)->child_consumed_mask;
                 const uint8_t modal_parent_bubbled = ext(s)->child_bubbled_mask;
@@ -4586,6 +4896,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 ext(s)->child_consumed_mask = static_cast<uint8_t>(modal_parent_consumed | ext(s)->child_consumed_mask);
                 ext(s)->child_bubbled_mask = modal_parent_bubbled;
             }
+            if (!pres.exiting) etch_end_focus_scope();
             etch_end_box();
             if (modal_anim) etch_pop_layer();
             etch_end_box();
@@ -4617,6 +4928,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             m.title = inlay_ui_frame_text(s, n.text);
             if ((st.flags2 & Nf2WExplicit) && st.w_kind == uint8_t(ETCH_SIZING_FIXED) && st.w_val > 0.f) {
                 m.width_px = st.w_val;
+            }
+            if (max_modal_w > 0.f && m.width_px > max_modal_w) {
+                m.width_px = max_modal_w;
             }
             if (has_sizing_override(s, st, cold, true)) {
                 m.height = inlay_ui_resolve_sizing(s, st, cold, true, m.height);
@@ -5058,13 +5372,19 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
     } else if (n.kind == INLAY_UI_SLIDER) {
         auto sl = etch_slider_desc_default();
-        float val = (st.flags2 & Nf2HasValue) ? st.value : 0.f;
-        sl.id = id;
-        sl.label = inlay_ui_frame_text(s, n.text);
-        sl.value = &val;
         sl.min_value = ((st.flags2 & Nf2HasMin) && cold) ? cold->min_val : 0.f;
         sl.max_value = ((st.flags2 & Nf2HasMax) && cold) ? cold->max_val : 1.f;
         if (sl.max_value <= sl.min_value) sl.max_value = sl.min_value + 1.f;
+        const bool sl_ctrl = (st.flags2 & Nf2HasValue) != 0u;
+        UncontrolledControlSlot* sl_us = sl_ctrl ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
+        if (sl_us && !sl_us->initialized) {
+            sl_us->initialized = true;
+            sl_us->num_val = (extra && (extra->flags2 & Cef2HasDefaultVal)) ? extra->aux_f0 : sl.min_value;
+        }
+        float val = sl_ctrl ? st.value : (sl_us ? sl_us->num_val : sl.min_value);
+        sl.id = id;
+        sl.label = inlay_ui_frame_text(s, n.text);
+        sl.value = &val;
         sl.step = ((st.flags2 & Nf2HasStep) && cold && cold->step >= 0.f) ? cold->step : 0.f;
         sl.disabled = disabled;
         if (has_sizing_override(s, st, cold, false)) {
@@ -5079,6 +5399,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
         if (st.color.set) sl.fill_color = inlay_ui_resolve_color(st.color, theme, sl.fill_color);
         if (etch_slider(&sl)) {
+            if (sl_us) sl_us->num_val = val;
             ext(s)->child_consumed_mask |= ConsumeClick;
             if (has_event(st.action, st.handler)) {
                 char buf[32] = {};
@@ -5087,6 +5408,16 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
                                          inlay_ui_frame_text(s, {buf, uint32_t(len), false}));
                 }
+            }
+        }
+        if (ext(s)->active_form && extra && extra->field_name.len > 0u) {
+            char buf[32] = {};
+            const int len = std::snprintf(buf, sizeof(buf), "%.9g", double(val));
+            if (len > 0) {
+                (void)inlay_ui_form_push_field(s, ext(s)->active_form, {
+                    id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
+                    inlay_ui_frame_text(s, {buf, uint32_t(len), false}), EtchStr{}, true, true
+                });
             }
         }
     } else if (n.kind == INLAY_UI_BADGE) {

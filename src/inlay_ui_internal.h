@@ -1076,6 +1076,7 @@ struct SwipeableStateSlot {
     bool dragging;
     bool drag_moved;
     bool was_pressed;
+    bool axis_locked_out;
     bool initialized;
     bool has_prop_snap;
     int32_t snap_index;
@@ -1106,6 +1107,11 @@ struct RadioGroupSpec {
     uint32_t item_off;
     uint32_t item_cnt;
     TextSlice value;
+    TextSlice default_value;
+    TextSlice field_name;
+    bool has_value;
+    bool has_default_value;
+    bool required;
     bool horizontal;
     TextSlice on_change_action;
     uint32_t on_change_handler;
@@ -1124,7 +1130,9 @@ struct ToggleGroupSpec {
 
 struct ColorPickerSpec {
     EtchColor value;
+    EtchColor default_value;
     bool has_value;
+    bool has_default_value;
     EtchColor presets[16];
     uint8_t preset_count;
     TextSlice on_change_action;
@@ -1292,6 +1300,10 @@ struct ColorPickerSlot {
     uint32_t element_id;
     float h, s, v;
     bool initialized;
+    EtchColor last_prop_rgb;
+    bool has_last_prop;
+    char hex_edit[16];
+    bool hex_dirty;
     uint64_t last_used_frame;
 };
 
@@ -1485,6 +1497,7 @@ struct TerminalBinding {
 
 struct TimerEntry {
     JSValue function;
+    JSValue args;
     double due;
     double interval_ms;
     uint32_t id;
@@ -1575,7 +1588,12 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2TabsUnderline  = 1u << 1,
     Cef2ModalHeadless  = 1u << 2,
     Cef2MenuItemDanger = 1u << 3,
-    Cef2HasA11y        = 1u << 4
+    Cef2HasA11y        = 1u << 4,
+    Cef2ControlledVal  = 1u << 5,
+    Cef2HasDefaultVal  = 1u << 6,
+    Cef2DefaultChecked = 1u << 7,
+    Cef2Searchable     = 1u << 8,
+    Cef2NotSearchable  = 1u << 9
 };
 
 struct MobileInputProps {
@@ -1597,8 +1615,10 @@ struct CoreNodeExtra {
     TextSlice password_text;
     TextSlice submit_action;
     uint32_t submit_handler;
-    TextSlice field_name;      // Input field name, Form resetKey, or CodeEditor ghostText/inlineCompletion
+    TextSlice field_name;      // Input/Control field name, Form resetKey, or CodeEditor ghostText/inlineCompletion
     TextSlice field_error;     // Input error text, Form onInvalid action, or CodeEditor searchQuery
+    TextSlice field_pattern;   // Input validation regex pattern
+    TextSlice default_val_str; // Uncontrolled string defaultValue for Input/Select/Combobox
     TextSlice slot_props_json; // Serialized JSON props for <Slot>
     uint32_t invalid_handler;  // Form onInvalid handler (INLAY_UI_NONE if none)
     uint32_t min_length;       // Input minLength
@@ -1789,6 +1809,7 @@ struct InlaySurface {
     float current_container_width_px;
     uint64_t memo_reused_nodes;
     JSValue rejections[32];
+    JSValue rejection_reasons[32];
     uint32_t rejection_count;
     InlaySurfaceStats stats;
 };
@@ -1870,15 +1891,28 @@ struct ActiveFormField {
     EtchStr value;
     EtchStr error;
     bool valid;
+    bool is_raw_json;
 };
 
 struct ActiveFormCtx {
     uint32_t form_elem_id;
     bool show_errors;
     bool submit_requested;
-    ActiveFormField* fields;
+    uint32_t field_offset;
     uint32_t field_count;
-    uint32_t field_cap;
+};
+
+struct UncontrolledControlSlot {
+    uint32_t element_id;
+    bool initialized;
+    bool checked_val;
+    bool has_str_val;
+    float num_val;
+    int32_t int_val;
+    char* str_val;
+    uint32_t str_len;
+    uint32_t str_cap;
+    uint64_t last_used_frame;
 };
 
 enum EventConsumeBits : uint8_t {
@@ -1975,6 +2009,8 @@ struct SelectStateSlot {
     uint32_t element_id;
     bool open;
     int32_t highlight_idx;
+    char filter[128];
+    uint32_t filter_len;
     uint64_t last_used_frame;
 };
 
@@ -2085,6 +2121,7 @@ struct SurfaceStorage {
     uint32_t next_async_action;
     bool async_actions_closed;
     bool reload_error;
+    bool runtime_error;
     ActionPolicyEntry* action_policies;
     uint32_t action_policy_count;
     uint32_t action_policy_cap;
@@ -2122,7 +2159,14 @@ struct SurfaceStorage {
     FormStateEntry* form_states;
     uint32_t form_state_count;
     uint32_t form_state_cap;
+    ActiveFormField* form_field_pool;
+    uint32_t form_field_pool_used;
+    uint32_t form_field_pool_cap;
     ActiveFormCtx* active_form;
+    UncontrolledControlSlot* uncontrolled_slots;
+    uint32_t uncontrolled_count;
+    uint32_t uncontrolled_cap;
+    uint32_t safe_area_top_depth;
     bool has_view_width;
     ContainerWidthEntry* container_widths;
     uint32_t container_width_count;
@@ -2155,6 +2199,7 @@ struct SurfaceStorage {
     InlayStorageGetFn storage_get_fn;
     InlayStorageSetFn storage_set_fn;
     InlayStorageRemoveFn storage_remove_fn;
+    InlayStorageKeysFn storage_keys_fn;
     void* storage_user;
     struct LocalStorageEntry {
         char* key;
@@ -2223,6 +2268,9 @@ struct SurfaceStorage {
     uint8_t               staged_dir_mode; // 0=none, 1=ltr, 2=rtl, 3=auto
     bool                  build_is_rtl;
     bool                  draw_is_rtl;
+    bool                  pending_effects;
+    uint64_t              pending_effects_tree_rev;
+    uint64_t              drawn_tree_rev;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
 static_assert(offsetof(SurfaceStorage, pub) == 0);
@@ -2298,6 +2346,10 @@ inline void inlay_ui_commit_staged_pools(InlaySurface* dst, InlaySurface* src) n
     se->memo_cache_cap = 0u;
     se->memo_cache_clock = 0u;
     se->memo_cache_bytes = 0u;
+    de->pending_effects = se->pending_effects;
+    de->pending_effects_tree_rev = se->pending_effects_tree_rev;
+    se->pending_effects = false;
+    se->pending_effects_tree_rev = 0u;
 
     if (de->node_drawn_ids && dst->tree.node_capacity > de->node_drawn_cap) {
         auto* nd = static_cast<uint32_t*>(
@@ -2462,6 +2514,12 @@ void inlay_ui_record_reload_error(InlaySurface* s, const char* message);
 int inlay_ui_interrupt(JSContext*, void* opaque);
 void inlay_ui_begin_tick(InlaySurface* s, double budget_scale = 1.0);
 bool inlay_ui_finish_tick(InlaySurface* s, uint64_t start);
+bool inlay_ui_finish_tick_ex(InlaySurface* s, uint64_t start, bool allow_nonfatal);
+void inlay_ui_clear_handlers(InlaySurface* s) noexcept;
+void inlay_ui_clear_timers(InlaySurface* s) noexcept;
+void inlay_ui_clear_rejections(InlaySurface* s) noexcept;
+void inlay_ui_throw_first_rejection(InlaySurface* s);
+void inlay_ui_emit_runtime_console_error(InlaySurface* s, const char* msg) noexcept;
 bool inlay_ui_save_state(InlaySurface* s, const char* bytes, size_t length);
 bool inlay_ui_install_state(InlaySurface* s, JSValueConst global);
 void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueConst, bool handled, void* opaque);
@@ -2554,6 +2612,9 @@ char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const 
 JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, void* opaque);
 bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err);
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr = false);
+JSValue inlay_ui_resolve_vnode(InlaySurface* s, JSValue tree);
+void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global);
+bool inlay_ui_run_post_layout_effects(InlaySurface* s);
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)
 bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,
@@ -2590,6 +2651,11 @@ bool inlay_ui_current_group_state(const InlaySurface* s, uint32_t target_hash,
                                   bool* out_hovered, bool* out_pressed) noexcept;
 const InheritedTextStyle* inlay_ui_current_text_inherit(const InlaySurface* s) noexcept;
 SelectStateSlot* inlay_ui_find_or_add_select_state(InlaySurface* s, uint32_t element_id) noexcept;
+UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint32_t element_id) noexcept;
+void inlay_ui_uncontrolled_set_str(UncontrolledControlSlot* slot, EtchStr val) noexcept;
+void inlay_ui_free_uncontrolled_slots(InlaySurface* s) noexcept;
+bool inlay_ui_form_push_field(InlaySurface* s, ActiveFormCtx* ctx, const ActiveFormField& field) noexcept;
+bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept;
 void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
                         InlayUiKind kind, NodeStyle& st);
 EtchColor inlay_ui_tween_color(InlaySurface* s, uint32_t element_id, uint16_t prop_bit,

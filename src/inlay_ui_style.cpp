@@ -3501,4 +3501,450 @@ float inlay_ui_tween_scalar(InlaySurface* s, uint32_t element_id, uint16_t prop_
                       trans.delay_sec > 0.0f ? trans.delay_sec : 0.0f);
 }
 
+// ============================================================================
+// 10. Uncontrolled Widget State Slots, Dynamic Form Pool & Pattern Matcher
+// ============================================================================
+
+UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint32_t element_id) noexcept {
+    if (!s || element_id == 0u) return nullptr;
+    auto* e = inlay_ui_ext(s);
+    for (uint32_t i = 0u; i < e->uncontrolled_count; ++i) {
+        if (e->uncontrolled_slots[i].element_id == element_id) {
+            e->uncontrolled_slots[i].last_used_frame = s->frame_counter;
+            return &e->uncontrolled_slots[i];
+        }
+    }
+    constexpr uint32_t kUncontrolledInitCap = 16u;
+    constexpr uint32_t kUncontrolledHardCap = 1024u;
+    UncontrolledControlSlot* slot = nullptr;
+    if (e->uncontrolled_count < kUncontrolledHardCap &&
+        inlay_grow_pod(e->uncontrolled_slots, e->uncontrolled_cap, e->uncontrolled_count + 1u,
+                       kUncontrolledInitCap, kUncontrolledHardCap)) {
+        slot = &e->uncontrolled_slots[e->uncontrolled_count++];
+        *slot = {};
+    } else if (e->uncontrolled_count > 0u) {
+        uint32_t victim = 0u;
+        for (uint32_t i = 1u; i < e->uncontrolled_count; ++i) {
+            if (e->uncontrolled_slots[i].last_used_frame < e->uncontrolled_slots[victim].last_used_frame) {
+                victim = i;
+            }
+        }
+        slot = &e->uncontrolled_slots[victim];
+        SDL_free(slot->str_val);
+        *slot = {};
+    } else {
+        return nullptr;
+    }
+    slot->element_id = element_id;
+    slot->last_used_frame = s->frame_counter;
+    return slot;
+}
+
+void inlay_ui_uncontrolled_set_str(UncontrolledControlSlot* slot, EtchStr val) noexcept {
+    if (!slot) return;
+    slot->has_str_val = true;
+    const uint32_t need = val.length + 1u;
+    if (need > slot->str_cap) {
+        if (!inlay_grow_pod(slot->str_val, slot->str_cap, need, 64u, kInputBufHardCap)) return;
+    }
+    if (val.length > 0u && val.chars) std::memcpy(slot->str_val, val.chars, val.length);
+    if (slot->str_val) slot->str_val[val.length] = '\0';
+    slot->str_len = val.length;
+}
+
+void inlay_ui_free_uncontrolled_slots(InlaySurface* s) noexcept {
+    if (!s) return;
+    auto* e = inlay_ui_ext(s);
+    for (uint32_t i = 0u; i < e->uncontrolled_count; ++i) {
+        SDL_free(e->uncontrolled_slots[i].str_val);
+    }
+    SDL_free(e->uncontrolled_slots);
+    e->uncontrolled_slots = nullptr;
+    e->uncontrolled_count = 0u;
+    e->uncontrolled_cap = 0u;
+}
+
+bool inlay_ui_form_push_field(InlaySurface* s, ActiveFormCtx* ctx, const ActiveFormField& field) noexcept {
+    if (!s || !ctx) return false;
+    auto* e = inlay_ui_ext(s);
+    constexpr uint32_t kFormFieldInitCap = 64u;
+    constexpr uint32_t kFormFieldHardCap = 16384u;
+    if (!inlay_grow_pod(e->form_field_pool, e->form_field_pool_cap, e->form_field_pool_used + 1u,
+                        kFormFieldInitCap, kFormFieldHardCap)) {
+        return false;
+    }
+    e->form_field_pool[e->form_field_pool_used++] = field;
+    ++ctx->field_count;
+    return true;
+}
+
+namespace {
+
+enum RegexOpKind : uint8_t {
+    RxMatch = 0,
+    RxChar,
+    RxAny,
+    RxClass,
+    RxSplit,
+    RxJmp,
+    RxAnchorStart,
+    RxAnchorEnd
+};
+
+struct RegexInst {
+    uint8_t kind;
+    uint8_t ch;
+    uint16_t out1;
+    uint16_t out2;
+};
+
+struct RegexClass {
+    uint32_t bits[8];
+    void set(uint8_t b) noexcept { bits[b >> 5] |= (1u << (b & 31u)); }
+    bool test(uint8_t b) const noexcept { return (bits[b >> 5] & (1u << (b & 31u))) != 0u; }
+    void invert() noexcept { for (uint32_t& w : bits) w = ~w; }
+};
+
+void regex_add_shorthand(RegexClass& cl, char esc) noexcept {
+    const auto fill = [&](auto&& pred, bool neg) {
+        for (uint32_t c = 0u; c < 128u; ++c) {
+            if (pred(static_cast<char>(c)) != neg) cl.set(static_cast<uint8_t>(c));
+        }
+        if (neg) {
+            for (uint32_t c = 128u; c < 256u; ++c) cl.set(static_cast<uint8_t>(c));
+        }
+    };
+    switch (esc) {
+        case 'd': fill([](char c) { return c >= '0' && c <= '9'; }, false); break;
+        case 'D': fill([](char c) { return c >= '0' && c <= '9'; }, true); break;
+        case 'w': fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, false); break;
+        case 'W': fill([](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }, true); break;
+        case 's': fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, false); break;
+        case 'S': fill([](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }, true); break;
+        default: cl.set(static_cast<uint8_t>(esc)); break;
+    }
+}
+
+struct RegexCompiler {
+    static constexpr uint16_t kMaxOps = 256u;
+    static constexpr uint8_t kMaxClasses = 32u;
+    const char* pat;
+    uint32_t len;
+    uint32_t pos;
+    RegexInst ops[kMaxOps];
+    RegexClass classes[kMaxClasses];
+    uint16_t op_cnt;
+    uint8_t class_cnt;
+    bool err;
+
+    uint16_t emit(RegexOpKind kind, uint8_t ch = 0u, uint16_t o1 = 0u, uint16_t o2 = 0u) noexcept {
+        if (op_cnt >= kMaxOps) { err = true; return 0u; }
+        const uint16_t idx = op_cnt++;
+        ops[idx] = {static_cast<uint8_t>(kind), ch, o1, o2};
+        return idx;
+    }
+
+    uint8_t alloc_class() noexcept {
+        if (class_cnt >= kMaxClasses) { err = true; return 0u; }
+        const uint8_t idx = class_cnt++;
+        classes[idx] = {};
+        return idx;
+    }
+
+    bool copy_range(uint16_t start, uint16_t end) noexcept {
+        const uint16_t n = end - start;
+        if (uint32_t(op_cnt) + n > kMaxOps) { err = true; return false; }
+        const uint16_t dst = op_cnt;
+        const int32_t delta = int32_t(dst) - int32_t(start);
+        for (uint16_t i = 0u; i < n; ++i) {
+            RegexInst ins = ops[start + i];
+            if (ins.kind == RxSplit || ins.kind == RxJmp) {
+                ins.out1 = static_cast<uint16_t>(int32_t(ins.out1) + delta);
+                if (ins.kind == RxSplit) ins.out2 = static_cast<uint16_t>(int32_t(ins.out2) + delta);
+            }
+            ops[op_cnt++] = ins;
+        }
+        return true;
+    }
+
+    void insert_before(uint16_t at, RegexInst ins) noexcept {
+        if (op_cnt >= kMaxOps) { err = true; return; }
+        for (uint16_t i = op_cnt; i > at; --i) {
+            RegexInst cur = ops[i - 1u];
+            if (cur.kind == RxSplit || cur.kind == RxJmp) {
+                if (cur.out1 >= at) ++cur.out1;
+                if (cur.kind == RxSplit && cur.out2 >= at) ++cur.out2;
+            }
+            ops[i] = cur;
+        }
+        ops[at] = ins;
+        ++op_cnt;
+    }
+
+    void parse_char_class() noexcept {
+        ++pos; // skip '['
+        const uint8_t cid = alloc_class();
+        if (err) return;
+        RegexClass& cl = classes[cid];
+        bool neg = false;
+        if (pos < len && pat[pos] == '^') { neg = true; ++pos; }
+        bool first = true;
+        bool has_prev = false;
+        uint8_t prev_ch = 0u;
+        while (pos < len && (first || pat[pos] != ']')) {
+            first = false;
+            if (pat[pos] == '\\' && pos + 1u < len) {
+                ++pos;
+                const char e = pat[pos++];
+                if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                    regex_add_shorthand(cl, e);
+                    has_prev = false;
+                } else {
+                    prev_ch = static_cast<uint8_t>(e);
+                    cl.set(prev_ch);
+                    has_prev = true;
+                }
+            } else if (has_prev && pat[pos] == '-' && pos + 1u < len && pat[pos + 1u] != ']') {
+                ++pos;
+                uint8_t hi = static_cast<uint8_t>(pat[pos++]);
+                if (hi == '\\' && pos < len) hi = static_cast<uint8_t>(pat[pos++]);
+                const uint8_t lo = prev_ch <= hi ? prev_ch : hi;
+                const uint8_t top = prev_ch <= hi ? hi : prev_ch;
+                for (uint32_t c = lo; c <= top; ++c) cl.set(static_cast<uint8_t>(c));
+                has_prev = false;
+            } else {
+                prev_ch = static_cast<uint8_t>(pat[pos++]);
+                cl.set(prev_ch);
+                has_prev = true;
+            }
+        }
+        if (pos >= len || pat[pos] != ']') { err = true; return; }
+        ++pos;
+        if (neg) cl.invert();
+        emit(RxClass, cid);
+    }
+
+    void parse_atom(uint32_t depth) noexcept {
+        if (err || pos >= len || depth > 24u) { err = true; return; }
+        const char c = pat[pos];
+        if (c == '(') {
+            ++pos;
+            if (pos + 1u < len && pat[pos] == '?' && pat[pos + 1u] == ':') pos += 2u;
+            parse_alt(depth + 1u);
+            if (err || pos >= len || pat[pos] != ')') { err = true; return; }
+            ++pos;
+        } else if (c == '[') {
+            parse_char_class();
+        } else if (c == '.') {
+            ++pos;
+            emit(RxAny);
+        } else if (c == '^') {
+            ++pos;
+            emit(RxAnchorStart);
+        } else if (c == '$') {
+            ++pos;
+            emit(RxAnchorEnd);
+        } else if (c == '\\') {
+            ++pos;
+            if (pos >= len) { err = true; return; }
+            const char e = pat[pos++];
+            if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                const uint8_t cid = alloc_class();
+                if (err) return;
+                regex_add_shorthand(classes[cid], e);
+                emit(RxClass, cid);
+            } else {
+                emit(RxChar, static_cast<uint8_t>(e));
+            }
+        } else {
+            ++pos;
+            emit(RxChar, static_cast<uint8_t>(c));
+        }
+    }
+
+    void parse_quant(uint32_t depth) noexcept {
+        const uint16_t start = op_cnt;
+        parse_atom(depth);
+        if (err || op_cnt == start || pos >= len) return;
+        const uint16_t end = op_cnt;
+        const char q = pat[pos];
+        if (q == '?' || q == '*' || q == '+') {
+            ++pos;
+            if (pos < len && pat[pos] == '?') ++pos;
+            if (q == '?') {
+                insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u)});
+            } else if (q == '*') {
+                insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u)});
+                emit(RxJmp, 0u, start);
+            } else {
+                emit(RxSplit, 0u, start, static_cast<uint16_t>(end + 1u));
+            }
+        } else if (q == '{') {
+            uint32_t p = pos + 1u;
+            uint32_t min_r = 0u, max_r = 0u;
+            bool has_min = false, has_comma = false, has_max = false;
+            while (p < len && pat[p] >= '0' && pat[p] <= '9') {
+                min_r = min_r * 10u + uint32_t(pat[p++] - '0');
+                if (min_r > 64u) { err = true; return; }
+                has_min = true;
+            }
+            if (p < len && pat[p] == ',') {
+                has_comma = true;
+                ++p;
+                while (p < len && pat[p] >= '0' && pat[p] <= '9') {
+                    max_r = max_r * 10u + uint32_t(pat[p++] - '0');
+                    if (max_r > 64u) { err = true; return; }
+                    has_max = true;
+                }
+            }
+            if (has_min && p < len && pat[p] == '}') {
+                pos = p + 1u;
+                if (pos < len && pat[pos] == '?') ++pos;
+                if (!has_comma) { max_r = min_r; has_max = true; }
+                if (has_max && max_r < min_r) { err = true; return; }
+                if (min_r == 0u) {
+                    if (has_max && max_r == 0u) {
+                        op_cnt = start;
+                        return;
+                    }
+                    if (!has_max) {
+                        insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 2u)});
+                        emit(RxJmp, 0u, start);
+                        return;
+                    }
+                    insert_before(start, {RxSplit, 0u, static_cast<uint16_t>(start + 1u), static_cast<uint16_t>(end + 1u)});
+                    const uint16_t opt_start = start + 1u;
+                    const uint16_t opt_end = end + 1u;
+                    for (uint32_t r = 1u; r < max_r && !err; ++r) {
+                        const uint16_t s_i = op_cnt;
+                        if (!copy_range(opt_start, opt_end)) return;
+                        const uint16_t e_i = op_cnt;
+                        insert_before(s_i, {RxSplit, 0u, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u)});
+                    }
+                } else {
+                    for (uint32_t r = 1u; r < min_r && !err; ++r) {
+                        if (!copy_range(start, end)) return;
+                    }
+                    if (!has_max) {
+                        const uint16_t tail_start = op_cnt;
+                        if (!copy_range(start, end)) return;
+                        const uint16_t tail_end = op_cnt;
+                        insert_before(tail_start, {RxSplit, 0u, static_cast<uint16_t>(tail_start + 1u), static_cast<uint16_t>(tail_end + 2u)});
+                        emit(RxJmp, 0u, tail_start);
+                    } else {
+                        for (uint32_t r = min_r; r < max_r && !err; ++r) {
+                            const uint16_t s_i = op_cnt;
+                            if (!copy_range(start, end)) return;
+                            const uint16_t e_i = op_cnt;
+                            insert_before(s_i, {RxSplit, 0u, static_cast<uint16_t>(s_i + 1u), static_cast<uint16_t>(e_i + 1u)});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void parse_seq(uint32_t depth) noexcept {
+        while (!err && pos < len && pat[pos] != '|' && pat[pos] != ')') {
+            parse_quant(depth);
+        }
+    }
+
+    void parse_alt(uint32_t depth) noexcept {
+        uint16_t branch_starts[32] = {};
+        uint16_t branch_jmps[32] = {};
+        uint32_t bcnt = 0u;
+        const uint16_t first_start = op_cnt;
+        parse_seq(depth);
+        if (err) return;
+        if (pos >= len || pat[pos] != '|') return;
+        branch_starts[bcnt++] = first_start;
+        while (!err && pos < len && pat[pos] == '|') {
+            if (bcnt >= 32u) { err = true; return; }
+            ++pos;
+            branch_jmps[bcnt - 1u] = emit(RxJmp, 0u, 0u);
+            branch_starts[bcnt++] = op_cnt;
+            parse_seq(depth);
+        }
+        if (err) return;
+        const uint16_t merge_pc = op_cnt;
+        for (uint32_t i = 0u; i + 1u < bcnt; ++i) {
+            ops[branch_jmps[i]].out1 = merge_pc;
+        }
+        // Prepend (bcnt - 1) Split dispatchers before first_start, chaining to each branch.
+        for (uint32_t i = bcnt - 1u; i > 0u; --i) {
+            const uint16_t target = static_cast<uint16_t>(branch_starts[i] + 1u);
+            const uint16_t next_s = static_cast<uint16_t>(first_start + 1u);
+            insert_before(first_start, {RxSplit, 0u, next_s, target});
+            for (uint32_t j = 0u; j < i; ++j) ++branch_starts[j];
+        }
+    }
+};
+
+void regex_add_eps(const RegexCompiler& rc, uint64_t set[4], uint16_t start_pc,
+                   uint32_t pos, uint32_t text_len) noexcept {
+    uint16_t stk[RegexCompiler::kMaxOps];
+    uint32_t sp = 0u;
+    uint64_t seen[4] = {};
+    stk[sp++] = start_pc;
+    while (sp > 0u) {
+        const uint16_t pc = stk[--sp];
+        if (pc >= rc.op_cnt) continue;
+        const uint64_t bit = uint64_t(1u) << (pc & 63u);
+        if (seen[pc >> 6] & bit) continue;
+        seen[pc >> 6] |= bit;
+        const RegexInst& ins = rc.ops[pc];
+        if (ins.kind == RxSplit) {
+            if (sp < RegexCompiler::kMaxOps) stk[sp++] = ins.out2;
+            if (sp < RegexCompiler::kMaxOps) stk[sp++] = ins.out1;
+        } else if (ins.kind == RxJmp) {
+            if (sp < RegexCompiler::kMaxOps) stk[sp++] = ins.out1;
+        } else if (ins.kind == RxAnchorStart) {
+            if (pos == 0u && sp < RegexCompiler::kMaxOps) stk[sp++] = static_cast<uint16_t>(pc + 1u);
+        } else if (ins.kind == RxAnchorEnd) {
+            if (pos == text_len && sp < RegexCompiler::kMaxOps) stk[sp++] = static_cast<uint16_t>(pc + 1u);
+        } else {
+            set[pc >> 6] |= bit;
+        }
+    }
+}
+
+} // namespace
+
+bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
+    if (!pattern.chars || pattern.length == 0u) return true;
+    RegexCompiler rc = {};
+    rc.pat = pattern.chars;
+    rc.len = pattern.length;
+    rc.parse_alt(0u);
+    if (rc.err || rc.pos != rc.len) return false;
+    const uint16_t match_pc = rc.emit(RxMatch);
+    if (rc.err) return false;
+
+    uint64_t cur[4] = {};
+    regex_add_eps(rc, cur, 0u, 0u, value.length);
+    for (uint32_t i = 0u; i < value.length; ++i) {
+        uint64_t nxt[4] = {};
+        const uint8_t c = static_cast<uint8_t>(value.chars[i]);
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            uint64_t bits = cur[w];
+            while (bits != 0u) {
+                uint32_t b = 0u;
+                while (((bits >> b) & 1u) == 0u) ++b;
+                bits &= ~(uint64_t(1u) << b);
+                const uint16_t pc = static_cast<uint16_t>((w << 6) | b);
+                const RegexInst& ins = rc.ops[pc];
+                bool ok = false;
+                if (ins.kind == RxChar) ok = (c == ins.ch);
+                else if (ins.kind == RxAny) ok = (c != '\n' && c != '\r');
+                else if (ins.kind == RxClass && ins.ch < rc.class_cnt) ok = rc.classes[ins.ch].test(c);
+                if (ok) regex_add_eps(rc, nxt, static_cast<uint16_t>(pc + 1u), i + 1u, value.length);
+            }
+        }
+        std::memcpy(cur, nxt, sizeof(cur));
+        if ((cur[0] | cur[1] | cur[2] | cur[3]) == 0u) return false;
+    }
+    return (cur[match_pc >> 6] & (uint64_t(1u) << (match_pc & 63u))) != 0u;
+}
+
 #endif // INLAY_ENABLE_SCRIPT

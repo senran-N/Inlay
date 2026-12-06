@@ -2980,12 +2980,13 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
         "  useEffect(() => { fxRuns++; return () => { fxCleanups++; }; }, [dep]);"
         "  return <Row><Text>{label+':'+n+':'+doubled+':'+ref.current}</Text><Button text={'+'+label} onClick={inc} /></Row>;"
         "}"
+        "function Stats() { return <Text>{'M='+memoRuns+',E='+fxRuns+',C='+fxCleanups+',S='+cbSame}</Text>; }"
         "function render(st) {"
         "  const a = st.showA ? <Counter key='a' label='A' dep={st.dep} /> : null;"
         "  const b = <Counter key='b' label='B' dep={st.dep} />;"
         "  return <Col>"
-        "    <Text>{'M='+memoRuns+',E='+fxRuns+',C='+fxCleanups+',S='+cbSame}</Text>"
         "    {st.swap ? [b, a] : [a, b]}"
+        "    <Stats />"
         "  </Col>;"
         "}"
         "function onEvent(name, val, st) {"
@@ -3084,11 +3085,12 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
             if (broken) throw Error('chart offline');
             return ui.text('healthy');
         }
+        function Sibling(){ return <Text>{'sibling '+clicks+' '+attempts+' '+effects+' '+cleanups}</Text>; }
         function render(){
             return <Col>
                 <ErrorBoundary key="chart" resetKey={reset} render={()=>h(Panel,{})}
                     fallback={(e,r)=>{ retry=r; return ui.text(e.message); }} />
-                <Text>{'sibling '+clicks+' '+attempts+' '+effects+' '+cleanups}</Text>
+                <Sibling />
             </Col>;
         }
         function onEvent(name){
@@ -3131,14 +3133,14 @@ bool test_scoped_hooks_cls_cache_and_dark(EtchContext *ctx, const InlaySurfaceDe
             return ui.text('inner '+n);
         });
         const Group=memo(function Group(){ ++outer; return h(Counter,{}); });
+        function Calls(){ return ui.text('calls '+outer+' '+inner+' '+plain+' '+removed); }
         function render(){
             const cards=[];
             for(let j=0;j<50;++j) {
                 const i=reverse?49-j:j;
                 if(!hide || i!==0) cards.push(h(CardPanel,{key:i,i}));
             }
-            return ui.col({},cards,h(Group,{}),ui.text('active '+active),
-                ui.text('calls '+outer+' '+inner+' '+plain+' '+removed));
+            return ui.col({},cards,h(Group,{}),ui.text('active '+active),h(Calls,{}));
         }
         function onEvent(k){
             if(k==='active') ++active;
@@ -4188,6 +4190,9 @@ const BigPanel = memo(function BigPanel() {
   for (let i = 0; i < 300; ++i) rows.push(<Text key={i}>{'L' + i}</Text>);
   return <Col>{rows}</Col>;
 });
+function HotStats() {
+  return <Text>{'Hot:' + hot + ':' + staticRuns + ':' + bigRuns}</Text>;
+}
 function render() {
   const panels = [];
   for (let i = 0; i < 50; ++i) panels.push(<StaticPanel key={i} i={i} />);
@@ -4195,7 +4200,7 @@ function render() {
     <Col>
       {panels}
       <BigPanel />
-      <Text>{'Hot:' + hot + ':' + staticRuns + ':' + bigRuns}</Text>
+      <HotStats />
     </Col>
   );
 }
@@ -6991,9 +6996,11 @@ static bool test_i18n_rtl_json_fonts_a11y(EtchContext *ctx) {
     view.width_px = 800.f;
     view.height_px = 600.f;
 
+    uint32_t last_focused = 0u;
     auto step = [&](InlaySurface *s) {
         etch_begin_frame(ctx, &frame);
         inlay_surface_view(s, &view);
+        last_focused = etch_focused_id();
         etch_end_frame(ctx);
     };
 
@@ -7535,6 +7542,786 @@ export function render(state: any) {
     return ok;
 }
 
+bool test_tier2b_production_hardening(EtchContext *ctx, const InlaySurfaceDesc &desc, const char *hmr_path) {
+    bool ok = true;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("t2b_view");
+    view.width_px = 640.f;
+    view.height_px = 480.f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 640u;
+    frame.viewport_h = 480u;
+    frame.dt_seconds = 1.f / 60.f;
+
+    uint32_t last_focused = 0u;
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        last_focused = etch_focused_id();
+        etch_end_frame(ctx);
+    };
+    auto click_pt = [&](InlaySurface *s, float x, float y) {
+        frame.pointer_pos = {x, y};
+        frame.pointer_down = false;
+        step(s);
+        frame.pointer_down = true;
+        step(s);
+        frame.pointer_down = false;
+        step(s);
+        step(s);
+    };
+    auto send_key = [&](InlaySurface *s, SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+        SDL_Event ev = {};
+        ev.type = SDL_EVENT_KEY_DOWN;
+        ev.key.key = key;
+        ev.key.mod = mod;
+        etch_process_event(ctx, &ev);
+        step(s);
+        step(s);
+    };
+    auto send_text = [&](InlaySurface *s, const char *txt) {
+        SDL_Event ev = {};
+        ev.type = SDL_EVENT_TEXT_INPUT;
+        ev.text.text = txt;
+        etch_process_event(ctx, &ev);
+        step(s);
+        step(s);
+    };
+    auto touch_ev = [&](uint32_t type, float x, float y, float vw, float vh) {
+        SDL_Event ev = {};
+        ev.type = type;
+        ev.tfinger.touchID = 1;
+        ev.tfinger.fingerID = 1;
+        ev.tfinger.x = x / vw;
+        ev.tfinger.y = y / vh;
+        ev.tfinger.pressure = (type == SDL_EVENT_FINGER_UP) ? 0.f : 1.f;
+        etch_process_event(ctx, &ev);
+    };
+    auto a11y_has = [&](const char *needle) {
+        const uint32_t n = etch_a11y_node_count(ctx, nullptr);
+        for (uint32_t i = 0u; i < n; ++i) {
+            EtchA11yNode an = {};
+            if (etch_get_a11y_node(i, &an, ctx, nullptr)) {
+                if ((an.label.chars && std::strstr(an.label.chars, needle)) ||
+                    (an.value_text.chars && std::strstr(an.value_text.chars, needle))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // 1. Lazy VNode React core: Ctx.Provider JSX children, ErrorBoundary JSX children, Memo skips descendants, post-layout useEffect
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kReactCore[] = R"JS(
+const ThemeCtx = createContext('light');
+let memoChildRuns = 0;
+let memoGrandRuns = 0;
+function GrandChild() { memoGrandRuns++; return <Text id="mc_gc">gc</Text>; }
+const MemoPanel = memo(function MemoPanel(p) {
+  memoChildRuns++;
+  return <Col><Text>{p.label}</Text><GrandChild /></Col>;
+});
+function CtxReader({ id }) {
+  const v = useContext(ThemeCtx);
+  return <Text id={id}>{v}</Text>;
+}
+function Buggy() {
+  if (!state.fixed) throw new Error('boom_child_render');
+  return <Text id="eb_ok">RECOVERED</Text>;
+}
+function EffectBox() {
+  useEffect(() => {
+    const r = measureElement('fx_box');
+    state.fxW = r ? Math.round(r.w) : -1;
+  }, []);
+  return <Box id="fx_box" width={184} height={24}><Text>fx</Text></Box>;
+}
+function Stats() {
+  return <Text id="m_stats">{memoChildRuns + ':' + memoGrandRuns}</Text>;
+}
+export function render(st) {
+  return (
+    <Col gap={4}>
+      <CtxReader id="ctx_out" />
+      <ThemeCtx.Provider value="dark">
+        <CtxReader id="ctx_in" />
+        <ThemeCtx.Provider value="ocean">
+          <CtxReader id="ctx_nested" />
+        </ThemeCtx.Provider>
+        <CtxReader id="ctx_after" />
+      </ThemeCtx.Provider>
+      <ErrorBoundary
+        resetKey={st.ebReset || 0}
+        fallback={(err, retry) => (
+          <Button id="eb_retry" onClick={() => { state.fixed = true; retry(); }}>
+            {'ERR:' + (err && err.message ? err.message : String(err))}
+          </Button>
+        )}
+      >
+        <Buggy />
+      </ErrorBoundary>
+      <MemoPanel label="static" />
+      <Button id="bump_btn" onClick={() => { state.n = (state.n || 0) + 1; }}>Bump</Button>
+      <EffectBox />
+      <Stats />
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kReactCore, uint32_t(sizeof(kReactCore) - 1u), true}),
+                    "T2B lazy VNode React core script loads");
+        step(s);
+        step(s);
+        step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        auto str_eq = [](EtchStr a, const char *lit) -> bool {
+            const size_t n = std::strlen(lit);
+            return a.chars && a.length == n && std::memcmp(a.chars, lit, n) == 0;
+        };
+        auto str_has = [](EtchStr a, const char *needle) -> bool {
+            const size_t n = std::strlen(needle);
+            if (!a.chars || n == 0u || a.length < n) return false;
+            for (uint32_t i = 0u; i + n <= a.length; ++i) {
+                if (std::memcmp(a.chars + i, needle, n) == 0) return true;
+            }
+            return false;
+        };
+        auto node_txt_eq = [&](const char *id_str, const char *lit) -> bool {
+            const auto *n = find_node_by_id(nodes, cnt, id_str);
+            return n && str_eq(n->text, lit);
+        };
+        auto node_or_child_has = [&](const char *id_str, const char *needle) -> bool {
+            const auto *n = find_node_by_id(nodes, cnt, id_str);
+            if (!n) return false;
+            if (str_has(n->text, needle)) return true;
+            for (uint32_t ch = n->first_child; ch != UINT32_MAX && ch < cnt; ch = nodes[ch].next_sibling) {
+                if (str_has(nodes[ch].text, needle)) return true;
+            }
+            return false;
+        };
+        ok &= check(node_txt_eq("ctx_out", "light") &&
+                    node_txt_eq("ctx_in", "dark") &&
+                    node_txt_eq("ctx_nested", "ocean") &&
+                    node_txt_eq("ctx_after", "dark"),
+                    "T2B <Ctx.Provider value=...><Child /></Ctx.Provider> works top-down with nesting");
+        ok &= check(node_or_child_has("eb_retry", "boom_child_render"),
+                    "T2B <ErrorBoundary><Buggy /></ErrorBoundary> catches direct JSX child render throw");
+        const EtchStr fx_json = inlay_surface_state_json(s);
+        ok &= check(fx_json.chars && std::strstr(fx_json.chars, "\"fxW\":184") != nullptr,
+                    "T2B post-layout useEffect observes real laid-out measureElement width (184px)");
+
+        // Click Bump -> parent re-renders, MemoPanel AND GrandChild both stay at 1 run!
+        const auto bump_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "bump_btn"));
+        click_pt(s, bump_b.x + bump_b.w * 0.5f, bump_b.y + bump_b.h * 0.5f);
+        nodes = inlay_surface_nodes(s, &cnt);
+        ok &= check(node_txt_eq("m_stats", "1:1"),
+                    "T2B memo(Comp) skips both Comp and nested GrandChild on unchanged props");
+
+        // Click ErrorBoundary retry -> recovers and renders RECOVERED
+        const auto retry_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "eb_retry"));
+        click_pt(s, retry_b.x + retry_b.w * 0.5f, retry_b.y + retry_b.h * 0.5f);
+        nodes = inlay_surface_nodes(s, &cnt);
+        ok &= check(node_txt_eq("eb_ok", "RECOVERED"),
+                    "T2B <ErrorBoundary> retry() recovers cleanly");
+        inlay_surface_destroy(s);
+    }
+
+    // 1b. useReducer survives HMR reload
+    if (hmr_path && hmr_path[0]) {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kRedV1[] = R"JS(
+function Counter() {
+  const [n, dispatch] = useReducer((acc, d) => acc + d, 10);
+  return <Row><Text id="red_val">{'V1:' + n}</Text><Button id="red_inc" onClick={() => dispatch(5)}>+5</Button></Row>;
+}
+export function render() { return <Counter />; }
+)JS";
+        static const char kRedV2[] = R"JS(
+function Counter() {
+  const [n, dispatch] = useReducer((acc, d) => acc + d, 10);
+  return <Row><Text id="red_val">{'V2_hmr:' + n}</Text><Button id="red_inc" onClick={() => dispatch(5)}>+5</Button></Row>;
+}
+export function render() { return <Counter />; }
+)JS";
+        ok &= check(write_file(hmr_path, kRedV1) && inlay_surface_enable_hmr(s, hmr_path),
+                    "T2B useReducer HMR V1 loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto inc_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "red_inc"));
+        click_pt(s, inc_b.x + inc_b.w * 0.5f, inc_b.y + inc_b.h * 0.5f);
+        ok &= check(write_file(hmr_path, kRedV2) && inlay_surface_poll_hmr(s),
+                    "T2B useReducer HMR V2 reloads");
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto *rv = find_node_by_id(nodes, cnt, "red_val");
+        ok &= check(rv && rv->text.chars && rv->text.length == 9u &&
+                    std::memcmp(rv->text.chars, "V2_hmr:15", 9u) == 0,
+                    "T2B useReducer preserves state across HMR reload (10+5=15)");
+        inlay_surface_destroy(s);
+    }
+
+    // 2. JS Runtime Hardening: error isolation, WHATWG timers, OS CSPRNG crypto, TS stripper, strict .d.ts, host localStorage
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kErrIso[] = R"JS(
+setTimeout((a, b) => { state.t1 = a + ':' + b; }, undefined, 'hi', 42);
+setTimeout(() => { state.t2 = 'neg'; }, -25);
+const ivId = setInterval((tag) => {
+  state.iv = (state.iv || 0) + 1;
+  state.ivTag = tag;
+  if (state.iv >= 2) clearInterval(ivId);
+}, -5, 'tick');
+const uuids = new Set();
+const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+let uuidOk = true;
+for (let i = 0; i < 8; i++) {
+  const u = crypto.randomUUID();
+  if (!uuidRe.test(u)) uuidOk = false;
+  uuids.add(u);
+}
+const bytes = new Uint8Array(32);
+const ret = crypto.getRandomValues(bytes);
+let anyNonZero = false;
+for (let i = 0; i < 32; i++) if (bytes[i] !== 0) anyNonZero = true;
+let floatErr = false;
+try { crypto.getRandomValues(new Float32Array(4)); } catch (e) { floatErr = (e instanceof TypeError); }
+let quotaErr = false;
+try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { quotaErr = (e instanceof RangeError); }
+state.cryptoOk = uuidOk && uuids.size === 8 && ret === bytes && anyNonZero && floatErr && quotaErr;
+
+export function render(st) {
+  return (
+    <Col gap={6}>
+      <Button id="btn_throw" onClick={() => { throw new Error('boom_click_err'); }}>Throw</Button>
+      <Button id="btn_rej" onClick={() => { Promise.reject(new Error('boom_async_rej')); }}>Reject</Button>
+      <Button id="btn_ok" onClick={() => { state.healthy = (state.healthy || 0) + 1; }}>Healthy</Button>
+      <Text id="healthy_txt">{'H:' + (st.healthy || 0)}</Text>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kErrIso, uint32_t(sizeof(kErrIso) - 1u), true}),
+                    "T2B runtime hardening script loads");
+        for (int i = 0; i < 8; ++i) { SDL_Delay(2); step(s); }
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars &&
+                    std::strstr(js.chars, "\"t1\":\"hi:42\"") != nullptr &&
+                    std::strstr(js.chars, "\"t2\":\"neg\"") != nullptr &&
+                    std::strstr(js.chars, "\"iv\":2") != nullptr &&
+                    std::strstr(js.chars, "\"ivTag\":\"tick\"") != nullptr,
+                    "T2B WHATWG setTimeout/setInterval forward args and clamp negative/undefined delays");
+        ok &= check(js.chars && std::strstr(js.chars, "\"cryptoOk\":true") != nullptr,
+                    "T2B OS CSPRNG crypto.randomUUID (v4) and crypto.getRandomValues + TypedArray/quota checks");
+
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto tb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "btn_throw"));
+        click_pt(s, tb.x + tb.w * 0.5f, tb.y + tb.h * 0.5f);
+        const EtchStr err1 = inlay_surface_error(s);
+        nodes = inlay_surface_nodes(s, &cnt);
+        ok &= check(inlay_surface_stats(s).has_error && err1.chars &&
+                    std::strstr(err1.chars, "boom_click_err") != nullptr && cnt > 0u,
+                    "T2B event throw surfaces error without clearing live UI tree");
+
+        // Healthy sibling button still works and recovers surface!
+        const auto hb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "btn_ok"));
+        click_pt(s, hb.x + hb.w * 0.5f, hb.y + hb.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(!inlay_surface_stats(s).has_error && js.chars &&
+                    std::strstr(js.chars, "\"healthy\":1") != nullptr,
+                    "T2B surface stays interactive and recovers after event throw");
+
+        // Unhandled Promise rejection surfaces real error message and stays interactive!
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto rb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "btn_rej"));
+        click_pt(s, rb.x + rb.w * 0.5f, rb.y + rb.h * 0.5f);
+        const EtchStr err2 = inlay_surface_error(s);
+        ok &= check(inlay_surface_stats(s).has_error && err2.chars &&
+                    std::strstr(err2.chars, "boom_async_rej") != nullptr,
+                    "T2B unhandled Promise rejection surfaces real rejection message");
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto hb2 = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "btn_ok"));
+        click_pt(s, hb2.x + hb2.w * 0.5f, hb2.y + hb2.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"healthy\":2") != nullptr,
+                    "T2B surface stays interactive after unhandled Promise rejection");
+
+        // Strict .d.ts check
+        char dts_buf[40960] = {};
+        const uint32_t dts_len = inlay_surface_export_dts(s, dts_buf, sizeof(dts_buf));
+        ok &= check(dts_len > 1000u && dts_len < 40960u &&
+                    std::strstr(dts_buf, "[key: string]: unknown") == nullptr &&
+                    std::strstr(dts_buf, "[elemName: string]: _C") == nullptr &&
+                    std::strstr(dts_buf, "getRandomValues<T extends ArrayBufferView>") != nullptr &&
+                    std::strstr(dts_buf, "defaultChecked?:") != nullptr &&
+                    std::strstr(dts_buf, "searchable?:") != nullptr &&
+                    std::strstr(dts_buf, "pattern?:") != nullptr,
+                    "T2B strict .d.ts removes index-signature escape hatches and types new APIs under 40KB");
+
+        // TS stripper fixes: abstract class + abstract method, parenthesized as, readonly tuple as, catch (e: unknown)
+        static const char kTsStrip[] = R"TS(
+abstract class Shape {
+  abstract area(): number;
+  label(): string { return 'shape'; }
+}
+class BoxShape extends Shape {
+  area(): number { return 21; }
+}
+const val = (42 as (number | string));
+const tup = [1, 'ok'] as readonly [number, string];
+let caught = '';
+try { throw new Error('typed_catch'); } catch (e: unknown) { caught = (e as Error).message; }
+const sh = new BoxShape();
+state.tsOk = (sh.area() === 21 && sh.label() === 'shape' && val === 42 && tup[1] === 'ok' && caught === 'typed_catch');
+export function render() { return <Text>{String(state.tsOk)}</Text>; }
+)TS";
+        ok &= check(inlay_surface_set_script(s, {kTsStrip, uint32_t(sizeof(kTsStrip) - 1u), true}),
+                    "T2B TS stripper compiles abstract class, as (A|B), as readonly tuple, catch (e: unknown)");
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"tsOk\":true") != nullptr,
+                    "T2B TS-stripped runtime behavior matches expected values");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. Focus trapping & responsive narrow-viewport Modal + Popover focus trap
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        view.width_px = 320.f;
+        view.height_px = 480.f;
+        frame.viewport_w = 320u;
+        frame.viewport_h = 480u;
+        static const char kOverlayTrap[] = R"JS(
+export function render(st) {
+  return (
+    <Col gap={8} padding={8}>
+      <Button id="bg_btn" onClick={() => {}}>Background</Button>
+      <Modal id="resp_modal" open={!!st.modalOpen} headless onClose={() => { state.modalOpen = false; }}>
+        <Col gap={6} padding={12}>
+          <Button id="m_b1" onClick={() => {}}>M1</Button>
+          <Button id="m_b2" onClick={() => {}}>M2</Button>
+        </Col>
+      </Modal>
+      <Popover id="trap_pop" open={!!st.popOpen} onClose={() => { state.popOpen = false; }}>
+        <Button id="p_b1" onClick={() => {}}>P1</Button>
+        <Button id="p_b2" onClick={() => {}}>P2</Button>
+      </Popover>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"modalOpen\":true,\"popOpen\":false}")) &&
+                    inlay_surface_set_script(s, {kOverlayTrap, uint32_t(sizeof(kOverlayTrap) - 1u), true}),
+                    "T2B overlay trap script loads");
+        for (int i = 0; i < 12; ++i) step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t bg_id = find_surface_eid(nodes, cnt, view.id, "bg_btn");
+        const uint32_t modal_id = find_surface_eid(nodes, cnt, view.id, "resp_modal");
+        const uint32_t m1_id = find_surface_eid(nodes, cnt, view.id, "m_b1");
+        const uint32_t m2_id = find_surface_eid(nodes, cnt, view.id, "m_b2");
+        const EtchRect mb = etch_element_bounds(modal_id);
+        ok &= check(mb.w > 100.f && mb.w <= 289.f,
+                    "T2B responsive Modal width clamps cleanly inside 320px viewport");
+        bool modal_escaped = false;
+        bool saw_m1 = false, saw_m2 = false;
+        for (int t = 0; t < 6; ++t) {
+            send_key(s, SDLK_TAB);
+            const uint32_t fid = last_focused;
+            if (fid == bg_id) modal_escaped = true;
+            if (fid == m1_id) saw_m1 = true;
+            if (fid == m2_id) saw_m2 = true;
+        }
+        ok &= check(!modal_escaped && saw_m1 && saw_m2,
+                    "T2B headless Modal traps Tab strictly within modal buttons");
+
+        // Switch to open Popover and verify Tab traps strictly inside Popover
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"modalOpen\":false,\"popOpen\":true}")),
+                    "T2B open Popover for focus trap test");
+        for (int i = 0; i < 12; ++i) step(s);
+        nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t p1_id = find_surface_eid(nodes, cnt, view.id, "p_b1");
+        const uint32_t p2_id = find_surface_eid(nodes, cnt, view.id, "p_b2");
+        bool pop_escaped = false;
+        bool saw_p1 = false, saw_p2 = false;
+        for (int t = 0; t < 6; ++t) {
+            send_key(s, SDLK_TAB);
+            const uint32_t fid = last_focused;
+            if (fid == bg_id) pop_escaped = true;
+            if (fid == p1_id) saw_p1 = true;
+            if (fid == p2_id) saw_p2 = true;
+        }
+        ok &= check(!pop_escaped && saw_p1 && saw_p2,
+                    "T2B Popover traps Tab strictly within popover buttons");
+        view.width_px = 640.f;
+        frame.viewport_w = 640u;
+        inlay_surface_destroy(s);
+    }
+
+    // 4. <Form> >64 fields dynamic pool, multi-control, uncontrolled defaultValue/defaultChecked, email/number/url/pattern validation
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kBigForm[] = R"JS(
+export function render() {
+  const inputs = [];
+  for (let i = 0; i < 72; i++) {
+    inputs.push(<Input key={'f_' + i} name={'f_' + i} defaultValue={'v' + i} />);
+  }
+  return (
+    <Scroll width={600} height={440}>
+      <Form id="big_form" onSubmit={d => { state.bigCount = Object.keys(d).length; state.lastVal = d.f_71; }}>
+        <Button id="big_sub" type="submit">Submit72</Button>
+        {inputs}
+      </Form>
+    </Scroll>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kBigForm, uint32_t(sizeof(kBigForm) - 1u), true}),
+                    "T2B 72-field Form script loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const auto sb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "big_sub"));
+        click_pt(s, sb.x + sb.w * 0.5f, sb.y + sb.h * 0.5f);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"bigCount\":72") != nullptr &&
+                    std::strstr(js.chars, "\"lastVal\":\"v71\"") != nullptr,
+                    "T2B <Form> submits >64 fields (72) using dynamic pool");
+
+        static const char kValForm[] = R"JS(
+export function render(st) {
+  return (
+    <Form id="v_form"
+      onSubmit={d => { state.sub = d; }}
+      onInvalid={arr => { state.inv = arr; }}>
+      <Input id="i_email" name="email" type="email" defaultValue={st.valid ? 'a@b.co' : 'not-an-email'} required />
+      <Input id="i_age" name="age" type="number" defaultValue={st.valid ? '42.5' : 'nan_txt'} required />
+      <Input id="i_site" name="site" type="url" defaultValue={st.valid ? 'https://etch.dev' : 'ftp://bad'} required />
+      <Input id="i_code" name="code" pattern="^[A-Z]{3}-[0-9]{2}$" defaultValue={st.valid ? 'ABC-12' : 'abc-1'} required />
+      <Checkbox id="c_agree" name="agree" defaultChecked={!!st.valid} required label="Agree" />
+      <Toggle id="t_notify" name="notify" defaultChecked={true} label="Notify" />
+      <Slider id="s_level" name="level" defaultValue={0.75} min={0} max={1} />
+      <Select id="sel_role" name="role" defaultValue="admin" required>
+        <Option value="user">User</Option>
+        <Option value="admin">Admin</Option>
+      </Select>
+      <RadioGroup id="rg_plan" name="plan" defaultValue="pro" orientation="horizontal" required
+        items={[{label:'Free',value:'free'},{label:'Pro',value:'pro'}]} />
+      <Button id="v_sub" type="submit">Go</Button>
+    </Form>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"valid\":false}")) &&
+                    inlay_surface_set_script(s, {kValForm, uint32_t(sizeof(kValForm) - 1u), true}),
+                    "T2B validation Form script loads (invalid defaults)");
+        step(s); step(s);
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto vsb = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "v_sub"));
+        click_pt(s, vsb.x + vsb.w * 0.5f, vsb.y + vsb.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars &&
+                    std::strstr(js.chars, "\"sub\"") == nullptr &&
+                    std::strstr(js.chars, "\"email\"") != nullptr &&
+                    std::strstr(js.chars, "\"age\"") != nullptr &&
+                    std::strstr(js.chars, "\"site\"") != nullptr &&
+                    std::strstr(js.chars, "\"code\"") != nullptr &&
+                    std::strstr(js.chars, "\"agree\"") != nullptr &&
+                    std::strstr(js.chars, "\"notify\"") == nullptr &&
+                    std::strstr(js.chars, "\"role\"") == nullptr &&
+                    std::strstr(js.chars, "\"plan\"") == nullptr,
+                    "T2B <Form> rejects invalid email/number/url/pattern/required checkbox while accepting valid defaults");
+
+        // Fresh surface with valid defaults + test uncontrolled checkbox toggle + radio click
+        inlay_surface_destroy(s);
+        s = inlay_surface_create(ctx, &desc);
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"valid\":true}")) &&
+                    inlay_surface_set_script(s, {kValForm, uint32_t(sizeof(kValForm) - 1u), true}),
+                    "T2B validation Form script loads (valid defaults)");
+        step(s); step(s);
+        nodes = inlay_surface_nodes(s, &cnt);
+        // Click uncontrolled RadioGroup first option ("Free") -> mutates uncontrolled value from "pro" to "free"
+        const uint32_t rg_eid = find_surface_eid(nodes, cnt, view.id, "rg_plan");
+        const uint32_t rg_opt0 = etch_id_index(rg_eid, 0xA100u);
+        const auto rg_b = etch_element_bounds(rg_opt0);
+        click_pt(s, rg_b.x + rg_b.w * 0.5f, rg_b.y + rg_b.h * 0.5f);
+        const auto vsb2 = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "v_sub"));
+        click_pt(s, vsb2.x + vsb2.w * 0.5f, vsb2.y + vsb2.h * 0.5f);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars &&
+                    std::strstr(js.chars, "\"email\":\"a@b.co\"") != nullptr &&
+                    std::strstr(js.chars, "\"age\":\"42.5\"") != nullptr &&
+                    std::strstr(js.chars, "\"site\":\"https://etch.dev\"") != nullptr &&
+                    std::strstr(js.chars, "\"code\":\"ABC-12\"") != nullptr &&
+                    std::strstr(js.chars, "\"agree\":true") != nullptr &&
+                    std::strstr(js.chars, "\"notify\":true") != nullptr &&
+                    std::strstr(js.chars, "\"level\":0.75") != nullptr &&
+                    std::strstr(js.chars, "\"role\":\"admin\"") != nullptr &&
+                    std::strstr(js.chars, "\"plan\":\"free\"") != nullptr,
+                    "T2B <Form> submits all valid controls including uncontrolled RadioGroup mutation, Checkbox, Toggle, Slider, Select");
+        inlay_surface_destroy(s);
+    }
+
+    // 5. Searchable <Combobox> filtering, Enter commit, and "No results" empty state
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kCombo[] = R"JS(
+export function render(st) {
+  return (
+    <Col padding={12}>
+      <Combobox id="s_cmb" placeholder="Fruit..." onChange={v => { state.fruit = v; }}>
+        <Option value="apple">Apple</Option>
+        <Option value="banana">Banana</Option>
+        <Option value="apricot">Apricot</Option>
+      </Combobox>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kCombo, uint32_t(sizeof(kCombo) - 1u), true}),
+                    "T2B searchable Combobox script loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t cmb_id = find_surface_eid(nodes, cnt, view.id, "s_cmb");
+        const auto cb = etch_element_bounds(cmb_id);
+        click_pt(s, cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        const uint32_t pop_id = etch_id_index(cmb_id, 0x5E02u);
+        const uint32_t flt_id = etch_id_index(pop_id, 0x5E04u);
+        ok &= check(last_focused == flt_id,
+                    "T2B opening searchable Combobox auto-focuses filter input");
+        send_text(s, "ban");
+        send_key(s, SDLK_RETURN);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"fruit\":\"banana\"") != nullptr,
+                    "T2B searchable Combobox filters to 'Banana' and Enter commits 'banana'");
+
+        // Re-open and type non-matching query -> shows localized "No results"
+        click_pt(s, cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        send_text(s, "zzz");
+        ok &= check(a11y_has("No results"),
+                    "T2B searchable Combobox displays 'No results' when filter matches 0 items");
+        inlay_surface_destroy(s);
+    }
+
+    // 6. <ColorPicker>: persistent Hue across #000000, editable hex input, keyboard arrows
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kCp[] = R"JS(
+export function render(st) {
+  return <Col padding={12}><ColorPicker id="cp1" value={st.col || '#00FF00'} onChange={c => { state.col = c; }} /></Col>;
+}
+)JS";
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"col\":\"#00FF00\"}")) &&
+                    inlay_surface_set_script(s, {kCp, uint32_t(sizeof(kCp) - 1u), true}),
+                    "T2B ColorPicker script loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t cp_id = find_surface_eid(nodes, cnt, view.id, "cp1");
+        const uint32_t sv_id = etch_id_index(cp_id, 0xC001u);
+        const uint32_t hue_id = etch_id_index(cp_id, 0xC002u);
+        const uint32_t hex_id = etch_id_index(cp_id, 0xC003u);
+
+        // Transition controlled value to #000000 (achromatic black), then raise V via ArrowUp on SV pad!
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"col\":\"#000000\"}")),
+                    "T2B ColorPicker set value to #000000");
+        step(s); step(s);
+        const auto sv_b = etch_element_bounds(sv_id);
+        click_pt(s, sv_b.x + sv_b.w * 0.9f, sv_b.y + sv_b.h * 0.99f); // focuses sv pad at bottom (S~0.9, V~0)
+        // Now focus SV pad and press ArrowUp twice -> V increases while green Hue (120°) is preserved!
+        (void)etch_perform_a11y_action(sv_id, ETCH_A11Y_ACT_FOCUS, 0, {}, ctx, nullptr);
+        step(s);
+        send_key(s, SDLK_UP);
+        send_key(s, SDLK_UP);
+        send_key(s, SDLK_RIGHT);
+        EtchStr js = inlay_surface_state_json(s);
+        auto hex2 = [](const char *p) noexcept -> unsigned {
+            auto d = [](char c) noexcept -> unsigned {
+                if (c >= '0' && c <= '9') return unsigned(c - '0');
+                if (c >= 'A' && c <= 'F') return unsigned(c - 'A' + 10);
+                if (c >= 'a' && c <= 'f') return unsigned(c - 'a' + 10);
+                return 0u;
+            };
+            return (d(p[0]) << 4) | d(p[1]);
+        };
+        unsigned r = 0u, g = 0u, b = 0u;
+        const char *hp = js.chars ? std::strstr(js.chars, "\"col\":\"#") : nullptr;
+        if (hp && std::strlen(hp) >= 14u) {
+            r = hex2(hp + 8);
+            g = hex2(hp + 10);
+            b = hex2(hp + 12);
+        }
+        ok &= check(hp != nullptr && g > r && g > b && g > 0u,
+                    "T2B ColorPicker preserves green Hue across #000000 and SV keyboard ArrowUp");
+
+        // Editable hex input: focus hex_id, select all, type "#0000FF", Enter -> emits "#0000FF"
+        const auto hex_b = etch_element_bounds(hex_id);
+        click_pt(s, hex_b.x + hex_b.w * 0.5f, hex_b.y + hex_b.h * 0.5f);
+        send_key(s, SDLK_A, SDL_KMOD_CTRL);
+        send_text(s, "#0000FF");
+        send_key(s, SDLK_RETURN);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"col\":\"#0000FF\"") != nullptr,
+                    "T2B ColorPicker editable hex input commits #0000FF");
+
+        // Hue slider bar keyboard ArrowRight shifts hue away from pure blue #0000FF
+        const auto hue_b = etch_element_bounds(hue_id);
+        click_pt(s, hue_b.x + hue_b.w * 0.666f, hue_b.y + hue_b.h * 0.5f);
+        (void)etch_perform_a11y_action(hue_id, ETCH_A11Y_ACT_FOCUS, 0, {}, ctx, nullptr);
+        step(s);
+        const EtchStr before_hue = inlay_surface_state_json(s);
+        char prev_col[16] = {};
+        if (const char *p = before_hue.chars ? std::strstr(before_hue.chars, "\"col\":\"#") : nullptr) {
+            std::snprintf(prev_col, sizeof(prev_col), "%.7s", p + 7);
+        }
+        send_key(s, SDLK_RIGHT);
+        send_key(s, SDLK_RIGHT);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && prev_col[0] && std::strstr(js.chars, prev_col) == nullptr,
+                    "T2B ColorPicker Hue slider ArrowRight updates color");
+        inlay_surface_destroy(s);
+    }
+
+    // 7. <NavigationStack>: no safe.top double-pad inside <SafeArea>, prev_screen drawn during swipe, RTL edge swipe
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        const EtchSafeAreaInsets safe = {30.f, 0.f, 0.f, 0.f};
+        etch_set_window_safe_area_override(ctx, &safe, nullptr);
+        static const char kNav[] = R"JS(
+export function render(st) {
+  return (
+    <Col width={360} height={440}>
+      <SafeArea edges="top" width={360} height={180}>
+        <NavigationStack id="nav_safe" title="Inside" activeIndex={1} width={360} height={150}
+          onBack={() => { state.safeBack = (state.safeBack || 0) + 1; }}>
+          <Box id="nav_scr0" width={360} height={80}><Text>PrevScreen</Text></Box>
+          <Box id="nav_scr1" width={360} height={80}><Text>CurScreen</Text></Box>
+        </NavigationStack>
+      </SafeArea>
+      <NavigationStack id="nav_raw" title="Outside" activeIndex={0} width={360} height={100}>
+        <Box width={360} height={40}><Text>Raw</Text></Box>
+      </NavigationStack>
+      <Box dir="rtl" width={360} height={140}>
+        <NavigationStack id="nav_rtl" title="RTL" activeIndex={1} width={360} height={140}
+          onBack={() => { state.rtlBack = (state.rtlBack || 0) + 1; }}>
+          <Box id="rtl_s0" width={360} height={80}><Text>RTL0</Text></Box>
+          <Box id="rtl_s1" width={360} height={80}><Text>RTL1</Text></Box>
+        </NavigationStack>
+      </Box>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kNav, uint32_t(sizeof(kNav) - 1u), true}),
+                    "T2B NavigationStack parity script loads");
+        for (int i = 0; i < 6; ++i) step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t safe_nav_id = find_surface_eid(nodes, cnt, view.id, "nav_safe");
+        const uint32_t raw_nav_id = find_surface_eid(nodes, cnt, view.id, "nav_raw");
+        const auto h_safe = etch_element_bounds(etch_id_index(safe_nav_id, etch_id("mobile-header")));
+        const auto h_raw = etch_element_bounds(etch_id_index(raw_nav_id, etch_id("mobile-header")));
+        ok &= check(h_safe.h <= 52.f && h_raw.h >= 77.f,
+                    "T2B NavigationStack skips safe.top padding inside <SafeArea> and keeps it outside");
+
+        // Touch drag on nav_safe -> prev_screen (nav_scr0) is rendered underneath while swiping!
+        frame.pointer_pos = etch_frame_desc_default().pointer_pos;
+        frame.pointer_down = false;
+        const auto nb = etch_element_bounds(etch_id_index(safe_nav_id, etch_id("mobile-screen")));
+        touch_ev(SDL_EVENT_FINGER_DOWN, nb.x + 6.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        touch_ev(SDL_EVENT_FINGER_MOTION, nb.x + 64.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        const auto scr0_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "nav_scr0"));
+        ok &= check(scr0_b.w > 100.f && scr0_b.h > 20.f,
+                    "T2B NavigationStack renders previous screen underneath during back swipe");
+        touch_ev(SDL_EVENT_FINGER_UP, nb.x + 64.f, nb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+
+        // RTL right-edge leftward swipe triggers onBack!
+        const uint32_t rtl_nav_id = find_surface_eid(nodes, cnt, view.id, "nav_rtl");
+        const auto rb = etch_element_bounds(etch_id_index(rtl_nav_id, etch_id("mobile-screen")));
+        touch_ev(SDL_EVENT_FINGER_DOWN, rb.x + rb.w - 6.f, rb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        touch_ev(SDL_EVENT_FINGER_MOTION, rb.x + rb.w - 130.f, rb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        touch_ev(SDL_EVENT_FINGER_UP, rb.x + rb.w - 130.f, rb.y + 20.f, view.width_px, view.height_px);
+        step(s);
+        step(s);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"rtlBack\":1") != nullptr,
+                    "T2B NavigationStack supports right-edge leftward swipe in RTL");
+        const EtchSafeAreaInsets zero_safe = {};
+        etch_set_window_safe_area_override(ctx, &zero_safe, nullptr);
+        inlay_surface_destroy(s);
+    }
+
+    // 8. <Swipeable>: clickable revealed action tray + vertical scroll-axis lock
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        static const char kSwp[] = R"JS(
+export function render() {
+  return (
+    <Col padding={12} gap={12}>
+      <Swipeable id="sw_tray" width={300} snapPoints={[0, -96]} rightLabel="Delete"
+        onSwipeLeft={() => { state.deleted = (state.deleted || 0) + 1; }}>
+        <Box width={300} height={44} bg="#222222"><Text>Row 1</Text></Box>
+      </Swipeable>
+      <Swipeable id="sw_lock" width={300} threshold={40}
+        onSwipeLeft={() => { state.lockedSwiped = (state.lockedSwiped || 0) + 1; }}>
+        <Box width={300} height={44} bg="#222222"><Text>Row 2</Text></Box>
+      </Swipeable>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kSwp, uint32_t(sizeof(kSwp) - 1u), true}),
+                    "T2B Swipeable parity script loads");
+        step(s); step(s);
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t sw_id = find_surface_eid(nodes, cnt, view.id, "sw_tray");
+        const auto sb = etch_element_bounds(sw_id);
+
+        // Drag left to reveal right tray and settle at snap point -96
+        frame.pointer_pos = {sb.x + 200.f, sb.y + 22.f};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_pos = {sb.x + 100.f, sb.y + 22.f}; step(s);
+        frame.pointer_down = false; step(s);
+        for (int i = 0; i < 30; ++i) step(s);
+
+        // Click revealed right tray area (far right of Swipeable, exposed by -96px shift)
+        click_pt(s, sb.x + sb.w - 20.f, sb.y + 22.f);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"deleted\":1") != nullptr,
+                    "T2B Swipeable revealed action tray is clickable and fires onSwipeLeft");
+
+        // Scroll-axis lock: vertical motion locks out horizontal swipe!
+        const uint32_t swl_id = find_surface_eid(nodes, cnt, view.id, "sw_lock");
+        const auto lb = etch_element_bounds(swl_id);
+        frame.pointer_pos = {lb.x + 200.f, lb.y + 22.f};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_pos = {lb.x + 201.f, lb.y + 46.f}; step(s); // vertical dy=+24 -> locks out horizontal swipe
+        frame.pointer_pos = {lb.x + 110.f, lb.y + 46.f}; step(s); // subsequent horizontal drag ignored
+        frame.pointer_down = false; step(s);
+        step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(!js.chars || std::strstr(js.chars, "\"lockedSwiped\"") == nullptr,
+                    "T2B Swipeable locks out horizontal swipe when vertical scroll motion dominates");
+        inlay_surface_destroy(s);
+    }
+
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -7858,6 +8645,7 @@ int main(int argc, char **argv) {
     ok &= test_elastic_pools_and_parity(context);
     ok &= test_passive_children_icons_and_bubbling(context, functional_desc);
     ok &= test_i18n_rtl_json_fonts_a11y(context);
+    ok &= test_tier2b_production_hardening(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

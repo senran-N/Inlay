@@ -2438,14 +2438,36 @@ bool inlay_ui_parse_radio_group_widget(InlaySurface* s, JSValueConst props, bool
     RadioGroupSpec spec = {};
     spec.on_change_handler = INLAY_UI_NONE;
     if (has_props) {
-        spec.value = inlay_ui_string_slice_prop(s, props, "value");
+        {
+            const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
+            if (!JS_IsUndefined(vv) && !JS_IsNull(vv)) {
+                spec.has_value = true;
+                spec.value = inlay_ui_copy_text_slice(s, vv);
+            }
+            JS_FreeValue(s->js, vv);
+        }
         if (JS_HasException(s->js)) return false;
-        peek_str_prop(s, props, "direction", [&](const char* ch, size_t n) noexcept {
+        {
+            const JSValue dv = JS_GetPropertyStr(s->js, props, "defaultValue");
+            if (!JS_IsUndefined(dv) && !JS_IsNull(dv)) {
+                spec.has_default_value = true;
+                spec.default_value = inlay_ui_copy_text_slice(s, dv);
+            }
+            JS_FreeValue(s->js, dv);
+        }
+        if (JS_HasException(s->js)) return false;
+        spec.field_name = inlay_ui_string_slice_prop(s, props, "name");
+        if (JS_HasException(s->js)) return false;
+        spec.required = inlay_ui_bool_prop(s, props, "required");
+        auto dir_cb = [&](const char* ch, size_t n) noexcept {
             if (inlay_ui_str_eq(ch, n, "row") || inlay_ui_str_eq(ch, n, "horizontal")) {
                 spec.horizontal = true; return true;
             }
             return false;
-        });
+        };
+        if (!peek_str_prop(s, props, "direction", dir_cb)) {
+            peek_str_prop(s, props, "orientation", dir_cb);
+        }
         const JSValue items_v = JS_GetPropertyStr(s->js, props, "items");
         const bool ok_items = parse_choice_items(s, items_v, &spec.item_off, &spec.item_cnt);
         JS_FreeValue(s->js, items_v);
@@ -2519,6 +2541,11 @@ bool inlay_ui_parse_color_picker_widget(InlaySurface* s, JSValueConst props, boo
             spec.value = cr.rgba;
             spec.has_value = true;
         }
+        ColorRef dcr = {};
+        if (!spec.has_value && parse_color_prop(s, props, "defaultValue", &dcr) && dcr.set && dcr.token == TokNone) {
+            spec.default_value = dcr.rgba;
+            spec.has_default_value = true;
+        }
         const JSValue pre_v = JS_GetPropertyStr(s->js, props, "presets");
         if (JS_IsArray(pre_v)) {
             uint32_t plen = 0u;
@@ -2567,7 +2594,16 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
                              const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
     if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.radio_group_spec_count) return;
     const RadioGroupSpec& spec = s->tree.radio_group_specs[st.ext_idx];
-    const EtchStr cur_val = inlay_ui_slice(s, spec.value);
+    UncontrolledControlSlot* rg_us = spec.has_value ? nullptr : inlay_ui_find_or_add_uncontrolled(s, id);
+    if (rg_us && !rg_us->initialized) {
+        rg_us->initialized = true;
+        if (spec.has_default_value) {
+            inlay_ui_uncontrolled_set_str(rg_us, inlay_ui_slice(s, spec.default_value));
+        }
+    }
+    EtchStr cur_val = spec.has_value
+        ? inlay_ui_slice(s, spec.value)
+        : (rg_us && rg_us->str_val ? EtchStr{rg_us->str_val, rg_us->str_len, false} : EtchStr{});
     const float font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.5f;
 
     auto wrap = etch_box_desc_default();
@@ -2579,6 +2615,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
     wrap.axis = spec.horizontal ? ETCH_AXIS_ROW : ETCH_AXIS_COL;
     etch_begin_box(&wrap);
 
+    uint32_t first_rid = id;
     for (uint32_t i = 0u; i < spec.item_cnt; ++i) {
         const ChoiceItemSpec& item = s->tree.choice_items[spec.item_off + i];
         const EtchStr iv = inlay_ui_slice(s, item.value);
@@ -2587,6 +2624,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
                               (!cur_val.length || std::memcmp(cur_val.chars, iv.chars, cur_val.length) == 0);
         const bool dis = item.disabled || ((st.flags & NfDisabled) != 0u);
         const uint32_t rid = etch_id_index(id, 0xA100u + i);
+        if (i == 0u) first_rid = rid;
 
         auto row = etch_box_desc_default();
         row.id = rid;
@@ -2643,14 +2681,30 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
 
         if (!dis) {
             if (etch_hovered(rid)) etch_set_cursor(ETCH_CURSOR_HAND);
-            if (is_activated(rid) && !selected && has_event(spec.on_change_action, spec.on_change_handler)) {
-                auto jb = frame_json_begin(s->etch, frame_json_cap(iv.length, 8u));
-                frame_json_quoted(jb, iv);
-                queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, frame_json_finish(jb), true);
+            if (is_activated(rid) && !selected) {
+                if (rg_us) {
+                    inlay_ui_uncontrolled_set_str(rg_us, iv);
+                    cur_val = rg_us->str_val ? EtchStr{rg_us->str_val, rg_us->str_len, false} : EtchStr{};
+                    etch_request_redraw(s->etch);
+                }
+                if (has_event(spec.on_change_action, spec.on_change_handler)) {
+                    auto jb = frame_json_begin(s->etch, frame_json_cap(iv.length, 8u));
+                    frame_json_quoted(jb, iv);
+                    queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, frame_json_finish(jb), true);
+                }
             }
         }
     }
     etch_end_box();
+
+    if (inlay_ui_ext(s)->active_form && spec.field_name.len > 0u) {
+        const bool valid = !spec.required || cur_val.length > 0u;
+        const EtchStr err = valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
+        (void)inlay_ui_form_push_field(s, inlay_ui_ext(s)->active_form, {
+            first_rid, inlay_ui_frame_text(s, inlay_ui_slice(s, spec.field_name)),
+            inlay_ui_frame_text(s, cur_val), err, valid, false
+        });
+    }
 }
 
 void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
@@ -2744,6 +2798,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
                               const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
     if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.color_picker_spec_count) return;
     const ColorPickerSpec& spec = s->tree.color_picker_specs[st.ext_idx];
+    auto rgb_eq = [](EtchColor a, EtchColor b) noexcept { return a.r == b.r && a.g == b.g && a.b == b.b; };
 
     ColorPickerSlot* cslot = nullptr;
     for (uint32_t i = 0u; i < s->color_picker_state_count; ++i) {
@@ -2751,13 +2806,29 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     }
     if (!cslot && inlay_grow_pod(s->color_picker_states, s->color_picker_state_cap, s->color_picker_state_count + 1u, 4u, 32u)) {
         cslot = &s->color_picker_states[s->color_picker_state_count++];
-        *cslot = {id, 217.f, 0.76f, 0.96f, false, s->frame_counter};
+        *cslot = {};
+        cslot->element_id = id;
+        cslot->h = 217.f;
+        cslot->s = 0.76f;
+        cslot->v = 0.96f;
+        cslot->last_used_frame = s->frame_counter;
     }
     if (cslot) {
         cslot->last_used_frame = s->frame_counter;
-        if (!cslot->initialized || spec.has_value) {
-            rgb_to_hsv(spec.value, &cslot->h, &cslot->s, &cslot->v);
+        const bool need_init = !cslot->initialized;
+        const bool prop_changed = spec.has_value && (!cslot->has_last_prop || !rgb_eq(spec.value, cslot->last_prop_rgb));
+        if (need_init || prop_changed) {
+            const EtchColor src_col = spec.has_value ? spec.value
+                                    : (spec.has_default_value ? spec.default_value : spec.value);
+            float nh = cslot->h, ns = cslot->s, nv = cslot->v;
+            rgb_to_hsv(src_col, &nh, &ns, &nv);
+            if (need_init || (ns > 0.001f && nv > 0.001f)) cslot->h = nh;
+            cslot->s = ns;
+            cslot->v = nv;
             cslot->initialized = true;
+            cslot->last_prop_rgb = src_col;
+            cslot->has_last_prop = true;
+            cslot->hex_dirty = false;
         }
     }
     float cur_h = cslot ? cslot->h : 217.f;
@@ -2820,6 +2891,11 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
             cur_v = std::fmin(1.f, std::fmax(0.f, 1.f - (p.y - b.y) / b.h));
             changed = true;
         }
+    } else if (etch_focused(sv_id)) {
+        if (etch_key_pressed(SDLK_LEFT, true))  { cur_s = std::fmax(0.f, cur_s - 0.05f); changed = true; }
+        if (etch_key_pressed(SDLK_RIGHT, true)) { cur_s = std::fmin(1.f, cur_s + 0.05f); changed = true; }
+        if (etch_key_pressed(SDLK_UP, true))    { cur_v = std::fmin(1.f, cur_v + 0.05f); changed = true; }
+        if (etch_key_pressed(SDLK_DOWN, true))  { cur_v = std::fmax(0.f, cur_v - 0.05f); changed = true; }
     }
 
     // 2. Hue Slider Bar
@@ -2863,6 +2939,9 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
             cur_h = std::fmin(359.9f, std::fmax(0.f, ((p.x - b.x) / b.w) * 360.f));
             changed = true;
         }
+    } else if (etch_focused(hue_id)) {
+        if (etch_key_pressed(SDLK_LEFT, true))  { cur_h = std::fmod(cur_h + 355.f, 360.f); changed = true; }
+        if (etch_key_pressed(SDLK_RIGHT, true)) { cur_h = std::fmod(cur_h + 5.f, 360.f); changed = true; }
     }
 
     // 3. Preset Swatches
@@ -2887,16 +2966,25 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
         etch_box(&sw);
         if (etch_hovered(sw_id)) etch_set_cursor(ETCH_CURSOR_HAND);
         if (is_activated(sw_id)) {
-            rgb_to_hsv(spec.presets[pi], &cur_h, &cur_s, &cur_v);
+            float nh = cur_h, ns = cur_s, nv = cur_v;
+            rgb_to_hsv(spec.presets[pi], &nh, &ns, &nv);
+            if (ns > 0.001f && nv > 0.001f) cur_h = nh;
+            cur_s = ns;
+            cur_v = nv;
             changed = true;
         }
     }
     etch_end_box();
 
-    // 4. Preview + Hex Readout
-    const EtchColor final_col = hsv_to_rgb(cur_h, cur_s, cur_v);
-    char hex_buf[16];
-    std::snprintf(hex_buf, sizeof(hex_buf), "#%02X%02X%02X", final_col.r, final_col.g, final_col.b);
+    // 4. Preview + Editable Hex Input
+    const EtchColor pre_col = hsv_to_rgb(cur_h, cur_s, cur_v);
+    const uint32_t hex_id = etch_id_index(id, 0xC003u);
+    char fallback_hex[16] = {};
+    char* hex_buf = cslot ? cslot->hex_edit : fallback_hex;
+    if (!cslot || changed || !etch_focused(hex_id) || !cslot->hex_dirty) {
+        std::snprintf(hex_buf, 16u, "#%02X%02X%02X", pre_col.r, pre_col.g, pre_col.b);
+        if (cslot) cslot->hex_dirty = false;
+    }
     auto foot = etch_box_desc_default();
     foot.axis = ETCH_AXIS_ROW;
     foot.width = etch_sizing_fixed(pad_w);
@@ -2908,21 +2996,65 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     prev.width = etch_sizing_fixed(22.f);
     prev.height = etch_sizing_fixed(22.f);
     prev.radius = etch_corners_all(5.f);
-    prev.background = final_col;
+    prev.background = pre_col;
     prev.border_width = 1.f;
     prev.border_color = theme.border_subtle;
     etch_box(&prev);
-    auto htd = etch_text_desc_default();
-    htd.font_id = uint16_t(ETCH_FONT_MONO);
-    htd.font_size_px = 12.f;
-    htd.color = theme.text_primary;
-    etch_text(inlay_ui_frame_text(s, {hex_buf, 7u, false}), &htd);
+    auto hi = etch_text_input_desc_default();
+    hi.id = hex_id;
+    hi.buffer = hex_buf;
+    hi.capacity = 16u;
+    hi.font_id = uint16_t(ETCH_FONT_MONO);
+    hi.font_size_px = 12.f;
+    hi.width = etch_sizing_grow(0.f, 0.f);
+    hi.height = etch_sizing_fixed(26.f);
+    hi.submit_on_enter = true;
+    const auto hedit = etch_text_input(&hi);
+    if (hedit.changed || hedit.submitted) {
+        if (cslot) cslot->hex_dirty = true;
+        const char* hp = hex_buf;
+        uint32_t hl = hedit.byte_length;
+        if (hl == 7u && hp[0] == '#') { ++hp; hl = 6u; }
+        if (hl == 6u) {
+            int d[6] = {};
+            bool all_hex = true;
+            for (int k = 0; k < 6; ++k) {
+                d[k] = inlay_hex_digit(hp[k]);
+                if (d[k] < 0) { all_hex = false; break; }
+            }
+            if (all_hex) {
+                const EtchColor parsed = etch_rgba8(
+                    static_cast<uint8_t>((d[0] << 4) | d[1]),
+                    static_cast<uint8_t>((d[2] << 4) | d[3]),
+                    static_cast<uint8_t>((d[4] << 4) | d[5]), 255u);
+                float nh = cur_h, ns = cur_s, nv = cur_v;
+                rgb_to_hsv(parsed, &nh, &ns, &nv);
+                if (ns > 0.001f && nv > 0.001f) cur_h = nh;
+                cur_s = ns;
+                cur_v = nv;
+                changed = true;
+            }
+        }
+    }
     etch_end_box();
 
     etch_end_box();
 
     if (changed) {
-        if (cslot) { cslot->h = cur_h; cslot->s = cur_s; cslot->v = cur_v; }
+        const EtchColor final_col = hsv_to_rgb(cur_h, cur_s, cur_v);
+        if (cslot) {
+            cslot->h = cur_h;
+            cslot->s = cur_s;
+            cslot->v = cur_v;
+            cslot->last_prop_rgb = final_col;
+            cslot->has_last_prop = true;
+            if (!etch_focused(hex_id)) {
+                std::snprintf(cslot->hex_edit, sizeof(cslot->hex_edit), "#%02X%02X%02X",
+                              final_col.r, final_col.g, final_col.b);
+                cslot->hex_dirty = false;
+            }
+        }
+        etch_request_redraw(s->etch);
         if (has_event(spec.on_change_action, spec.on_change_handler)) {
             char payload[16];
             std::snprintf(payload, sizeof(payload), "\"#%02X%02X%02X\"", final_col.r, final_col.g, final_col.b);

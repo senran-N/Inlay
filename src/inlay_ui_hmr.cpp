@@ -1016,33 +1016,46 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "globalThis.__inlay_stk=[];globalThis.__inlay_has_hm=false;"
         "globalThis.__inlay_seen=Object.create(null);globalThis.__inlay_fx=[];globalThis.__inlay_dirty=false;"
         "globalThis.__inlay_begin=()=>{globalThis.__inlay_dirty=false;globalThis.__inlay_seen=Object.create(null);"
-        "globalThis.__inlay_fx.length=0;globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null}];"
+        "globalThis.__inlay_stk=[{k:'__root',i:0,c:0,eb:'',ctx:null}];"
         "globalThis.__inlay_seen.__root=globalThis.__inlay_visit=1;};"
-        "globalThis.__inlay_commit=()=>{if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
+        "globalThis.__inlay_commit_unmount=()=>{if(globalThis.__inlay_has_hm){const hm=globalThis.__inlay_hm,seen=globalThis.__inlay_seen;"
         "let any=false;for(const k in hm){if(!seen[k]){const a=hm[k];for(let j=0;j<a.length;++j){"
-        "const sl=a[j];if(sl&&sl.__fx&&typeof sl.cl==='function'){try{sl.cl();}catch(_){}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
-        "globalThis.__inlay_has_hm=any;}const fx=globalThis.__inlay_fx;if(!fx.length)return;"
-        "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j){const r=fx[j];if(typeof r.cl==='function')r.cl();"
-        "const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}};"
+        "const sl=a[j];if(sl&&sl.__fx){sl.unmounted=true;if(typeof sl.cl==='function'){try{sl.cl();}catch(_){}}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
+        "globalThis.__inlay_has_hm=any;}return globalThis.__inlay_fx.length>0;};"
+        "globalThis.__inlay_flush_effects=()=>{const fx=globalThis.__inlay_fx;if(!fx.length)return;"
+        "globalThis.__inlay_fx=[];for(let j=0;j<fx.length;++j){const r=fx[j];r.queued=false;if(r.unmounted)continue;"
+        "if(typeof r.cl==='function')r.cl();const cl=r.fn();r.cl=typeof cl==='function'?cl:undefined;}};"
+        "globalThis.__inlay_commit=()=>{globalThis.__inlay_commit_unmount();globalThis.__inlay_flush_effects();};"
+        "globalThis.__inlay_resolve=function resolve(v){"
+        "if(v===null||v===undefined||typeof v!=='object')return v;"
+        "if(Array.isArray(v)){if(v.__resolved)return v;if(v.length>262144)throw new RangeError('UI children array exceeds limit');let chg=false;"
+        "for(let i=0;i<v.length;++i){const r=resolve(v[i]);if(r!==v[i]){if(!chg){v=v.slice();chg=true;}v[i]=r;}}return v;}"
+        "if(typeof v.__fn==='function'){const tag=v.__fn,stk=globalThis.__inlay_stk,"
+        "pf=stk.length?stk[stk.length-1]:{k:'__root',i:0,c:0,eb:'',ctx:null};"
+        "let nm=tag.name;if(!nm){nm=globalThis.__inlay_anon.get(tag);if(!nm){nm='Anon'+(++globalThis.__inlay_anon_id);globalThis.__inlay_anon.set(tag,nm);}}"
+        "const sk=pf.k+'/'+(v.key!==undefined?(nm+'#'+String(v.key)):(nm+'@'+(pf.c++)));"
+        "globalThis.__inlay_seen[sk]=++globalThis.__inlay_visit;"
+        "stk.push({k:sk,i:0,c:0,memo:pf.memo,eb:pf.eb||'',ctx:pf.ctx||null});"
+        "try{return resolve(tag(v.props));}finally{stk.pop();}}"
+        "const stk=globalThis.__inlay_stk,pf=stk.length?stk[stk.length-1]:null;"
+        "if(pf&&pf.eb&&typeof v.tag==='string'&&Object.isExtensible(v)&&!Object.hasOwn(v,'__ebKey'))"
+        "Object.defineProperty(v,'__ebKey',{value:pf.eb,configurable:true});"
+        "if(v.__resolved)return v;"
+        "const pr=v.props;if(pr&&typeof pr==='object'&&pr.actions&&typeof pr.actions==='object'){const ra=resolve(pr.actions);if(ra!==pr.actions)pr.actions=ra;}"
+        "const ch=v.children;if(ch!==undefined&&ch!==null&&typeof ch==='object'){const rch=resolve(ch);if(rch!==ch)v.children=rch;}"
+        "return v;};"
         "globalThis.__inlay_h_js=(tag,props,...children)=>{"
         "if(tag===globalThis.__frag)return children;"
         "if(tag===Math)tag='math';"
         "if(typeof tag==='function'){"
         "if(tag.__ui)return tag(props||{},...children);"
-        "const stk=globalThis.__inlay_stk,pf=stk.length?stk[stk.length-1]:{k:'__root',i:0,c:0,eb:'',ctx:null};"
-        "let nm=tag.name;if(!nm){nm=globalThis.__inlay_anon.get(tag);if(!nm){nm='Anon'+(++globalThis.__inlay_anon_id);globalThis.__inlay_anon.set(tag,nm);}}"
-        "const hk=props&&props.key!==undefined&&props.key!==null;"
-        "const sk=pf.k+'/'+(hk?(nm+'#'+String(props.key)):(nm+'@'+(pf.c++)));"
-        "globalThis.__inlay_seen[sk]=++globalThis.__inlay_visit;stk.push({k:sk,i:0,c:0,memo:pf.memo,eb:pf.eb||'',ctx:pf.ctx||null});"
         "const mp=children.length||!(props&&'children'in props)?Object.assign({},props,{children}):Object.assign({},props);"
-        "try{return tag(mp);}finally{stk.pop();}}"
-        "const stk=globalThis.__inlay_stk,pf=stk.length?stk[stk.length-1]:null;"
-        "const v={tag:tag==='switch'?'toggle':tag,props:props||{},children};"
-        "if(pf&&pf.eb)Object.defineProperty(v,'__ebKey',{value:pf.eb,configurable:true});"
-        "return v;};"
+        "const key=props&&props.key!==undefined&&props.key!==null?props.key:undefined;"
+        "return{__fn:tag,props:mp,key};}"
+        "return{tag:tag==='switch'?'toggle':tag,props:props||{},children};};"
         "globalThis.h=globalThis.__inlay_h_js;globalThis.__jsx=globalThis.__inlay_h_js;"
         "(()=>{"
-        "const isP=p=>!!(p&&typeof p==='object'&&!Array.isArray(p)&&typeof p.tag!=='string'),"
+        "const isP=p=>!!(p&&typeof p==='object'&&!Array.isArray(p)&&typeof p.tag!=='string'&&typeof p.__fn!=='function'),"
         "mk=f=>{f.__ui=true;return f;},"
         "m=t=>mk((p,...c)=>isP(p)?h(t,p,...c):((p===undefined||p===null)&&!c.length?h(t,{}):h(t,{},p,...c))),"
         "x=(t,k='text')=>mk((p,...c)=>typeof p==='string'?h(t,{[k]:p},...c):m(t)(p,...c));"
@@ -1118,18 +1131,20 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "return[a[i],v=>{const n=typeof v==='function'?v(a[i]):v;"
         "if(!Object.is(a[i],n)){saved[i]=a[i]=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}}];};"
         "G.useReducer=(reducer,initArg,init)=>{const[a,i]=slot();"
-        "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo;"
-        "if(i>=a.length){const st=typeof init==='function'?init(initArg):initArg;"
-        "const cell={s:st,r:reducer,d:null};"
-        "cell.d=act=>{const n=cell.r(cell.s,act);if(!Object.is(cell.s,n)){cell.s=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}};"
+        "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo,k=frame?frame.k:'__root';"
+        "let saved=hmrState[k];if(!saved)saved=hmrState[k]=Object.create(null);"
+        "if(i>=a.length){const seed=G.__inlay_hmr_seed&&G.__inlay_hmr_seed[k];"
+        "const st=seed&&i in seed?seed[i]:(typeof init==='function'?init(initArg):initArg);"
+        "saved[i]=st;const cell={s:st,r:reducer,d:null};"
+        "cell.d=act=>{const n=cell.r(cell.s,act);if(!Object.is(cell.s,n)){saved[i]=cell.s=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}};"
         "a[i]=cell;}else{a[i].r=reducer;}return[a[i].s,a[i].d];};"
         "G.useRef=init=>{const[a,i]=slot();if(i>=a.length)a[i]={current:init};return a[i];};"
         "G.useMemo=(fn,deps)=>{const[a,i]=slot();"
         "if(i>=a.length||!deps||!same(a[i].d,deps))a[i]={v:fn(),d:deps?deps.slice():null};return a[i].v;};"
         "G.useCallback=(fn,deps)=>G.useMemo(()=>fn,deps);"
         "G.useEffect=(fn,deps)=>{const[a,i]=slot();"
-        "if(i>=a.length){const r={__fx:1,d:deps?deps.slice():null,fn,cl:undefined};a[i]=r;G.__inlay_fx.push(r);}"
-        "else if(!deps||!same(a[i].d,deps)){a[i].d=deps?deps.slice():null;a[i].fn=fn;G.__inlay_fx.push(a[i]);}};"
+        "if(i>=a.length){const r={__fx:1,d:deps?deps.slice():null,fn,cl:undefined,queued:true,unmounted:false};a[i]=r;G.__inlay_fx.push(r);}"
+        "else if(!deps||!same(a[i].d,deps)){a[i].d=deps?deps.slice():null;a[i].fn=fn;a[i].unmounted=false;if(!a[i].queued){a[i].queued=true;G.__inlay_fx.push(a[i]);}}};"
         "let nextCtxId=1;"
         "G.provideContext=(ctx,value)=>{const stk=G.__inlay_stk,f=stk.length?stk[stk.length-1]:null;"
         "if(!f||!ctx||!ctx.__ctxId)return;"
@@ -1212,7 +1227,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     const scopes = [];
                     G.__inlay_collect = scopes;
                     try {
-                        cache.tree = G.h(component, props);
+                        cache.tree = G.__inlay_resolve(G.h(component, props));
                     } finally {
                         G.__inlay_collect = collect;
                         frame.memo = cache.parent;
@@ -1223,10 +1238,12 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     cache.props = props;
                     cache.component = component;
                     cache.rev = (cache.rev + 1) >>> 0;
-                    if (cache.tree && typeof cache.tree === 'object' && !Array.isArray(cache.tree) &&
-                        typeof cache.tree.tag === 'string' && Object.isExtensible(cache.tree)) {
-                        Object.defineProperty(cache.tree, '__memoKey', {value: cache.id, configurable: true});
-                        Object.defineProperty(cache.tree, '__memoRev', {value: cache.rev, configurable: true});
+                    if (cache.tree && typeof cache.tree === 'object' && Object.isExtensible(cache.tree)) {
+                        if (!Array.isArray(cache.tree) && typeof cache.tree.tag === 'string') {
+                            Object.defineProperty(cache.tree, '__memoKey', {value: cache.id, configurable: true});
+                            Object.defineProperty(cache.tree, '__memoRev', {value: cache.rev, configurable: true});
+                        }
+                        Object.defineProperty(cache.tree, '__resolved', {value: true, configurable: true});
                     }
                     return cache.tree;
                 }
@@ -1237,7 +1254,22 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                 const stk = G.__inlay_stk;
                 if (stk.length) stk[stk.length - 1].eb = p.ebKey;
                 G.__inlay_eb_push();
-                try { return p.render(); } finally { G.__inlay_eb_pop(); }
+                try {
+                    const raw = typeof p.render === 'function'
+                        ? p.render()
+                        : (typeof p.children === 'function'
+                            ? p.children()
+                            : (Array.isArray(p.children) && p.children.length === 1 && typeof p.children[0] === 'function'
+                                ? p.children[0]()
+                                : p.children));
+                    const out = G.__inlay_resolve(raw);
+                    if (out && typeof out === 'object' && Object.isExtensible(out) && !Object.hasOwn(out, '__resolved')) {
+                        Object.defineProperty(out, '__resolved', {value: true, configurable: true});
+                    }
+                    return out;
+                } finally {
+                    G.__inlay_eb_pop();
+                }
             }
             function Fallback(p) { return p.render(p.error, p.retry); }
             function ErrorBoundary(p) {
@@ -1252,8 +1284,9 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                 if (!state.failed) {
                     const visit = G.__inlay_visit, effects = G.__inlay_fx.length;
                     try {
-                        return G.h(Content, {render: p.render, ebKey});
+                        return G.__inlay_resolve(G.h(Content, {render: p.render, children: p.children, ebKey}));
                     } catch (error) {
+                        for (let j = effects; j < G.__inlay_fx.length; ++j) G.__inlay_fx[j].queued = false;
                         G.__inlay_fx.length = effects;
                         for (const key in G.__inlay_seen)
                             if (G.__inlay_seen[key] > visit) delete G.__inlay_seen[key];
@@ -1279,7 +1312,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                 return true;
             };
             G.ErrorBoundary = ErrorBoundary;
-            G.ui.errorBoundary = p => G.h(ErrorBoundary, p);
+            G.ui.errorBoundary = (p, ...c) => G.h(ErrorBoundary, p, ...c);
             G.ui.errorBoundary.__ui = true;
         })();
         )JS";
@@ -1832,6 +1865,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     live_ext->needs_container_rebuild = false;
     s->memo_reused_nodes += st->memo_reused_nodes;
     ++s->tree_revision;
+    if (live_ext->pending_effects) {
+        live_ext->pending_effects_tree_rev = s->tree_revision;
+    }
 
     s->loaded = true;
     s->stats.has_error = false;
@@ -1840,6 +1876,7 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     s->pending_state = false;
     s->state_dirty = false;
     live_ext->reload_error = false;
+    live_ext->runtime_error = false;
 
     if (bundle) {
         RegisteredModuleSet old = {live_ext->modules, live_ext->module_count, live_ext->module_cap};
@@ -1954,6 +1991,262 @@ static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModu
         }
     }
     return offset == size;
+}
+
+static bool extract_stack_location(const char* stack, char* out, size_t out_cap) noexcept {
+    if (!stack || !out || out_cap < 8u) return false;
+    char fallback[256] = {};
+    const char* p = stack;
+    while (*p) {
+        const char* line_start = p;
+        while (*p && *p != '\n' && *p != '\r') ++p;
+        const char* line_end = p;
+        while (*p == '\n' || *p == '\r') ++p;
+
+        while (line_start < line_end && (*line_start == ' ' || *line_start == '\t')) ++line_start;
+        if (size_t(line_end - line_start) >= 3u &&
+            line_start[0] == 'a' && line_start[1] == 't' && line_start[2] == ' ') {
+            line_start += 3;
+        }
+        while (line_start < line_end && (*line_start == ' ' || *line_start == '\t')) ++line_start;
+        while (line_end > line_start && (line_end[-1] == ' ' || line_end[-1] == '\t')) --line_end;
+        if (line_end <= line_start) continue;
+
+        const char* cand_start = line_start;
+        const char* cand_end = line_end;
+        if (cand_end[-1] == ')') {
+            const char* lp = cand_end - 1;
+            while (lp > cand_start && *lp != '(') --lp;
+            if (*lp == '(') {
+                cand_start = lp + 1;
+                cand_end = cand_end - 1;
+            }
+        }
+        const char* q = cand_end;
+        const char* col_end = q;
+        while (q > cand_start && q[-1] >= '0' && q[-1] <= '9') --q;
+        if (q == col_end || q <= cand_start || q[-1] != ':') continue;
+        --q;
+        const char* line_num_end = q;
+        while (q > cand_start && q[-1] >= '0' && q[-1] <= '9') --q;
+        if (q == line_num_end || q <= cand_start || q[-1] != ':') continue;
+        --q;
+        if (q <= cand_start) continue;
+
+        const size_t len = size_t(cand_end - cand_start);
+        const bool is_internal = (size_t(q - cand_start) == 7u && !std::memcmp(cand_start, "<inlay>", 7u));
+        if (!is_internal) {
+            const size_t take = len < out_cap - 1u ? len : out_cap - 1u;
+            std::memcpy(out, cand_start, take);
+            out[take] = '\0';
+            return true;
+        }
+        if (!fallback[0]) {
+            const size_t take = len < sizeof(fallback) - 1u ? len : sizeof(fallback) - 1u;
+            std::memcpy(fallback, cand_start, take);
+            fallback[take] = '\0';
+        }
+    }
+    if (fallback[0]) {
+        std::snprintf(out, out_cap, "%s", fallback);
+        return true;
+    }
+    return false;
+}
+
+static void format_js_error_value(JSContext* js, JSValueConst exc, char* out, size_t out_cap) noexcept {
+    if (!out || out_cap == 0u) return;
+    out[0] = '\0';
+    const char* message = JS_ToCString(js, exc);
+    if (!message) {
+        std::snprintf(out, out_cap, "Script allocation failed");
+        return;
+    }
+    bool wrote = false;
+    if (JS_IsError(exc) || (JS_IsObject(exc) && !JS_IsNull(exc))) {
+        const JSValue stack_v = JS_GetPropertyStr(js, exc, "stack");
+        if (!JS_IsUndefined(stack_v) && !JS_IsNull(stack_v) && !JS_IsException(stack_v)) {
+            const char* stack_str = JS_ToCString(js, stack_v);
+            if (stack_str) {
+                char loc[256] = {};
+                if (extract_stack_location(stack_str, loc, sizeof(loc)) &&
+                    std::strstr(message, loc) == nullptr) {
+                    std::snprintf(out, out_cap, "%s (%s)", message, loc);
+                    wrote = true;
+                }
+                JS_FreeCString(js, stack_str);
+            }
+        }
+        JS_FreeValue(js, stack_v);
+    }
+    if (!wrote) std::snprintf(out, out_cap, "%s", message);
+    JS_FreeCString(js, message);
+}
+
+void inlay_ui_clear_timers(InlaySurface* s) noexcept {
+    if (!s) return;
+    for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
+        auto& timer = s->timers[ti];
+        if (s->js) {
+            JS_FreeValue(s->js, timer.function);
+            JS_FreeValue(s->js, timer.args);
+        }
+        timer.function = JS_UNDEFINED;
+        timer.args = JS_UNDEFINED;
+        timer.due = 0.0;
+        timer.interval_ms = 0.0;
+        timer.id = 0u;
+        timer.is_raf = false;
+    }
+}
+
+void inlay_ui_clear_rejections(InlaySurface* s) noexcept {
+    if (!s) return;
+    if (s->js) {
+        for (uint32_t i = 0u; i < s->rejection_count; ++i) {
+            JS_FreeValue(s->js, s->rejections[i]);
+            JS_FreeValue(s->js, s->rejection_reasons[i]);
+        }
+    }
+    s->rejection_count = 0u;
+}
+
+void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueConst reason,
+                                bool handled, void* opaque) {
+    auto* s = static_cast<InlaySurface*>(opaque);
+    if (handled) {
+        for (uint32_t i = 0u; i < s->rejection_count; ++i) {
+            if (JS_IsStrictEqual(js, promise, s->rejections[i])) {
+                JS_FreeValue(js, s->rejections[i]);
+                JS_FreeValue(js, s->rejection_reasons[i]);
+                const uint32_t last = --s->rejection_count;
+                s->rejections[i] = s->rejections[last];
+                s->rejection_reasons[i] = s->rejection_reasons[last];
+                break;
+            }
+        }
+    } else if (s->rejection_count < 32u) {
+        const uint32_t idx = s->rejection_count++;
+        s->rejections[idx] = JS_DupValue(js, promise);
+        s->rejection_reasons[idx] = JS_DupValue(js, reason);
+    } else {
+        inlay_ui_record_error(s, "Too many unhandled Promise rejections");
+    }
+}
+
+void inlay_ui_throw_first_rejection(InlaySurface* s) {
+    if (!s || !s->js || s->rejection_count == 0u) return;
+    char reason_msg[960] = {};
+    format_js_error_value(s->js, s->rejection_reasons[0], reason_msg, sizeof(reason_msg));
+    inlay_ui_clear_rejections(s);
+    if (reason_msg[0]) {
+        JS_ThrowPlainError(s->js, "Unhandled Promise rejection: %s", reason_msg);
+    } else {
+        JS_ThrowPlainError(s->js, "Unhandled Promise rejection");
+    }
+}
+
+bool inlay_ui_finish_tick_ex(InlaySurface* s, uint64_t start, bool allow_nonfatal) {
+    if (s->deadline && SDL_GetPerformanceCounter() >= s->deadline) s->timed_out = true;
+    if (!s->timed_out && !JS_HasException(s->js) && s->rejection_count > 0u) {
+        inlay_ui_throw_first_rejection(s);
+    }
+    const bool failed = s->timed_out || JS_HasException(s->js) || s->stats.has_error;
+    if (failed) {
+        const JSValue exception = JS_GetException(s->js);
+        const bool is_uncatchable = !JS_IsNull(exception) && !JS_IsUndefined(exception) &&
+                                    JS_IsUncatchableError(exception);
+        char formatted[1024] = {};
+        if (s->timed_out) {
+            std::snprintf(formatted, sizeof(formatted), "Script exceeded its tick time limit");
+        } else if (!JS_IsUndefined(exception) && !JS_IsNull(exception)) {
+            format_js_error_value(s->js, exception, formatted, sizeof(formatted));
+        } else if (s->stats.has_error && s->error[0]) {
+            std::snprintf(formatted, sizeof(formatted), "%s", s->error);
+        } else {
+            std::snprintf(formatted, sizeof(formatted), "Script allocation failed");
+        }
+        JS_FreeValue(s->js, exception);
+        if (JS_HasException(s->js)) {
+            const JSValue nested = JS_GetException(s->js);
+            JS_FreeValue(s->js, nested);
+        }
+        inlay_ui_clear_rejections(s);
+
+        const bool isolate_nonfatal = allow_nonfatal && s->loaded && !s->timed_out &&
+                                      !is_uncatchable && !ext(s)->host_surface && !s->stats.has_error;
+        if (isolate_nonfatal) {
+            std::snprintf(s->error, sizeof(s->error), "%s", formatted);
+            ext(s)->runtime_error = true;
+            inlay_ui_emit_runtime_console_error(s, s->error);
+            etch_request_redraw(s->etch);
+        } else {
+            inlay_ui_record_error(s, formatted);
+            inlay_ui_clear_handlers(s);
+            inlay_ui_clear_timers(s);
+            s->state_dirty = false;
+            s->loaded = false;
+        }
+    }
+    s->deadline = 0u;
+    s->running = false;
+    const double elapsed_ms = double(SDL_GetPerformanceCounter() - start) * 1000.0 / s->frequency;
+    s->stats.last_tick_ms = elapsed_ms;
+    if (elapsed_ms > kSoftTickBudgetMs) {
+        ++s->stats.slow_ticks;
+    }
+    return !failed;
+}
+
+bool inlay_ui_finish_tick(InlaySurface* s, uint64_t start) {
+    return inlay_ui_finish_tick_ex(s, start, false);
+}
+
+JSValue inlay_ui_resolve_vnode(InlaySurface* s, JSValue tree) {
+    if (!s || !s->js || JS_IsException(tree) || !JS_IsObject(tree)) return tree;
+    const JSValue global = JS_GetGlobalObject(s->js);
+    const JSValue resolve_fn = JS_GetPropertyStr(s->js, global, "__inlay_resolve");
+    JSValue resolved = tree;
+    if (JS_IsFunction(s->js, resolve_fn)) {
+        JSValue arg = tree;
+        resolved = JS_Call(s->js, resolve_fn, global, 1, &arg);
+        JS_FreeValue(s->js, tree);
+    }
+    JS_FreeValue(s->js, resolve_fn);
+    JS_FreeValue(s->js, global);
+    return resolved;
+}
+
+void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global) {
+    if (!s || !s->js || !ext(s)->pending_effects || JS_HasException(s->js)) return;
+    ext(s)->pending_effects = false;
+    const JSValue flush_fn = JS_GetPropertyStr(s->js, global, "__inlay_flush_effects");
+    if (JS_IsFunction(s->js, flush_fn)) {
+        const JSValue fr = JS_Call(s->js, flush_fn, global, 0, nullptr);
+        JS_FreeValue(s->js, fr);
+    }
+    JS_FreeValue(s->js, flush_fn);
+}
+
+bool inlay_ui_run_post_layout_effects(InlaySurface* s) {
+    if (!s || !s->js || !s->loaded || s->stats.has_error) return true;
+    auto* stg = ext(s);
+    if (!stg->pending_effects || stg->drawn_tree_rev < stg->pending_effects_tree_rev) return true;
+    const uint64_t start = SDL_GetPerformanceCounter();
+    inlay_ui_begin_tick(s, 1.0);
+    const JSValue global = JS_GetGlobalObject(s->js);
+    inlay_ui_flush_pending_effects(s, global);
+    const bool jobs = !JS_HasException(s->js) && JS_IsJobPending(s->runtime);
+    const bool dirty = !JS_HasException(s->js) && inlay_ui_bool_prop(s, global, "__inlay_dirty");
+    JS_FreeValue(s->js, global);
+    if (!JS_HasException(s->js) && (jobs || dirty)) {
+        inlay_ui_rebuild(s, false);
+    } else if (!JS_HasException(s->js)) {
+        s->state_dirty = true;
+    }
+    const bool ok = inlay_ui_finish_tick_ex(s, start, true);
+    etch_request_redraw(s->etch);
+    return ok;
 }
 
 extern "C" {

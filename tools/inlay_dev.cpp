@@ -642,6 +642,18 @@ bool storage_hook_remove(EtchStr key, void* user) {
     return true;
 }
 
+uint32_t storage_hook_keys(EtchStr* out_keys, uint32_t max_keys, void* user) {
+    const auto* ds = static_cast<const DiskStorage*>(user);
+    if (!ds) return 0u;
+    if (out_keys && max_keys > 0u) {
+        const uint32_t n = ds->count < max_keys ? ds->count : max_keys;
+        for (uint32_t i = 0u; i < n; ++i) {
+            out_keys[i] = {ds->entries[i].key, ds->entries[i].key_len, true};
+        }
+    }
+    return ds->count;
+}
+
 // ============================================================================
 // Scaffolded Project Templates & Built-in Playground
 // ============================================================================
@@ -1774,6 +1786,7 @@ struct DevHost {
     SDL_Window* window;
     InlaySurface* surface;
     InlayDoc* doc;
+    InlayImageLoader* image_loader;
     EtchTextBuffer* editor_buf;
 
     DiskStorage storage;
@@ -3080,6 +3093,9 @@ void build_dev_frame(DevHost* host) noexcept {
     }
 
     // Full-bleed reactive surface (width_px = 0, height_px = 0 -> etch_sizing_grow)
+    if (host->image_loader && inlay_image_loader_poll(host->image_loader, 4u) > 0u) {
+        etch::request_redraw(host->ctx);
+    }
     if (host->surface) {
         InlaySurfaceViewDesc vd = inlay_surface_view_desc_default();
         vd.id = id("inlay-dev-surface");
@@ -3148,6 +3164,9 @@ bool handle_host_sdl_event(DevHost* host, const SDL_Event& ev, bool* out_running
 // ============================================================================
 // Host Lifecycle Helpers
 // ============================================================================
+
+bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept;
+bool dev_image_resolver(EtchStr alt, EtchStr src, InlayImageResult* out, void* user_data);
 
 struct HostOptions {
     const char* target_arg;
@@ -3218,10 +3237,11 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     InlaySurfaceDesc sdesc = inlay_surface_desc_default();
     host->surface = inlay_surface_create(c_ctx, &sdesc);
     host->doc = inlay_doc_create(c_ctx, nullptr);
+    host->image_loader = inlay_image_loader_create(c_ctx, nullptr);
     host->editor_buf = etch_create_text_buffer(
         {kDefaultEditorCode, static_cast<uint32_t>(sizeof(kDefaultEditorCode) - 1u), true}, 4096u);
 
-    if (!host->surface || !host->doc || !host->editor_buf) {
+    if (!host->surface || !host->doc || !host->image_loader || !host->editor_buf) {
         std::fprintf(stderr, "inlay-dev: failed to allocate surface/doc/editor resources\n");
         return false;
     }
@@ -3232,6 +3252,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
 
     bind_default_host_surface_api(host->surface, host->doc, host->editor_buf, host);
     inlay_surface_set_console_callback(host->surface, on_surface_console, host);
+    inlay_surface_set_image_resolver(host->surface, dev_image_resolver, host);
 
     // Wire localStorage: disk-backed for interactive local projects, in-memory for --demo / --headless.
     if (host->watch_disk && !host->headless) {
@@ -3239,8 +3260,8 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
         (void)join_path(host->watcher.project_root, ".inlay", host->storage.dir_path, sizeof(host->storage.dir_path));
         (void)join_path(host->storage.dir_path, "storage.json", host->storage.file_path, sizeof(host->storage.file_path));
         disk_storage_load(&host->storage);
-        inlay_surface_set_storage_hooks(host->surface, storage_hook_get, storage_hook_set,
-                                        storage_hook_remove, &host->storage);
+        inlay_surface_set_storage_hooks_ex(host->surface, storage_hook_get, storage_hook_set,
+                                           storage_hook_remove, storage_hook_keys, &host->storage);
     }
 
     // Automatic .d.ts sync on disk project launch (unless --no-types).
@@ -3264,15 +3285,68 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     return true;
 }
 
+bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept {
+    if (!root || !root[0] || !src.chars || src.length == 0u || !out || cap < 4u) return false;
+    if (src.length >= cap || std::memchr(src.chars, '\0', src.length) != nullptr) return false;
+    // Reject absolute paths, drive prefixes, and URL schemes.
+    if (src.chars[0] == '/' || src.chars[0] == '\\') return false;
+    for (uint32_t i = 0u; i < src.length; ++i) {
+        if (src.chars[i] == ':') return false;
+    }
+    char rel[kPathCap] = {};
+    size_t rw = 0u;
+    uint32_t i = 0u;
+    while (i < src.length) {
+        while (i < src.length && (src.chars[i] == '/' || src.chars[i] == '\\')) ++i;
+        const uint32_t seg_start = i;
+        while (i < src.length && src.chars[i] != '/' && src.chars[i] != '\\') ++i;
+        const uint32_t seg_len = i - seg_start;
+        if (seg_len == 0u || (seg_len == 1u && src.chars[seg_start] == '.')) continue;
+        if (seg_len == 2u && src.chars[seg_start] == '.' && src.chars[seg_start + 1u] == '.') return false;
+        if (rw > 0u) {
+            if (rw + 1u >= sizeof(rel)) return false;
+            rel[rw++] = '/';
+        }
+        if (rw + seg_len >= sizeof(rel)) return false;
+        std::memcpy(rel + rw, src.chars + seg_start, seg_len);
+        rw += seg_len;
+    }
+    if (rw == 0u) return false;
+    rel[rw] = '\0';
+    return join_path(root, rel, out, cap);
+}
+
+bool dev_image_resolver(EtchStr, EtchStr src, InlayImageResult* out, void* user_data) {
+    auto* host = static_cast<DevHost*>(user_data);
+    if (!host || !host->image_loader || !host->watcher.project_root[0]) return false;
+    char resolved[kPathCap] = {};
+    if (!dev_resolve_safe_image_path(host->watcher.project_root, src, resolved, sizeof(resolved))) {
+        return false;
+    }
+    const InlayImageLoadStatus st = inlay_image_loader_status(host->image_loader, src);
+    if (st == INLAY_IMAGE_STATUS_IDLE) {
+        (void)inlay_image_loader_request_file(host->image_loader, src, resolved, true);
+        if (host->ctx) etch::request_redraw(host->ctx);
+    } else if (st == INLAY_IMAGE_STATUS_LOADING) {
+        if (host->ctx) etch::request_redraw(host->ctx);
+    }
+    return inlay_image_loader_resolve(src, out, host->image_loader);
+}
+
 void shutdown_host(DevHost* host) noexcept {
     if (!host) return;
     if (host->surface) {
-        inlay_surface_set_storage_hooks(host->surface, nullptr, nullptr, nullptr, nullptr);
+        inlay_surface_set_image_resolver(host->surface, nullptr, nullptr);
+        inlay_surface_set_storage_hooks_ex(host->surface, nullptr, nullptr, nullptr, nullptr, nullptr);
         inlay_surface_set_console_callback(host->surface, nullptr, nullptr);
         inlay_surface_bind_text_buffer(host->surface, ETCH_STR_LIT("editor"), nullptr);
         inlay_surface_bind_document(host->surface, ETCH_STR_LIT("doc"), nullptr);
         inlay_surface_destroy(host->surface);
         host->surface = nullptr;
+    }
+    if (host->image_loader) {
+        inlay_image_loader_destroy(host->image_loader);
+        host->image_loader = nullptr;
     }
     if (host->doc) {
         inlay_doc_destroy(host->doc);
@@ -3368,6 +3442,10 @@ int run_host(const HostOptions& opts) noexcept {
             } else {
                 (void)load_builtin_playground(&host);
             }
+        }
+
+        if (host.image_loader && inlay_image_loader_poll(host.image_loader, 4u) > 0u) {
+            etch::request_redraw(host.ctx);
         }
 
         if (inlay_surface_next_timer_ms(host.surface) == 0) {
@@ -3699,6 +3777,71 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             }
         }
         ok &= test_check(!saw_tsconfig, "root tsconfig.json excluded from script module catalog");
+    }
+
+    // 6. InlayImageLoader path-safety & asset loading + DiskStorage key enumeration.
+    {
+        char out_p[kPathCap] = {};
+        ok &= test_check(
+            !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("../secret.png"), out_p, sizeof(out_p)) &&
+            !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/../../escape.png"), out_p, sizeof(out_p)) &&
+            !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("/abs/path.png"), out_p, sizeof(out_p)) &&
+            !dev_resolve_safe_image_path(dir, ETCH_STR_LIT("C:\\windows\\win.ini"), out_p, sizeof(out_p)) &&
+            dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/sample.png"), out_p, sizeof(out_p)),
+            "dev_resolve_safe_image_path rejects traversal/absolute paths and accepts project-relative paths");
+
+        char assets_dir[kPathCap] = {};
+        char sample_png[kPathCap] = {};
+        ok &= join_path(dir, "assets", assets_dir, sizeof(assets_dir)) &&
+              join_path(assets_dir, "sample.png", sample_png, sizeof(sample_png));
+        SDL_CreateDirectory(assets_dir);
+        ok &= test_check(etch_render_headless_png(inlay::to_c_context(host.ctx), 32, 32, sample_png,
+                                                  etch_rgba8(64, 128, 255, 255)),
+                         "render sample PNG asset into project assets/");
+
+        InlayImageResult img_res = {};
+        bool resolved_img = false;
+        for (int attempt = 0; attempt < 40 && !resolved_img; ++attempt) {
+            (void)inlay_image_loader_poll(host.image_loader, 4u);
+            if (dev_image_resolver(ETCH_STR_LIT("sample"), ETCH_STR_LIT("assets/sample.png"), &img_res, &host) &&
+                img_res.texture != nullptr) {
+                resolved_img = true;
+                break;
+            }
+            SDL_Delay(5);
+        }
+        ok &= test_check(resolved_img && img_res.texture != nullptr &&
+                         img_res.width_px == 32.f && img_res.height_px == 32.f,
+                         "dev_image_resolver loads project-relative PNG via InlayImageLoader");
+
+        // Verify DiskStorage key enumeration hook backs localStorage.length / .key(i) / .clear().
+        ok &= test_check(storage_hook_set(ETCH_STR_LIT("host_k1"), ETCH_STR_LIT("v1"), &host.storage) &&
+                         storage_hook_set(ETCH_STR_LIT("host_k2"), ETCH_STR_LIT("v2"), &host.storage),
+                         "seed DiskStorage with two host keys");
+        auto* ls_surf = inlay_surface_create(inlay::to_c_context(host.ctx), nullptr);
+        if (ls_surf) {
+            inlay_surface_set_storage_hooks_ex(ls_surf, storage_hook_get, storage_hook_set,
+                                               storage_hook_remove, storage_hook_keys, &host.storage);
+            static constexpr char kLsScript[] =
+                "const n0 = localStorage.length;\n"
+                "const keys = [];\n"
+                "for (let i = 0; i < n0; i++) keys.push(localStorage.key(i));\n"
+                "keys.sort();\n"
+                "localStorage.clear();\n"
+                "const n1 = localStorage.length;\n"
+                "state.n0 = n0; state.keys = keys.join(','); state.n1 = n1;\n"
+                "function render() { return h('text', { text: state.keys }); }\n";
+            ok &= test_check(inlay_surface_set_script(ls_surf, {kLsScript, uint32_t(sizeof(kLsScript) - 1u), true}),
+                             "localStorage enumeration script executes against DiskStorage");
+            const EtchStr ls_json = inlay_surface_state_json(ls_surf);
+            ok &= test_check(ls_json.chars &&
+                             std::strstr(ls_json.chars, "\"n0\":2") != nullptr &&
+                             std::strstr(ls_json.chars, "\"keys\":\"host_k1,host_k2\"") != nullptr &&
+                             std::strstr(ls_json.chars, "\"n1\":0") != nullptr &&
+                             host.storage.count == 0u,
+                             "localStorage.length/.key/.clear enumerate and clear host DiskStorage");
+            inlay_surface_destroy(ls_surf);
+        }
     }
 
     shutdown_host(&host);

@@ -2582,9 +2582,27 @@ struct TsStripper {
 
                 // Class body members (modifiers, fields, methods)
                 if (in_class_body && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && stmt_start) {
+                    if (is_ts_ident_kw(id, id_len, "abstract")) {
+                        size_t p = skip_ws_comments(i);
+                        while (p < end) {
+                            if (src[p] == ';') { ++p; break; }
+                            if (src[p] == '\n' || src[p] == '{') break;
+                            if (src[p] == '(') { p = skip_balanced(p, '(', ')'); continue; }
+                            if (src[p] == '<') { const size_t a = skip_angle_group(p, false); p = a != SIZE_MAX ? a : p + 1u; continue; }
+                            if (src[p] == '\'' || src[p] == '"') { p = skip_string(p); continue; }
+                            ++p;
+                        }
+                        if (p < end && src[p] == '{') {
+                            erase_span(id_start, i);
+                            continue;
+                        }
+                        erase_span(id_start, p);
+                        i = p;
+                        continue; // stay stmt_start
+                    }
                     if (is_ts_ident_kw(id, id_len, "public") || is_ts_ident_kw(id, id_len, "private") ||
                         is_ts_ident_kw(id, id_len, "protected") || is_ts_ident_kw(id, id_len, "readonly") ||
-                        is_ts_ident_kw(id, id_len, "override") || is_ts_ident_kw(id, id_len, "abstract")) {
+                        is_ts_ident_kw(id, id_len, "override")) {
                         const size_t nxt = skip_ws_comments(i);
                         if (nxt < end && (is_ident_start(src[nxt]) || src[nxt] == '[' || src[nxt] == '#' || src[nxt] == '*')) {
                             erase_span(id_start, i);
@@ -2754,6 +2772,18 @@ struct TsStripper {
                         // Regular `export ...`: stay stmt_start so `export const/function/class` work
                         expr_expected = true;
                         continue;
+                    }
+
+                    if (is_ts_ident_kw(id, id_len, "abstract")) {
+                        const size_t nxt = skip_ws_comments(i);
+                        if (nxt < end && is_ident_start(src[nxt])) {
+                            size_t n2 = nxt + 1u;
+                            while (n2 < end && is_ident_part(src[n2])) ++n2;
+                            if (is_ts_ident_kw(src + nxt, n2 - nxt, "class")) {
+                                erase_span(id_start, i);
+                                continue; // keep stmt_start = true so `class` runs next
+                            }
+                        }
                     }
 
                     if (is_ts_ident_kw(id, id_len, "interface")) {
@@ -2982,11 +3012,23 @@ struct TsStripper {
                     continue;
                 }
 
+                // `catch (e: unknown)` / `catch (err: any)`
+                if (is_ts_ident_kw(id, id_len, "catch")) {
+                    const size_t lp = skip_ws_comments(i);
+                    if (lp < end && src[lp] == '(') {
+                        i = strip_param_list(lp);
+                    }
+                    expr_expected = false;
+                    stmt_start = false;
+                    prev_control_kw = true;
+                    continue;
+                }
+
                 // `as Type` / `satisfies Type` in expression postfix position
                 if (!expr_expected &&
                     (is_ts_ident_kw(id, id_len, "as") || is_ts_ident_kw(id, id_len, "satisfies"))) {
                     const size_t nxt = skip_ws_comments(i);
-                    if (nxt < end && src[nxt] != ':' && src[nxt] != '(' && src[nxt] != '=' && src[nxt] != ';') {
+                    if (nxt < end && src[nxt] != ':' && src[nxt] != '=' && src[nxt] != ';') {
                         const size_t tend = skip_type_expr(nxt, true, true, true);
                         if (tend > nxt) {
                             erase_span(id_start, tend);

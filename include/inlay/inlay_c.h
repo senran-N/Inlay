@@ -528,8 +528,11 @@ INLAY_API void inlay_surface_set_console_callback(InlaySurface*,InlayConsoleFn f
 typedef bool (*InlayStorageGetFn)(EtchStr key,char* out_buf,uint32_t cap,uint32_t* out_len,void* user_data);
 typedef bool (*InlayStorageSetFn)(EtchStr key,EtchStr value,void* user_data);
 typedef bool (*InlayStorageRemoveFn)(EtchStr key,void* user_data);
+typedef uint32_t (*InlayStorageKeysFn)(EtchStr* out_keys,uint32_t max_keys,void* user_data);
 INLAY_API void inlay_surface_set_storage_hooks(InlaySurface*,InlayStorageGetFn get_fn,
  InlayStorageSetFn set_fn,InlayStorageRemoveFn remove_fn,void* user_data);
+INLAY_API void inlay_surface_set_storage_hooks_ex(InlaySurface*,InlayStorageGetFn get_fn,
+ InlayStorageSetFn set_fn,InlayStorageRemoveFn remove_fn,InlayStorageKeysFn keys_fn,void* user_data);
 /* Optional host syntax tokenizer for <CodeEditor> and <DiffView> (overrides built-in language tokenizer). */
 INLAY_API void inlay_surface_set_code_tokenizer(InlaySurface*,EtchSyntaxTokenizeFn fn,void* user_data);
 /* Optional host hooks for <Doc> code highlighting and custom fenced blocks. */

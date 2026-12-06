@@ -4,6 +4,23 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <bcrypt.h>
+#elif defined(__APPLE__)
+#  include <stdlib.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <sys/random.h>
+#  include <unistd.h>
+#endif
 
 struct HostEffect {
     HostEffect* previous;
@@ -412,9 +429,10 @@ JSValue schedule_js_timer(JSContext* js, int argc, JSValueConst* argv, bool is_i
         return JS_ThrowTypeError(js, "Invalid timer");
     }
     if (!is_raf) {
-        if ((argc > 1 && JS_ToFloat64(js, &delay, argv[1]) < 0) || !std::isfinite(delay) ||
-            delay < 0.0 || delay > 86400000.0) {
-            return JS_ThrowTypeError(js, "Invalid timer");
+        if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+            if (JS_ToFloat64(js, &delay, argv[1]) < 0) return JS_EXCEPTION;
+            if (!std::isfinite(delay) || delay < 0.0) delay = 0.0;
+            else if (delay > 86400000.0) delay = 86400000.0;
         }
         if (is_interval && delay < 1.0) delay = 1.0;
     }
@@ -432,7 +450,21 @@ JSValue schedule_js_timer(JSContext* js, int argc, JSValueConst* argv, bool is_i
         }
     }
     if (slot) {
+        JSValue args_arr = JS_UNDEFINED;
+        if (!is_raf && argc > 2) {
+            args_arr = JS_NewArray(js);
+            if (JS_IsException(args_arr)) return args_arr;
+            const int cap_args = argc - 2 > 64 ? 64 : (argc - 2);
+            for (int ai = 0; ai < cap_args; ++ai) {
+                if (JS_DefinePropertyValueUint32(js, args_arr, static_cast<uint32_t>(ai),
+                                                 JS_DupValue(js, argv[2 + ai]), JS_PROP_C_W_E) < 0) {
+                    JS_FreeValue(js, args_arr);
+                    return JS_EXCEPTION;
+                }
+            }
+        }
         slot->function = JS_DupValue(js, argv[0]);
+        slot->args = args_arr;
         slot->due = inlay_ui_now_ms(s) + (is_raf ? 0.0 : delay);
         slot->interval_ms = is_interval ? delay : 0.0;
         slot->id = ++s->next_timer;
@@ -463,7 +495,9 @@ JSValue js_clear_timeout(JSContext* js, JSValueConst, int argc, JSValueConst* ar
         auto& timer = s->timers[i];
         if (timer.id == id && id != 0u) {
             JS_FreeValue(js, timer.function);
+            JS_FreeValue(js, timer.args);
             timer.function = JS_UNDEFINED;
+            timer.args = JS_UNDEFINED;
             timer.due = 0.0;
             timer.interval_ms = 0.0;
             timer.id = 0u;
@@ -1433,16 +1467,65 @@ static uint64_t splitmix64_next(uint64_t& x) noexcept {
     return z ^ (z >> 31);
 }
 
+static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
+    if (len == 0u) return true;
+    if (!out) return false;
+#if defined(_WIN32)
+    size_t off = 0u;
+    while (off < len) {
+        const size_t rem = len - off;
+        const ULONG chunk = rem > 65536u ? 65536u : static_cast<ULONG>(rem);
+        if (BCryptGenRandom(nullptr, out + off, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+#elif defined(__APPLE__)
+    arc4random_buf(out, len);
+    return true;
+#else
+    size_t off = 0u;
+    while (off < len) {
+        const ssize_t r = getrandom(out + off, len - off, 0u);
+        if (r > 0) {
+            off += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (off == len) return true;
+    const int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    while (off < len) {
+        const ssize_t r = read(fd, out + off, len - off);
+        if (r > 0) {
+            off += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    return off == len;
+#endif
+}
+
 static JSValue js_crypto_random_uuid(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     auto* owner = s ? ext(s) : nullptr;
-    uint64_t seed = SDL_GetPerformanceCounter() ^ (uint64_t(uintptr_t(s)) * 0x517CC1B727220A95ULL);
-    if (owner) seed ^= (++owner->uuid_seq) * 0x9E3779B97F4A7C15ULL;
-    uint8_t b[16];
-    const uint64_t r0 = splitmix64_next(seed);
-    const uint64_t r1 = splitmix64_next(seed);
-    std::memcpy(b, &r0, 8u);
-    std::memcpy(b + 8u, &r1, 8u);
+    uint8_t b[16] = {};
+    if (!inlay_os_random_bytes(b, sizeof(b))) {
+        uint64_t seed = SDL_GetPerformanceCounter() ^ (uint64_t(uintptr_t(s)) * 0x517CC1B727220A95ULL);
+        if (owner) seed ^= (++owner->uuid_seq) * 0x9E3779B97F4A7C15ULL;
+        const uint64_t r0 = splitmix64_next(seed);
+        const uint64_t r1 = splitmix64_next(seed);
+        std::memcpy(b, &r0, 8u);
+        std::memcpy(b + 8u, &r1, 8u);
+    }
     b[6] = static_cast<uint8_t>((b[6] & 0x0Fu) | 0x40u); // UUID v4
     b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u); // RFC 4122 variant
     char out[40];
@@ -1451,6 +1534,33 @@ static JSValue js_crypto_random_uuid(JSContext* js, JSValueConst, int, JSValueCo
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     return JS_NewStringLen(js, out, 36u);
+}
+
+static JSValue js_crypto_get_random_values(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(js, "crypto.getRandomValues requires a TypedArray argument");
+    const int t = JS_GetTypedArrayType(argv[0]);
+    if (t < JS_TYPED_ARRAY_UINT8C || t > JS_TYPED_ARRAY_BIG_UINT64) {
+        return JS_ThrowTypeError(js, "crypto.getRandomValues requires an integer TypedArray");
+    }
+    size_t byte_offset = 0u, byte_len = 0u, bpe = 0u;
+    const JSValue ab = JS_GetTypedArrayBuffer(js, argv[0], &byte_offset, &byte_len, &bpe);
+    if (JS_IsException(ab)) return ab;
+    if (byte_len > 65536u) {
+        JS_FreeValue(js, ab);
+        return JS_ThrowRangeError(js, "crypto.getRandomValues quota exceeded (max 65536 bytes)");
+    }
+    size_t ab_size = 0u;
+    uint8_t* ptr = JS_GetArrayBuffer(js, &ab_size, ab);
+    if (!ptr || byte_offset > ab_size || byte_len > ab_size - byte_offset) {
+        JS_FreeValue(js, ab);
+        return JS_ThrowTypeError(js, "crypto.getRandomValues buffer is detached or invalid");
+    }
+    if (byte_len > 0u && !inlay_os_random_bytes(ptr + byte_offset, byte_len)) {
+        JS_FreeValue(js, ab);
+        return JS_ThrowInternalError(js, "OS CSPRNG unavailable");
+    }
+    JS_FreeValue(js, ab);
+    return JS_DupValue(js, argv[0]);
 }
 
 static JSValue js_btoa(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -1809,7 +1919,52 @@ static JSValue js_ls_length(JSContext* js, JSValueConst, int, JSValueConst*) {
 
 
 
+static void ls_sync_from_host(SurfaceStorage* owner) noexcept {
+    if (!owner || !owner->storage_keys_fn) return;
+    ls_clear_mirror(owner);
+    const uint32_t total = owner->storage_keys_fn(nullptr, 0u, owner->storage_user);
+    if (total == 0u) return;
+    const uint32_t take = total > kLocalStorageHardCap ? kLocalStorageHardCap : total;
+    auto* keys = static_cast<EtchStr*>(SDL_malloc(size_t(take) * sizeof(EtchStr)));
+    if (!keys) return;
+    const uint32_t got = owner->storage_keys_fn(keys, take, owner->storage_user);
+    const uint32_t n = got < take ? got : take;
+    char* vbuf = owner->storage_get_fn ? static_cast<char*>(SDL_malloc(kLocalStorageMaxValueBytes + 1u)) : nullptr;
+    if (n > 0u && inlay_grow_pod(owner->ls_entries, owner->ls_cap, n, kLocalStorageInitCap, kLocalStorageHardCap)) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            const EtchStr k = keys[i];
+            if (!k.chars || k.length == 0u || k.length > kLocalStorageMaxKeyBytes) continue;
+            auto* nk = static_cast<char*>(SDL_malloc(size_t(k.length) + 1u));
+            if (!nk) break;
+            std::memcpy(nk, k.chars, k.length);
+            nk[k.length] = '\0';
+            char* nv = nullptr;
+            if (owner->storage_get_fn && vbuf) {
+                uint32_t vlen = 0u;
+                if (owner->storage_get_fn(k, vbuf, kLocalStorageMaxValueBytes, &vlen, owner->storage_user)) {
+                    const uint32_t cv = vlen <= kLocalStorageMaxValueBytes ? vlen : kLocalStorageMaxValueBytes;
+                    nv = static_cast<char*>(SDL_malloc(size_t(cv) + 1u));
+                    if (nv) {
+                        if (cv > 0u) std::memcpy(nv, vbuf, cv);
+                        nv[cv] = '\0';
+                    }
+                }
+            }
+            if (!nv) nv = SDL_strdup("");
+            if (!nv) { SDL_free(nk); break; }
+            owner->ls_entries[owner->ls_count++] = {nk, nv};
+        }
+    }
+    SDL_free(vbuf);
+    SDL_free(keys);
+}
+
 } // namespace
+
+void inlay_ui_emit_runtime_console_error(InlaySurface* s, const char* msg) noexcept {
+    if (!s || !msg || !msg[0]) return;
+    apply_console(s, {INLAY_CONSOLE_ERROR, {msg, static_cast<uint32_t>(std::strlen(msg)), true}});
+}
 
 void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage) {
     auto* owner = ext(live);
@@ -2751,6 +2906,7 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     {
         const JSValue cry = JS_NewObject(s->js);
         JS_SetPropertyStr(s->js, cry, "randomUUID", JS_NewCFunction(s->js, js_crypto_random_uuid, "randomUUID", 0));
+        JS_SetPropertyStr(s->js, cry, "getRandomValues", JS_NewCFunction(s->js, js_crypto_get_random_values, "getRandomValues", 1));
         JS_SetPropertyStr(s->js, global, "crypto", cry);
     }
     JS_SetPropertyStr(s->js, global, "btoa", JS_NewCFunction(s->js, js_btoa, "btoa", 1));
@@ -2856,7 +3012,7 @@ INLAY_API bool inlay_surface_complete_async_action(InlaySurface* s, uint32_t id,
     JS_FreeValue(s->js, done);
     JS_FreeValue(s->js, result);
     if (ok) ok = inlay_ui_rebuild(s, false);
-    ok = inlay_ui_finish_tick(s, start) && ok;
+    ok = inlay_ui_finish_tick_ex(s, start, true) && ok;
     etch_request_redraw(s->etch);
     return ok;
 }
@@ -3102,255 +3258,192 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "export type IconName = 'chevron-down'|'chevron-up'|'chevron-left'|'chevron-right'|'chevrons-up-down'|'arrow-left'|'arrow-right'|'arrow-up'|'arrow-down'|'arrow-up-right'|'external-link'|'panel-left'|'panel-right'|'layout-grid'|'sidebar'|'home'|'menu'|'search'|'plus'|'minus'|'x'|'check'|'copy'|'clipboard'|'edit'|'trash'|'refresh-cw'|'download'|'upload'|'send'|'paperclip'|'sliders-horizontal'|'filter'|'more-horizontal'|'more-vertical'|'command'|'sparkles'|'play'|'pause'|'square'|'crosshair'|'undo'|'info'|'alert-circle'|'alert-triangle'|'check-circle'|'circle-dot'|'clock'|'calendar'|'sun'|'moon'|'eye'|'eye-off'|'lock'|'unlock'|'user'|'users'|'bell'|'star'|'heart'|'folder'|'file-text'|'code'|'terminal'|'settings'|'globe'|'zap'|'layers'|'inbox'|'tag'|(string & {});\n"
         "export type InlayNode = { tag: string; props: Record<string, unknown>; children: unknown[] } | string | number | boolean | null | undefined | InlayNode[];\n"
         "type Ev<T = unknown> = ActionName | ((v: T, state: unknown) => void);\n"
+        "type _S = string; type _N0 = number; type _B = boolean; type _SN = string|number; type _Side = 'top'|'bottom'|'left'|'right';\n"
+        "type _Al = 'left'|'right'|'top'|'bottom'|'start'|'center'|'end'|'stretch'|'baseline';\n"
+        "type _Jst = 'start'|'center'|'end'|'between'|'around'|'evenly'|'space-between'|'space-around'|'space-evenly';\n"
+        "type _Ch = _S|{value?:_S;label?:_S;disabled?:_B};\n"
         "export interface CommonProps {\n"
-        "  id?: string; key?: string | number; cls?: string; className?: string; width?: number | string; height?: number | string;\n"
-        "  position?: 'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow'; scrollWithParent?: boolean; selectionGroup?: boolean|string|number;\n"
-        "  inset?: number; top?: number; right?: number; bottom?: number; left?: number;\n"
-        "  heroId?: string | number; animateLayout?: boolean; animateChildren?: boolean; group?: boolean | string; gridCols?: number | string; gridRows?: number | string;\n"
-        "  alignItems?: 'top' | 'start' | 'center' | 'bottom' | 'end' | 'baseline'; alignSelf?: 'auto' | 'start' | 'center' | 'end' | 'stretch' | 'baseline';\n"
-        "  bg?: string; color?: string; opacity?: number; disabled?: boolean; stopPropagation?: boolean;\n"
-        "  draggable?: boolean; dragKind?: string; dragLabel?: string; dragData?: unknown; dropAccept?: string; globalKeys?: boolean; consumeKeys?: boolean;\n"
-        "  onClick?: ActionName | ((state: unknown) => void); onLongPress?: Ev<null>;\n"
-        "  onDrop?: Ev<{ kindHash: number; label: string; data: string }>;\n"
-        "  onFileDrop?: Ev<{ files: string[]; texts: string[] }>;\n"
-        "  onDragHover?: Ev<boolean>;\n"
-        "  onKeyDown?: Ev<{ key: string; keyCode: number; ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; repeat: boolean }>;\n"
-        "  onTextInput?: Ev<string>;\n"
-        "  dir?: 'ltr'|'rtl'|'auto';\n"
-        "  fontFamily?: string;\n"
-        "  ariaLabel?: string; 'aria-label'?: string;\n"
-        "  ariaDescribedBy?: string; 'aria-describedby'?: string;\n"
-        "  ariaDescription?: string; 'aria-description'?: string;\n"
-        "  role?: string; lang?: string;\n"
-        "  [key: string]: unknown;\n"
+        "  id?:_S;key?:_SN;cls?:_S;className?:_S;children?:InlayNode;text?:_S;label?:_S;title?:_S;\n"
+        "  width?:_SN;height?:_SN;minWidth?:_N0;maxWidth?:_N0;minHeight?:_N0;maxHeight?:_N0;flex?:_N0;flexGrow?:_N0;flexShrink?:_N0;\n"
+        "  gap?:_N0;padding?:_N0|[_N0,_N0]|[_N0,_N0,_N0,_N0];paddingX?:_N0;paddingY?:_N0;margin?:_N0;axis?:'row'|'col'|'column'|'horizontal'|'vertical';\n"
+        "  justify?:_Jst;align?:_Al;alignItems?:_Al;alignSelf?:'auto'|'start'|'center'|'end'|'stretch'|'baseline';wrap?:_B;clip?:_B;overflow?:'visible'|'hidden'|'scroll'|'auto';\n"
+        "  position?:'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow';scrollWithParent?: boolean;selectionGroup?: boolean|string|number;\n"
+        "  inset?:_N0;top?:_N0;right?:_N0;bottom?:_N0;left?:_N0;zIndex?:_N0;\n"
+        "  heroId?:_SN;animateLayout?: boolean;animateChildren?: boolean;group?:_B|_S;gridCols?:_SN;gridRows?:_SN;colSpan?:_N0;rowSpan?:_N0;\n"
+        "  bg?:_S;background?:_S;hoverBg?:_S;activeBg?:_S;color?:_S;border?:_SN;borderColor?:_S;borderWidth?:_N0;\n"
+        "  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:_N0;\n"
+        "  fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;\n"
+        "  transition?:_S;transform?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:_B;stopPropagation?:_B;focusable?:_B;tabIndex?:_N0;\n"
+        "  draggable?:_B;dragKind?:_S;dragLabel?:_S;dragData?:unknown;dropAccept?:_S;globalKeys?:_B;consumeKeys?:_B;\n"
+        "  onClick?:ActionName|((s:unknown)=>void);onDoubleClick?:Ev<null>;onContextMenu?:Ev<null>;onLongPress?:Ev<null>;onHover?:Ev<_B>;onFocus?:Ev<_B>;onBlur?:Ev<_B>;\n"
+        "  onDrop?:Ev<{kindHash:_N0;label:_S;data:_S}>;onFileDrop?:Ev<{files:_S[];texts:_S[]}>;onDragHover?:Ev<_B>;\n"
+        "  onKeyDown?:Ev<{key:_S;keyCode:_N0;ctrl:_B;shift:_B;alt:_B;meta:_B;repeat:_B}>;onTextInput?:Ev<_S>;\n"
+        "  dir?:'ltr'|'rtl'|'auto';ariaLabel?: string;'aria-label'?:_S;ariaDescribedBy?:_S;'aria-describedby'?:_S;ariaDescription?:_S;'aria-description'?:_S;role?:_S;lang?:_S;\n"
         "}\n"
-        "export interface ButtonProps extends CommonProps { variant?: 'default'|'primary'|'ghost'|'danger'; type?: 'button'|'submit'; icon?: IconName; iconId?: number; text?: string; }\n"
-        "export interface IconProps extends CommonProps { name?: IconName; iconId?: number; path?: string; d?: string; viewBox?: string|[number,number,number,number]; strokeWidth?: number; filled?: boolean; size?: number; secondaryColor?: string; }\n"
+        "export interface ButtonProps extends CommonProps { variant?:'default'|'primary'|'ghost'|'danger';type?:'button'|'submit';icon?:IconName;iconId?:_N0; }\n"
+        "export interface ToggleProps extends CommonProps { checked?:_B;defaultChecked?:_B;name?:_S;required?:_B;size?:'sm'|'md'|'lg';onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }\n"
+        "export interface CheckboxProps extends CommonProps { checked?:_B;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }\n"
+        "export interface ProgressProps extends CommonProps { value?:_N0;min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }\n"
+        "export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }\n"
+        "export interface BadgeProps extends CommonProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }\n"
+        "export interface ImageProps extends CommonProps { src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }\n"
+        "export interface PopoverProps extends CommonProps { open?:_B;placement?:_Side|'auto';offset?:_N0;dismissOnOutside?:_B;dismissOnEscape?:_B;onClose?:Ev<_B>; }\n"
+        "export interface TooltipProps extends CommonProps { tip?:_S;placement?:_Side;delayMs?:_N0; }\n"
+        "export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onRatioChange?:Ev<_N0>; }\n"
+        "export interface ScrollProps extends CommonProps { scrollX?:_B;scrollY?:_B;showScrollbar?:_B;stickToBottom?:_B;onScroll?:Ev<{x:_N0;y:_N0}>; }\n"
+        "export interface MenuProps extends CommonProps { open?:_B;items?:(_S|{value?:_S;label?:_S;shortcut?:_S;disabled?:_B;danger?:_B;separator?:_B})[];onSelect?:Ev<{index:_N0;value:_S;label:_S}>;onClose?:Ev<_B>; }\n"
+        "export interface ToastProps extends CommonProps { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }\n"
+        "export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;onToggle?:Ev<_B>; }\n"
+        "export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }\n"
+        "export interface RadioGroupProps extends CommonProps { items?:_Ch[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }\n"
+        "export interface ToggleGroupProps extends CommonProps { items?:_Ch[];value?:_SN|_S[];multiple?:_B;onChange?:Ev<any>; }\n"
+        "export interface ColorPickerProps extends CommonProps { value?:_S;defaultValue?:_S;showAlpha?:_B;showHex?:_B;presets?:_S[];swatches?:_S[];onChange?:Ev<_S>; }\n"
+        "export interface HoverCardProps extends CommonProps { openDelayMs?:_N0;closeDelayMs?:_N0;placement?:_Side; }\n"
+        "export interface DockSpaceProps extends CommonProps { tabBarHeight?:_N0;dividerSize?:_N0;layoutJson?:_S;onActiveChange?:Ev<_S>;onLayoutChange?:Ev<_S>;onTearOff?:Ev<_S>; }\n"
+        "export interface DockPaneProps extends CommonProps { paneId?:_SN;closable?:_B;pinned?:_B;dirty?:_B;splitSecond?:_B;badgeColor?:_S;iconId?:_N0;onClose?:Ev<_S>; }\n"
+        "export interface MathProps extends CommonProps { tex?:_S;display?:_B; }\n"
+        "export interface DiagramProps extends CommonProps { source?:_S; }\n"
+        "export interface TreeItemProps extends CommonProps { expanded?:_B;selected?:_B;depth?:_N0;icon?:IconName;onToggle?:Ev<_B>; }\n"
+        "export interface IconProps extends CommonProps { name?:IconName;iconId?:_N0;path?:_S;d?:_S;viewBox?:_S|[_N0,_N0,_N0,_N0];strokeWidth?:_N0;filled?:_B;size?:_N0;secondaryColor?:_S; }\n"
         "export interface SvgProps extends IconProps {}\n"
-        "export interface KbdProps extends CommonProps { text?: string; }\n"
-        "export interface PresenceProps extends CommonProps { open?: boolean; show?: boolean; mounted?: boolean; exitScale?: number; exitY?: number; }\n"
-        "export interface TabsProps extends CommonProps { variant?: 'pill'|'underline'; value?: string|number; active?: string|number; selected?: string|number; items?: (string|{ label: string; disabled?: boolean })[]; onChange?: Ev<any>; }\n"
-        "export interface TabProps extends CommonProps { value?: string|number; label?: string; icon?: IconName; iconId?: number; badge?: string|number; disabled?: boolean; }\n"
-        "export interface SelectProps extends CommonProps { value?: string|number; selected?: string|number; placeholder?: string; open?: boolean; items?: string[]; onChange?: Ev<any>; onOpenChange?: Ev<boolean>; }\n"
-        "export interface OptionProps extends CommonProps { value?: string|number; label?: string; disabled?: boolean; }\n"
-        "export interface MenuItemProps extends CommonProps { value?: string; label?: string; shortcut?: string; icon?: IconName; iconId?: number; checked?: boolean; danger?: boolean; destructive?: boolean; onSelect?: Ev<{ index: number; value: string; label: string }>; }\n"
-        "export interface TableProps extends CommonProps { columns?: (string|{ key?: string; title?: string; label?: string; width?: number; minWidth?: number; maxWidth?: number; align?: 'left'|'center'|'right'; numeric?: boolean; sortable?: boolean; resizable?: boolean })[]; rows?: unknown[]; headerHeight?: number; rowHeight?: number; cellPaddingX?: number; selectedRow?: number; stickyHeader?: boolean; striped?: boolean; onRowClick?: Ev<{ row: number }>; }\n"
-        "export interface TableRowProps extends CommonProps { selected?: boolean; }\n"
-        "export interface TableCellProps extends CommonProps { align?: 'left'|'center'|'right'; numeric?: boolean; }\n"
-        "export interface ModalProps extends CommonProps { open?: boolean; title?: string; headless?: boolean; bare?: boolean; onClose?: Ev<boolean>; }\n"
-        "export interface AvatarProps extends CommonProps { name?: string; initials?: string; src?: string; spriteId?: number; size?: number|'xs'|'sm'|'md'|'lg'|'xl'|'2xl'; shape?: 'circle'|'squircle'|'rounded'; status?: 'online'|'busy'|'away'|'offline'|'none'; statusColor?: string; ring?: boolean; ringColor?: string; }\n"
-        "export interface SpanProps extends CommonProps { bold?: boolean; italic?: boolean; underline?: boolean; strikethrough?: boolean; code?: boolean; }\n"
-        "export interface LinkProps extends SpanProps { href?: string; onClick?: Ev<string | null>; }\n"
-        "export interface FormProps extends CommonProps { resetKey?: string; onSubmit?: Ev<Record<string, string>>; onInvalid?: Ev<string[]>; }\n"
+        "export interface KbdProps extends CommonProps {}\n"
+        "export interface PresenceProps extends CommonProps { open?:_B;show?:_B;mounted?:_B;exitScale?:_N0;exitY?:_N0; }\n"
+        "export interface TabsProps extends CommonProps { variant?:'pill'|'underline';value?:_SN;active?:_SN;selected?:_SN;items?:_Ch[];onChange?:Ev<any>; }\n"
+        "export interface TabProps extends CommonProps { value?:_SN;icon?:IconName;iconId?:_N0;badge?:_SN; }\n"
+        "export interface SelectProps extends CommonProps { value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;name?:_S;required?:_B;items?:_S[];onChange?:Ev<any>;onOpenChange?:Ev<_B>; }\n"
+        "export interface OptionProps extends CommonProps { value?:_SN; }\n"
+        "export interface MenuItemProps extends CommonProps { value?:_S;shortcut?:_S;icon?:IconName;iconId?:_N0;checked?:_B;danger?:_B;destructive?:_B;onSelect?:Ev<{index:_N0;value:_S;label:_S}>; }\n"
+        "export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;stickyHeader?:_B;striped?:_B;onRowClick?:Ev<{row:_N0}>; }\n"
+        "export interface TableRowProps extends CommonProps { selected?:_B; }\n"
+        "export interface TableCellProps extends CommonProps { align?:'left'|'center'|'right';numeric?:_B; }\n"
+        "export interface ModalProps extends CommonProps { open?:_B;headless?:_B;bare?:_B;onClose?:Ev<_B>; }\n"
+        "export interface AvatarProps extends CommonProps { name?:_S;initials?:_S;src?:_S;spriteId?:_N0;size?:_N0|'xs'|'sm'|'md'|'lg'|'xl'|'2xl';shape?:'circle'|'squircle'|'rounded';status?:'online'|'busy'|'away'|'offline'|'none';statusColor?:_S;ring?:_B;ringColor?:_S; }\n"
+        "export interface SpanProps extends CommonProps { bold?:_B;italic?:_B;underline?:_B;strikethrough?:_B;code?:_B; }\n"
+        "export interface LinkProps extends SpanProps { href?:_S;onClick?:Ev<_S|null>; }\n"
+        "export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0>>;onInvalid?:Ev<_S[]>; }\n"
         "export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';\n"
         "export interface InputProps extends CommonProps {\n"
-        "  type?: InputKind; inputKind?: InputKind; capitalization?: 'none'|'sentences'|'words'|'letters'; autocorrect?: boolean; hideTouchHandles?: boolean;\n"
-        "  name?: string; value?: string; placeholder?: string; variant?: 'default'|'bare'|'unstyled'|'ghost'; bare?: boolean;\n"
-        "  leadingIcon?: IconName|number; trailingIcon?: IconName|number; required?: boolean; minLength?: number; maxLength?: number; error?: string;\n"
-        "  password?: boolean; multiline?: boolean; autoGrow?: boolean; minHeight?: number; maxHeight?: number; readOnly?: boolean;\n"
-        "  highlights?: { offset: number; length: number; color?: string; bg?: string; borderColor?: string; radius?: number; atomic?: boolean }[];\n"
-        "  ghostText?: string; ghostColor?: string; acceptGhostOnTab?: boolean;\n"
-        "  onAcceptGhost?: Ev<string>; onPasteImage?: Ev<boolean>; onCaret?: Ev<{ cursor: number; x: number; y: number; w: number; h: number }>; onChange?: Ev<string>; onSubmit?: Ev<string>;\n"
+        "  type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;\n"
+        "  name?:_S;value?:_S;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;\n"
+        "  leadingIcon?:IconName|_N0;trailingIcon?:IconName|_N0;required?:_B;minLength?:_N0;maxLength?:_N0;error?:_S;\n"
+        "  password?:_B;multiline?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;\n"
+        "  highlights?:{offset:_N0;length:_N0;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0;atomic?:_B}[];ghostText?:_S;ghostColor?:_S;acceptGhostOnTab?:_B;\n"
+        "  onAcceptGhost?:Ev<_S>;onPasteImage?:Ev<_B>;onCaret?:Ev<{cursor:_N0;x:_N0;y:_N0;w:_N0;h:_N0}>;onChange?:Ev<_S>;onSubmit?:Ev<_S>;\n"
         "}\n"
-        "export interface SlotProps extends CommonProps { name: SlotName; props?: unknown; }\n"
+        "export interface SlotProps extends CommonProps { name:SlotName;props?:unknown; }\n"
         "export interface PortalProps extends CommonProps {\n"
-        "  name: PortalName; url?: string; html?: string; zoom?: number; findQuery?: string; findMatchCase?: boolean; findForward?: boolean;\n"
-        "  navAction?: string; evalScript?: string; initScript?: string; postMessage?: string;\n"
-        "  onStateChange?: Ev<{ loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; title: string; url: string; faviconUrl: string; find: { active: boolean; activeMatch: number; totalMatches: number } }>;\n"
-        "  onMessage?: Ev<unknown>; onNavigate?: Ev<{ url: string }>;\n"
+        "  name:PortalName;url?:_S;html?:_S;zoom?:_N0;findQuery?:_S;findMatchCase?:_B;findForward?:_B;navAction?:_S;evalScript?:_S;initScript?:_S;postMessage?:_S;\n"
+        "  onStateChange?:Ev<{loading:_B;canGoBack:_B;canGoForward:_B;zoom:_N0;title:_S;url:_S;faviconUrl:_S;find:{active:_B;activeMatch:_N0;totalMatches:_N0}}>;\n"
+        "  onMessage?:Ev<unknown>;onNavigate?:Ev<{url:_S}>;\n"
         "}\n"
         "export interface DocProps extends CommonProps {\n"
-        "  document?: DocumentName; markdown?: string; streamingRepair?: boolean; findQuery?: string; autoHeight?: boolean; blockPadding?: number; blockGap?: number;\n"
-        "  onLinkClick?: Ev<{ url: string; text: string; kind: string }>;\n"
-        "  onSelectionChange?: Ev<{ active: boolean; text: string; markdown: string; rect: { x: number; y: number; w: number; h: number } }>;\n"
-        "  onFindResult?: Ev<{ count: number; activeIndex: number }>; onTaskToggle?: Ev<{ blockIndex: number; checked: boolean }>; onDiagramNodeClick?: Ev<{ nodeId: string; blockIndex: number }>;\n"
+        "  document?:DocumentName;markdown?:_S;streamingRepair?:_B;findQuery?:_S;autoHeight?:_B;blockPadding?:_N0;blockGap?:_N0;\n"
+        "  onLinkClick?:Ev<{url:_S;text:_S;kind:_S}>;onSelectionChange?:Ev<{active:_B;text:_S;markdown:_S;rect:{x:_N0;y:_N0;w:_N0;h:_N0}}>;\n"
+        "  onFindResult?:Ev<{count:_N0;activeIndex:_N0}>;onTaskToggle?:Ev<{blockIndex:_N0;checked:_B}>;onDiagramNodeClick?:Ev<{nodeId:_S;blockIndex:_N0}>;\n"
         "}\n"
         "export interface TerminalProps extends CommonProps {\n"
-        "  buffer?: TerminalName; ansi?: string; autoFit?: boolean; focusable?: boolean; interactiveSelection?: boolean; palette?: string[];\n"
-        "  captureInput?: boolean; bracketedPaste?: boolean; mouseReporting?: boolean; appCursor?: boolean;\n"
-        "  searchMatches?: { row: number; startCol: number; endCol: number; active?: boolean }[]; cursorShape?: 'underline'|'block'|'bar'|'hollow'; cursorVisible?: boolean;\n"
-        "  onCellClick?: Ev<{ col: number; row: number; right: boolean }>; onLinkClick?: Ev<{ hyperlinkId: number; col: number; row: number }>;\n"
-        "  onResize?: Ev<{ cols: number; rows: number }>; onSelectionChange?: Ev<{ hasSelection: boolean; startCol: number; startRow: number; endCol: number; endRow: number }>;\n"
-        "  onWheel?: Ev<{ deltaY: number }>; onInput?: Ev<{ text: string; keyCode: number; mods: number; repeat: boolean; vt: string }>;\n"
-        "  onPaste?: Ev<{ text: string }>; onMouse?: Ev<{ button: number; col: number; row: number; down: boolean; released: boolean; moved: boolean; sgr: string }>;\n"
+        "  buffer?:TerminalName;ansi?:_S;autoFit?:_B;focusable?:_B;interactiveSelection?:_B;palette?:_S[];captureInput?:_B;bracketedPaste?:_B;mouseReporting?:_B;appCursor?:_B;\n"
+        "  searchMatches?:{row:_N0;startCol:_N0;endCol:_N0;active?:_B}[];cursorShape?:'underline'|'block'|'bar'|'hollow';cursorVisible?:_B;\n"
+        "  onCellClick?:Ev<{col:_N0;row:_N0;right:_B}>;onLinkClick?:Ev<{hyperlinkId:_N0;col:_N0;row:_N0}>;onResize?:Ev<{cols:_N0;rows:_N0}>;\n"
+        "  onSelectionChange?:Ev<{hasSelection:_B;startCol:_N0;startRow:_N0;endCol:_N0;endRow:_N0}>;onWheel?:Ev<{deltaY:_N0}>;\n"
+        "  onInput?:Ev<{text:_S;keyCode:_N0;mods:_N0;repeat:_B;vt:_S}>;onPaste?:Ev<{text:_S}>;onMouse?:Ev<{button:_N0;col:_N0;row:_N0;down:_B;released:_B;moved:_B;sgr:_S}>;\n"
         "}\n"
         "export interface CodeEditorProps extends CommonProps {\n"
-        "  buffer: BufferName; language?: string; highlightBrackets?: boolean; showIndentGuides?: boolean; showDiagnosticTooltips?: boolean;\n"
-        "  readOnly?: boolean; wordWrap?: boolean; autoHeight?: boolean; showOverviewRuler?: boolean; showMinimap?: boolean; minimap?: boolean;\n"
-        "  showLineNumbers?: boolean; lineNumbers?: boolean; fontSize?: number; stickyHeader?: string; ghostText?: string; inlineCompletion?: string;\n"
-        "  searchQuery?: string; searchCaseSensitive?: boolean; scrollX?: number; scrollY?: number;\n"
-        "  inlayHints?: { line: number; col?: number; colByte?: number; text: string; color?: string; bg?: string; borderColor?: string; radius?: number }[];\n"
-        "  inlineHighlights?: { line: number; startCol: number; endCol: number; bg?: string; borderColor?: string; radius?: number }[];\n"
-        "  overviewMarkers?: { line: number; color?: string; lane?: number }[];\n"
-        "  lineDecorations?: { line: number; rowBg?: string; gutterBar?: string; gutterTag?: string; gutterTagColor?: string }[];\n"
-        "  folds?: { start?: number; end?: number; startLine?: number; endLine?: number; collapsed?: boolean }[];\n"
-        "  viewZones?: { id: number; afterLine: number; height: number; aboveLine?: boolean; fillColor?: string }[];\n"
-        "  onScroll?: Ev<{ x: number; y: number }>; onCursorChange?: Ev<{ cursorByte: number; anchorByte: number; line: number; col: number; cursorCount: number }>;\n"
-        "  onCompletionAccept?: Ev<string>; onCompletionDismiss?: Ev<boolean>; onGutterClick?: Ev<{ line: number }>; onGutterRange?: Ev<{ startLine: number; endLine: number; dragging: boolean }>;\n"
+        "  buffer:BufferName;language?:_S;highlightBrackets?:_B;showIndentGuides?:_B;showDiagnosticTooltips?:_B;readOnly?:_B;wordWrap?:_B;autoHeight?:_B;\n"
+        "  showOverviewRuler?:_B;showMinimap?: boolean;minimap?:_B;showLineNumbers?:_B;lineNumbers?:_B;fontSize?:_N0;stickyHeader?:_S;ghostText?:_S;inlineCompletion?:_S;\n"
+        "  searchQuery?:_S;searchCaseSensitive?:_B;scrollX?:_N0;scrollY?:_N0;\n"
+        "  inlayHints?:{line:_N0;col?:_N0;colByte?:_N0;text:_S;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0}[];\n"
+        "  inlineHighlights?:{line:_N0;startCol:_N0;endCol:_N0;bg?:_S;borderColor?:_S;radius?:_N0}[];\n"
+        "  overviewMarkers?:{line:_N0;color?:_S;lane?:_N0}[];lineDecorations?:{line:_N0;rowBg?:_S;gutterBar?:_S;gutterTag?:_S;gutterTagColor?:_S}[];\n"
+        "  folds?:{start?:_N0;end?:_N0;startLine?:_N0;endLine?:_N0;collapsed?:_B}[];viewZones?:{id:_N0;afterLine:_N0;height:_N0;aboveLine?:_B;fillColor?:_S}[];\n"
+        "  onScroll?:Ev<{x:_N0;y:_N0}>;onCursorChange?:Ev<{cursorByte:_N0;anchorByte:_N0;line:_N0;col:_N0;cursorCount:_N0}>;\n"
+        "  onCompletionAccept?:Ev<_S>;onCompletionDismiss?:Ev<_B>;onGutterClick?:Ev<{line:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B}>;\n"
         "}\n"
         "export interface DiffViewProps extends CommonProps {\n"
-        "  oldText: string; newText: string; language?: string; filePath?: string; mode?: 'split'|'unified'; contextLines?: number;\n"
-        "  collapseUnchanged?: boolean; wordDiff?: boolean; showOverviewRuler?: boolean; showMinimap?: boolean; showLineNumbers?: boolean; editable?: boolean;\n"
-        "  hunkActions?: { id: string; label: string }[];\n"
-        "  annotations?: { line: number; side?: 'old'|'new'; height?: number; author?: string; body: string; color?: string }[];\n"
-        "  onGutterClick?: Ev<{ line: number; side: string; origLine: number }>; onGutterRange?: Ev<{ startLine: number; endLine: number; dragging: boolean; side: string }>;\n"
-        "  onChange?: Ev<string>; onHunkAction?: Ev<{ hunkIndex: number; actionId: string; oldStart: number; oldCount: number; newStart: number; newCount: number }>;\n"
+        "  oldText:_S;newText:_S;language?:_S;filePath?:_S;mode?:'split'|'unified';contextLines?:_N0;collapseUnchanged?:_B;wordDiff?:_B;showOverviewRuler?:_B;showMinimap?:_B;showLineNumbers?:_B;editable?:_B;\n"
+        "  hunkActions?:{id:_S;label:_S}[];annotations?:{line:_N0;side?:'old'|'new';height?:_N0;author?:_S;body:_S;color?:_S}[];\n"
+        "  onGutterClick?:Ev<{line:_N0;side:_S;origLine:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B;side:_S}>;\n"
+        "  onChange?:Ev<_S>;onHunkAction?:Ev<{hunkIndex:_N0;actionId:_S;oldStart:_N0;oldCount:_N0;newStart:_N0;newCount:_N0}>;\n"
         "}\n"
-        "export interface VirtualListProps extends CommonProps { model?: ModelName; count?: number; itemHeight?: number; estimatedItemHeight?: number; variableHeight?: boolean; rowGap?: number; overscan?: number; stickToBottom?: boolean; showScrollbar?: boolean; items?: unknown[]; renderItem?: (index: number) => InlayNode; onRange?: Ev<{ first: number; end: number }>; }\n"
-        "export interface TreeProps extends CommonProps { model?: ModelName; showIndentGuide?: boolean; rowHeight?: number; indent?: number; }\n");
+        "export interface VirtualListProps extends CommonProps { model?:ModelName;count?:_N0;itemHeight?:_N0;estimatedItemHeight?: number;variableHeight?: boolean;rowGap?:_N0;overscan?:_N0;stickToBottom?:_B;showScrollbar?:_B;items?:unknown[];renderItem?:(i:_N0)=>InlayNode;onRange?:Ev<{first:_N0;end:_N0}>; }\n"
+        "export interface TreeProps extends CommonProps { model?:ModelName;showIndentGuide?:_B;rowHeight?:_N0;indent?:_N0; }\n");
 
     w.put(
         "\n"
-        "type _FileDlgOpts = { defaultLocation?: string; multiple?: boolean; filters?: { name: string; pattern: string }[] };\n"
-        "type _FileDlgRes = Promise<{ cancelled: boolean; error: boolean; selectedFilter?: number; paths: string[] }>;\n"
-        "type _CmdDesc = { id: string|number; title?: string; name?: string; category?: string; shortcut?: string; chord?: string; enabled?: boolean; allowWhenTyping?: boolean; scope?: string|number };\n"
-        "type _ElemRect = { x: number; y: number; w: number; h: number; visible: boolean; visibleX: number; visibleY: number; visibleW: number; visibleH: number; opacity: number } | null;\n"
-        "type _ConsoleApi = { debug(...a: unknown[]): void; log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };\n"
-        "type _StorageApi = { readonly length: number; getItem(k: string): string|null; setItem(k: string, v: string): void; removeItem(k: string): void; clear(): void; key(i: number): string|null };\n"
-        "declare function action(name: ActionName, payload?: unknown): boolean;\n"
-        "declare function request<T = unknown>(name: AsyncActionName, payload?: unknown): Promise<T> & { cancel(): boolean };\n"
-        "declare function setTimeout(fn: () => void, ms?: number): number;\n"
-        "declare function clearTimeout(id: number): void;\n"
-        "declare function setInterval(fn: () => void, ms?: number): number;\n"
-        "declare function clearInterval(id: number): void;\n"
-        "declare function requestAnimationFrame(fn: (nowMs: number) => void): number;\n"
-        "declare function cancelAnimationFrame(id: number): void;\n"
-        "declare const console: _ConsoleApi;\n"
-        "declare function fuzzyMatch(pattern: string, candidate: string): { matched: boolean; score: number; positions: number[] };\n"
-        "declare function clipboardWrite(text: string): boolean;\n"
-        "declare function clipboardRead(): string;\n"
-        "declare function clipboardReadImage(): { mime: string; sizeBytes: number; base64: string } | null;\n"
-        "declare function pushFocusRestorePoint(): boolean;\n"
-        "declare function popFocusRestorePoint(): number;\n"
-        "declare function setUiZoom(zoom: number): number;\n"
-        "declare function getUiZoom(): number;\n"
-        "declare function focusElement(id: string|number): boolean;\n"
-        "declare function blurElement(): void;\n"
-        "declare function scrollTo(id: string|number, x: number, y: number): boolean;\n"
-        "declare function scrollToBottom(id: string|number): boolean;\n"
-        "declare function scrollIntoView(scrollId: string|number, itemId: string|number, margin?: number): boolean;\n"
-        "declare function measureElement(id: string|number): _ElemRect;\n"
-        "declare function openUrl(url: string): boolean;\n"
-        "declare function notifyDesktop(title: string, body?: string, opts?: { tag?: number; silent?: boolean }): boolean;\n"
-        "declare function openFileDialog(opts?: _FileDlgOpts): _FileDlgRes;\n"
-        "declare function openFolderDialog(opts?: { defaultLocation?: string; multiple?: boolean }): Promise<{ cancelled: boolean; error: boolean; paths: string[] }>;\n"
-        "declare function saveFileDialog(opts?: { defaultLocation?: string; filters?: { name: string; pattern: string }[] }): _FileDlgRes;\n"
-        "declare function registerCommand(desc: _CmdDesc): boolean;\n"
-        "declare function unregisterCommand(id: string|number): boolean;\n"
-        "declare function dispatchCommand(id: string|number): boolean;\n"
-        "declare function pushCommandScope(id: string|number): void;\n"
-        "declare function popCommandScope(): void;\n"
-        "declare function saveDockLayout(id: string|number): string;\n"
-        "declare function loadDockLayout(id: string|number, json: string): boolean;\n"
-        "declare function detachDockPane(dockId: string|number, paneId: string|number): boolean;\n"
-        "declare function encodeTerminalKey(keyCode: number, mods?: number, appCursor?: boolean): string;\n"
-        "declare function encodeTerminalMouseSgr(button: number, col: number, row: number, mods: number, pressed: boolean, motion: boolean): string;\n"
-        "declare const performance: { now(): number };\n"
-        "declare const crypto: { randomUUID(): string };\n"
-        "declare function btoa(data: string): string;\n"
-        "declare function atob(data: string): string;\n"
-        "declare function queueMicrotask(fn: () => void): void;\n"
-        "declare function structuredClone<T>(value: T): T;\n"
-        "declare const localStorage: _StorageApi;\n"
-        "declare class TextEncoder { readonly encoding: string; encode(input?: string): Uint8Array; encodeInto(source: string, dest: Uint8Array): { read: number; written: number }; }\n"
-        "declare class TextDecoder { readonly encoding: string; constructor(label?: string); decode(input?: ArrayBuffer | ArrayBufferView): string; }\n"
-        "declare class URLSearchParams implements Iterable<[string, string]> { readonly size: number; constructor(init?: string|string[][]|Record<string,string>|URLSearchParams); append(n: string, v: string): void; delete(n: string): void; get(n: string): string|null; getAll(n: string): string[]; has(n: string): boolean; set(n: string, v: string): void; sort(): void; entries(): IterableIterator<[string,string]>; keys(): IterableIterator<string>; values(): IterableIterator<string>; forEach(cb: (v: string, k: string, p: URLSearchParams) => void): void; [Symbol.iterator](): IterableIterator<[string,string]>; toString(): string; }\n"
-        "declare class URL { protocol: string; username: string; password: string; hostname: string; port: string; host: string; readonly origin: string; pathname: string; search: string; readonly searchParams: URLSearchParams; hash: string; readonly href: string; constructor(url: string, base?: string|URL); toString(): string; toJSON(): string; }\n"
-        "declare function useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];\n"
-        "declare function useReducer<S, A>(reducer: (state: S, action: A) => S, initialArg: S): [S, (action: A) => void];\n"
-        "declare function useReducer<S, I, A>(reducer: (state: S, action: A) => S, initialArg: I, init: (arg: I) => S): [S, (action: A) => void];\n"
-        "export interface Context<T> { defaultValue: T; Provider: (props: { value: T; render?: (v: T) => InlayNode; children?: ((v: T) => InlayNode) | InlayNode }) => InlayNode; }\n"
-        "declare function createContext<T>(defaultValue: T): Context<T>;\n"
-        "declare function useContext<T>(ctx: Context<T>): T;\n"
-        "declare function provideContext<T>(ctx: Context<T>, value: T): void;\n"
-        "declare function useRef<T>(init: T): { current: T };\n"
-        "declare function useMemo<T>(fn: () => T, deps?: readonly unknown[]): T;\n"
-        "declare function useCallback<T extends (...args: unknown[]) => unknown>(fn: T, deps?: readonly unknown[]): T;\n"
-        "declare function useEffect(fn: () => void | (() => void), deps?: readonly unknown[]): void;\n"
-        "declare function memo<P extends object>(component: (props: P) => InlayNode, equal?: (a: P, b: P) => boolean): (props: P) => InlayNode;\n"
-        "declare function h(tag: string | ((props: Record<string, unknown>) => InlayNode), props?: Record<string, unknown> | null, ...children: unknown[]): InlayNode;\n"
-        "declare function __jsx(tag: unknown, props: Record<string, unknown> | null, ...children: unknown[]): InlayNode;\n"
-        "declare function __frag(props?: { children?: unknown }, ...children: unknown[]): InlayNode[];\n"
-        "declare const state: Record<string, any>;\n"
+        "type _FileDlgOpts = {defaultLocation?:_S;multiple?:_B;filters?:{name:_S;pattern:_S}[]};\n"
+        "type _FileDlgRes = Promise<{cancelled:_B;error:_B;selectedFilter?:_N0;paths:_S[]}>;\n"
+        "type _CmdDesc = {id:_SN;title?:_S;name?:_S;category?:_S;shortcut?:_S;chord?:_S;enabled?:_B;allowWhenTyping?:_B;scope?:_SN};\n"
+        "type _ElemRect = {x:_N0;y:_N0;w:_N0;h:_N0;visible:_B;visibleX:_N0;visibleY:_N0;visibleW:_N0;visibleH:_N0;opacity:_N0}|null;\n"
+        "type _ConsoleApi = {debug(...a:unknown[]):void;log(...a:unknown[]):void;info(...a:unknown[]):void;warn(...a:unknown[]):void;error(...a:unknown[]):void};\n"
+        "type _StorageApi = {readonly length:_N0;getItem(k:_S):_S|null;setItem(k:_S,v:_S):void;removeItem(k:_S):void;clear():void;key(i:_N0):_S|null};\n"
+        "export interface Context<T> {defaultValue:T;Provider:(p:{value:T;render?:(v:T)=>_N;children?:((v:T)=>_N)|_N})=>_N;}\n"
+        "declare function action(name:ActionName,payload?:unknown):_B;\n"
+        "declare function request<T=unknown>(name:AsyncActionName,payload?:unknown):Promise<T>&{cancel():_B};\n"
+        "declare function fuzzyMatch(p:_S,c:_S):{matched:_B;score:_N0;positions:_N0[]};\n"
+        "declare function setUiZoom(z:_N0):_N0;\n"
+        "declare function __jsx(t:unknown,p:Record<_S,unknown>|null,...c:unknown[]):_N;\n"
+        "declare function __frag(p?:{children?:unknown},...c:unknown[]):_N[];\n"
+        "declare const state:Record<_S,any>;\n"
+        "declare class TextEncoder {readonly encoding:_S;encode(i?:_S):Uint8Array;encodeInto(s:_S,d:Uint8Array):{read:_N0;written:_N0};}\n"
+        "declare class TextDecoder {readonly encoding:_S;constructor(l?:_S);decode(i?:ArrayBuffer|ArrayBufferView):_S;}\n"
+        "declare class URLSearchParams implements Iterable<[_S,_S]> {readonly size:_N0;constructor(i?:_S|_S[][]|Record<_S,_S>|URLSearchParams);append(n:_S,v:_S):void;delete(n:_S):void;get(n:_S):_S|null;getAll(n:_S):_S[];has(n:_S):_B;set(n:_S,v:_S):void;sort():void;entries():IterableIterator<[_S,_S]>;keys():IterableIterator<_S>;values():IterableIterator<_S>;forEach(cb:(v:_S,k:_S,p:URLSearchParams)=>void):void;[Symbol.iterator]():IterableIterator<[_S,_S]>;toString():_S;}\n"
+        "declare class URL {protocol:_S;username:_S;password:_S;hostname:_S;port:_S;host:_S;readonly origin:_S;pathname:_S;search:_S;readonly searchParams:URLSearchParams;hash:_S;readonly href:_S;constructor(u:_S,b?:_S|URL);toString():_S;toJSON():_S;}\n"
         "\n"
         "type _N = InlayNode; type _C = CommonProps;\n"
         "declare namespace ui {\n"
-        "  function box(p?: _C|_N, ...c: _N[]): _N; function row(p?: _C|_N, ...c: _N[]): _N; function col(p?: _C|_N, ...c: _N[]): _N;\n"
-        "  function card(p?: _C|_N, ...c: _N[]): _N; function form(p?: FormProps|_N, ...c: _N[]): _N; function spacer(p?: _C): _N;\n"
-        "  function text(p?: string|_C, ...c: _N[]): _N; function button(p?: string|ButtonProps, ...c: _N[]): _N; function input(p?: InputProps): _N;\n"
-        "  function toggle(p?: _C): _N; function checkbox(p?: _C): _N; function tabs(p?: TabsProps, ...c: _N[]): _N; function combobox(p?: SelectProps, ...c: _N[]): _N;\n"
-        "  function scroll(p?: _C|_N, ...c: _N[]): _N; function progress(p?: _C): _N; function slider(p?: _C): _N; function badge(p?: string|_C, ...c: _N[]): _N;\n"
-        "  function divider(p?: _C): _N; function image(p?: _C): _N; function modal(p?: ModalProps|_N, ...c: _N[]): _N; function popover(p?: _C|_N, ...c: _N[]): _N;\n"
-        "  function tooltip(p?: _C|_N, ...c: _N[]): _N; function split(p?: _C|_N, ...c: _N[]): _N; function math(p?: string|_C): _N; function diagram(p?: string|_C): _N;\n"
-        "  function slot(p?: SlotName|SlotProps): _N; function portal(p?: PortalName|PortalProps): _N; function doc(p?: string|DocProps): _N;\n"
-        "  function codeEditor(p?: BufferName|CodeEditorProps, ...c: _N[]): _N; function terminal(p?: string|TerminalProps): _N;\n"
-        "  function dockSpace(p?: _C|_N, ...c: _N[]): _N; function dockPane(p?: _C|_N, ...c: _N[]): _N; function sheet(p?: SheetProps|_N, ...c: _N[]): _N;\n"
-        "  function hoverCard(p?: _C|_N, ...c: _N[]): _N; function radioGroup(p?: _C): _N; function toggleGroup(p?: _C): _N;\n"
-        "  function colorPicker(p?: _C): _N; function viewZone(p?: { zoneId: number }, ...c: _N[]): _N;\n"
-        "  function diffView(p?: DiffViewProps): _N; function virtualList(p?: VirtualListProps, ...c: _N[]): _N; function table(p?: TableProps, ...c: _N[]): _N;\n"
-        "  function tree(p?: TreeProps, ...c: _N[]): _N; function treeItem(p?: string|_C, ...c: _N[]): _N; function menu(p?: _C, ...c: _N[]): _N;\n"
-        "  function contextMenu(p?: _C, ...c: _N[]): _N; function avatar(p?: string|AvatarProps): _N; function toast(p?: string|_C, ...c: _N[]): _N;\n"
-        "  function accordion(p?: string|_C, ...c: _N[]): _N; function skeleton(p?: _C): _N; function icon(p?: IconName|IconProps): _N;\n"
-        "  function svg(p?: string|SvgProps): _N; function kbd(p?: string|KbdProps): _N; function presence(p?: PresenceProps|_N, ...c: _N[]): _N;\n"
-        "  function tab(p?: TabProps|_N, ...c: _N[]): _N; function select(p?: SelectProps, ...c: _N[]): _N; function selectTrigger(p?: _C|_N, ...c: _N[]): _N;\n"
-        "  function option(p?: OptionProps, ...c: _N[]): _N; function dropdownMenu(p?: _C, ...c: _N[]): _N; function menuItem(p?: MenuItemProps, ...c: _N[]): _N;\n"
-        "  function menuSeparator(p?: _C): _N; function tableHeader(p?: _C, ...c: _N[]): _N; function tableRow(p?: TableRowProps, ...c: _N[]): _N;\n"
-        "  function tableCell(p?: TableCellProps, ...c: _N[]): _N; function inputGroup(p?: _C|_N, ...c: _N[]): _N; function dialog(p?: ModalProps|_N, ...c: _N[]): _N;\n"
-        "  function span(p?: string|SpanProps, ...c: _N[]): _N; function link(p?: string|LinkProps, ...c: _N[]): _N;\n"
-        "  function safeArea(p?: SafeAreaProps, ...c: _N[]): _N; function pullToRefresh(p?: PullToRefreshProps, ...c: _N[]): _N;\n"
-        "  function bottomTabBar(p?: BottomTabBarProps, ...c: _N[]): _N; function navigationStack(p?: NavigationStackProps, ...c: _N[]): _N;\n"
-        "  function canvas(p?: CanvasProps|_N, ...c: _N[]): _N; function swipeable(p?: SwipeableProps|_N, ...c: _N[]): _N; function selectionGroup(p?: _C|_N, ...c: _N[]): _N;\n"
-        "  function errorBoundary(p: { resetKey?: unknown; render: () => _N; fallback?: (err: unknown, retry: () => void) => _N }): _N;\n"
-        "  function h(tag: string|((p: Record<string,unknown>) => _N), p?: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
-        "  function fragment(...c: _N[]): _N[];\n"
+        "  function box(p?:_C|_N,...c:_N[]):_N;function row(p?:_C|_N,...c:_N[]):_N;function col(p?:_C|_N,...c:_N[]):_N;\n"
+        "  function card(p?:_C|_N,...c:_N[]):_N;function form(p?:FormProps|_N,...c:_N[]):_N;function spacer(p?:_C):_N;\n"
+        "  function text(p?:_S|_C,...c:_N[]):_N;function button(p?:_S|ButtonProps,...c:_N[]):_N;function input(p?:InputProps):_N;\n"
+        "  function toggle(p?:ToggleProps):_N;function checkbox(p?:CheckboxProps):_N;function tabs(p?:TabsProps,...c:_N[]):_N;function combobox(p?:SelectProps,...c:_N[]):_N;\n"
+        "  function scroll(p?:ScrollProps|_N,...c:_N[]):_N;function progress(p?:ProgressProps):_N;function slider(p?:SliderProps):_N;function badge(p?:_S|BadgeProps,...c:_N[]):_N;\n"
+        "  function divider(p?:_C):_N;function image(p?:ImageProps):_N;function modal(p?:ModalProps|_N,...c:_N[]):_N;function popover(p?:PopoverProps|_N,...c:_N[]):_N;\n"
+        "  function tooltip(p?:TooltipProps|_N,...c:_N[]):_N;function split(p?:SplitProps|_N,...c:_N[]):_N;function math(p?:_S|MathProps):_N;function diagram(p?:_S|DiagramProps):_N;\n"
+        "  function slot(p?:SlotName|SlotProps):_N;function portal(p?:PortalName|PortalProps):_N;function doc(p?:_S|DocProps):_N;\n"
+        "  function codeEditor(p?:BufferName|CodeEditorProps,...c:_N[]):_N;function terminal(p?:_S|TerminalProps):_N;\n"
+        "  function dockSpace(p?:DockSpaceProps|_N,...c:_N[]):_N;function dockPane(p?:DockPaneProps|_N,...c:_N[]):_N;function sheet(p?:SheetProps|_N,...c:_N[]):_N;\n"
+        "  function hoverCard(p?:HoverCardProps|_N,...c:_N[]):_N;function radioGroup(p?:RadioGroupProps):_N;function toggleGroup(p?:ToggleGroupProps):_N;\n"
+        "  function colorPicker(p?:ColorPickerProps):_N;function viewZone(p?:{zoneId:_N0},...c:_N[]):_N;\n"
+        "  function diffView(p?:DiffViewProps):_N;function virtualList(p?:VirtualListProps,...c:_N[]):_N;function table(p?:TableProps,...c:_N[]):_N;\n"
+        "  function tree(p?:TreeProps,...c:_N[]):_N;function treeItem(p?:_S|TreeItemProps,...c:_N[]):_N;function menu(p?:MenuProps,...c:_N[]):_N;\n"
+        "  function contextMenu(p?:MenuProps,...c:_N[]):_N;function avatar(p?:_S|AvatarProps):_N;function toast(p?:_S|ToastProps,...c:_N[]):_N;\n"
+        "  function accordion(p?:_S|AccordionProps,...c:_N[]):_N;function skeleton(p?:SkeletonProps):_N;function icon(p?:IconName|IconProps):_N;\n"
+        "  function svg(p?:_S|SvgProps):_N;function kbd(p?:_S|KbdProps):_N;function presence(p?:PresenceProps|_N,...c:_N[]):_N;\n"
+        "  function tab(p?:TabProps|_N,...c:_N[]):_N;function select(p?:SelectProps,...c:_N[]):_N;function selectTrigger(p?:_C|_N,...c:_N[]):_N;\n"
+        "  function option(p?:OptionProps,...c:_N[]):_N;function dropdownMenu(p?:MenuProps,...c:_N[]):_N;function menuItem(p?:MenuItemProps,...c:_N[]):_N;\n"
+        "  function menuSeparator(p?:_C):_N;function tableHeader(p?:_C,...c:_N[]):_N;function tableRow(p?:TableRowProps,...c:_N[]):_N;\n"
+        "  function tableCell(p?:TableCellProps,...c:_N[]):_N;function inputGroup(p?:_C|_N,...c:_N[]):_N;function dialog(p?:ModalProps|_N,...c:_N[]):_N;\n"
+        "  function span(p?:_S|SpanProps,...c:_N[]):_N;function link(p?:_S|LinkProps,...c:_N[]):_N;\n"
+        "  function safeArea(p?:SafeAreaProps,...c:_N[]):_N;function pullToRefresh(p?:PullToRefreshProps,...c:_N[]):_N;\n"
+        "  function bottomTabBar(p?:BottomTabBarProps,...c:_N[]):_N;function navigationStack(p?:NavigationStackProps,...c:_N[]):_N;\n"
+        "  function canvas(p?:CanvasProps|_N,...c:_N[]):_N;function swipeable(p?:SwipeableProps|_N,...c:_N[]):_N;function selectionGroup(p?:_C|_N,...c:_N[]):_N;\n"
+        "  function errorBoundary(p:{key?:_SN;resetKey?:unknown;render?:()=>_N;children?:_N|(()=>_N);fallback?:(err:unknown,retry:()=>void)=>_N},...c:_N[]):_N;\n"
+        "  function h(t:_S|((p:Record<_S,unknown>)=>_N),p?:Record<_S,unknown>|null,...c:unknown[]):_N;\n"
+        "  function fragment(...c:_N[]):_N[];\n"
         "}\n"
         "\n"
-        "export interface SheetProps extends CommonProps {\n"
-        "  open?: boolean; edge?: 'bottom'|'left'|'right'; extent?: number; snapPoints?: number[]; snapIndex?: number;\n"
-        "  dismissOnBackdrop?: boolean; dismissOnEscape?: boolean; showHandle?: boolean; cornerRadius?: number; inset?: number; topInset?: number;\n"
-        "  backdropBlur?: number; backdropColor?: string; onClose?: Ev<boolean>; onSnapChange?: Ev<number>;\n"
-        "}\n"
-        "export type CanvasPt = [number, number] | { x: number; y: number };\n"
-        "export type CanvasPointerEv = { x: number; y: number; width: number; height: number; u: number; v: number; vx: number; vy: number; hovered: boolean };\n"
-        "export interface CanvasLineProps { from?: CanvasPt; to?: CanvasPt; x1?: number; y1?: number; x2?: number; y2?: number; color?: string; colorEnd?: string; thickness?: number; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
-        "export interface CanvasPolylineProps { points?: CanvasPt[]|number[]; color?: string; thickness?: number; closed?: boolean; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
-        "export interface CanvasAreaProps { points?: CanvasPt[]|number[]; baselineY?: number; topColor?: string; bottomColor?: string; lineColor?: string; lineThickness?: number; smooth?: boolean; foreground?: boolean; }\n"
-        "export interface CanvasBezierProps { p0?: CanvasPt; p1?: CanvasPt; p2?: CanvasPt; p3?: CanvasPt; cubic?: boolean; color?: string; colorEnd?: string; thickness?: number; glowColor?: string; glowPx?: number; foreground?: boolean; }\n"
-        "export interface CanvasPathProps { d?: string; path?: string; offset?: CanvasPt; x?: number; y?: number; scale?: number; fill?: string; fillEnd?: string; fillRule?: 'nonzero'|'evenodd'; stroke?: string; strokeWidth?: number; strokeCap?: 'round'|'butt'|'square'; strokeJoin?: 'round'|'miter'|'bevel'; strokeDash?: [number,number]|number; radialGradient?: boolean; foreground?: boolean; }\n"
-        "export interface CanvasPolygonProps { points?: CanvasPt[]|number[]; fill?: string; fillEnd?: string; stroke?: string; strokeWidth?: number; radialGradient?: boolean; foreground?: boolean; }\n"
-        "export interface CanvasRingProps { center?: CanvasPt; cx?: number; cy?: number; radius?: number; r?: number; thickness?: number; startAngle?: number; endAngle?: number; sweepAngle?: number; progress?: number; color?: string; colorEnd?: string; trackColor?: string; glowColor?: string; glowPx?: number; roundCaps?: boolean; foreground?: boolean; }\n"
-        "export interface CanvasRectProps { x?: number; y?: number; w?: number; h?: number; width?: number; height?: number; radius?: number; fill?: string; fillEnd?: string; borderColor?: string; borderWidth?: number; continuousCorners?: boolean; foreground?: boolean; }\n"
-        "export interface CanvasCircleProps { center?: CanvasPt; cx?: number; cy?: number; r?: number; radius?: number; fill?: string; stroke?: string; strokeWidth?: number; foreground?: boolean; }\n"
-        "export interface CanvasTextProps { x?: number; y?: number; text?: string; fontSize?: number; color?: string; font?: 'sans'|'mono'|'bold'|'semibold'|'italic'; align?: 'left'|'center'|'right'; alignY?: 'top'|'center'|'bottom'|'baseline'; maxWidth?: number; foreground?: boolean; }\n"
-        "export interface CanvasIconProps { x?: number; y?: number; name?: IconName; iconId?: number; size?: number; color?: string; angle?: number; foreground?: boolean; }\n"
-        "export interface CanvasPaintContext {\n"
-        "  line(from: CanvasPt|CanvasLineProps, to?: CanvasPt, opts?: CanvasLineProps): void;\n"
-        "  polyline(points: CanvasPt[]|number[]|CanvasPolylineProps, opts?: CanvasPolylineProps): void;\n"
-        "  area(points: CanvasPt[]|number[]|CanvasAreaProps, opts?: CanvasAreaProps): void;\n"
-        "  bezier(p0: CanvasPt|CanvasBezierProps, p1?: CanvasPt, p2?: CanvasPt, p3?: CanvasPt, opts?: CanvasBezierProps): void;\n"
-        "  path(d: string|CanvasPathProps, opts?: CanvasPathProps): void;\n"
-        "  polygon(points: CanvasPt[]|number[]|CanvasPolygonProps, opts?: CanvasPolygonProps): void;\n"
-        "  ring(center: CanvasPt|CanvasRingProps, radius?: number, opts?: CanvasRingProps): void;\n"
-        "  rect(x: number|CanvasRectProps, y?: number, w?: number, h?: number, opts?: CanvasRectProps): void;\n"
-        "  circle(cx: number|CanvasCircleProps, cy?: number, r?: number, opts?: CanvasCircleProps): void;\n"
-        "  text(x: number|CanvasTextProps, y?: number, text?: string, opts?: CanvasTextProps): void;\n"
-        "  icon(x: number|CanvasIconProps, y?: number, name?: IconName, opts?: CanvasIconProps): void;\n"
-        "}\n"
-        "export interface CanvasProps extends CommonProps { viewBox?: string|[number,number,number,number]; clip?: boolean; foreground?: boolean; onPaint?: (ctx: CanvasPaintContext, view: { width: number; height: number; dark: boolean }) => void; onClick?: Ev<CanvasPointerEv>; onHover?: Ev<CanvasPointerEv>; }\n"
+        "export interface SheetProps extends CommonProps { open?:_B;edge?:'bottom'|'left'|'right';extent?:_N0;snapPoints?:_N0[];snapIndex?:_N0;dismissOnBackdrop?:_B;dismissOnEscape?:_B;showHandle?:_B;cornerRadius?:_N0;inset?:_N0;topInset?:_N0;backdropBlur?:_N0;backdropColor?:_S;onClose?:Ev<_B>;onSnapChange?:Ev<_N0>; }\n"
+        "export type CanvasPt = [_N0,_N0]|{x:_N0;y:_N0};\n"
+        "export type CanvasPointerEv = {x:_N0;y:_N0;width:_N0;height:_N0;u:_N0;v:_N0;vx:_N0;vy:_N0;hovered:_B};\n"
+        "export interface CanvasLineProps { from?:CanvasPt;to?:CanvasPt;x1?:_N0;y1?:_N0;x2?:_N0;y2?:_N0;color?:_S;colorEnd?:_S;thickness?:_N0;glowColor?:_S;glowPx?:_N0;foreground?:_B; }\n"
+        "export interface CanvasPolylineProps { points?:CanvasPt[]|_N0[];color?:_S;thickness?:_N0;closed?:_B;glowColor?:_S;glowPx?:_N0;foreground?:_B; }\n"
+        "export interface CanvasAreaProps { points?:CanvasPt[]|_N0[];baselineY?:_N0;topColor?:_S;bottomColor?:_S;lineColor?:_S;lineThickness?:_N0;smooth?:_B;foreground?:_B; }\n"
+        "export interface CanvasBezierProps { p0?:CanvasPt;p1?:CanvasPt;p2?:CanvasPt;p3?:CanvasPt;cubic?:_B;color?:_S;colorEnd?:_S;thickness?:_N0;glowColor?:_S;glowPx?:_N0;foreground?:_B; }\n"
+        "export interface CanvasPathProps { d?:_S;path?:_S;offset?:CanvasPt;x?:_N0;y?:_N0;scale?:_N0;fill?:_S;fillEnd?:_S;fillRule?:'nonzero'|'evenodd';stroke?:_S;strokeWidth?:_N0;strokeCap?:'round'|'butt'|'square';strokeJoin?:'round'|'miter'|'bevel';strokeDash?:[_N0,_N0]|_N0;radialGradient?:_B;foreground?:_B; }\n"
+        "export interface CanvasPolygonProps { points?:CanvasPt[]|_N0[];fill?:_S;fillEnd?:_S;stroke?:_S;strokeWidth?:_N0;radialGradient?:_B;foreground?:_B; }\n"
+        "export interface CanvasRingProps { center?:CanvasPt;cx?:_N0;cy?:_N0;radius?:_N0;r?:_N0;thickness?:_N0;startAngle?:_N0;endAngle?:_N0;sweepAngle?:_N0;progress?:_N0;color?:_S;colorEnd?:_S;trackColor?:_S;glowColor?:_S;glowPx?:_N0;roundCaps?:_B;foreground?:_B; }\n"
+        "export interface CanvasRectProps { x?:_N0;y?:_N0;w?:_N0;h?:_N0;width?:_N0;height?:_N0;radius?:_N0;fill?:_S;fillEnd?:_S;borderColor?:_S;borderWidth?:_N0;continuousCorners?:_B;foreground?:_B; }\n"
+        "export interface CanvasCircleProps { center?:CanvasPt;cx?:_N0;cy?:_N0;r?:_N0;radius?:_N0;fill?:_S;stroke?:_S;strokeWidth?:_N0;foreground?:_B; }\n"
+        "export interface CanvasTextProps { x?:_N0;y?:_N0;text?:_S;fontSize?:_N0;color?:_S;font?:'sans'|'mono'|'bold'|'semibold'|'italic';align?:'left'|'center'|'right';alignY?:'top'|'center'|'bottom'|'baseline';maxWidth?:_N0;foreground?:_B; }\n"
+        "export interface CanvasIconProps { x?:_N0;y?:_N0;name?:IconName;iconId?:_N0;size?:_N0;color?:_S;angle?:_N0;foreground?:_B; }\n"
+        "export interface CanvasPaintContext { line(a:CanvasPt|CanvasLineProps,b?:CanvasPt,o?:CanvasLineProps):void;polyline(p:CanvasPt[]|_N0[]|CanvasPolylineProps,o?:CanvasPolylineProps):void;area(p:CanvasPt[]|_N0[]|CanvasAreaProps,o?:CanvasAreaProps):void;bezier(p0:CanvasPt|CanvasBezierProps,p1?:CanvasPt,p2?:CanvasPt,p3?:CanvasPt,o?:CanvasBezierProps):void;path(d:_S|CanvasPathProps,o?:CanvasPathProps):void;polygon(p:CanvasPt[]|_N0[]|CanvasPolygonProps,o?:CanvasPolygonProps):void;ring(c:CanvasPt|CanvasRingProps,r?:_N0,o?:CanvasRingProps):void;rect(x:_N0|CanvasRectProps,y?:_N0,w?:_N0,h?:_N0,o?:CanvasRectProps):void;circle(x:_N0|CanvasCircleProps,y?:_N0,r?:_N0,o?:CanvasCircleProps):void;text(x:_N0|CanvasTextProps,y?:_N0,t?:_S,o?:CanvasTextProps):void;icon(x:_N0|CanvasIconProps,y?:_N0,n?:IconName,o?:CanvasIconProps):void; }\n"
+        "export interface CanvasProps extends CommonProps { viewBox?:_S|[_N0,_N0,_N0,_N0];clip?:_B;foreground?:_B;onPaint?:(ctx:CanvasPaintContext,v:{width:_N0;height:_N0;dark:_B})=>void;onClick?:Ev<CanvasPointerEv>;onHover?:Ev<CanvasPointerEv>; }\n"
         "export type HapticStyle = 'light'|'medium'|'heavy'|'selection'|'success'|'warning'|'error';\n"
-        "export interface MobileInsets { top: number; right: number; bottom: number; left: number; }\n"
-        "export interface SafeAreaProps extends CommonProps { edges?: string; keyboard?: boolean; }\n"
-        "export interface PullToRefreshProps extends CommonProps { refreshing?: boolean; threshold?: number; onRefresh?: Ev<null>; }\n"
-        "export interface BottomTabBarProps extends CommonProps { value?: string|number; onChange?: Ev<string|number>; }\n"
-        "export interface NavigationStackProps extends CommonProps { activeIndex?: number; title?: string; showBack?: boolean; actions?: InlayNode; onBack?: Ev<null>; }\n"
-        "export interface SwipeableProps extends CommonProps {\n"
-        "  axis?: 'x'|'y'|'both'; threshold?: number; velocityThreshold?: number; maxLeft?: number; maxRight?: number;\n"
-        "  minX?: number; maxX?: number; minY?: number; maxY?: number; snapPoints?: number[]; snapIndex?: number;\n"
-        "  snapBack?: boolean; dismissOnSwipe?: boolean; handoffLayout?: boolean;\n"
-        "  leftBg?: string; rightBg?: string; leftLabel?: string; rightLabel?: string; leftIcon?: IconName; rightIcon?: IconName;\n"
-        "  onSwipeLeft?: Ev<string>; onSwipeRight?: Ev<string>; onSwipe?: Ev<string>; onSnapChange?: Ev<number>;\n"
-        "  onDragEnd?: Ev<{ x: number; y: number; vx: number; vy: number; snapIndex: number; direction?: string }>;\n"
-        "}\n");
+        "export interface MobileInsets { top:_N0;right:_N0;bottom:_N0;left:_N0; }\n"
+        "export interface SafeAreaProps extends CommonProps { edges?:_S;keyboard?:_B; }\n"
+        "export interface PullToRefreshProps extends CommonProps { refreshing?:_B;threshold?:_N0;onRefresh?:Ev<null>; }\n"
+        "export interface BottomTabBarProps extends CommonProps { value?:_SN;onChange?:Ev<_SN>; }\n"
+        "export interface NavigationStackProps extends CommonProps { activeIndex?:_N0;title?:_S;showBack?:_B;actions?:InlayNode;onBack?:Ev<null>; }\n"
+        "export interface SwipeableProps extends CommonProps { axis?:'x'|'y'|'both';threshold?:_N0;velocityThreshold?:_N0;maxLeft?:_N0;maxRight?:_N0;minX?:_N0;maxX?:_N0;minY?:_N0;maxY?:_N0;snapPoints?:_N0[];snapIndex?:_N0;snapBack?:_B;dismissOnSwipe?:_B;handoffLayout?:_B;leftBg?:_S;rightBg?:_S;leftLabel?:_S;rightLabel?:_S;leftIcon?:IconName;rightIcon?:IconName;onSwipeLeft?:Ev<_S>;onSwipeRight?:Ev<_S>;onSwipe?:Ev<_S>;onSnapChange?:Ev<_N0>;onDragEnd?:Ev<{x:_N0;y:_N0;vx:_N0;vy:_N0;snapIndex:_N0;direction?:_S}>; }\n");
 
     w.put(
         "\n"
@@ -3359,18 +3452,17 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "  interface ElementChildrenAttribute { children: {}; }\n"
         "  interface IntrinsicElements {\n"
         "    Box: _C; Row: _C; Col: _C; Card: _C; Form: FormProps; Text: _C; Button: ButtonProps; Input: InputProps; InputGroup: _C;\n"
-        "    Toggle: _C; Switch: _C; Checkbox: _C; Tabs: TabsProps; Tab: TabProps; Combobox: SelectProps; Select: SelectProps; SelectTrigger: _C; Option: OptionProps;\n"
-        "    Scroll: _C; Progress: _C; Slider: _C; Badge: _C; Divider: _C; Image: _C; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;\n"
-        "    Span: SpanProps; Link: LinkProps; Modal: ModalProps; Dialog: ModalProps; Popover: _C; Tooltip: _C; Split: _C; Spacer: _C; Math: _C; Diagram: _C;\n"
+        "    Toggle: ToggleProps; Switch: ToggleProps; Checkbox: CheckboxProps; Tabs: TabsProps; Tab: TabProps; Combobox: SelectProps; Select: SelectProps; SelectTrigger: _C; Option: OptionProps;\n"
+        "    Scroll: ScrollProps; Progress: ProgressProps; Slider: SliderProps; Badge: BadgeProps; Divider: _C; Image: ImageProps; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;\n"
+        "    Span: SpanProps; Link: LinkProps; Modal: ModalProps; Dialog: ModalProps; Popover: PopoverProps; Tooltip: TooltipProps; Split: SplitProps; Spacer: _C; Math: MathProps; Diagram: DiagramProps;\n"
         "    Slot: SlotProps; Portal: PortalProps; Doc: DocProps; CodeEditor: CodeEditorProps; Terminal: TerminalProps; VirtualList: VirtualListProps;\n"
-        "    Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: _C;\n"
-        "    Menu: _C; DropdownMenu: _C; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: _C; Avatar: AvatarProps; Toast: _C; Accordion: _C; Skeleton: _C;\n"
+        "    Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: TreeItemProps;\n"
+        "    Menu: MenuProps; DropdownMenu: MenuProps; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: MenuProps; Avatar: AvatarProps; Toast: ToastProps; Accordion: AccordionProps; Skeleton: SkeletonProps;\n"
         "    SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps;\n"
-        "    DockSpace: _C; DockPane: _C; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: _C; RadioGroup: _C; ToggleGroup: _C; ColorPicker: _C; ViewZone: _C; DiffView: DiffViewProps;\n"
+        "    DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;\n"
         "    Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;\n"
         "    CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;\n"
         "    b: SpanProps; strong: SpanProps; i: SpanProps; em: SpanProps; u: SpanProps; s: SpanProps; del: SpanProps; code: SpanProps; span: SpanProps; a: LinkProps; kbd: KbdProps;\n"
-        "    [elemName: string]: _C;\n"
         "  }\n"
         "}\n");
 
@@ -3390,60 +3482,55 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
         "    interface IntrinsicElements extends _InlayJsxIntrinsicElements {}\n"
         "  }\n"
         "  const ui: _InlayUiApi;\n"
-        "  function h(t: string|((p: Record<string,unknown>) => _N), p?: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
-        "  function __jsx(t: unknown, p: Record<string,unknown>|null, ...c: unknown[]): _N;\n"
-        "  function __frag(p?: { children?: unknown }, ...c: unknown[]): _N[];\n"
-        "  const state: Record<string, any>;\n"
-        "  function haptic(style?: HapticStyle): void;\n"
-        "  function getSafeArea(): MobileInsets; function useSafeArea(): MobileInsets;\n"
-        "  function getKeyboardInset(): MobileInsets; function useKeyboardInset(): MobileInsets;\n"
-        "  function isMobile(): boolean; function isTouchDensity(): boolean;\n"
-        "  function useBackHandler(handler: () => boolean | void): void;\n"
-        "  interface SystemPreferences { darkMode: boolean; reducedMotion: boolean; highContrast: boolean; textScale: number; layoutDirection: 'ltr'|'rtl'; locale: string; }\n"
-        "  interface NumberFormatOptions { locale?: string; style?: 'decimal'|'currency'|'percent'; currency?: string; minimumFractionDigits?: number; maximumFractionDigits?: number; useGrouping?: boolean; }\n"
-        "  interface DateFormatOptions { locale?: string; dateStyle?: 'none'|'short'|'medium'|'long'; timeStyle?: 'none'|'short'|'medium'|'long'; utc?: boolean; timeZone?: string; }\n"
-        "  interface UiStringsDesc { copy?: string; copied?: string; selectPlaceholder?: string; menuLabel?: string; backLabel?: string; prevLabel?: string; nextLabel?: string; fieldRequired?: string; fieldTooShort?: string; fieldTooLong?: string; formValidationFailed?: string; noResults?: string; searchPlaceholder?: string; closeLabel?: string; cut?: string; paste?: string; selectAll?: string; undo?: string; redo?: string; on?: string; off?: string; increase?: string; decrease?: string; }\n"
-        "  function getSystemPreferences(): SystemPreferences; function useSystemPreferences(): SystemPreferences;\n"
-        "  function getLocale(): string; function useLocale(): string; function setLocale(tag: string): boolean;\n"
-        "  function getLayoutDirection(): 'ltr'|'rtl'; function useLayoutDirection(): 'ltr'|'rtl'; function setLayoutDirection(dir: 'ltr'|'rtl'|'auto'): boolean;\n"
-        "  function getTextScale(): number; function useTextScale(): number;\n"
-        "  function registerMessages(locale: string, messages: Record<string, unknown> | string): boolean;\n"
-        "  function setFallbackLocale(locale: string | null): boolean;\n"
-        "  function t(key: string, params?: Record<string, string | number | boolean>): string;\n"
-        "  function formatNumber(value: number, options?: NumberFormatOptions): string;\n"
-        "  function formatDate(unixMsOrDate: number | Date, options?: DateFormatOptions): string;\n"
-        "  function setUiStrings(strings: UiStringsDesc | null): void;\n"
-        "  function useState<T>(init: T|(() => T)): [T, (next: T|((prev: T) => T)) => void];\n"
-        "  function useReducer<S, A>(r: (s: S, a: A) => S, init: S): [S, (a: A) => void];\n"
-        "  function useReducer<S, I, A>(r: (s: S, a: A) => S, arg: I, init: (a: I) => S): [S, (a: A) => void];\n"
-        "  function createContext<T>(v: T): Context<T>; function useContext<T>(c: Context<T>): T; function provideContext<T>(c: Context<T>, v: T): void;\n"
-        "  function useRef<T>(v: T): { current: T }; function useMemo<T>(fn: () => T, d?: readonly unknown[]): T;\n"
-        "  function useCallback<T extends (...a: unknown[]) => unknown>(fn: T, d?: readonly unknown[]): T;\n"
-        "  function useEffect(fn: () => void|(() => void), d?: readonly unknown[]): void;\n"
-        "  function memo<P extends object>(c: (p: P) => _N, eq?: (a: P, b: P) => boolean): (p: P) => _N;\n"
-        "  function action(name: ActionName, payload?: unknown): boolean;\n"
-        "  function request<T = unknown>(name: AsyncActionName, payload?: unknown): Promise<T> & { cancel(): boolean };\n"
-        "  const console: _ConsoleApi; const localStorage: _StorageApi;\n"
-        "  function setTimeout(fn: () => void, ms?: number): number; function clearTimeout(id: number): void;\n"
-        "  function setInterval(fn: () => void, ms?: number): number; function clearInterval(id: number): void;\n"
-        "  function requestAnimationFrame(fn: (ms: number) => void): number; function cancelAnimationFrame(id: number): void;\n"
-        "  type TextEncoder = _InlayTextEncoder; const TextEncoder: _InlayTextEncoderCtor;\n"
-        "  type TextDecoder = _InlayTextDecoder; const TextDecoder: _InlayTextDecoderCtor;\n"
-        "  type URLSearchParams = _InlayURLSearchParams; const URLSearchParams: _InlayURLSearchParamsCtor;\n"
-        "  type URL = _InlayURL; const URL: _InlayURLCtor;\n"
-        "  const crypto: { randomUUID(): string }; const performance: { now(): number };\n"
-        "  function btoa(d: string): string; function atob(d: string): string; function queueMicrotask(fn: () => void): void; function structuredClone<T>(v: T): T;\n"
-        "  function openFileDialog(o?: _FileDlgOpts): _FileDlgRes; function openFolderDialog(o?: { defaultLocation?: string; multiple?: boolean }): Promise<{ cancelled: boolean; error: boolean; paths: string[] }>; function saveFileDialog(o?: { defaultLocation?: string; filters?: { name: string; pattern: string }[] }): _FileDlgRes;\n"
-        "  function registerCommand(d: _CmdDesc): boolean; function unregisterCommand(id: string|number): boolean; function dispatchCommand(id: string|number): boolean; function pushCommandScope(id: string|number): void; function popCommandScope(): void;\n"
-        "  function measureElement(id: string|number): _ElemRect; function focusElement(id: string|number): boolean; function blurElement(): void;\n"
-        "  function scrollTo(id: string|number, x: number, y: number): boolean; function scrollToBottom(id: string|number): boolean; function scrollIntoView(s: string|number, i: string|number, m?: number): boolean;\n"
-        "  function clipboardWrite(text: string): boolean; function clipboardRead(): string; function clipboardReadImage(): { mime: string; sizeBytes: number; base64: string } | null;\n"
-        "  function fuzzyMatch(p: string, c: string): { matched: boolean; score: number; positions: number[] }; function openUrl(u: string): boolean;\n"
-        "  function notifyDesktop(t: string, b?: string, o?: { tag?: number; silent?: boolean }): boolean;\n"
-        "  function saveDockLayout(id: string|number): string; function loadDockLayout(id: string|number, j: string): boolean; function detachDockPane(d: string|number, p: string|number): boolean;\n"
-        "  function encodeTerminalKey(k: number, m?: number, a?: boolean): string; function encodeTerminalMouseSgr(b: number, c: number, r: number, m: number, p: boolean, mv: boolean): string;\n"
-        "  function pushFocusRestorePoint(): boolean; function popFocusRestorePoint(): number; function setUiZoom(z: number): number; function getUiZoom(): number;\n"
-        "  const Canvas: ((p?: CanvasProps, ...c: _N[]) => _N) & { Line: string; Polyline: string; Area: string; Bezier: string; Path: string; Polygon: string; Ring: string; Rect: string; Circle: string; Text: string; Icon: string };\n"
+        "  function h(t:_S|((p:Record<_S,unknown>)=>_N),p?:Record<_S,unknown>|null,...c:unknown[]):_N;\n"
+        "  function __jsx(t:unknown,p:Record<_S,unknown>|null,...c:unknown[]):_N;\n"
+        "  function __frag(p?:{children?:unknown},...c:unknown[]):_N[];\n"
+        "  const state:Record<_S,any>;\n"
+        "  function haptic(s?:HapticStyle):void;\n"
+        "  function getSafeArea():MobileInsets;function useSafeArea():MobileInsets;\n"
+        "  function getKeyboardInset():MobileInsets;function useKeyboardInset():MobileInsets;\n"
+        "  function isMobile():_B;function isTouchDensity():_B;\n"
+        "  function useBackHandler(h:()=>_B|void):void;\n"
+        "  interface SystemPreferences {darkMode:_B;reducedMotion:_B;highContrast:_B;textScale:_N0;layoutDirection:'ltr'|'rtl';locale:_S;}\n"
+        "  interface NumberFormatOptions {locale?:_S;style?:'decimal'|'currency'|'percent';currency?:_S;minimumFractionDigits?:_N0;maximumFractionDigits?:_N0;useGrouping?:_B;}\n"
+        "  interface DateFormatOptions {locale?:_S;dateStyle?:'none'|'short'|'medium'|'long';timeStyle?:'none'|'short'|'medium'|'long';utc?:_B;timeZone?:_S;}\n"
+        "  interface UiStringsDesc {copy?:_S;copied?:_S;selectPlaceholder?:_S;menuLabel?:_S;backLabel?:_S;prevLabel?:_S;nextLabel?:_S;fieldRequired?:_S;fieldTooShort?:_S;fieldTooLong?:_S;formValidationFailed?:_S;noResults?:_S;searchPlaceholder?:_S;closeLabel?:_S;cut?:_S;paste?:_S;selectAll?:_S;undo?:_S;redo?:_S;on?:_S;off?:_S;increase?:_S;decrease?:_S;}\n"
+        "  function getSystemPreferences():SystemPreferences;function useSystemPreferences():SystemPreferences;\n"
+        "  function getLocale():_S;function useLocale():_S;function setLocale(t:_S):_B;\n"
+        "  function getLayoutDirection():'ltr'|'rtl';function useLayoutDirection():'ltr'|'rtl';function setLayoutDirection(d:'ltr'|'rtl'|'auto'):_B;\n"
+        "  function getTextScale():_N0;function useTextScale():_N0;\n"
+        "  function registerMessages(l:_S,m:Record<_S,unknown>|_S):_B;function setFallbackLocale(l:_S|null):_B;\n"
+        "  function t(k:_S,p?:Record<_S,_S|_N0|_B>):_S;function formatNumber(v:_N0,o?:NumberFormatOptions):_S;function formatDate(d:_N0|Date,o?:DateFormatOptions):_S;function setUiStrings(s:UiStringsDesc|null):void;\n"
+        "  function useState<T>(i:T|(()=>T)):[T,(n:T|((p:T)=>T))=>void];\n"
+        "  function useReducer<S,A>(r:(s:S,a:A)=>S,i:S):[S,(a:A)=>void];function useReducer<S,I,A>(r:(s:S,a:A)=>S,a:I,i:(x:I)=>S):[S,(a:A)=>void];\n"
+        "  function createContext<T>(v:T):Context<T>;function useContext<T>(c:Context<T>):T;function provideContext<T>(c:Context<T>,v:T):void;\n"
+        "  function useRef<T>(v:T):{current:T};function useMemo<T>(fn:()=>T,d?:readonly unknown[]):T;\n"
+        "  function useCallback<T extends (...a:unknown[])=>unknown>(fn:T,d?:readonly unknown[]):T;\n"
+        "  function useEffect(fn:()=>void|(()=>void),d?:readonly unknown[]):void;\n"
+        "  function memo<P extends object>(c:(p:P)=>_N,eq?:(a:P,b:P)=>_B):(p:P)=>_N;\n"
+        "  function action(n:ActionName,p?:unknown):_B;function request<T=unknown>(n:AsyncActionName,p?:unknown):Promise<T>&{cancel():_B};\n"
+        "  const console:_ConsoleApi;const localStorage:_StorageApi;\n"
+        "  function setTimeout(fn:(...a:any[])=>void,ms?:_N0,...a:unknown[]):_N0;function clearTimeout(id:_N0):void;\n"
+        "  function setInterval(fn:(...a:any[])=>void,ms?:_N0,...a:unknown[]):_N0;function clearInterval(id:_N0):void;\n"
+        "  function requestAnimationFrame(fn:(ms:_N0)=>void):_N0;function cancelAnimationFrame(id:_N0):void;\n"
+        "  type TextEncoder = _InlayTextEncoder;const TextEncoder:_InlayTextEncoderCtor;\n"
+        "  type TextDecoder = _InlayTextDecoder;const TextDecoder:_InlayTextDecoderCtor;\n"
+        "  type URLSearchParams = _InlayURLSearchParams;const URLSearchParams:_InlayURLSearchParamsCtor;\n"
+        "  type URL = _InlayURL;const URL:_InlayURLCtor;\n"
+        "  const crypto:{randomUUID():_S;getRandomValues<T extends ArrayBufferView>(array:T):T};const performance:{now():_N0};\n"
+        "  function ErrorBoundary(p:{key?:_SN;resetKey?:unknown;render?:()=>_N;children?:_N|(()=>_N);fallback?:(err:unknown,retry:()=>void)=>_N}):_N;\n"
+        "  function btoa(d:_S):_S;function atob(d:_S):_S;function queueMicrotask(fn:()=>void):void;function structuredClone<T>(v:T):T;\n"
+        "  function openFileDialog(o?:_FileDlgOpts):_FileDlgRes;function openFolderDialog(o?:{defaultLocation?:_S;multiple?:_B}):Promise<{cancelled:_B;error:_B;paths:_S[]}>;function saveFileDialog(o?:{defaultLocation?:_S;filters?:{name:_S;pattern:_S}[]}):_FileDlgRes;\n"
+        "  function registerCommand(d:_CmdDesc):_B;function unregisterCommand(id:_SN):_B;function dispatchCommand(id:_SN):_B;function pushCommandScope(id:_SN):void;function popCommandScope():void;\n"
+        "  function measureElement(id:_SN):_ElemRect;function focusElement(id:_SN):_B;function blurElement():void;\n"
+        "  function scrollTo(id:_SN,x:_N0,y:_N0):_B;function scrollToBottom(id:_SN):_B;function scrollIntoView(s:_SN,i:_SN,m?:_N0):_B;\n"
+        "  function clipboardWrite(t:_S):_B;function clipboardRead():_S;function clipboardReadImage():{mime:_S;sizeBytes:_N0;base64:_S}|null;\n"
+        "  function fuzzyMatch(p:_S,c:_S):{matched:_B;score:_N0;positions:_N0[]};function openUrl(u:_S):_B;\n"
+        "  function notifyDesktop(t:_S,b?:_S,o?:{tag?:_N0;silent?:_B}):_B;\n"
+        "  function saveDockLayout(id:_SN):_S;function loadDockLayout(id:_SN,j:_S):_B;function detachDockPane(d:_SN,p:_SN):_B;\n"
+        "  function encodeTerminalKey(k:_N0,m?:_N0,a?:_B):_S;function encodeTerminalMouseSgr(b:_N0,c:_N0,r:_N0,m:_N0,p:_B,mv:_B):_S;\n"
+        "  function pushFocusRestorePoint():_B;function popFocusRestorePoint():_N0;function setUiZoom(z:_N0):_N0;function getUiZoom():_N0;\n"
+        "  const Canvas:((p?:CanvasProps,...c:_N[])=>_N)&{Line:_S;Polyline:_S;Area:_S;Bezier:_S;Path:_S;Polygon:_S;Ring:_S;Rect:_S;Circle:_S;Text:_S;Icon:_S};\n"
         "}\n");
 
     if (out_buf && cap > 0u) {
@@ -3506,15 +3593,23 @@ INLAY_API void inlay_surface_set_console_callback(InlaySurface* s, InlayConsoleF
     s->console_user_data = user_data;
 }
 
-INLAY_API void inlay_surface_set_storage_hooks(InlaySurface* s, InlayStorageGetFn get_fn,
-                                               InlayStorageSetFn set_fn, InlayStorageRemoveFn remove_fn,
-                                               void* user_data) {
+INLAY_API void inlay_surface_set_storage_hooks_ex(InlaySurface* s, InlayStorageGetFn get_fn,
+                                                  InlayStorageSetFn set_fn, InlayStorageRemoveFn remove_fn,
+                                                  InlayStorageKeysFn keys_fn, void* user_data) {
     if (!s) return;
     auto* stg = ext(s);
     stg->storage_get_fn = get_fn;
     stg->storage_set_fn = set_fn;
     stg->storage_remove_fn = remove_fn;
+    stg->storage_keys_fn = keys_fn;
     stg->storage_user = user_data;
+    ls_sync_from_host(stg);
+}
+
+INLAY_API void inlay_surface_set_storage_hooks(InlaySurface* s, InlayStorageGetFn get_fn,
+                                               InlayStorageSetFn set_fn, InlayStorageRemoveFn remove_fn,
+                                               void* user_data) {
+    inlay_surface_set_storage_hooks_ex(s, get_fn, set_fn, remove_fn, nullptr, user_data);
 }
 
 INLAY_API void inlay_surface_set_code_tokenizer(InlaySurface* s, EtchSyntaxTokenizeFn fn, void* user_data) {

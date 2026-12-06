@@ -472,6 +472,7 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             pop.z_index = 145;
             pop.pointer_passthrough = mpres.exiting;
             etch_begin_box(&pop);
+            if (!mpres.exiting) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C4u), true);
 
             const uint16_t chk_ic = etch_builtin_icon(s->etch, ETCH_STR_LIT("check"));
             for (uint32_t mi = 0u; mi < menu_item_cnt; ++mi) {
@@ -591,6 +592,7 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                     if (is_activated(mid)) commit_mi = int32_t(mi);
                 }
             }
+            if (!mpres.exiting) etch_end_focus_scope();
             etch_end_box();
             if (anim) etch_pop_layer();
 
@@ -699,7 +701,9 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
     auto pd = init_menu_popup_desc(popup_id, trigger_id, true, st, cold, theme);
 
     if (etch_begin_popup(&pd)) {
+        etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C4u), true);
         draw_menu_items(s, popup_id, spec, st, theme, events);
+        etch_end_focus_scope();
         etch_end_popup();
     }
 
@@ -754,7 +758,9 @@ void inlay_ui_draw_context_menu_widget(InlaySurface* s, const InlayUiNode& node,
         }
         auto pd = init_menu_popup_desc(popup_id, eff_target, false, st, cold, theme);
         if (etch_begin_popup(&pd)) {
+            etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C4u), true);
             draw_menu_items(s, popup_id, spec, st, theme, events);
+            etch_end_focus_scope();
             etch_end_popup();
         }
     } else {
@@ -1541,6 +1547,7 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         inlay_ui_set_overlay_back(events, inlay_ui_slice(s, spec.on_close_action),
                                   spec.on_close_handler, sd.z_index);
     }
+    bool sheet_esc_dismissed = false;
     if (etch_begin_sheet(&sd)) {
         inlay_ui_stamp_drawn(s, index, id);
         auto body = etch_box_desc_default();
@@ -1563,14 +1570,28 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         if (st.flags & NfHasPadding) body.padding = st.padding;
         if (cold) inlay_ui_apply_mobile_insets(s, cold->cflags3, body.padding, body.margin);
         if (st.flags & NfHasGap) body.gap = st.gap;
+        const uint8_t sheet_parent_consumed = inlay_ui_ext(s)->child_consumed_mask;
+        inlay_ui_ext(s)->child_consumed_mask = 0u;
         etch_begin_box(&body);
+        if (spec.open) etch_begin_focus_scope(etch_id_index(id, 0xF0C3u), true);
         const bool prev_col = s->draw_parent_col;
         s->draw_parent_col = true;
         for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
             inlay_ui_draw_node(s, at, id, theme, events);
         }
         s->draw_parent_col = prev_col;
+        if (spec.open) etch_end_focus_scope();
         etch_end_box();
+        const uint8_t sheet_desc_consumed = inlay_ui_ext(s)->child_consumed_mask;
+        inlay_ui_ext(s)->child_consumed_mask = static_cast<uint8_t>(sheet_parent_consumed | sheet_desc_consumed);
+        if (open_val && spec.open && spec.dismiss_on_escape &&
+            (sheet_desc_consumed & ConsumeEscape) == 0u &&
+            etch_key_pressed(SDLK_ESCAPE, false)) {
+            open_val = false;
+            sheet_esc_dismissed = true;
+            inlay_ui_ext(s)->child_consumed_mask |= ConsumeEscape;
+            etch_request_redraw(s->etch);
+        }
         etch_end_sheet();
     }
     if (slot && spec.snap_count > 0u && slot->snap_index != prev_snap) {
@@ -1581,7 +1602,7 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             queue_slice_event(s, events, spec.on_snap_action, spec.on_snap_handler, frame_json_finish(jb), false);
         }
     }
-    if (spec.open && !open_val && has_event(spec.on_close_action, spec.on_close_handler)) {
+    if (((spec.open && !open_val) || sheet_esc_dismissed) && has_event(spec.on_close_action, spec.on_close_handler)) {
         queue_slice_event(s, events, spec.on_close_action, spec.on_close_handler, ETCH_STR_LIT("false"), true);
     }
 }
@@ -2178,10 +2199,12 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     const uint32_t actions = extra ? extra->navigation_actions : INLAY_UI_NONE;
     uint32_t screen = node.first_child;
     if (screen != INLAY_UI_NONE && screen == actions) screen = s->tree.nodes[screen].next_sibling;
+    uint32_t prev_screen = INLAY_UI_NONE;
     uint32_t active = 0u;
     while (screen != INLAY_UI_NONE && active < static_cast<uint32_t>(st.int_value)) {
         const uint32_t next = s->tree.nodes[screen].next_sibling;
         if (next == INLAY_UI_NONE) break;
+        prev_screen = screen;
         screen = next;
         ++active;
     }
@@ -2198,11 +2221,12 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     box.axis = ETCH_AXIS_COL;
     etch_begin_box(&box);
     const auto safe = etch_window_safe_area_insets(s->etch, nullptr);
+    const float header_safe_top = (inlay_ui_ext(s)->safe_area_top_depth > 0u) ? 0.f : safe.top;
     auto header = etch_box_desc_default();
     header.id = etch_id_index(id, etch_id("mobile-header"));
     header.width = etch_sizing_grow(0.f, 0.f);
-    header.height = etch_sizing_fit(48.f + safe.top, 0.f);
-    header.padding = {12.f, 12.f, safe.top, 0.f};
+    header.height = etch_sizing_fit(48.f + header_safe_top, 0.f);
+    header.padding = {12.f, 12.f, header_safe_top, 0.f};
     header.gap = 8.f;
     header.align_y = ETCH_ALIGN_Y_CENTER;
     etch_begin_box(&header);
@@ -2227,10 +2251,12 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     }
     etch_end_box();
 
+    const bool is_rtl = (etch_active_layout_direction(s->etch) == ETCH_LAYOUT_RTL) || inlay_ui_ext(s)->draw_is_rtl;
     const uint32_t content_id = etch_id_index(id, etch_id("mobile-screen"));
     const uint32_t anim_id = etch_id_index(id, etch_id("mobile-slide"));
     const EtchRect bounds = etch_element_bounds(content_id);
     float offset = 0.f;
+    bool is_tracking = false;
     if (auto* state = mobile_state(s, id)) {
         if (state->screen != INLAY_UI_NONE && state->screen != active) {
             etch_spring_handoff(anim_id, state->screen < active ? bounds.w : -bounds.w * 0.24f, 0.f);
@@ -2243,11 +2269,14 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
         const bool down = pointer_state.kind == ETCH_POINTER_TOUCH && pointer_state.active_touches == 1u;
         if (down && !state->touch_down) {
             state->origin = pointer;
-            state->tracking = can_go_back && pointer.x >= bounds.x && pointer.x < bounds.x + 24.f &&
+            const bool edge_ok = is_rtl
+                ? (pointer.x > bounds.x + bounds.w - 24.f && pointer.x <= bounds.x + bounds.w)
+                : (pointer.x >= bounds.x && pointer.x < bounds.x + 24.f);
+            state->tracking = can_go_back && edge_ok &&
                               pointer.y >= bounds.y && pointer.y < bounds.y + bounds.h;
         }
         if (state->tracking) {
-            const float dx = pointer.x - state->origin.x;
+            const float dx = is_rtl ? (state->origin.x - pointer.x) : (pointer.x - state->origin.x);
             const float dy = std::fabs(pointer.y - state->origin.y);
             if (!can_go_back || phase == ETCH_GESTURE_CANCEL || pointer_state.active_touches > 1u ||
                 pointer_state.kind != ETCH_POINTER_TOUCH || (dy > 12.f && dy > dx)) {
@@ -2260,7 +2289,9 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
             }
         }
         state->touch_down = down;
-        offset = state->tracking ? std::fmax(0.f, pointer.x - state->origin.x)
+        is_tracking = state->tracking;
+        const float live_dx = is_rtl ? (state->origin.x - pointer.x) : (pointer.x - state->origin.x);
+        offset = state->tracking ? std::fmax(0.f, live_dx)
                                  : etch_spring(anim_id, 0.f, etch_spring_spec_snappy());
     }
     if (go_back && can_go_back) queue_slice_event(s, events, st.action, st.handler, ETCH_STR_LIT("null"), false);
@@ -2272,14 +2303,54 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     body.height = etch_sizing_grow(0.f, 0.f);
     body.clip_children = true;
     etch_begin_box(&body);
+    const bool show_prev = prev_screen != INLAY_UI_NONE && (offset > 0.5f || is_tracking);
+    if (show_prev) {
+        const float progress = std::fmin(1.f, std::fmax(0.f, offset / std::fmax(1.f, bounds.w)));
+        auto prev_layer = etch_layer_desc_default();
+        prev_layer.translate.x = (is_rtl ? 1.f : -1.f) * bounds.w * 0.25f * (1.f - progress);
+        prev_layer.animating = true;
+        etch_push_layer(&prev_layer);
+        auto prev_box = etch_box_desc_default();
+        prev_box.position_mode = ETCH_POSITION_ABSOLUTE;
+        prev_box.insets = etch_insets_all(0.f);
+        prev_box.axis = ETCH_AXIS_COL;
+        prev_box.pointer_passthrough = true;
+        prev_box.z_index = 0;
+        etch_begin_box(&prev_box);
+        inlay_ui_draw_node(s, prev_screen, id, theme, events);
+        etch_end_box();
+        etch_pop_layer();
+
+        auto scrim = etch_box_desc_default();
+        scrim.position_mode = ETCH_POSITION_ABSOLUTE;
+        scrim.insets = etch_insets_all(0.f);
+        scrim.background = etch_rgba8(0u, 0u, 0u, static_cast<uint8_t>((1.f - progress) * 48.f));
+        scrim.pointer_passthrough = true;
+        scrim.z_index = 1;
+        etch_box(&scrim);
+    }
     const bool sliding = std::fabs(offset) > 0.1f;
     if (sliding) {
         auto layer = etch_layer_desc_default();
-        layer.translate.x = offset;
+        layer.translate.x = is_rtl ? -offset : offset;
         layer.animating = true;
         etch_push_layer(&layer);
     }
-    if (screen != INLAY_UI_NONE) inlay_ui_draw_node(s, screen, id, theme, events);
+    if (screen != INLAY_UI_NONE) {
+        if (show_prev) {
+            auto top_box = etch_box_desc_default();
+            top_box.axis = ETCH_AXIS_COL;
+            top_box.width = etch_sizing_grow(0.f, 0.f);
+            top_box.height = etch_sizing_grow(0.f, 0.f);
+            top_box.background = theme.bg_canvas;
+            top_box.z_index = 2;
+            etch_begin_box(&top_box);
+            inlay_ui_draw_node(s, screen, id, theme, events);
+            etch_end_box();
+        } else {
+            inlay_ui_draw_node(s, screen, id, theme, events);
+        }
+    }
     if (sliding) etch_pop_layer();
     etch_end_box();
     etch_end_box();

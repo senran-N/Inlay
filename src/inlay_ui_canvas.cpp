@@ -1228,23 +1228,33 @@ void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, co
                                  (slot->dragging && etch_active(drag_id));
         const EtchVec2 ptr = etch_pointer_pos();
 
-        if (pressed_now && !slot->was_pressed) {
+        if (pressed_now && !slot->was_pressed && !slot->axis_locked_out) {
             // Interrupt mid-flight spring cleanly at its exact current visual position!
             slot->dragging = true;
             slot->drag_moved = false;
             slot->drag_start_ptr = ptr;
             slot->drag_start_offset = slot->live_offset;
         } else if (pressed_now && slot->dragging) {
-            const float dx = (spec.axis == 1u) ? 0.f : (ptr.x - slot->drag_start_ptr.x);
-            const float dy = (spec.axis == 0u) ? 0.f : (ptr.y - slot->drag_start_ptr.y);
-            if (!slot->drag_moved && (std::fabs(dx) > 3.f || std::fabs(dy) > 3.f)) {
-                slot->drag_moved = true;
-                etch_set_active(drag_id);
+            const float raw_dx = ptr.x - slot->drag_start_ptr.x;
+            const float raw_dy = ptr.y - slot->drag_start_ptr.y;
+            if (!slot->drag_moved &&
+                ((spec.axis == 0u && std::fabs(raw_dy) > 8.f && std::fabs(raw_dy) > std::fabs(raw_dx) * 1.2f) ||
+                 (spec.axis == 1u && std::fabs(raw_dx) > 8.f && std::fabs(raw_dx) > std::fabs(raw_dy) * 1.2f))) {
+                slot->dragging = false;
+                slot->axis_locked_out = true;
             }
-            if (slot->drag_moved) {
-                slot->live_offset.x = rubber_band_clamp(slot->drag_start_offset.x + dx, spec.min_x, spec.max_x);
-                slot->live_offset.y = rubber_band_clamp(slot->drag_start_offset.y + dy, spec.min_y, spec.max_y);
-                etch_spring_vec2_handoff(anim_id, slot->live_offset, {0.f, 0.f});
+            if (slot->dragging) {
+                const float dx = (spec.axis == 1u) ? 0.f : raw_dx;
+                const float dy = (spec.axis == 0u) ? 0.f : raw_dy;
+                if (!slot->drag_moved && (std::fabs(dx) > 3.f || std::fabs(dy) > 3.f)) {
+                    slot->drag_moved = true;
+                    etch_set_active(drag_id);
+                }
+                if (slot->drag_moved) {
+                    slot->live_offset.x = rubber_band_clamp(slot->drag_start_offset.x + dx, spec.min_x, spec.max_x);
+                    slot->live_offset.y = rubber_band_clamp(slot->drag_start_offset.y + dy, spec.min_y, spec.max_y);
+                    etch_spring_vec2_handoff(anim_id, slot->live_offset, {0.f, 0.f});
+                }
             }
         } else if (!pressed_now && slot->dragging) {
             // Released! Inherit true pointer velocity directly into Etch's spring solver!
@@ -1328,6 +1338,7 @@ void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, co
                 }
             }
         }
+        if (!pressed_now) slot->axis_locked_out = false;
         slot->was_pressed = pressed_now;
         if (slot->dragging && slot->drag_moved) {
             visual_offset = slot->live_offset;
@@ -1354,11 +1365,15 @@ void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, co
     const bool has_right_tray = spec.right_bg.set || spec.right_label.len > 0u || spec.right_icon.len > 0u;
     if ((has_left_tray && visual_offset.x > 2.f) || (has_right_tray && visual_offset.x < -2.f)) {
         const bool is_left = visual_offset.x > 2.f;
+        const bool tray_clickable = slot && !slot->dragging && std::fabs(visual_offset.x) > 8.f;
+        const uint32_t tray_id = etch_id_index(id, is_left ? 0x5A1Bu : 0x5A1Cu);
         auto tray = etch_box_desc_default();
+        tray.id = tray_id;
         tray.position_mode = ETCH_POSITION_ABSOLUTE;
         tray.insets = etch_insets_all(0.f);
-        tray.z_index = -1;
-        tray.pointer_passthrough = true;
+        tray.z_index = 0;
+        tray.pointer_passthrough = !tray_clickable;
+        tray.focusable = tray_clickable;
         tray.axis = ETCH_AXIS_ROW;
         tray.align_y = ETCH_ALIGN_Y_CENTER;
         tray.justify = is_left ? ETCH_JUSTIFY_START : ETCH_JUSTIFY_END;
@@ -1391,6 +1406,31 @@ void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, co
             etch_text(inlay_ui_frame_text(s, inlay_ui_slice(s, lbl_sl)), &td);
         }
         etch_end_box();
+
+        if (tray_clickable) {
+            if (etch_hovered(tray_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+            if (is_activated(tray_id)) {
+                if (is_left) {
+                    queue_slice_event(s, events, spec.on_swipe_right_action, spec.on_swipe_right_handler, ETCH_STR_LIT("\"right\""), true);
+                    queue_slice_event(s, events, spec.on_swipe_action, spec.on_swipe_handler, ETCH_STR_LIT("\"right\""), true);
+                } else {
+                    queue_slice_event(s, events, spec.on_swipe_left_action, spec.on_swipe_left_handler, ETCH_STR_LIT("\"left\""), true);
+                    queue_slice_event(s, events, spec.on_swipe_action, spec.on_swipe_handler, ETCH_STR_LIT("\"left\""), true);
+                }
+                slot->target_offset = {0.f, 0.f};
+                if (spec.snap_count > 0u) {
+                    uint32_t best = 0u;
+                    float best_d = std::fabs(spec.snap_points[0]);
+                    for (uint32_t si = 1u; si < spec.snap_count; ++si) {
+                        const float d = std::fabs(spec.snap_points[si]);
+                        if (d < best_d) { best_d = d; best = si; }
+                    }
+                    slot->snap_index = int32_t(best);
+                    slot->last_prop_snap = int32_t(best);
+                }
+                etch_request_redraw(s->etch);
+            }
+        }
     }
 
     const bool has_offset = std::fabs(visual_offset.x) > 0.05f || std::fabs(visual_offset.y) > 0.05f;

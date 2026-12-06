@@ -319,80 +319,7 @@ bool hash_string_prop_atom(InlaySurface* s, JSValueConst props, JSAtom atom, uin
     return ok;
 }
 
-// Extract the first user-code `file:line:col` location from a QuickJS-NG Error.stack string.
-bool extract_stack_location(const char* stack, char* out, size_t out_cap) noexcept {
-    if (!stack || !out || out_cap < 8u) return false;
-    char fallback[256] = {};
-    const char* p = stack;
-    while (*p) {
-        const char* line_start = p;
-        while (*p && *p != '\n' && *p != '\r') ++p;
-        const char* line_end = p;
-        while (*p == '\n' || *p == '\r') ++p;
-
-        while (line_start < line_end && (*line_start == ' ' || *line_start == '\t')) ++line_start;
-        if (size_t(line_end - line_start) >= 3u &&
-            line_start[0] == 'a' && line_start[1] == 't' && line_start[2] == ' ') {
-            line_start += 3;
-        }
-        while (line_start < line_end && (*line_start == ' ' || *line_start == '\t')) ++line_start;
-        while (line_end > line_start && (line_end[-1] == ' ' || line_end[-1] == '\t')) --line_end;
-        if (line_end <= line_start) continue;
-
-        const char* cand_start = line_start;
-        const char* cand_end = line_end;
-        if (cand_end[-1] == ')') {
-            const char* lp = cand_end - 1;
-            while (lp > cand_start && *lp != '(') --lp;
-            if (*lp == '(') {
-                cand_start = lp + 1;
-                cand_end = cand_end - 1;
-            }
-        }
-        // Validate trailing :line:col (walks backwards so Windows drive letters like C:\... work).
-        const char* q = cand_end;
-        const char* col_end = q;
-        while (q > cand_start && q[-1] >= '0' && q[-1] <= '9') --q;
-        if (q == col_end || q <= cand_start || q[-1] != ':') continue;
-        --q; // skip ':'
-        const char* line_num_end = q;
-        while (q > cand_start && q[-1] >= '0' && q[-1] <= '9') --q;
-        if (q == line_num_end || q <= cand_start || q[-1] != ':') continue;
-        --q; // skip ':' before line
-        if (q <= cand_start) continue; // empty filename
-
-        const size_t len = size_t(cand_end - cand_start);
-        const bool is_internal = (size_t(q - cand_start) == 7u && !std::memcmp(cand_start, "<inlay>", 7u));
-        if (!is_internal) {
-            const size_t take = len < out_cap - 1u ? len : out_cap - 1u;
-            std::memcpy(out, cand_start, take);
-            out[take] = '\0';
-            return true;
-        }
-        if (!fallback[0]) {
-            const size_t take = len < sizeof(fallback) - 1u ? len : sizeof(fallback) - 1u;
-            std::memcpy(fallback, cand_start, take);
-            fallback[take] = '\0';
-        }
-    }
-    if (fallback[0]) {
-        std::snprintf(out, out_cap, "%s", fallback);
-        return true;
-    }
-    return false;
-}
-
-static void clear_timers(InlaySurface* s) noexcept {
-    for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
-        auto& timer = s->timers[ti];
-        JS_FreeValue(s->js, timer.function);
-        timer.function = JS_UNDEFINED;
-        timer.due = 0.0;
-        timer.interval_ms = 0.0;
-        timer.id = 0u;
-        timer.is_raf = false;
-    }
-}
+// Helper moved to inlay_ui_hmr.cpp: inlay_ui_clear_timers, inlay_ui_finish_tick_ex, inlay_ui_rejection_tracker.
 
 static void parse_value_str_or_int(InlaySurface* s, JSValueConst props, NodeStyle& st) noexcept {
     const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
@@ -439,58 +366,6 @@ static void parse_keyed_str_or_int_value(InlaySurface* s, JSValueConst props, No
             st.flags2 |= Nf2HasValue;
         }
     }
-}
-
-bool finish_tick(InlaySurface* s, uint64_t start) {
-    if (s->deadline && SDL_GetPerformanceCounter() >= s->deadline) s->timed_out = true;
-    const bool failed = s->timed_out || JS_HasException(s->js) || s->stats.has_error;
-    if (failed) {
-        const JSValue exception = JS_GetException(s->js);
-        const char* message = JS_ToCString(s->js, exception);
-        if (s->timed_out) {
-            record_error(s, "Script exceeded its tick time limit");
-        } else if (message) {
-            char formatted[1024] = {};
-            const char* final_msg = message;
-            if (JS_IsError(exception)) {
-                const JSValue stack_v = JS_GetPropertyStr(s->js, exception, "stack");
-                if (!JS_IsUndefined(stack_v) && !JS_IsNull(stack_v) && !JS_IsException(stack_v)) {
-                    const char* stack_str = JS_ToCString(s->js, stack_v);
-                    if (stack_str) {
-                        char loc[256] = {};
-                        if (extract_stack_location(stack_str, loc, sizeof(loc)) &&
-                            std::strstr(message, loc) == nullptr) {
-                            std::snprintf(formatted, sizeof(formatted), "%s (%s)", message, loc);
-                            final_msg = formatted;
-                        }
-                        JS_FreeCString(s->js, stack_str);
-                    }
-                }
-                JS_FreeValue(s->js, stack_v);
-            }
-            record_error(s, final_msg);
-        } else {
-            record_error(s, "Script allocation failed");
-        }
-        if (message) JS_FreeCString(s->js, message);
-        JS_FreeValue(s->js, exception);
-        if (JS_HasException(s->js)) {
-            const JSValue nested = JS_GetException(s->js);
-            JS_FreeValue(s->js, nested);
-        }
-        clear_handlers(s);
-        clear_timers(s);
-        s->state_dirty = false;
-        s->loaded = false;
-    }
-    s->deadline = 0u;
-    s->running = false;
-    const double elapsed_ms = double(SDL_GetPerformanceCounter() - start) * 1000.0 / s->frequency;
-    s->stats.last_tick_ms = elapsed_ms;
-    if (elapsed_ms > kSoftTickBudgetMs) {
-        ++s->stats.slow_ticks;
-    }
-    return !failed;
 }
 
 bool save_state(InlaySurface* s, const char* bytes, size_t length) {
@@ -2915,6 +2790,22 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         const TextSlice fname = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "name") : TextSlice{};
         const TextSlice ferr = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "error") : TextSlice{};
+        const TextSlice fpat = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "pattern") : TextSlice{};
+        uint16_t flags2 = Cef2None;
+        {
+            const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
+            if (!JS_IsUndefined(vv) && !JS_IsNull(vv)) flags2 |= Cef2ControlledVal;
+            JS_FreeValue(s->js, vv);
+        }
+        TextSlice fdef = {};
+        if (!JS_HasException(s->js)) {
+            const JSValue dv = JS_GetPropertyStr(s->js, props, "defaultValue");
+            if (!JS_IsUndefined(dv) && !JS_IsNull(dv)) {
+                flags2 |= Cef2HasDefaultVal;
+                fdef = inlay_ui_copy_text_slice(s, dv);
+            }
+            JS_FreeValue(s->js, dv);
+        }
         uint32_t min_len = 0u;
         uint32_t max_len = 0u;
         if (!JS_HasException(s->js) && inlay_ui_opt_uint_prop(s, props, "minLength", kInputBufHardCap, &min_len)) {
@@ -2923,17 +2814,21 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (!JS_HasException(s->js) && inlay_ui_opt_uint_prop(s, props, "maxLength", kInputBufHardCap, &max_len)) {
             flags |= CefInputHasMaxLen;
         }
-        if (flags || has_event(submit_action, submit_handler) || fname.len > 0u || ferr.len > 0u ||
+        if (flags || flags2 || has_event(submit_action, submit_handler) || fname.len > 0u || ferr.len > 0u ||
+            fpat.len > 0u || fdef.len > 0u ||
             mobile_input.kind != ETCH_TEXT_INPUT_KIND_TEXT ||
             mobile_input.capitalization != ETCH_TEXT_CAPITALIZATION_NONE ||
             mobile_input.disable_autocorrect || mobile_input.hide_touch_handles) {
             if (auto* cx = ensure_core_extra(s, node_index)) {
                 cx->mobile_input = mobile_input;
                 cx->flags |= flags;
+                cx->flags2 |= flags2;
                 cx->submit_action = submit_action;
                 cx->submit_handler = submit_handler;
                 cx->field_name = fname;
                 cx->field_error = ferr;
+                cx->field_pattern = fpat;
+                cx->default_val_str = fdef;
                 cx->min_length = min_len;
                 cx->max_length = max_len;
                 if (has_min_h) cx->aux_f0 = min_h;
@@ -2993,7 +2888,25 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             }
         }
     } else if (kind == INLAY_UI_TOGGLE || kind == INLAY_UI_CHECKBOX) {
-        if (inlay_ui_bool_prop(s, props, "checked")) st.flags |= NfChecked;
+        uint16_t ctrl_f2 = Cef2None;
+        bool chk_val = false;
+        if (inlay_ui_opt_bool_prop(s, props, "checked", &chk_val)) {
+            ctrl_f2 |= Cef2ControlledVal;
+            if (chk_val) st.flags |= NfChecked;
+        }
+        bool dchk_val = false;
+        if (inlay_ui_opt_bool_prop(s, props, "defaultChecked", &dchk_val)) {
+            ctrl_f2 |= Cef2HasDefaultVal | (dchk_val ? Cef2DefaultChecked : Cef2None);
+        }
+        const TextSlice fname = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "name") : TextSlice{};
+        const bool req = inlay_ui_bool_prop(s, props, "required");
+        if (ctrl_f2 || fname.len > 0u || req) {
+            if (auto* cx = ensure_core_extra(s, node_index)) {
+                cx->flags2 |= ctrl_f2;
+                if (fname.len > 0u) cx->field_name = fname;
+                if (req) cx->flags |= CefInputRequired;
+            }
+        }
         if (kind == INLAY_UI_CHECKBOX && inlay_ui_bool_prop(s, props, "indeterminate")) {
             st.flags |= NfIndeterminate;
         }
@@ -3075,6 +2988,18 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                 }
             }
         } else {
+            float def_v = 0.f;
+            const bool has_def = !(st.flags2 & Nf2HasValue) &&
+                                 inlay_ui_opt_number_prop(s, props, "defaultValue", &def_v, true);
+            const TextSlice fname = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "name") : TextSlice{};
+            const bool req = inlay_ui_bool_prop(s, props, "required");
+            if (has_def || fname.len > 0u || req) {
+                if (auto* cx = ensure_core_extra(s, node_index)) {
+                    if (has_def) { cx->aux_f0 = def_v; cx->flags2 |= Cef2HasDefaultVal; }
+                    if (fname.len > 0u) cx->field_name = fname;
+                    if (req) cx->flags |= CefInputRequired;
+                }
+            }
             if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
                 inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
             }
@@ -3205,6 +3130,38 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (auto* c = inlay_ui_ensure_cold(s, st)) {
                 c->on_text_action = oc_act;
                 c->on_text_handler = oc_h;
+            }
+        }
+        uint16_t sel_f2 = Cef2None;
+        bool srch_v = false;
+        if (inlay_ui_opt_bool_prop(s, props, "searchable", &srch_v)) {
+            sel_f2 |= srch_v ? Cef2Searchable : Cef2NotSearchable;
+        }
+        const TextSlice fname = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "name") : TextSlice{};
+        const bool req = inlay_ui_bool_prop(s, props, "required");
+        TextSlice def_sl = {};
+        const ColdVisualStyle* sel_cold = inlay_ui_get_cold(s, st);
+        const bool sel_controlled = (st.flags2 & Nf2HasValue) != 0u || (sel_cold && (sel_cold->cflags2 & Cf2HasValueStr) != 0u);
+        if (!sel_controlled && !JS_HasException(s->js)) {
+            const JSValue dv = JS_GetPropertyStr(s->js, props, "defaultValue");
+            if (JS_IsString(dv)) {
+                def_sl = inlay_ui_copy_text_slice(s, dv);
+                sel_f2 |= Cef2HasDefaultVal | Cef2DefaultChecked;
+            } else if (!JS_IsUndefined(dv) && !JS_IsNull(dv)) {
+                int32_t di = 0;
+                if (JS_ToInt32(s->js, &di, dv) == 0 && di >= 0 && di <= 65535) {
+                    st.int_value = di;
+                    sel_f2 |= Cef2HasDefaultVal;
+                }
+            }
+            JS_FreeValue(s->js, dv);
+        }
+        if (sel_f2 || fname.len > 0u || req) {
+            if (auto* cx = ensure_core_extra(s, node_index)) {
+                cx->flags2 |= sel_f2;
+                if (def_sl.len > 0u) cx->default_val_str = def_sl;
+                if (fname.len > 0u) cx->field_name = fname;
+                if (req) cx->flags |= CefInputRequired;
             }
         }
     } else if (kind == INLAY_UI_OPTION) {
@@ -3940,6 +3897,8 @@ uint32_t splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_re
         cx.submit_action = memo_abs_slice(cx.submit_action, base_text);
         cx.field_name = memo_abs_slice(cx.field_name, base_text);
         cx.field_error = memo_abs_slice(cx.field_error, base_text);
+        cx.field_pattern = memo_abs_slice(cx.field_pattern, base_text);
+        cx.default_val_str = memo_abs_slice(cx.default_val_str, base_text);
         cx.slot_props_json = memo_abs_slice(cx.slot_props_json, base_text);
         cx.a11y_label = memo_abs_slice(cx.a11y_label, base_text);
         cx.a11y_description = memo_abs_slice(cx.a11y_description, base_text);
@@ -4052,6 +4011,8 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
                 !memo_slice_in_range(cx.submit_action, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_name, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_error, text_start, text_end) ||
+                !memo_slice_in_range(cx.field_pattern, text_start, text_end) ||
+                !memo_slice_in_range(cx.default_val_str, text_start, text_end) ||
                 !memo_slice_in_range(cx.slot_props_json, text_start, text_end) ||
                 !memo_slice_in_range(cx.a11y_label, text_start, text_end) ||
                 !memo_slice_in_range(cx.a11y_description, text_start, text_end) ||
@@ -4098,6 +4059,8 @@ void store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev,
         cx.submit_action = memo_rel_slice(cx.submit_action, text_start);
         cx.field_name = memo_rel_slice(cx.field_name, text_start);
         cx.field_error = memo_rel_slice(cx.field_error, text_start);
+        cx.field_pattern = memo_rel_slice(cx.field_pattern, text_start);
+        cx.default_val_str = memo_rel_slice(cx.default_val_str, text_start);
         cx.slot_props_json = memo_rel_slice(cx.slot_props_json, text_start);
         cx.a11y_label = memo_rel_slice(cx.a11y_label, text_start);
         cx.a11y_description = memo_rel_slice(cx.a11y_description, text_start);
@@ -4689,8 +4652,9 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                         break;
                     }
                     JSValue arg = JS_NewUint32(s->js, i);
-                    const JSValue item_v = JS_Call(s->js, render_fn, JS_UNDEFINED, 1, &arg);
+                    JSValue item_v = JS_Call(s->js, render_fn, JS_UNDEFINED, 1, &arg);
                     JS_FreeValue(s->js, arg);
+                    if (!JS_IsException(item_v)) item_v = inlay_ui_resolve_vnode(s, item_v);
                     uint32_t at = INLAY_UI_NONE;
                     if (!JS_IsException(item_v)) {
                         at = build_node(s, item_v, depth + 1u, i, path_id);
@@ -4840,23 +4804,6 @@ bool install_state(InlaySurface* s, JSValueConst global) {
     return JS_SetPropertyStr(s->js, global, "state", state) >= 0;
 }
 
-void rejection_tracker(JSContext* js, JSValueConst promise, JSValueConst, bool handled, void* opaque) {
-    auto* s = static_cast<InlaySurface*>(opaque);
-    if (handled) {
-        for (uint32_t i = 0u; i < s->rejection_count; ++i) {
-            if (JS_IsStrictEqual(js, promise, s->rejections[i])) {
-                JS_FreeValue(js, s->rejections[i]);
-                s->rejections[i] = s->rejections[--s->rejection_count];
-                break;
-            }
-        }
-    } else if (s->rejection_count < 32u) {
-        s->rejections[s->rejection_count++] = JS_DupValue(js, promise);
-    } else {
-        record_error(s, "Too many unhandled Promise rejections");
-    }
-}
-
 bool drain_jobs(InlaySurface* s) {
     while (JS_IsJobPending(s->runtime)) {
         if (interrupt(s->js, s)) {
@@ -5001,6 +4948,10 @@ bool rebuild(InlaySurface* s, bool eager_state) {
     bool repeat = false;
     do {
         const JSValue global = JS_GetGlobalObject(s->js);
+        if (ext(s)->pending_effects) {
+            inlay_ui_flush_pending_effects(s, global);
+            if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) drain_jobs(s);
+        }
         {
             const JSValue begin_fn = JS_GetPropertyStr(s->js, global, "__inlay_begin");
             if (JS_IsFunction(s->js, begin_fn)) {
@@ -5021,20 +4972,24 @@ bool rebuild(InlaySurface* s, bool eager_state) {
         ext(s)->reads_system_prefs = 0u;
         ext(s)->build_is_rtl = inlay_ui_effective_is_rtl(s);
         s->rendering_script = true;
-        const JSValue tree =
+        JSValue tree =
             JS_HasException(s->js) ? JS_EXCEPTION : JS_Call(s->js, render, global, 1, &state);
-        clear_handlers(s);
-        inlay_ui_reset_rebuild_pools(s->tree);
-        s->current_container_width_px = s->last_view_width_px;
-        if (!JS_IsException(tree)) build_node(s, tree, 0u, 0u, 0u);
+        if (!JS_IsException(tree)) tree = inlay_ui_resolve_vnode(s, tree);
+        if (!JS_IsException(tree)) {
+            clear_handlers(s);
+            inlay_ui_reset_rebuild_pools(s->tree);
+            s->current_container_width_px = s->last_view_width_px;
+            build_node(s, tree, 0u, 0u, 0u);
+        }
         s->rendering_script = false;
         JS_FreeValue(s->js, tree);
         JS_FreeValue(s->js, render);
         JS_FreeValue(s->js, state);
         if (!JS_HasException(s->js)) {
-            const JSValue commit_fn = JS_GetPropertyStr(s->js, global, "__inlay_commit");
+            const JSValue commit_fn = JS_GetPropertyStr(s->js, global, "__inlay_commit_unmount");
             if (JS_IsFunction(s->js, commit_fn)) {
                 const JSValue cr = JS_Call(s->js, commit_fn, global, 0, nullptr);
+                if (!JS_IsException(cr) && JS_ToBool(s->js, cr) > 0) ext(s)->pending_effects = true;
                 JS_FreeValue(s->js, cr);
             }
             JS_FreeValue(s->js, commit_fn);
@@ -5065,12 +5020,16 @@ bool rebuild(InlaySurface* s, bool eager_state) {
             return false;
         }
     } while (repeat);
-    if (s->rejection_count) JS_ThrowInternalError(s->js, "Unhandled Promise rejection");
+    if (s->rejection_count) inlay_ui_throw_first_rejection(s);
     if (s->tree.node_count > 0u && !JS_HasException(s->js)) {
         tag_static_cache_subtrees(s);
     }
     s->stats.node_count = s->tree.node_count;
     ++s->tree_revision;
+    if (ext(s)->pending_effects) {
+        ext(s)->pending_effects_tree_rev = s->tree_revision;
+        if (!ext(s)->host_surface) etch_request_redraw(s->etch);
+    }
     return !JS_HasException(s->js);
 }
 
@@ -5198,9 +5157,14 @@ bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = f
     const uint64_t start = SDL_GetPerformanceCounter();
     begin_tick(s);
     s->stats.has_error = false;
-    s->error[0] = '\0';
+    ext(s)->runtime_error = false;
+    if (!ext(s)->reload_error) s->error[0] = '\0';
     const JSValue global = JS_GetGlobalObject(s->js);
     bool ok = true;
+    if (ext(s)->pending_effects && !JS_HasException(s->js)) {
+        inlay_ui_flush_pending_effects(s, global);
+        if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) drain_jobs(s);
+    }
     if (s->pending_state) {
         s->pending_state = false;
         s->state_dirty = false;
@@ -5225,7 +5189,7 @@ bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = f
     }
     if (!JS_HasException(s->js)) ok = rebuild(s, false) && ok;
     JS_FreeValue(s->js, global);
-    const bool result = finish_tick(s, start) && ok;
+    const bool result = inlay_ui_finish_tick_ex(s, start, true) && ok;
     etch_request_redraw(s->etch);
     return result;
 }
@@ -5243,12 +5207,13 @@ void clear_context(InlaySurface* s) {
         s->back_handler_count = 0u;
         s->reads_mobile_insets = 0u;
         ext(s)->reads_system_prefs = 0u;
+        ext(s)->pending_effects = false;
+        ext(s)->pending_effects_tree_rev = 0u;
+        ext(s)->drawn_tree_rev = 0u;
+        ext(s)->runtime_error = false;
         clear_handlers(s);
-        for (uint32_t i = 0u; i < s->rejection_count; ++i) {
-            JS_FreeValue(s->js, s->rejections[i]);
-        }
-        s->rejection_count = 0u;
-        clear_timers(s);
+        inlay_ui_clear_rejections(s);
+        inlay_ui_clear_timers(s);
         auto* storage = ext(s);
         for (auto& pd : storage->pending_dialogs) {
             if (pd.active) {
@@ -5343,7 +5308,7 @@ bool inlay_ui_ensure_timers_cap(InlaySurface* s, uint32_t needed) noexcept {
         return false;
     }
     for (uint32_t i = old_cap; i < s->timer_cap; ++i) {
-        s->timers[i] = {JS_UNDEFINED, 0.0, 0.0, 0u, false};
+        s->timers[i] = {JS_UNDEFINED, JS_UNDEFINED, 0.0, 0.0, 0u, false};
     }
     return true;
 }
@@ -5373,12 +5338,9 @@ void inlay_ui_record_error(InlaySurface* s, const char* message) { record_error(
 void inlay_ui_record_reload_error(InlaySurface* s, const char* message) { record_reload_error(s, message); }
 int inlay_ui_interrupt(JSContext* js, void* opaque) { return interrupt(js, opaque); }
 void inlay_ui_begin_tick(InlaySurface* s, double budget_scale) { begin_tick(s, budget_scale); }
-bool inlay_ui_finish_tick(InlaySurface* s, uint64_t start) { return finish_tick(s, start); }
+void inlay_ui_clear_handlers(InlaySurface* s) noexcept { clear_handlers(s); }
 bool inlay_ui_save_state(InlaySurface* s, const char* bytes, size_t length) { return save_state(s, bytes, length); }
 bool inlay_ui_install_state(InlaySurface* s, JSValueConst global) { return install_state(s, global); }
-void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueConst reason, bool handled, void* opaque) {
-    rejection_tracker(js, promise, reason, handled, opaque);
-}
 void inlay_ui_sync_state_json(InlaySurface* s) { sync_state_json(s); }
 bool inlay_ui_rebuild(InlaySurface* s, bool eager_state) { return rebuild(s, eager_state); }
 void inlay_ui_clear_context(InlaySurface* s) { clear_context(s); }
@@ -5592,6 +5554,11 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     storage->form_states = nullptr;
     storage->form_state_count = 0u;
     storage->form_state_cap = 0u;
+    SDL_free(storage->form_field_pool);
+    storage->form_field_pool = nullptr;
+    storage->form_field_pool_used = 0u;
+    storage->form_field_pool_cap = 0u;
+    inlay_ui_free_uncontrolled_slots(s);
     SDL_free(storage->container_widths);
     storage->container_widths = nullptr;
     storage->container_width_count = 0u;
@@ -5671,7 +5638,7 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
     JS_SetMemoryLimit(s->runtime, d.memory_limit_bytes);
     JS_SetMaxStackSize(s->runtime, d.max_stack_bytes);
     JS_SetInterruptHandler(s->runtime, interrupt, s);
-    JS_SetHostPromiseRejectionTracker(s->runtime, rejection_tracker, s);
+    JS_SetHostPromiseRejectionTracker(s->runtime, inlay_ui_rejection_tracker, s);
     s->js = JS_NewContext(s->runtime);
     if (!s->js) {
         inlay_surface_destroy(s);
@@ -5809,6 +5776,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         inlay_surface_poll_hmr(s);
     }
     if (s->pending_state && s->loaded && !s->stats.has_error) run_update(s, {}, {});
+    if (ext(s)->pending_effects) inlay_ui_run_post_layout_effects(s);
 
     // Async native file/folder/save dialog completion bridge.
     if (s->loaded && !s->stats.has_error) {
@@ -5858,7 +5826,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                     JS_FreeValue(s->js, resolve_fn);
                     JS_FreeValue(s->js, reject_fn);
                     if (!JS_HasException(s->js)) rebuild(s, false);
-                    finish_tick(s, start);
+                    inlay_ui_finish_tick_ex(s, start, true);
                     etch_request_redraw(s->etch);
                     break;
                 }
@@ -5905,7 +5873,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             JS_FreeValue(s->js, cmd_fn);
             JS_FreeValue(s->js, global);
             if (!JS_HasException(s->js)) rebuild(s, false);
-            finish_tick(s, start);
+            inlay_ui_finish_tick_ex(s, start, true);
             etch_request_redraw(s->etch);
         }
     }
@@ -5942,26 +5910,46 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             const bool raf = timer.is_raf;
             const double interval = timer.interval_ms;
             JSValue function = timer.function;
+            JSValue targs = timer.args;
             if (interval > 0.0 && !raf) {
                 function = JS_DupValue(s->js, function);
+                targs = JS_DupValue(s->js, targs);
                 timer.due = current + interval;
             } else {
                 timer = {};
                 timer.function = JS_UNDEFINED;
+                timer.args = JS_UNDEFINED;
             }
             JSValue result = JS_UNDEFINED;
             if (raf) {
                 JSValue ts = JS_NewFloat64(s->js, current);
                 result = JS_Call(s->js, function, JS_UNDEFINED, 1, &ts);
                 JS_FreeValue(s->js, ts);
+            } else if (JS_IsArray(targs)) {
+                const JSValue lv = JS_GetPropertyStr(s->js, targs, "length");
+                uint32_t ac = 0u;
+                (void)JS_ToUint32(s->js, &ac, lv);
+                JS_FreeValue(s->js, lv);
+                if (ac > 64u) ac = 64u;
+                JSValue stack_a[16];
+                JSValue* av = ac <= 16u ? stack_a : static_cast<JSValue*>(SDL_malloc(size_t(ac) * sizeof(JSValue)));
+                if (av) {
+                    for (uint32_t ai = 0u; ai < ac; ++ai) av[ai] = JS_GetPropertyUint32(s->js, targs, ai);
+                    result = JS_Call(s->js, function, JS_UNDEFINED, static_cast<int>(ac), av);
+                    for (uint32_t ai = 0u; ai < ac; ++ai) JS_FreeValue(s->js, av[ai]);
+                    if (av != stack_a) SDL_free(av);
+                } else {
+                    result = JS_ThrowOutOfMemory(s->js);
+                }
             } else {
                 result = JS_Call(s->js, function, JS_UNDEFINED, 0, nullptr);
             }
             JS_FreeValue(s->js, result);
+            JS_FreeValue(s->js, targs);
             JS_FreeValue(s->js, function);
         }
         if (!JS_HasException(s->js)) rebuild(s, false);
-        finish_tick(s, start);
+        inlay_ui_finish_tick_ex(s, start, true);
         etch_request_redraw(s->etch);
     }
     if (inlay_surface_next_timer_ms(s) == 0) etch_request_redraw(s->etch);
@@ -6030,7 +6018,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (s->stats.has_error) {
         inlay_ui_draw_error_card(s, theme, s->error, false);
     } else {
-        if (ext(s)->reload_error) inlay_ui_draw_error_card(s, theme, s->error, true);
+        if (ext(s)->reload_error || ext(s)->runtime_error) inlay_ui_draw_error_card(s, theme, s->error, true);
         if (s->tree.node_count > 0u) {
             inlay_ui_prepare_vlist_cache(s);
             s->drawing = true;
@@ -6041,12 +6029,16 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             ext(s)->draw_eb_key = {};
             ext(s)->event_eb_tag_count = 0u;
             ext(s)->needs_container_rebuild = false;
+            ext(s)->form_field_pool_used = 0u;
+            ext(s)->safe_area_top_depth = 0u;
             ext(s)->draw_is_rtl = inlay_ui_effective_is_rtl(s);
             inlay_ui_draw_node(s, 0u, input.id, theme, &events);
             s->drawing = false;
+            ext(s)->drawn_tree_rev = s->tree_revision;
         }
     }
     etch_end_box();
+    if (ext(s)->pending_effects) etch_request_redraw(s->etch);
 
     if (!ext(s)->inspector_pick_mode && etch_back_button_pressed(s->etch)) {
         if (events.has_overlay_back && etch_consume_back_button(s->etch)) {
@@ -6075,6 +6067,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
 
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface* s) {
     if (!s || !s->loaded || s->stats.has_error) return -1;
+    if (ext(s)->pending_effects) return 0;
     bool has = false;
     double soonest = 0.0;
     for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
@@ -6097,13 +6090,13 @@ INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface* s) {
     if (!s) return {};
     InlaySurfaceStats result = s->stats;
     result.cached_documents = s->doc_cache_count;
-    result.has_error |= ext(s)->reload_error;
+    result.has_error |= (ext(s)->reload_error || ext(s)->runtime_error);
     return result;
 }
 
 INLAY_API EtchStr inlay_surface_error(const InlaySurface* s) {
     if (!s) return {};
-    return s->stats.has_error || ext(s)->reload_error
+    return (s->stats.has_error || ext(s)->reload_error || ext(s)->runtime_error)
         ? EtchStr{s->error, static_cast<uint32_t>(std::strlen(s->error)), true} : EtchStr{};
 }
 
@@ -6155,6 +6148,7 @@ INLAY_API bool inlay_surface_bind_terminal(InlaySurface*, EtchStr, InlayTerminal
 INLAY_API bool inlay_surface_bind_portal(InlaySurface*, EtchStr, InlayPortal*) { return false; }
 INLAY_API void inlay_surface_set_console_callback(InlaySurface*, InlayConsoleFn, void*) {}
 INLAY_API void inlay_surface_set_storage_hooks(InlaySurface*, InlayStorageGetFn, InlayStorageSetFn, InlayStorageRemoveFn, void*) {}
+INLAY_API void inlay_surface_set_storage_hooks_ex(InlaySurface*, InlayStorageGetFn, InlayStorageSetFn, InlayStorageRemoveFn, InlayStorageKeysFn, void*) {}
 INLAY_API void inlay_surface_set_code_tokenizer(InlaySurface*, EtchSyntaxTokenizeFn, void*) {}
 INLAY_API void inlay_surface_set_doc_hooks(InlaySurface*, InlayCodeHighlightFn, void*,
                                            InlayCustomFenceEstimateFn, InlayCustomFenceRenderFn, void*) {}
