@@ -673,6 +673,19 @@ void dispatch_box_interaction(InlaySurface* s, const NodeStyle& st, const ColdVi
         }
         dispatch_hover_focus(s, cold, id, events);
         dispatch_dnd_and_keys(s, cold, id, events);
+    } else if (stop_prop) {
+        if ((descendants_bubbled & ConsumeClick) != 0u) {
+            ext(s)->child_consumed_mask |= ConsumeClick;
+            ext(s)->child_bubbled_mask &= static_cast<uint8_t>(~ConsumeClick);
+        }
+        if ((descendants_bubbled & ConsumeDblClick) != 0u) {
+            ext(s)->child_consumed_mask |= ConsumeDblClick;
+            ext(s)->child_bubbled_mask &= static_cast<uint8_t>(~ConsumeDblClick);
+        }
+        if ((descendants_bubbled & ConsumeRClick) != 0u) {
+            ext(s)->child_consumed_mask |= ConsumeRClick;
+            ext(s)->child_bubbled_mask &= static_cast<uint8_t>(~ConsumeRClick);
+        }
     }
 }
 

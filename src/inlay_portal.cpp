@@ -225,6 +225,7 @@ bool valid_size(uint32_t w, uint32_t h) noexcept {
 void cancel_portal_input(InlayPortal *p) noexcept {
   if (p->captured && p->api.inject_pointer)
     p->api.inject_pointer(p->backend, {-1, -1}, false);
+  p->pointer_down = false;
   p->captured = false;
   p->focused = false;
 }
@@ -778,6 +779,8 @@ INLAY_API bool inlay_portal_load_url(InlayPortal *p, EtchStr s) {
 INLAY_API bool inlay_portal_load_html(InlayPortal *p, EtchStr s) {
   if (!p || !s.chars || !p->api.load_html || !p->api.load_html(p->backend, s))
     return false;
+  set_owned_str(&p->title, &p->title_len, {});
+  set_owned_str(&p->favicon_url, &p->favicon_url_len, {});
   extract_html_title(p, s);
   // Extract visible body text (stripping <title>/<script>/<style> blocks and tags) for mock find-in-page.
   {
@@ -867,7 +870,10 @@ INLAY_API bool inlay_portal_poll(InlayPortal *p) {
       p->api.ack_dirty_rects(p->backend, false);
       return false;
     }
-    if (p->mode == INLAY_PORTAL_MODE_TEXTURE) {
+  }
+  if (p->mode == INLAY_PORTAL_MODE_TEXTURE) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = rects[i];
       if (!etch_update_texture_region_rgba(p->context, p->texture.texture, r.x,
                                            r.y, r.width, r.height,
                                            r.rgba_pixels, r.row_pitch_bytes)) {
@@ -1123,6 +1129,8 @@ INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
   }
   const char *url = p->history[target];
   const EtchStr s = {url, static_cast<uint32_t>(std::strlen(url)), false};
+  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW)
+    return false;
   if (!p->api.load_url || !p->api.load_url(p->backend, s))
     return false;
   p->history_index = target;
@@ -1146,6 +1154,8 @@ INLAY_API bool inlay_portal_go_forward(InlayPortal *p) {
   }
   const char *url = p->history[target];
   const EtchStr s = {url, static_cast<uint32_t>(std::strlen(url)), false};
+  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW)
+    return false;
   if (!p->api.load_url || !p->api.load_url(p->backend, s))
     return false;
   p->history_index = target;

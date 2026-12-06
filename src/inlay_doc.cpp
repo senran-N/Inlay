@@ -2033,8 +2033,15 @@ restart_parse_tail:
    const uint32_t open_off = pos;
    uint32_t block_end = after;
    bool closed = false;
-   if (starts(s, n, "</details>") && full) {
-    closed = true;
+   bool close_on_open = false;
+   for (uint32_t ci = 8u; ci + 10u <= n; ++ci) {
+    if (std::memcmp(s + ci, "</details>", 10u) == 0) {
+     close_on_open = true;
+     break;
+    }
+   }
+   if (close_on_open) {
+    closed = full;
    } else {
     uint32_t scan = after;
     while (scan < d->source_size) {

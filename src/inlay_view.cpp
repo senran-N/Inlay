@@ -5234,9 +5234,12 @@ InlayDocResult inlay_doc_view_interactive(
     if (etch_button(&button)) {
      measure->open[info.block] = !measure->open[info.block];
      measure->revision = doc->revision - 1u;
+     measure->frozen_rows = 0u;
+     measure->code_tail = {};
      for (uint32_t j = i; j < measure->count && measure->rows[j].block == info.block; ++j) {
       invalidate_row_height(*measure, j);
      }
+     if (!flow) etch_virtual_list_invalidate_heights(view.id);
      etch_request_redraw(doc->context);
     }
    }

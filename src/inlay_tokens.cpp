@@ -440,7 +440,11 @@ struct DtcgParser {
                         std::memcpy(child_path + path_len + 1u, key, klen);
                         child_len = path_len + 1u + klen;
                     }
-                    if (!parse_object(child_path, child_len, local_type, depth + 1u)) return false;
+                    if (child_len == 0u) {
+                        if (!skip_value(depth + 1u)) return false;
+                    } else if (!parse_object(child_path, child_len, local_type, depth + 1u)) {
+                        return false;
+                    }
                 } else {
                     if (!skip_value(depth + 1u)) return false;
                 }

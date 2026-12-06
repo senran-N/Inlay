@@ -1208,6 +1208,7 @@ struct StreamCursorEffect {
 };
 
 void apply_stream_cursor(InlaySurface* live, const StreamCursorEffect& effect) {
+    if (effect.index >= live->stream_count) return;
     auto& binding = live->streams[effect.index];
     if (binding.stream == effect.stream) binding.last_seen_cursor = effect.cursor;
 }
@@ -1765,24 +1766,38 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
         return JS_ThrowRangeError(js, "localStorage entry exceeds limit");
     }
     auto* owner = ls_owner(stg);
-    if (!ls_prepare_mirror(js, stg, owner) ||
-        !ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {val, uint32_t(vlen), false})) {
+    if (!ls_prepare_mirror(js, stg, owner)) {
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_EXCEPTION;
+    }
+    uint32_t existing_idx = UINT32_MAX;
+    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
+        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
+            existing_idx = i;
+            break;
+        }
+    }
+    if (existing_idx == UINT32_MAX && stg->ls_count >= kLocalStorageHardCap) {
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_ThrowRangeError(js, "localStorage quota exceeded");
+    }
+    if (!ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {val, uint32_t(vlen), false})) {
         JS_FreeCString(js, key);
         JS_FreeCString(js, val);
         return JS_EXCEPTION;
     }
     // Always mirror in local table too so `length` and `key(i)` work consistently.
-    for (uint32_t i = 0u; i < stg->ls_count; ++i) {
-        if (stg->ls_entries[i].key && std::strcmp(stg->ls_entries[i].key, key) == 0) {
-            char* nv = SDL_strdup(val);
-            if (nv) {
-                SDL_free(stg->ls_entries[i].value);
-                stg->ls_entries[i].value = nv;
-            }
-            JS_FreeCString(js, key);
-            JS_FreeCString(js, val);
-            return JS_UNDEFINED;
+    if (existing_idx != UINT32_MAX) {
+        char* nv = SDL_strdup(val);
+        if (nv) {
+            SDL_free(stg->ls_entries[existing_idx].value);
+            stg->ls_entries[existing_idx].value = nv;
         }
+        JS_FreeCString(js, key);
+        JS_FreeCString(js, val);
+        return JS_UNDEFINED;
     }
     if (inlay_grow_pod(stg->ls_entries, stg->ls_cap, stg->ls_count + 1u, kLocalStorageInitCap, kLocalStorageHardCap)) {
         char* nk = SDL_strdup(key);
@@ -1927,7 +1942,7 @@ static JSValue js_mobile_helper(JSContext* js, JSValueConst, int argc, JSValueCo
             if (i == SDL_arraysize(names)) return JS_ThrowRangeError(js, "Unknown haptic style");
             style = static_cast<EtchHapticStyle>(i);
         }
-        etch_trigger_haptic(style);
+        if (!ext(s)->host_surface) etch_trigger_haptic(style);
         return JS_UNDEFINED;
     }
     if (magic == MobileBackHandler) {

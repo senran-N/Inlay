@@ -1002,7 +1002,13 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             };
             const int32_t y = rd(0u, 4u), m = rd(5u, 2u), d = rd(8u, 2u);
             if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) return false;
-            *out_days = y * 365 + (m - 1) * 30 + (d - 1);
+            const int32_t y_adj = y - (m <= 2 ? 1 : 0);
+            const int32_t era = (y_adj >= 0 ? y_adj : y_adj - 399) / 400;
+            const uint32_t yoe = static_cast<uint32_t>(y_adj - era * 400);
+            const uint32_t doy = (153u * static_cast<uint32_t>(m + (m > 2 ? -3 : 9)) + 2u) / 5u +
+                                 static_cast<uint32_t>(d) - 1u;
+            const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+            *out_days = era * 146097 + static_cast<int32_t>(doe) - 719468;
             return true;
         };
         while (g.pos < source.length) {
@@ -1465,6 +1471,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         uint32_t tcount = 0u;
         uint32_t col_count = 0u;
         uint32_t col_events[kMaxPeriods] = {};
+        bool drop_period = false;
         while (g.pos < source.length && tcount < kMaxTlNodes) {
             spaces(&g);
             if (g.pos >= source.length) break;
@@ -1491,14 +1498,15 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             }
             const EtchStr pstr = (colon == UINT32_MAX) ? line : trim_slice(line, 0u, colon);
             if (pstr.length > 0u) {
-                if (col_count >= kMaxPeriods) continue;
+                if (col_count >= kMaxPeriods) { drop_period = true; continue; }
+                drop_period = false;
                 const uint32_t cidx = col_count++;
                 tnodes[tcount] = { pstr, pstr, {}, cidx };
                 tshapes[tcount] = InlayShapeRound;
                 ++tcount;
                 if (sec_count > 0u) secs[sec_count - 1u].last_col = col_count;
             }
-            if (colon != UINT32_MAX && col_count > 0u) {
+            if (!drop_period && colon != UINT32_MAX && col_count > 0u) {
                 const uint32_t cidx = col_count - 1u;
                 uint32_t ep = colon + 1u;
                 while (ep <= line.length && tcount < kMaxTlNodes) {
@@ -2011,6 +2019,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
                 edges[g.edge_count++] = { from, to, false, dashed, elbl };
             }
         }
+        if (open_box_node >= 0) return syntax_failure(g.pos);
     } else while (g.valid && g.pos < source.length) {
         spaces(&g);
         if (g.pos == source.length) break;

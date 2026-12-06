@@ -1345,7 +1345,7 @@ bool inlay_math_prepare(EtchStr tex, float font_size_px, bool display_style, Inl
         return false;
     }
     out->root = box;
-    out->metrics = { box->width, box->ascent + box->descent, box->ascent, true, 0u, INLAY_MATH_ERROR_NONE };
+    out->metrics = { std::fmax(0.f, box->width), box->ascent + box->descent, box->ascent, true, 0u, INLAY_MATH_ERROR_NONE };
     return true;
 }
 
