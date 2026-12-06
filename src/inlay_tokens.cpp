@@ -13,53 +13,31 @@ constexpr uint32_t kMaxDtcgDepth = 32u;
 // DTCG JSON Exporter
 // ============================================================================
 
-struct DtcgWriter {
-    char* out;
-    uint32_t cap;
-    uint32_t total;
-
-    void put_raw(const char* s, uint32_t n) noexcept {
-        if (n == 0u) return;
-        if (out && cap > 1u && total < cap - 1u) {
-            const uint32_t room = (cap - 1u) - total;
-            const uint32_t take = n < room ? n : room;
-            std::memcpy(out + total, s, take);
-        }
-        total += n;
-    }
-
-    void put_lit(const char* lit) noexcept {
-        put_raw(lit, static_cast<uint32_t>(std::strlen(lit)));
-    }
+struct DtcgWriter : InlayTextBuf {
+    void put_raw(const char* s, uint32_t n) noexcept { write(s, n); }
+    void put_lit(const char* lit) noexcept { write_lit(lit); }
 
     void put_color_token(const char* name, EtchColor c, bool comma) noexcept {
-        if (comma) put_raw(",", 1u);
-        char buf[96] = {};
-        const int n = std::snprintf(buf, sizeof(buf),
+        if (comma) write_char(',');
+        char tmp[96] = {};
+        const int n = std::snprintf(tmp, sizeof(tmp),
                                     "\"%s\":{\"$type\":\"color\",\"$value\":\"#%02x%02x%02x%02x\"}",
                                     name,
                                     static_cast<unsigned int>(c.r),
                                     static_cast<unsigned int>(c.g),
                                     static_cast<unsigned int>(c.b),
                                     static_cast<unsigned int>(c.a));
-        if (n > 0) put_raw(buf, static_cast<uint32_t>(n));
+        if (n > 0) write(tmp, static_cast<uint32_t>(n));
     }
 
     void put_dim_token(const char* name, float px, bool comma) noexcept {
-        if (comma) put_raw(",", 1u);
+        if (comma) write_char(',');
         const float clean = (std::isfinite(px) && px >= 0.f) ? px : 0.f;
-        char buf[96] = {};
-        const int n = std::snprintf(buf, sizeof(buf),
+        char tmp[96] = {};
+        const int n = std::snprintf(tmp, sizeof(tmp),
                                     "\"%s\":{\"$type\":\"dimension\",\"$value\":\"%.6gpx\"}",
                                     name, static_cast<double>(clean));
-        if (n > 0) put_raw(buf, static_cast<uint32_t>(n));
-    }
-
-    uint32_t finish() noexcept {
-        if (out && cap > 0u) {
-            out[total < cap - 1u ? total : cap - 1u] = '\0';
-        }
-        return total;
+        if (n > 0) write(tmp, static_cast<uint32_t>(n));
     }
 };
 
@@ -192,145 +170,11 @@ enum class DtcgTypeHint : uint8_t {
     Dimension
 };
 
-struct DtcgParser {
-    const char* src;
-    uint32_t len;
-    uint32_t pos;
+struct DtcgParser : InlayJsonScanner {
     EtchTheme* theme;
 
-    void skip_ws() noexcept {
-        while (pos < len) {
-            const char c = src[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
-            else break;
-        }
-    }
-
-    bool peek(char* out) noexcept {
-        skip_ws();
-        if (pos >= len) return false;
-        *out = src[pos];
-        return true;
-    }
-
-    bool consume(char expected) noexcept {
-        skip_ws();
-        if (pos >= len || src[pos] != expected) return false;
-        ++pos;
-        return true;
-    }
-
-    bool parse_string_buf(char* out, uint32_t cap, uint32_t* out_len, bool* out_truncated) noexcept {
-        if (!consume('"')) return false;
-        uint32_t n = 0u;
-        bool trunc = false;
-        while (pos < len) {
-            const uint8_t ch = static_cast<uint8_t>(src[pos]);
-            if (ch < 0x20u) return false;
-            if (ch == '"') {
-                ++pos;
-                if (out && cap > 0u) out[n < cap ? n : cap - 1u] = '\0';
-                if (out_len) *out_len = n;
-                if (out_truncated) *out_truncated = trunc;
-                return true;
-            }
-            if (ch == '\\') {
-                ++pos;
-                char esc[4] = {};
-                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
-                if (esc_n == 0u) return false;
-                for (uint32_t i = 0u; i < esc_n; ++i) {
-                    if (out && n + 1u < cap) out[n++] = esc[i];
-                    else trunc = true;
-                }
-                continue;
-            }
-            if (out && n + 1u < cap) out[n++] = static_cast<char>(ch);
-            else trunc = true;
-            ++pos;
-        }
-        return false;
-    }
-
-    bool parse_number(double* out) noexcept {
-        skip_ws();
-        const uint32_t start = pos;
-        if (pos < len && src[pos] == '-') ++pos;
-        if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-        if (src[pos] == '0') {
-            ++pos;
-            if (pos < len && src[pos] >= '0' && src[pos] <= '9') return false;
-        } else {
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        if (pos < len && src[pos] == '.') {
-            ++pos;
-            if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
-            ++pos;
-            if (pos < len && (src[pos] == '+' || src[pos] == '-')) ++pos;
-            if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        const uint32_t n = pos - start;
-        if (n == 0u || n >= 128u) return false;
-        char tmp[128] = {};
-        std::memcpy(tmp, src + start, n);
-        char* end = nullptr;
-        const double v = std::strtod(tmp, &end);
-        if (end != tmp + n || !std::isfinite(v)) return false;
-        if (out) *out = v;
-        return true;
-    }
-
     bool skip_value(uint32_t depth) noexcept {
-        if (depth > kMaxDtcgDepth) return false;
-        char c = '\0';
-        if (!peek(&c)) return false;
-        if (c == '"') return parse_string_buf(nullptr, 0u, nullptr, nullptr);
-        if (c == '{') {
-            ++pos;
-            if (peek(&c) && c == '}') { ++pos; return true; }
-            for (;;) {
-                if (!parse_string_buf(nullptr, 0u, nullptr, nullptr) ||
-                    !consume(':') || !skip_value(depth + 1u)) {
-                    return false;
-                }
-                if (!peek(&c)) return false;
-                if (c == ',') { ++pos; continue; }
-                if (c == '}') { ++pos; return true; }
-                return false;
-            }
-        }
-        if (c == '[') {
-            ++pos;
-            if (peek(&c) && c == ']') { ++pos; return true; }
-            for (;;) {
-                if (!skip_value(depth + 1u)) return false;
-                if (!peek(&c)) return false;
-                if (c == ',') { ++pos; continue; }
-                if (c == ']') { ++pos; return true; }
-                return false;
-            }
-        }
-        if (c == 't') {
-            if (pos + 4u > len || std::memcmp(src + pos, "true", 4u) != 0) return false;
-            pos += 4u;
-            return true;
-        }
-        if (c == 'f') {
-            if (pos + 5u > len || std::memcmp(src + pos, "false", 5u) != 0) return false;
-            pos += 5u;
-            return true;
-        }
-        if (c == 'n') {
-            if (pos + 4u > len || std::memcmp(src + pos, "null", 4u) != 0) return false;
-            pos += 4u;
-            return true;
-        }
-        return parse_number(nullptr);
+        return skip_value_bounded(depth, kMaxDtcgDepth);
     }
 
     bool parse_dim_object(uint32_t depth, float* out_px, bool* out_valid) noexcept {
@@ -484,7 +328,7 @@ INLAY_API uint32_t inlay_tokens_export_theme(const EtchTheme* theme, char* out_b
         if (out_buf && cap > 0u) out_buf[0] = '\0';
         return 0u;
     }
-    DtcgWriter w = {out_buf, cap, 0u};
+    DtcgWriter w = {{out_buf, cap, 0u}};
     w.put_lit("{\"color\":{");
     w.put_lit("\"bg\":{");
     w.put_color_token("canvas", theme->bg_canvas, false);
@@ -541,7 +385,7 @@ INLAY_API uint32_t inlay_tokens_export_theme(const EtchTheme* theme, char* out_b
 INLAY_API bool inlay_tokens_import_theme(EtchStr dtcg_json, bool dark_mode, EtchTheme* out_theme) {
     if (!out_theme || !dtcg_json.chars || dtcg_json.length == 0u) return false;
     EtchTheme result = dark_mode ? etch_theme_dark() : etch_theme_light();
-    DtcgParser p = {dtcg_json.chars, dtcg_json.length, 0u, &result};
+    DtcgParser p = {{dtcg_json.chars, dtcg_json.length, 0u}, &result};
     if (!p.parse_object("", 0u, DtcgTypeHint::Unknown, 0u)) return false;
     p.skip_ws();
     if (p.pos != p.len) return false;

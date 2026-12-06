@@ -926,6 +926,27 @@ JSValue js_save_file_dialog(JSContext* js, JSValueConst, int argc, JSValueConst*
     return start_js_file_dialog(js, argc, argv, 2u);
 }
 
+static char* b64_encode_alloc(const uint8_t* bytes, size_t len, size_t* out_len) noexcept {
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const size_t enc_len = ((len + 2u) / 3u) * 4u;
+    auto* out = static_cast<char*>(SDL_malloc(enc_len + 1u));
+    if (!out) return nullptr;
+    size_t o = 0u;
+    for (size_t i = 0u; i < len; i += 3u) {
+        const uint32_t v0 = bytes[i];
+        const uint32_t v1 = (i + 1u < len) ? bytes[i + 1u] : 0u;
+        const uint32_t v2 = (i + 2u < len) ? bytes[i + 2u] : 0u;
+        const uint32_t tri = (v0 << 16) | (v1 << 8) | v2;
+        out[o++] = kB64[(tri >> 18) & 0x3Fu];
+        out[o++] = kB64[(tri >> 12) & 0x3Fu];
+        out[o++] = (i + 1u < len) ? kB64[(tri >> 6) & 0x3Fu] : '=';
+        out[o++] = (i + 2u < len) ? kB64[tri & 0x3Fu] : '=';
+    }
+    out[o] = '\0';
+    *out_len = o;
+    return out;
+}
+
 JSValue js_clipboard_read_image(JSContext* js, JSValueConst, int, JSValueConst*) {
     EtchArena arena = etch_arena_create(2u * 1024u * 1024u);
     const EtchClipboardImageData img = etch_get_clipboard_image(&arena);
@@ -933,25 +954,12 @@ JSValue js_clipboard_read_image(JSContext* js, JSValueConst, int, JSValueConst*)
         etch_arena_destroy(&arena);
         return JS_NULL;
     }
-    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t enc_len = ((size_t(img.size_bytes) + 2u) / 3u) * 4u;
-    auto* b64 = static_cast<char*>(SDL_malloc(enc_len + 1u));
+    size_t oi = 0u;
+    char* b64 = b64_encode_alloc(img.bytes, img.size_bytes, &oi);
     if (!b64) {
         etch_arena_destroy(&arena);
         return JS_ThrowOutOfMemory(js);
     }
-    size_t oi = 0u;
-    for (uint32_t i = 0u; i < img.size_bytes; i += 3u) {
-        const uint32_t b0 = img.bytes[i];
-        const uint32_t b1 = (i + 1u < img.size_bytes) ? img.bytes[i + 1u] : 0u;
-        const uint32_t b2 = (i + 2u < img.size_bytes) ? img.bytes[i + 2u] : 0u;
-        const uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
-        b64[oi++] = kB64[(trip >> 18) & 63u];
-        b64[oi++] = kB64[(trip >> 12) & 63u];
-        b64[oi++] = (i + 1u < img.size_bytes) ? kB64[(trip >> 6) & 63u] : '=';
-        b64[oi++] = (i + 2u < img.size_bytes) ? kB64[trip & 63u] : '=';
-    }
-    b64[oi] = '\0';
     const JSValue obj = JS_NewObject(js);
     if (!JS_IsException(obj)) {
         JS_SetPropertyStr(js, obj, "mime", JS_NewStringLen(js, img.mime_type.chars ? img.mime_type.chars : "image/png",
@@ -1537,23 +1545,10 @@ static JSValue js_btoa(JSContext* js, JSValueConst, int argc, JSValueConst* argv
         }
     }
     JS_FreeCString(js, raw);
-    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t out_len = ((blen + 2u) / 3u) * 4u;
-    char* out = static_cast<char*>(SDL_malloc(out_len + 1u));
-    if (!out) { SDL_free(bytes); return JS_ThrowOutOfMemory(js); }
     size_t o = 0u;
-    for (size_t i = 0u; i < blen; i += 3u) {
-        const uint32_t v0 = bytes[i];
-        const uint32_t v1 = (i + 1u < blen) ? bytes[i + 1u] : 0u;
-        const uint32_t v2 = (i + 2u < blen) ? bytes[i + 2u] : 0u;
-        const uint32_t tri = (v0 << 16) | (v1 << 8) | v2;
-        out[o++] = kB64[(tri >> 18) & 0x3Fu];
-        out[o++] = kB64[(tri >> 12) & 0x3Fu];
-        out[o++] = (i + 1u < blen) ? kB64[(tri >> 6) & 0x3Fu] : '=';
-        out[o++] = (i + 2u < blen) ? kB64[tri & 0x3Fu] : '=';
-    }
-    out[o] = '\0';
+    char* out = b64_encode_alloc(bytes, blen, &o);
     SDL_free(bytes);
+    if (!out) return JS_ThrowOutOfMemory(js);
     const JSValue res = JS_NewStringLen(js, out, o);
     SDL_free(out);
     return res;

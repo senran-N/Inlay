@@ -155,86 +155,57 @@ void fill_public_item(const StreamEntry& e, InlayStreamItem* out) noexcept {
 // JSON Exporter
 // ============================================================================
 
-struct JsonWriter {
-    char* out;
-    uint32_t cap;
-    uint32_t total;
-
-    void put_raw(const char* s, uint32_t n) noexcept {
-        if (n == 0u) return;
-        if (out && cap > 1u && total < cap - 1u) {
-            const uint32_t room = (cap - 1u) - total;
-            const uint32_t take = n < room ? n : room;
-            std::memcpy(out + total, s, take);
-        }
-        total += n;
-    }
-
-    void put_char(char c) noexcept {
-        if (out && cap > 1u && total < cap - 1u) {
-            out[total] = c;
-        }
-        ++total;
-    }
-
-    void put_lit(const char* lit) noexcept {
-        put_raw(lit, static_cast<uint32_t>(std::strlen(lit)));
-    }
+struct JsonWriter : InlayTextBuf {
+    void put_raw(const char* s, uint32_t n) noexcept { write(s, n); }
+    void put_char(char c) noexcept { write_char(c); }
+    void put_lit(const char* lit) noexcept { write_lit(lit); }
 
     void put_u64(uint64_t v) noexcept {
         char tmp[32] = {};
         const int n = std::snprintf(tmp, sizeof(tmp), "%llu", static_cast<unsigned long long>(v));
-        if (n > 0) put_raw(tmp, static_cast<uint32_t>(n));
+        if (n > 0) write(tmp, static_cast<uint32_t>(n));
     }
 
     void put_u32(uint32_t v) noexcept {
         char tmp[16] = {};
         const int n = std::snprintf(tmp, sizeof(tmp), "%u", static_cast<unsigned int>(v));
-        if (n > 0) put_raw(tmp, static_cast<uint32_t>(n));
+        if (n > 0) write(tmp, static_cast<uint32_t>(n));
     }
 
     void put_float(float v) noexcept {
         if (!std::isfinite(v)) {
-            put_char('0');
+            write_char('0');
             return;
         }
         char tmp[32] = {};
         const int n = std::snprintf(tmp, sizeof(tmp), "%.7g", static_cast<double>(v));
-        if (n > 0) put_raw(tmp, static_cast<uint32_t>(n));
+        if (n > 0) write(tmp, static_cast<uint32_t>(n));
     }
 
     void put_json_str(const OwnedBuf& b) noexcept {
         static constexpr char kHex[] = "0123456789abcdef";
-        put_char('"');
+        write_char('"');
         for (uint32_t i = 0u; i < b.len; ++i) {
             const uint8_t ch = static_cast<uint8_t>(b.data[i]);
             switch (ch) {
-                case '"':  put_raw("\\\"", 2u); break;
-                case '\\': put_raw("\\\\", 2u); break;
-                case '\b': put_raw("\\b", 2u); break;
-                case '\f': put_raw("\\f", 2u); break;
-                case '\n': put_raw("\\n", 2u); break;
-                case '\r': put_raw("\\r", 2u); break;
-                case '\t': put_raw("\\t", 2u); break;
+                case '"':  write("\\\"", 2u); break;
+                case '\\': write("\\\\", 2u); break;
+                case '\b': write("\\b", 2u); break;
+                case '\f': write("\\f", 2u); break;
+                case '\n': write("\\n", 2u); break;
+                case '\r': write("\\r", 2u); break;
+                case '\t': write("\\t", 2u); break;
                 default:
                     if (ch < 0x20u) {
                         const char esc[6] = {'\\', 'u', '0', '0', kHex[ch >> 4], kHex[ch & 15u]};
-                        put_raw(esc, 6u);
+                        write(esc, 6u);
                     } else {
-                        put_char(static_cast<char>(ch));
+                        write_char(static_cast<char>(ch));
                     }
                     break;
             }
         }
-        put_char('"');
-    }
-
-    uint32_t finish() noexcept {
-        if (out && cap > 0u) {
-            const uint32_t nul_pos = total < cap - 1u ? total : cap - 1u;
-            out[nul_pos] = '\0';
-        }
-        return total;
+        write_char('"');
     }
 };
 
@@ -242,33 +213,7 @@ struct JsonWriter {
 // Minimal Zero-STL RFC 8259 JSON Scanner
 // ============================================================================
 
-struct JsonScanner {
-    const char* src;
-    uint32_t len;
-    uint32_t pos;
-
-    void skip_ws() noexcept {
-        while (pos < len) {
-            const char c = src[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
-            else break;
-        }
-    }
-
-    bool peek(char* out) noexcept {
-        skip_ws();
-        if (pos >= len) return false;
-        *out = src[pos];
-        return true;
-    }
-
-    bool consume(char expected) noexcept {
-        skip_ws();
-        if (pos >= len || src[pos] != expected) return false;
-        ++pos;
-        return true;
-    }
-
+struct JsonScanner : InlayJsonScanner {
     bool parse_string_into(OwnedBuf& dst) noexcept {
         if (!consume('"')) return false;
         dst.len = 0u;
@@ -297,34 +242,11 @@ struct JsonScanner {
     }
 
     bool parse_key(char* out, uint32_t cap, uint32_t* out_len) noexcept {
-        if (!consume('"')) return false;
         uint32_t n = 0u;
         bool overflow = false;
-        while (pos < len) {
-            const uint8_t ch = static_cast<uint8_t>(src[pos]);
-            if (ch < 0x20u) return false;
-            if (ch == '"') {
-                ++pos;
-                if (!overflow && n < cap) out[n] = '\0';
-                *out_len = overflow ? UINT32_MAX : n;
-                return true;
-            }
-            if (ch == '\\') {
-                ++pos;
-                char esc[4] = {};
-                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
-                if (esc_n == 0u) return false;
-                for (uint32_t i = 0u; i < esc_n; ++i) {
-                    if (n + 1u < cap) out[n++] = esc[i];
-                    else overflow = true;
-                }
-                continue;
-            }
-            if (n + 1u < cap) out[n++] = static_cast<char>(ch);
-            else overflow = true;
-            ++pos;
-        }
-        return false;
+        if (!parse_string_buf(out, cap, &n, &overflow)) return false;
+        *out_len = overflow ? UINT32_MAX : n;
+        return true;
     }
 
     bool parse_u64(uint64_t* out) noexcept {
@@ -347,123 +269,8 @@ struct JsonScanner {
         return true;
     }
 
-    bool parse_number_double(double* out) noexcept {
-        skip_ws();
-        const uint32_t start = pos;
-        if (pos < len && src[pos] == '-') ++pos;
-        if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-        if (src[pos] == '0') {
-            ++pos;
-            if (pos < len && src[pos] >= '0' && src[pos] <= '9') return false;
-        } else {
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        if (pos < len && src[pos] == '.') {
-            ++pos;
-            if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
-            ++pos;
-            if (pos < len && (src[pos] == '+' || src[pos] == '-')) ++pos;
-            if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
-            while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
-        }
-        const uint32_t n = pos - start;
-        if (n == 0u || n >= 128u) return false;
-        char tmp[128] = {};
-        std::memcpy(tmp, src + start, n);
-        char* end = nullptr;
-        const double v = std::strtod(tmp, &end);
-        if (end != tmp + n || !std::isfinite(v)) return false;
-        *out = v;
-        return true;
-    }
-
-    bool skip_string() noexcept {
-        if (!consume('"')) return false;
-        while (pos < len) {
-            const uint8_t ch = static_cast<uint8_t>(src[pos]);
-            if (ch < 0x20u) return false;
-            if (ch == '"') {
-                ++pos;
-                return true;
-            }
-            if (ch == '\\') {
-                ++pos;
-                char esc[4] = {};
-                const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
-                if (esc_n == 0u) return false;
-                continue;
-            }
-            ++pos;
-        }
-        return false;
-    }
-
-    bool skip_value(uint32_t depth) noexcept {
-        if (depth > kMaxSkipDepth) return false;
-        char c = '\0';
-        if (!peek(&c)) return false;
-        if (c == '"') return skip_string();
-        if (c == '{') {
-            ++pos;
-            if (peek(&c) && c == '}') {
-                ++pos;
-                return true;
-            }
-            for (;;) {
-                if (!skip_string() || !consume(':') || !skip_value(depth + 1u)) return false;
-                if (!peek(&c)) return false;
-                if (c == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (c == '}') {
-                    ++pos;
-                    return true;
-                }
-                return false;
-            }
-        }
-        if (c == '[') {
-            ++pos;
-            if (peek(&c) && c == ']') {
-                ++pos;
-                return true;
-            }
-            for (;;) {
-                if (!skip_value(depth + 1u)) return false;
-                if (!peek(&c)) return false;
-                if (c == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (c == ']') {
-                    ++pos;
-                    return true;
-                }
-                return false;
-            }
-        }
-        if (c == 't') {
-            if (pos + 4u > len || std::memcmp(src + pos, "true", 4u) != 0) return false;
-            pos += 4u;
-            return true;
-        }
-        if (c == 'f') {
-            if (pos + 5u > len || std::memcmp(src + pos, "false", 5u) != 0) return false;
-            pos += 5u;
-            return true;
-        }
-        if (c == 'n') {
-            if (pos + 4u > len || std::memcmp(src + pos, "null", 4u) != 0) return false;
-            pos += 4u;
-            return true;
-        }
-        double dummy = 0.0;
-        return parse_number_double(&dummy);
-    }
+    bool parse_number_double(double* out) noexcept { return parse_number(out); }
+    bool skip_value(uint32_t depth) noexcept { return skip_value_bounded(depth, kMaxSkipDepth); }
 };
 
 inline bool key_eq(const char* key, uint32_t len, const char* lit) noexcept {
@@ -954,7 +761,7 @@ INLAY_API uint32_t inlay_stream_export_json(const InlayStream* s, char* out_buf,
         if (out_buf && cap > 0u) out_buf[0] = '\0';
         return 0u;
     }
-    JsonWriter w = {out_buf, cap, 0u};
+    JsonWriter w = {{out_buf, cap, 0u}};
     w.put_lit("{\"cursor\":");
     w.put_u64(s->cursor);
     w.put_lit(",\"items\":[");
@@ -972,7 +779,7 @@ INLAY_API uint32_t inlay_stream_export_since_json(const InlayStream* s, uint64_t
         if (out_buf && cap > 0u) out_buf[0] = '\0';
         return 0u;
     }
-    JsonWriter w = {out_buf, cap, 0u};
+    JsonWriter w = {{out_buf, cap, 0u}};
     w.put_lit("{\"cursor\":");
     w.put_u64(s->cursor);
     w.put_lit(",\"since\":");
@@ -992,7 +799,7 @@ INLAY_API uint32_t inlay_stream_export_since_json(const InlayStream* s, uint64_t
 
 INLAY_API bool inlay_stream_import_json(InlayStream* s, EtchStr json) {
     if (!s || !json.chars || json.length == 0u) return false;
-    JsonScanner sc = {json.chars, json.length, 0u};
+    JsonScanner sc = {{json.chars, json.length, 0u}};
     if (!sc.consume('{')) return false;
 
     InlayStream tmp = {};

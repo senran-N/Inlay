@@ -2889,47 +2889,7 @@ INLAY_API EtchStr inlay_doc_source(const InlayDoc* d) { return d ? EtchStr{d->so
 } // extern "C"
 
 namespace {
-struct HtmlOut {
- char* buf;
- uint32_t cap;
- uint32_t len;
-
- void write_char(char c) noexcept {
-  if (buf && cap > 0u && len + 1u < cap) buf[len] = c;
-  ++len;
- }
- void write(const char* s, uint32_t n) noexcept {
-  if (!n) return;
-  if (buf && cap > 0u && len + 1u < cap) {
-   const uint32_t avail = (cap - 1u) - len;
-   const uint32_t cp = n < avail ? n : avail;
-   if (cp > 0u) std::memcpy(buf + len, s, cp);
-  }
-  len += n;
- }
- void write_lit(const char* lit) noexcept {
-  write(lit, static_cast<uint32_t>(std::strlen(lit)));
- }
- void write_escaped(const char* s, uint32_t n) noexcept {
-  uint32_t run = 0u;
-  for (uint32_t i = 0u; i < n; ++i) {
-   const char* rep = nullptr;
-   switch (s[i]) {
-    case '&': rep = "&amp;"; break;
-    case '<': rep = "&lt;"; break;
-    case '>': rep = "&gt;"; break;
-    case '"': rep = "&quot;"; break;
-    default: break;
-   }
-   if (rep) {
-    if (i > run) write(s + run, i - run);
-    write_lit(rep);
-    run = i + 1u;
-   }
-  }
-  if (n > run) write(s + run, n - run);
- }
-};
+using HtmlOut = InlayTextBuf;
 
 uint32_t html_trim_eol(const char* s, uint32_t n) noexcept {
  while (n > 0u && (s[n - 1u] == '\n' || s[n - 1u] == '\r')) --n;

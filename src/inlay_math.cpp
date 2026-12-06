@@ -5,46 +5,7 @@
 #include <cstring>
 
 namespace {
-struct MathChunk {
-    MathChunk* next;
-    size_t used;
-    size_t cap;
-    size_t reserved;
-    uint8_t data[16];
-};
-
-struct MathHeapArena {
-    MathChunk* head;
-    void* alloc(size_t bytes, size_t align) noexcept {
-        if (align < 1u) align = 1u;
-        if (bytes == 0u) bytes = 1u;
-        if (head) {
-            const size_t cur = (head->used + align - 1u) & ~(align - 1u);
-            if (cur + bytes <= head->cap) {
-                head->used = cur + bytes;
-                return head->data + cur;
-            }
-        }
-        const size_t need = bytes + align + 2048u;
-        const size_t chunk_cap = need > 8192u ? need : 8192u;
-        auto* c = static_cast<MathChunk*>(SDL_malloc(offsetof(MathChunk, data) + chunk_cap));
-        if (!c) return nullptr;
-        c->next = head;
-        c->used = 0u;
-        c->cap = chunk_cap;
-        head = c;
-        const size_t cur = (c->used + align - 1u) & ~(align - 1u);
-        c->used = cur + bytes;
-        return c->data + cur;
-    }
-    void destroy() noexcept {
-        while (head) {
-            MathChunk* nx = head->next;
-            SDL_free(head);
-            head = nx;
-        }
-    }
-};
+using MathHeapArena = InlayHeapArena;
 
 enum Kind : uint8_t { Row, Glyph, Fraction, Root, Scripts, Accent, Grid, Delimited, Limits, Space };
 enum MathStyle : uint8_t { StyleDisplay = 0, StyleText = 1, StyleScript = 2, StyleScriptScript = 3 };
@@ -1063,52 +1024,7 @@ void draw(const Box* box, float x, float y, EtchColor color) noexcept {
         }
     }
 }
-struct MathSvgOut {
-    char* buf;
-    uint32_t cap;
-    uint32_t len;
-
-    void write(const char* s, uint32_t n) noexcept {
-        if (!n) return;
-        if (buf && cap > 0u && len + 1u < cap) {
-            const uint32_t avail = (cap - 1u) - len;
-            const uint32_t cp = n < avail ? n : avail;
-            if (cp > 0u) std::memcpy(buf + len, s, cp);
-        }
-        len += n;
-    }
-    void write_lit(const char* lit) noexcept {
-        write(lit, static_cast<uint32_t>(std::strlen(lit)));
-    }
-    void write_num(float v) noexcept {
-        char tmp[32];
-        const int n = std::snprintf(tmp, sizeof(tmp), "%.2f", std::isfinite(v) ? v : 0.0f);
-        if (n <= 0) return;
-        uint32_t l = static_cast<uint32_t>(n);
-        while (l > 1u && tmp[l - 1u] == '0') --l;
-        if (l > 1u && tmp[l - 1u] == '.') --l;
-        write(tmp, l);
-    }
-    void write_escaped(const char* s, uint32_t n) noexcept {
-        uint32_t run = 0u;
-        for (uint32_t i = 0u; i < n; ++i) {
-            const char* rep = nullptr;
-            switch (s[i]) {
-                case '&': rep = "&amp;"; break;
-                case '<': rep = "&lt;"; break;
-                case '>': rep = "&gt;"; break;
-                case '"': rep = "&quot;"; break;
-                default: break;
-            }
-            if (rep) {
-                if (i > run) write(s + run, i - run);
-                write_lit(rep);
-                run = i + 1u;
-            }
-        }
-        if (n > run) write(s + run, n - run);
-    }
-};
+using MathSvgOut = InlayTextBuf;
 
 void svg_emit_line(MathSvgOut* out, float x1, float y1, float x2, float y2, float thick, const char* col) noexcept {
     out->write_lit("<line x1=\""); out->write_num(x1);

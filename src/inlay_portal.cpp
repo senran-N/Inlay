@@ -394,14 +394,7 @@ bool origin_in_allowlist(EtchStr url, const char *csv,
   return false;
 }
 bool is_valid_utf8(const char *s, uint32_t len) noexcept {
-  size_t pos = 0u;
-  while (pos < len) {
-    const size_t before = pos;
-    const uint32_t cp = inlay_utf8_next(s, len, &pos);
-    if (cp == 0xFFFDu && pos - before == 1u)
-      return false;
-  }
-  return true;
+  return inlay_is_valid_utf8(s, len);
 }
 void push_history(InlayPortal *p, EtchStr url) noexcept {
   char *copy = static_cast<char *>(std::malloc(size_t(url.length) + 1u));
@@ -1122,14 +1115,15 @@ INLAY_API bool inlay_portal_can_go_forward(const InlayPortal *p) {
   return p && p->history_index >= 0 &&
          static_cast<uint32_t>(p->history_index) + 1u < p->history_count;
 }
-INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
-  if (!inlay_portal_can_go_back(p))
+static bool portal_step_history(InlayPortal *p, bool forward) noexcept {
+  if (!(forward ? inlay_portal_can_go_forward(p) : inlay_portal_can_go_back(p)))
     return false;
-  if (p->is_android) return inlay_portal_android_nav_action(p->backend, 0);
-  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, 0);
-  const int32_t target = p->history_index - 1;
+  const int action = forward ? 1 : 0;
+  if (p->is_android) return inlay_portal_android_nav_action(p->backend, action);
+  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, action);
+  const int32_t target = p->history_index + (forward ? 1 : -1);
   if (p->is_webview2) {
-    if (!inlay_portal_webview2_nav_action(p->backend, 0))
+    if (!inlay_portal_webview2_nav_action(p->backend, action))
       return false;
     p->history_index = target;
     notify_state_change(p);
@@ -1152,35 +1146,11 @@ INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
   notify_state_change(p);
   return true;
 }
+INLAY_API bool inlay_portal_go_back(InlayPortal *p) {
+  return portal_step_history(p, false);
+}
 INLAY_API bool inlay_portal_go_forward(InlayPortal *p) {
-  if (!inlay_portal_can_go_forward(p))
-    return false;
-  if (p->is_android) return inlay_portal_android_nav_action(p->backend, 1);
-  if (p->is_ios) return inlay_portal_ios_nav_action(p->backend, 1);
-  const int32_t target = p->history_index + 1;
-  if (p->is_webview2) {
-    if (!inlay_portal_webview2_nav_action(p->backend, 1))
-      return false;
-    p->history_index = target;
-    notify_state_change(p);
-    return true;
-  }
-  char *url_copy = SDL_strdup(p->history[target]);
-  if (!url_copy)
-    return false;
-  const EtchStr s = {url_copy, static_cast<uint32_t>(std::strlen(url_copy)), false};
-  if (evaluate_navigation_policy(p, s, false) != INLAY_PORTAL_NAV_ALLOW ||
-      !p->api.load_url || !p->api.load_url(p->backend, s)) {
-    SDL_free(url_copy);
-    return false;
-  }
-  if (target >= 0 && static_cast<uint32_t>(target) < p->history_count)
-    p->history_index = target;
-  derive_favicon_from_url(p, s);
-  set_owned_str(&p->title, &p->title_len, s);
-  SDL_free(url_copy);
-  notify_state_change(p);
-  return true;
+  return portal_step_history(p, true);
 }
 INLAY_API bool inlay_portal_reload(InlayPortal *p) {
   if (!p)

@@ -13,35 +13,7 @@ struct Entry {
 };
 
 bool is_valid_utf8(const char* s, uint32_t len) noexcept {
- uint32_t i = 0u;
- while (i < len) {
-  const uint8_t b0 = static_cast<uint8_t>(s[i]);
-  if (b0 < 0x80u) {
-   ++i;
-   continue;
-  }
-  uint32_t n = 0u;
-  uint32_t cp = 0u;
-  uint32_t min_cp = 0u;
-  if (b0 >= 0xC2u && b0 <= 0xDFu) {
-   n = 2u; cp = b0 & 0x1Fu; min_cp = 0x80u;
-  } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
-   n = 3u; cp = b0 & 0x0Fu; min_cp = 0x800u;
-  } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-   n = 4u; cp = b0 & 0x07u; min_cp = 0x10000u;
-  } else {
-   return false;
-  }
-  if (i + n > len) return false;
-  for (uint32_t k = 1u; k < n; ++k) {
-   const uint8_t bx = static_cast<uint8_t>(s[i + k]);
-   if ((bx & 0xC0u) != 0x80u) return false;
-   cp = (cp << 6) | static_cast<uint32_t>(bx & 0x3Fu);
-  }
-  if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-  i += n;
- }
- return true;
+ return inlay_is_valid_utf8(s, len);
 }
 
 uint32_t ring_copy(char* dest, const char* src, uint32_t capacity, uint32_t offset,

@@ -1,7 +1,11 @@
 #pragma once
 #include <inlay/inlay_c.h>
 #include <SDL3/SDL_stdinc.h>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 inline bool inlay_is_dark_theme(const EtchTheme& theme) noexcept {
@@ -134,6 +138,250 @@ inline uint32_t inlay_utf8_next(const char* s, size_t len, size_t* io_pos) noexc
  *io_pos = pos + n;
  return cp;
 }
+
+inline bool inlay_is_valid_utf8(const char* s, uint32_t len) noexcept {
+ size_t pos = 0u;
+ while (pos < len) {
+  const size_t before = pos;
+  const uint32_t cp = inlay_utf8_next(s, len, &pos);
+  if (cp == 0xFFFDu && pos - before == 1u) return false;
+ }
+ return true;
+}
+
+struct InlayArenaChunk {
+ InlayArenaChunk* next;
+ size_t used;
+ size_t cap;
+ size_t reserved;
+ uint8_t data[16];
+};
+
+struct InlayHeapArena {
+ InlayArenaChunk* head = nullptr;
+ void* alloc(size_t bytes, size_t align, size_t pad = 2048u, size_t min_cap = 8192u) noexcept {
+  if (align < 1u) align = 1u;
+  if (bytes == 0u) bytes = 1u;
+  if (head) {
+   const size_t cur = (head->used + align - 1u) & ~(align - 1u);
+   if (cur + bytes <= head->cap) {
+    head->used = cur + bytes;
+    return head->data + cur;
+   }
+  }
+  const size_t need = bytes + align + pad;
+  const size_t chunk_cap = need > min_cap ? need : min_cap;
+  auto* c = static_cast<InlayArenaChunk*>(SDL_malloc(offsetof(InlayArenaChunk, data) + chunk_cap));
+  if (!c) return nullptr;
+  c->next = head;
+  c->used = 0u;
+  c->cap = chunk_cap;
+  head = c;
+  const size_t cur = (c->used + align - 1u) & ~(align - 1u);
+  c->used = cur + bytes;
+  return c->data + cur;
+ }
+ void destroy() noexcept {
+  while (head) {
+   InlayArenaChunk* nx = head->next;
+   SDL_free(head);
+   head = nx;
+  }
+ }
+};
+
+struct InlayTextBuf {
+ char* buf = nullptr;
+ uint32_t cap = 0u;
+ uint32_t len = 0u;
+
+ void write_char(char c) noexcept {
+  if (buf && cap > 1u && len < cap - 1u) buf[len] = c;
+  ++len;
+ }
+ void write(const char* s, uint32_t n) noexcept {
+  if (!n) return;
+  if (buf && cap > 1u && len < cap - 1u) {
+   const uint32_t avail = (cap - 1u) - len;
+   const uint32_t cp = n < avail ? n : avail;
+   if (cp > 0u) std::memcpy(buf + len, s, cp);
+  }
+  len += n;
+ }
+ void write_lit(const char* lit) noexcept {
+  write(lit, static_cast<uint32_t>(std::strlen(lit)));
+ }
+ void write_num(float v) noexcept {
+  char tmp[32];
+  const int n = std::snprintf(tmp, sizeof(tmp), "%.2f", std::isfinite(v) ? v : 0.0f);
+  if (n <= 0) return;
+  uint32_t l = static_cast<uint32_t>(n);
+  while (l > 1u && tmp[l - 1u] == '0') --l;
+  if (l > 1u && tmp[l - 1u] == '.') --l;
+  write(tmp, l);
+ }
+ void write_escaped(const char* s, uint32_t n) noexcept {
+  uint32_t run = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+   const char* rep = nullptr;
+   switch (s[i]) {
+    case '&': rep = "&amp;"; break;
+    case '<': rep = "&lt;"; break;
+    case '>': rep = "&gt;"; break;
+    case '"': rep = "&quot;"; break;
+    default: break;
+   }
+   if (rep) {
+    if (i > run) write(s + run, i - run);
+    write_lit(rep);
+    run = i + 1u;
+   }
+  }
+  if (n > run) write(s + run, n - run);
+ }
+ uint32_t finish() noexcept {
+  if (buf && cap > 0u) {
+   buf[len < cap - 1u ? len : cap - 1u] = '\0';
+  }
+  return len;
+ }
+};
+
+struct InlayJsonScanner {
+ const char* src = nullptr;
+ uint32_t len = 0u;
+ uint32_t pos = 0u;
+
+ void skip_ws() noexcept {
+  while (pos < len) {
+   const char c = src[pos];
+   if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
+   else break;
+  }
+ }
+ bool peek(char* out) noexcept {
+  skip_ws();
+  if (pos >= len) return false;
+  *out = src[pos];
+  return true;
+ }
+ bool consume(char expected) noexcept {
+  skip_ws();
+  if (pos >= len || src[pos] != expected) return false;
+  ++pos;
+  return true;
+ }
+ bool parse_string_buf(char* out, uint32_t cap, uint32_t* out_len, bool* out_truncated) noexcept {
+  if (!consume('"')) return false;
+  uint32_t n = 0u;
+  bool trunc = false;
+  while (pos < len) {
+   const uint8_t ch = static_cast<uint8_t>(src[pos]);
+   if (ch < 0x20u) return false;
+   if (ch == '"') {
+    ++pos;
+    if (out && cap > 0u) out[n < cap ? n : cap - 1u] = '\0';
+    if (out_len) *out_len = n;
+    if (out_truncated) *out_truncated = trunc;
+    return true;
+   }
+   if (ch == '\\') {
+    ++pos;
+    char esc[4] = {};
+    const uint32_t esc_n = inlay_json_decode_escape(src, len, pos, esc);
+    if (esc_n == 0u) return false;
+    for (uint32_t i = 0u; i < esc_n; ++i) {
+     if (out && n + 1u < cap) out[n++] = esc[i];
+     else trunc = true;
+    }
+    continue;
+   }
+   if (out && n + 1u < cap) out[n++] = static_cast<char>(ch);
+   else trunc = true;
+   ++pos;
+  }
+  return false;
+ }
+ bool parse_number(double* out) noexcept {
+  skip_ws();
+  const uint32_t start = pos;
+  if (pos < len && src[pos] == '-') ++pos;
+  if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
+  if (src[pos] == '0') {
+   ++pos;
+   if (pos < len && src[pos] >= '0' && src[pos] <= '9') return false;
+  } else {
+   while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
+  }
+  if (pos < len && src[pos] == '.') {
+   ++pos;
+   if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
+   while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
+  }
+  if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
+   ++pos;
+   if (pos < len && (src[pos] == '+' || src[pos] == '-')) ++pos;
+   if (pos >= len || src[pos] < '0' || src[pos] > '9') return false;
+   while (pos < len && src[pos] >= '0' && src[pos] <= '9') ++pos;
+  }
+  const uint32_t n = pos - start;
+  if (n == 0u || n >= 128u) return false;
+  char tmp[128] = {};
+  std::memcpy(tmp, src + start, n);
+  char* end = nullptr;
+  const double v = std::strtod(tmp, &end);
+  if (end != tmp + n || !std::isfinite(v)) return false;
+  if (out) *out = v;
+  return true;
+ }
+ bool skip_value_bounded(uint32_t depth, uint32_t max_depth) noexcept {
+  if (depth > max_depth) return false;
+  char c = '\0';
+  if (!peek(&c)) return false;
+  if (c == '"') return parse_string_buf(nullptr, 0u, nullptr, nullptr);
+  if (c == '{') {
+   ++pos;
+   if (peek(&c) && c == '}') { ++pos; return true; }
+   for (;;) {
+    if (!parse_string_buf(nullptr, 0u, nullptr, nullptr) ||
+        !consume(':') || !skip_value_bounded(depth + 1u, max_depth)) {
+     return false;
+    }
+    if (!peek(&c)) return false;
+    if (c == ',') { ++pos; continue; }
+    if (c == '}') { ++pos; return true; }
+    return false;
+   }
+  }
+  if (c == '[') {
+   ++pos;
+   if (peek(&c) && c == ']') { ++pos; return true; }
+   for (;;) {
+    if (!skip_value_bounded(depth + 1u, max_depth)) return false;
+    if (!peek(&c)) return false;
+    if (c == ',') { ++pos; continue; }
+    if (c == ']') { ++pos; return true; }
+    return false;
+   }
+  }
+  if (c == 't') {
+   if (pos + 4u > len || std::memcmp(src + pos, "true", 4u) != 0) return false;
+   pos += 4u;
+   return true;
+  }
+  if (c == 'f') {
+   if (pos + 5u > len || std::memcmp(src + pos, "false", 5u) != 0) return false;
+   pos += 5u;
+   return true;
+  }
+  if (c == 'n') {
+   if (pos + 4u > len || std::memcmp(src + pos, "null", 4u) != 0) return false;
+   pos += 4u;
+   return true;
+  }
+  return parse_number(nullptr);
+ }
+};
 
 template <typename T>
 inline bool inlay_read_abi_struct(const T* input, T* out) noexcept {

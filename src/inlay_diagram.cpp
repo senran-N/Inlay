@@ -6,46 +6,7 @@
 #include <cstring>
 
 namespace {
-struct DiagramChunk {
-    DiagramChunk* next;
-    size_t used;
-    size_t cap;
-    size_t reserved;
-    uint8_t data[16];
-};
-
-struct DiagramHeapArena {
-    DiagramChunk* head;
-    void* alloc(size_t bytes, size_t align) noexcept {
-        if (align < 1u) align = 1u;
-        if (bytes == 0u) bytes = 1u;
-        if (head) {
-            const size_t cur = (head->used + align - 1u) & ~(align - 1u);
-            if (cur + bytes <= head->cap) {
-                head->used = cur + bytes;
-                return head->data + cur;
-            }
-        }
-        const size_t need = bytes + align + 4096u;
-        const size_t chunk_cap = need > 16384u ? need : 16384u;
-        auto* c = static_cast<DiagramChunk*>(SDL_malloc(offsetof(DiagramChunk, data) + chunk_cap));
-        if (!c) return nullptr;
-        c->next = head;
-        c->used = 0u;
-        c->cap = chunk_cap;
-        head = c;
-        const size_t cur = (c->used + align - 1u) & ~(align - 1u);
-        c->used = cur + bytes;
-        return c->data + cur;
-    }
-    void destroy() noexcept {
-        while (head) {
-            DiagramChunk* nx = head->next;
-            SDL_free(head);
-            head = nx;
-        }
-    }
-};
+using DiagramHeapArena = InlayHeapArena;
 
 struct DiagramEnv {
     EtchContext* ctx;
@@ -53,7 +14,7 @@ struct DiagramEnv {
     bool use_etch_fonts;
 
     void* alloc(size_t bytes, size_t align) const noexcept {
-        if (heap) return heap->alloc(bytes, align);
+        if (heap) return heap->alloc(bytes, align, 4096u, 16384u);
         return etch_frame_arena_alloc(ctx, bytes, align);
     }
     float line_height(uint16_t font_id, float font_size) const noexcept {
@@ -2518,52 +2479,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
     return { nodes, edges, g.node_count, g.edge_count, final_sz.x, final_sz.y, true, g.lr, false, final_scale, nat.x, nat.y, warnings };
 }
 
-struct DiagramSvgOut {
-    char* buf;
-    uint32_t cap;
-    uint32_t len;
-
-    void write(const char* s, uint32_t n) noexcept {
-        if (!n) return;
-        if (buf && cap > 0u && len + 1u < cap) {
-            const uint32_t avail = (cap - 1u) - len;
-            const uint32_t cp = n < avail ? n : avail;
-            if (cp > 0u) std::memcpy(buf + len, s, cp);
-        }
-        len += n;
-    }
-    void write_lit(const char* lit) noexcept {
-        write(lit, static_cast<uint32_t>(std::strlen(lit)));
-    }
-    void write_num(float v) noexcept {
-        char tmp[32];
-        const int n = std::snprintf(tmp, sizeof(tmp), "%.2f", std::isfinite(v) ? v : 0.0f);
-        if (n <= 0) return;
-        uint32_t l = static_cast<uint32_t>(n);
-        while (l > 1u && tmp[l - 1u] == '0') --l;
-        if (l > 1u && tmp[l - 1u] == '.') --l;
-        write(tmp, l);
-    }
-    void write_escaped(const char* s, uint32_t n) noexcept {
-        uint32_t run = 0u;
-        for (uint32_t i = 0u; i < n; ++i) {
-            const char* rep = nullptr;
-            switch (s[i]) {
-                case '&': rep = "&amp;"; break;
-                case '<': rep = "&lt;"; break;
-                case '>': rep = "&gt;"; break;
-                case '"': rep = "&quot;"; break;
-                default: break;
-            }
-            if (rep) {
-                if (i > run) write(s + run, i - run);
-                write_lit(rep);
-                run = i + 1u;
-            }
-        }
-        if (n > run) write(s + run, n - run);
-    }
-};
+using DiagramSvgOut = InlayTextBuf;
 
 void svg_emit_diagram_label(DiagramSvgOut* out, EtchStr label, float cx, float top_y, float line_h,
                             float font_size, const char* fill_hex, const char* weight = nullptr,

@@ -1837,15 +1837,8 @@ static uint32_t bundle_u32(const unsigned char* bytes) noexcept {
 }
 
 static bool bundle_utf8(EtchStr text) noexcept {
-    if (std::memchr(text.chars, '\0', text.length)) return false;
-    const char* p = text.chars;
-    size_t left = text.length;
-    while (left) {
-        const char* start = p;
-        if (SDL_StepUTF8(&p, &left) == SDL_INVALID_UNICODE_CODEPOINT &&
-            (p - start != 3 || std::memcmp(start, "\xef\xbf\xbd", 3u) != 0)) return false;
-    }
-    return true;
+    if (text.length > 0u && std::memchr(text.chars, '\0', text.length)) return false;
+    return inlay_is_valid_utf8(text.chars, text.length);
 }
 
 static bool bundle_name(EtchStr name) noexcept {

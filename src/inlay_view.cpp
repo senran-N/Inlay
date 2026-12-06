@@ -3619,21 +3619,7 @@ void update_doc_selection(InlayDoc* doc, InlayMeasure* m, const InlayDocViewDesc
 }
 
 // Balanced Markdown writer for inlay_doc_view_copy_markdown
-struct MdOut {
- char* buf;
- uint32_t cap;
- uint32_t len;
- void write(const char* s, uint32_t n) noexcept {
-  if (!n) return;
-  if (buf && cap > 1u && len < cap - 1u) {
-   const uint32_t avail = (cap - 1u) - len;
-   const uint32_t cp = n < avail ? n : avail;
-   std::memcpy(buf + len, s, cp);
-  }
-  len += n;
- }
- void write_lit(const char* s) noexcept { write(s, uint32_t(std::strlen(s))); }
-};
+using MdOut = InlayTextBuf;
 
 void emit_inline_markdown_slice(const InlayMeasure* m, EtchStr source, uint32_t line_src_a, uint32_t line_src_b,
                                 uint32_t local_lo, uint32_t local_hi, bool table, MdOut* out) noexcept {
@@ -3684,23 +3670,7 @@ void emit_inline_markdown_slice(const InlayMeasure* m, EtchStr source, uint32_t 
 }
 
 void md_out_write_html_escaped(MdOut* out, const char* s, uint32_t n) noexcept {
- uint32_t run = 0u;
- for (uint32_t i = 0u; i < n; ++i) {
-  const char* rep = nullptr;
-  switch (s[i]) {
-   case '&': rep = "&amp;"; break;
-   case '<': rep = "&lt;"; break;
-   case '>': rep = "&gt;"; break;
-   case '"': rep = "&quot;"; break;
-   default: break;
-  }
-  if (rep) {
-   if (i > run) out->write(s + run, i - run);
-   out->write_lit(rep);
-   run = i + 1u;
-  }
- }
- if (n > run) out->write(s + run, n - run);
+ out->write_escaped(s, n);
 }
 
 void emit_inline_html_slice(const InlayMeasure* m, EtchStr source, uint32_t line_src_a, uint32_t line_src_b,
