@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Mark non-interactive layout and display containers (`Box`, `Row`, `Col`, `Card`, `Badge`, `Kbd`, `Spacer`, `Divider`, `Tooltip`, `Avatar`, `Skeleton`, `Progress`, `Presence`, and text layout wrappers) with `ETCH_HITBOX_PASSIVE` so child containers and decorations inside clickable parents never steal clicks, press animations, or custom titlebar dragging.
+- Stop `<Icon>`, `<Svg>`, and icon-backed `<Image>` elements from stealing pointer clicks from parent buttons or from their own styled wrapper box, and honor `pointer-events-none` on icons.
+- Propagate unconsumed click, double-click, and right-click events from child `<Box>` elements to interactive ancestors unless `stopPropagation` (or an inherently consuming control such as `<Button>` or `<Tab>`) stops propagation.
+
 ## [0.1.1] - 2026-12-06
 
 Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).

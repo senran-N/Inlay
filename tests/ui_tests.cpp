@@ -6402,6 +6402,210 @@ function render() {
 
     return ok;
 }
+
+bool test_passive_children_icons_and_bubbling(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    bool ok = true;
+    auto *s = inlay_surface_create(ctx, &desc);
+    if (!check(s != nullptr, "passive/icon/bubbling surface create"))
+        return false;
+
+    const char *script =
+        "function render(s) {\n"
+        "  return h('box', { id: 'root', axis: 'column', width: 480, height: 340, windowDragPassthrough: true },\n"
+        "    // 1. Custom chrome titlebar row (y: 0..40): passive deco badge + clickable close button with inner Box & Icon\n"
+        "    h('box', { id: 'tb', axis: 'row', width: 480, height: 40, windowDragPassthrough: true },\n"
+        "      h('box', { id: 'tb_deco', width: 120, height: 32, bg: '#334155', alignX: 'center', alignY: 'center' },\n"
+        "        h('icon', { name: 'star', size: 16 }),\n"
+        "        h('text', { text: 'Brand' })\n"
+        "      ),\n"
+        "      h('spacer', { id: 'tb_sp', width: 60, height: 32 }),\n"
+        "      h('box', { id: 'tb_close', width: 44, height: 32, bg: '#b91c1c', alignX: 'center', alignY: 'center', onClick: 'close' },\n"
+        "        h('box', { id: 'tb_close_inner', width: 32, height: 24, bg: '#dc2626', alignX: 'center', alignY: 'center' },\n"
+        "          h('icon', { id: 'tb_close_ic', name: 'x', size: 16 })\n"
+        "        )\n"
+        "      )\n"
+        "    ),\n"
+        "    // 2. Clickable Box with nested decorative Row, Box, Icon, Badge, Kbd (no pointer-events-none!)\n"
+        "    h('box', { id: 'start_btn', axis: 'row', width: 300, height: 48, bg: '#15803d', onClick: 'start' },\n"
+        "      h('box', { id: 'start_inner', axis: 'row', width: 280, height: 40, bg: '#16a34a', gap: 6, alignY: 'center' },\n"
+        "        h('icon', { id: 'start_ic', name: 'play', size: 18 }),\n"
+        "        h('badge', { id: 'start_bdg', text: 'LIVE' }),\n"
+        "        h('kbd', { id: 'start_kbd', text: 'Enter' }),\n"
+        "        h('text', { id: 'start_txt', text: 'Play', flexGrow: 1 })\n"
+        "      )\n"
+        "    ),\n"
+        "    // 3. Styled clickable Icon (need_box=true) + Button with custom Icon & flex-1 Text\n"
+        "    h('box', { axis: 'row', width: 300, height: 44, gap: 8 },\n"
+        "      h('icon', { id: 'styled_ic', name: 'settings', size: 18, padding: 8, bg: '#334155', onClick: 'icClick' }),\n"
+        "      h('button', { id: 'rich_btn', width: 140, height: 36, onClick: 'richBtn' },\n"
+        "        h('box', { axis: 'row', gap: 4, alignY: 'center' },\n"
+        "          h('icon', { name: 'check', size: 14 }),\n"
+        "          h('text', { text: 'Confirm', flexGrow: 1 })\n"
+        "        )\n"
+        "      )\n"
+        "    ),\n"
+        "    // 4. Event bubbling & stopPropagation\n"
+        "    h('box', { id: 'outer_box', axis: 'row', width: 360, height: 48, gap: 6, bg: '#1e293b', onClick: 'outer' },\n"
+        "      h('box', { id: 'inner_bubble', width: 70, height: 36, bg: '#2563eb', onClick: 'innerBubble' }, h('text', { text: 'Bub' })),\n"
+        "      h('box', { id: 'inner_stop', width: 70, height: 36, bg: '#7c3aed', onClick: 'innerStop', stopPropagation: true }, h('text', { text: 'Stop' })),\n"
+        "      h('box', { id: 'inner_shield', width: 70, height: 36, bg: '#475569', stopPropagation: true }, h('text', { text: 'Shield' })),\n"
+        "      h('button', { id: 'inner_btn', width: 70, height: 36, text: 'Btn', onClick: 'innerBtn' })\n"
+        "    ),\n"
+        "    // 5. pointer-events-none Icon floating over a sibling button\n"
+        "    h('box', { axis: 'row', width: 160, height: 44 },\n"
+        "      h('button', { id: 'under_btn', width: 120, height: 36, text: 'Under', onClick: 'underBtn' }),\n"
+        "      h('icon', { id: 'pass_ic', name: 'star', size: 24, cls: 'pointer-events-none', position: 'absolute', left: 10, top: 6 })\n"
+        "    )\n"
+        "  );\n"
+        "}\n"
+        "function onEvent(n, v, s) { s[n] = (s[n] || 0) + 1; }\n";
+
+    ok &= check(inlay_surface_set_script(s, {script, uint32_t(std::strlen(script)), false}),
+                "passive/icon/bubbling script compiles");
+
+    InlaySurfaceViewDesc view = inlay_surface_view_desc_default();
+    view.id = etch_id("passive-icon-bubble");
+    view.width_px = 480.f;
+    view.height_px = 340.f;
+
+    auto find_eid = [&](const char *name) noexcept -> uint32_t {
+        uint32_t count = 0;
+        const auto *nodes = inlay_surface_nodes(s, &count);
+        const uint32_t target = etch_id(name);
+        // Walk tree via parent chain (matches inlay_ui_draw_node ID derivation).
+        for (uint32_t i = 0; i < count; ++i) {
+            if (nodes[i].id == target) {
+                uint32_t chain[32] = {};
+                uint32_t depth = 0;
+                uint32_t cur = i;
+                while (cur != UINT32_MAX && depth < 32u) {
+                    chain[depth++] = nodes[cur].id;
+                    // Find parent of cur
+                    uint32_t parent = UINT32_MAX;
+                    for (uint32_t p = 0; p < count && parent == UINT32_MAX; ++p) {
+                        for (uint32_t c = nodes[p].first_child; c != UINT32_MAX; c = nodes[c].next_sibling) {
+                            if (c == cur) { parent = p; break; }
+                        }
+                    }
+                    cur = parent;
+                }
+                uint32_t eid = view.id;
+                for (uint32_t k = depth; k > 0u; --k) eid = etch_id_index(eid, chain[k - 1u]);
+                return eid;
+            }
+        }
+        return 0u;
+    };
+
+    auto step = [&](float px, float py, bool down) {
+        auto frame = etch_frame_desc_default();
+        frame.viewport_w = 480;
+        frame.viewport_h = 340;
+        frame.pointer_pos = {px, py};
+        frame.pointer_down = down;
+        etch_begin_frame(ctx, &frame);
+        etch_window_drag_region({0.f, 0.f, 480.f, 40.f});
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto click_at = [&](float px, float py) {
+        step(px, py, false);
+        step(px, py, true);
+        step(px, py, false);
+        step(-1.f, -1.f, false);
+    };
+    auto click_rect = [&](EtchRect r) {
+        click_at(r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+    };
+
+    auto chrome = etch_window_chrome_desc_default();
+    chrome.enabled = true;
+    chrome.resizable = true;
+    chrome.border_thickness = 4.f;
+    etch_set_window_chrome(&chrome, nullptr);
+
+    step(-1.f, -1.f, false);
+    step(-1.f, -1.f, false);
+
+    const EtchRect tb_deco_r = etch_element_bounds(find_eid("tb_deco"));
+    const EtchRect tb_sp_r = etch_element_bounds(find_eid("tb_sp"));
+    const EtchRect tb_close_r = etch_element_bounds(find_eid("tb_close"));
+    const EtchRect start_inner_r = etch_element_bounds(find_eid("start_inner"));
+    const EtchRect start_bdg_r = etch_element_bounds(find_eid("start_bdg"));
+    const EtchRect start_kbd_r = etch_element_bounds(find_eid("start_kbd"));
+    const EtchRect styled_ic_r = etch_element_bounds(find_eid("styled_ic"));
+    const EtchRect rich_btn_r = etch_element_bounds(find_eid("rich_btn"));
+    const EtchRect inner_bubble_r = etch_element_bounds(find_eid("inner_bubble"));
+    const EtchRect inner_stop_r = etch_element_bounds(find_eid("inner_stop"));
+    const EtchRect inner_shield_r = etch_element_bounds(find_eid("inner_shield"));
+    const EtchRect inner_btn_r = etch_element_bounds(find_eid("inner_btn"));
+    const EtchRect under_btn_r = etch_element_bounds(find_eid("under_btn"));
+
+    // Custom titlebar hit-testing: decorative box & spacer stay draggable Caption; close button is Client.
+    ok &= check(etch_evaluate_window_hit(ctx, {tb_deco_r.x + 20.f, tb_deco_r.y + 16.f}, nullptr) == ETCH_WIN_HIT_CAPTION,
+                "passive titlebar deco stays draggable caption");
+    ok &= check(etch_evaluate_window_hit(ctx, {tb_sp_r.x + 20.f, tb_sp_r.y + 16.f}, nullptr) == ETCH_WIN_HIT_CAPTION,
+                "passive titlebar spacer stays draggable caption");
+    ok &= check(etch_evaluate_window_hit(ctx, {tb_close_r.x + tb_close_r.w * 0.5f, tb_close_r.y + tb_close_r.h * 0.5f}, nullptr) == ETCH_WIN_HIT_CLIENT,
+                "clickable titlebar button with inner box+icon is client");
+
+    // Clicking center icon inside close button fires onClick('close').
+    click_rect(tb_close_r);
+    auto st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"close\":1"), "titlebar close button click through inner box+icon");
+
+    // Clicking inner icon, badge, kbd, and flex-1 text inside start_btn all fire onClick('start').
+    click_at(start_inner_r.x + 9.f, start_inner_r.y + start_inner_r.h * 0.5f); // over play Icon
+    click_rect(start_bdg_r);
+    click_rect(start_kbd_r);
+    click_at(start_inner_r.x + start_inner_r.w - 20.f, start_inner_r.y + start_inner_r.h * 0.5f); // over flex-1 Text
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"start\":4"),
+                "clickable Box receives clicks through inner Icon, Badge, Kbd, and flex-1 Text");
+
+    // Styled clickable Icon (need_box=true) does NOT swallow its own click via inner icon!
+    click_rect(styled_ic_r);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"icClick\":1"), "styled clickable Icon fires onClick on center pixels");
+
+    // Button with custom Row + Icon + flex-1 Text fires onClick on both icon and text!
+    click_at(rich_btn_r.x + 14.f, rich_btn_r.y + rich_btn_r.h * 0.5f);
+    click_at(rich_btn_r.x + rich_btn_r.w - 20.f, rich_btn_r.y + rich_btn_r.h * 0.5f);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"richBtn\":2"), "Button receives clicks through custom Row/Icon/Text");
+
+    // Event bubbling & stopPropagation.
+    click_rect(inner_bubble_r);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"innerBubble\":1") && std::strstr(st.chars, "\"outer\":1"),
+                "child Box onClick without stopPropagation bubbles to parent Box");
+
+    click_rect(inner_stop_r);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"innerStop\":1") && std::strstr(st.chars, "\"outer\":1"),
+                "child Box onClick with stopPropagation does not bubble to parent Box");
+
+    click_rect(inner_shield_r);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"outer\":1"),
+                "non-clickable Box with stopPropagation shields parent Box from clicks");
+
+    click_rect(inner_btn_r);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"innerBtn\":1") && std::strstr(st.chars, "\"outer\":1"),
+                "child Button consumes click without triggering parent Box");
+
+    // pointer-events-none Icon floating over sibling Button lets clicks reach the Button behind it.
+    click_at(under_btn_r.x + 18.f, under_btn_r.y + 18.f);
+    st = inlay_surface_state_json(s);
+    ok &= check(st.chars && std::strstr(st.chars, "\"underBtn\":1"),
+                "pointer-events-none Icon passes clicks through to sibling Button behind it");
+
+    chrome.enabled = false;
+    etch_set_window_chrome(&chrome, nullptr);
+    inlay_surface_destroy(s);
+    return ok;
+}
 } // namespace
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
@@ -6721,6 +6925,7 @@ int main(int argc, char **argv) {
     ok &= test_consumer_ui_primitives(context, functional_desc);
     ok &= test_consumer_ui_wave2(context, functional_desc);
     ok &= test_elastic_pools_and_parity(context);
+    ok &= test_passive_children_icons_and_bubbling(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

@@ -2068,6 +2068,7 @@ struct SurfaceStorage {
     uint32_t draw_path_id;
     bool needs_container_rebuild;
     uint8_t child_consumed_mask;
+    uint8_t child_bubbled_mask;
     uint8_t* bootstrap_bc;
     size_t bootstrap_bc_len;
     uint8_t* bootstrap_globals_bc;
@@ -2420,6 +2421,8 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err);
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr = false);
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)
+bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,
+                                    const ColdVisualStyle* cold, const CoreNodeExtra* extra) noexcept;
 void inlay_ui_dispatch_box_interaction(InlaySurface* s, uint32_t index, uint32_t id, WidgetEvents* events);
 EtchSizing inlay_ui_resolve_sizing(const InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
                                    bool vertical, EtchSizing fallback) noexcept;

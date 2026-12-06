@@ -2003,6 +2003,7 @@ void inlay_ui_draw_avatar_widget(InlaySurface* s, uint32_t index, const InlayUiN
         ((st.flags & NfClickable) != 0u ||
          (cold && has_event(cold->on_focus_action, cold->on_focus_handler)));
 
+    const CoreNodeExtra* extra = inlay_ui_get_core_extra(s, index);
     auto root = etch_box_desc_default();
     root.id = id;
     root.width = etch_sizing_fixed(sz);
@@ -2010,6 +2011,11 @@ void inlay_ui_draw_avatar_widget(InlaySurface* s, uint32_t index, const InlayUiN
     root.align_x = ETCH_ALIGN_X_CENTER;
     root.align_y = ETCH_ALIGN_Y_CENTER;
     root.focusable = focusable;
+    if (cold && (cold->cflags & CfPointerPassthrough) != 0u) {
+        root.pointer_passthrough = true;
+    } else if (!focusable && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
+        root.hitbox_behavior = ETCH_HITBOX_PASSIVE;
+    }
     if (cold && (cold->cflags & CfHasMargin)) root.margin = cold->margin;
     if (cold && (cold->cflags3 & Cf3HasPositionMode)) {
         root.position_mode = static_cast<EtchPositionMode>(cold->position_mode);
@@ -2317,6 +2323,7 @@ void inlay_ui_draw_skeleton_widget(InlaySurface* s, const NodeStyle& st, uint32_
         box.height = etch_sizing_fixed(d);
         box.radius = etch_corners_all(d * 0.5f);
         inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+        if (!box.pointer_passthrough) box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
         if ((st.flags & NfRadiusSet) == 0u) box.radius = etch_corners_all(d * 0.5f);
         box.background = fill;
         etch_box(&box);
@@ -2330,6 +2337,7 @@ void inlay_ui_draw_skeleton_widget(InlaySurface* s, const NodeStyle& st, uint32_
         outer.height = etch_sizing_fit(0.f, 0.f);
         outer.gap = (st.flags & NfHasGap) ? st.gap : spec.line_gap_px;
         inlay_ui_populate_box_desc(s, st, theme, id, outer, use_layer);
+        if (!outer.pointer_passthrough) outer.hitbox_behavior = ETCH_HITBOX_PASSIVE;
         outer.axis = ETCH_AXIS_COL;
         outer.background = etch_color_transparent();
         outer.border_width = 0.f;
@@ -2347,6 +2355,7 @@ void inlay_ui_draw_skeleton_widget(InlaySurface* s, const NodeStyle& st, uint32_
         for (uint32_t i = 0u; i < count; ++i) {
             auto bar = etch_box_desc_default();
             bar.id = etch_id_index(id, 0x5CE0u + i);
+            bar.hitbox_behavior = ETCH_HITBOX_PASSIVE;
             bar.width = (count > 1u && i + 1u == count) ? etch_sizing_percent(0.65f) : etch_sizing_grow(0.f, 0.f);
             bar.height = etch_sizing_fixed(line_h);
             bar.radius = bar_r;
@@ -2364,6 +2373,7 @@ void inlay_ui_draw_skeleton_widget(InlaySurface* s, const NodeStyle& st, uint32_
     box.radius = etch_corners_all(theme.radius_small_px);
     box.continuous_corners = true;
     inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
+    if (!box.pointer_passthrough) box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
     box.background = fill;
     etch_box(&box);
 }

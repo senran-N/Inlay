@@ -5928,6 +5928,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             s->drawing = true;
             s->draw_parent_col = true;
             ext(s)->child_consumed_mask = 0u;
+            ext(s)->child_bubbled_mask = 0u;
             ext(s)->draw_path_id = 0u;
             ext(s)->draw_eb_key = {};
             ext(s)->event_eb_tag_count = 0u;
