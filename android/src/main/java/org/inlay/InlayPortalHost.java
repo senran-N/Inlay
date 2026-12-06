@@ -1,8 +1,10 @@
 package org.inlay;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Outline;
+import android.net.Uri;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewOutlineProvider;
@@ -28,35 +30,44 @@ import java.util.concurrent.FutureTask;
 public final class InlayPortalHost {
     private static final int MAX_PENDING_EVENTS = 128;
     private static final int MAX_TEXT = 256 * 1024;
-    private static final int NAV = 0, MESSAGE = 1, TITLE = 2, LOADING = 3, SOURCE = 4;
+    private static final int MESSAGE = 1, TITLE = 2, LOADING = 3, SOURCE = 4;
+    private static final int NAV_ALLOW = 0, NAV_BLOCK = 1, NAV_OPEN_EXTERNAL = 2;
+    private static final String BRIDGE_INIT_SCRIPT =
+            "window.__inlayPostMessage=function(m){"
+            + "var s=typeof m==='string'?m:JSON.stringify(m);"
+            + "window.inlay.postMessage(s);};";
     private static String processProfile;
 
     private final Activity activity;
     private final ArrayDeque<Event> events = new ArrayDeque<>();
+    private final Object handleLock = new Object();
     private FrameLayout clip;
     private WebView web;
     private boolean documentStart;
     private volatile boolean back, forward, closed;
-    private long navigationGeneration;
-    private float radius;
+    private long nativeHandle;
+    private float radiusPx;
     private float zoomFactor = 1.0f;
 
     private static final class Event {
         final int type;
         final byte[] text;
         final boolean flag;
-        final long generation;
 
-        Event(int type, byte[] text, boolean flag, long generation) {
+        Event(int type, byte[] text, boolean flag) {
             this.type = type;
             this.text = text;
             this.flag = flag;
-            this.generation = generation;
         }
     }
 
     private InlayPortalHost(Activity activity) {
         this.activity = activity;
+    }
+
+    private float displayDensity() {
+        float d = activity.getResources().getDisplayMetrics().density;
+        return d > 0.0f ? d : 1.0f;
     }
 
     public static InlayPortalHost createPortal(Activity activity, byte[] profileBytes, boolean transparent,
@@ -78,6 +89,34 @@ public final class InlayPortalHost {
         }
     }
 
+    public void setNativeHandle(long handle) {
+        synchronized (handleLock) {
+            if (!closed) {
+                nativeHandle = handle;
+            }
+        }
+    }
+
+    private boolean evaluateNavigation(String url, boolean isNewWindow) {
+        if (url == null) return true;
+        byte[] bytes = url.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_TEXT) return true;
+        int decision;
+        synchronized (handleLock) {
+            if (closed || nativeHandle == 0L) return true;
+            decision = nativeOnNavCheck(nativeHandle, bytes, isNewWindow);
+        }
+        if (decision == NAV_ALLOW) return false;
+        if (decision == NAV_OPEN_EXTERNAL) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                activity.startActivity(intent);
+            } catch (Throwable ignored) {
+            }
+        }
+        return true;
+    }
+
     private boolean attach(String profile, boolean transparent, boolean domStorage, int width, int height) {
         if (closed) return false;
         FrameLayout root = activity.findViewById(android.R.id.content);
@@ -91,6 +130,9 @@ public final class InlayPortalHost {
         } else if (!profile.isEmpty() && !processProfile.equals(profile)) {
             return false;
         }
+        float density = displayDensity();
+        int widthPx = Math.max(0, Math.round(width * density));
+        int heightPx = Math.max(0, Math.round(height * density));
         clip = new FrameLayout(activity);
         clip.setVisibility(View.GONE);
         web = new WebView(activity);
@@ -101,64 +143,69 @@ public final class InlayPortalHost {
         if (transparent) web.setBackgroundColor(Color.TRANSPARENT);
         web.addJavascriptInterface(new MessageBridge(), "inlay");
         documentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (documentStart) {
+            WebViewCompat.addDocumentStartJavaScript(web, BRIDGE_INIT_SCRIPT, Collections.singleton("*"));
+        }
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                if (!request.isForMainFrame()) return false;
-                if ("GET".equals(request.getMethod())) requestNavigation(request.getUrl().toString());
-                return true;
+                if (request == null || !request.isForMainFrame()) return false;
+                Uri uri = request.getUrl();
+                return evaluateNavigation(uri != null ? uri.toString() : null, false);
             }
 
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                requestNavigation(url);
-                return true;
+                return evaluateNavigation(url, false);
             }
 
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
-                enqueue(LOADING, null, true, 0);
+                if (!documentStart) {
+                    view.evaluateJavascript(BRIDGE_INIT_SCRIPT, null);
+                }
+                enqueue(LOADING, null, true);
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
                 back = view.canGoBack();
                 forward = view.canGoForward();
-                enqueue(SOURCE, url, false, 0);
+                enqueue(SOURCE, url, false);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                enqueue(LOADING, null, false, 0);
+                enqueue(LOADING, null, false);
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) enqueue(LOADING, null, false, 0);
+                if (request.isForMainFrame()) enqueue(LOADING, null, false);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onReceivedTitle(WebView view, String title) {
-                enqueue(TITLE, title, false, 0);
+                enqueue(TITLE, title, false);
             }
         });
         web.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radiusPx);
             }
         });
-        clip.addView(web, new FrameLayout.LayoutParams(width, height));
-        root.addView(clip, 0, new FrameLayout.LayoutParams(width, height));
+        clip.addView(web, new FrameLayout.LayoutParams(widthPx, heightPx));
+        root.addView(clip, 0, new FrameLayout.LayoutParams(widthPx, heightPx));
         return true;
     }
 
     public final class MessageBridge {
         @JavascriptInterface
         public void postMessage(String message) {
-            enqueue(MESSAGE, message, false, 0);
+            enqueue(MESSAGE, message, false);
         }
     }
 
@@ -166,22 +213,18 @@ public final class InlayPortalHost {
         return new String(text, StandardCharsets.UTF_8);
     }
 
-    private void enqueue(int type, String text, boolean flag, long generation) {
+    private void enqueue(int type, String text, boolean flag) {
         if (text != null && text.length() > MAX_TEXT) return;
         byte[] bytes = text == null ? null : text.getBytes(StandardCharsets.UTF_8);
         if (bytes != null && bytes.length > MAX_TEXT) return;
         synchronized (events) {
             if (closed) return;
             if (events.size() == MAX_PENDING_EVENTS) events.removeFirst();
-            events.addLast(new Event(type, bytes, flag, generation));
+            events.addLast(new Event(type, bytes, flag));
         }
     }
 
-    private void requestNavigation(String url) {
-        enqueue(NAV, url, false, ++navigationGeneration);
-    }
-
-    // SDL calls this from the portal's owning thread. The UI thread never waits for a decision.
+    // SDL calls this from the portal's owning thread.
     public void drainEvents(long handle) {
         for (int i = 0; i < MAX_PENDING_EVENTS; ++i) {
             Event event;
@@ -190,13 +233,6 @@ public final class InlayPortalHost {
             }
             if (event == null) return;
             switch (event.type) {
-                case NAV:
-                    if (nativeOnNavCheck(handle, event.text, event.flag)) {
-                        onUi(() -> {
-                            if (event.generation == navigationGeneration) web.loadUrl(decode(event.text));
-                        });
-                    }
-                    break;
                 case MESSAGE: nativeOnWebMessage(handle, event.text); break;
                 case TITLE: nativeOnTitleChanged(handle, event.text); break;
                 case LOADING: nativeOnLoadingChanged(handle, event.flag); break;
@@ -215,8 +251,11 @@ public final class InlayPortalHost {
     }
 
     public void destroyPortal() {
-        synchronized (events) {
+        synchronized (handleLock) {
             closed = true;
+            nativeHandle = 0L;
+        }
+        synchronized (events) {
             events.clear();
         }
         activity.runOnUiThread(() -> {
@@ -235,17 +274,11 @@ public final class InlayPortalHost {
     }
 
     public boolean loadUrl(byte[] url) {
-        return onUi(() -> {
-            ++navigationGeneration;
-            web.loadUrl(decode(url));
-        });
+        return onUi(() -> web.loadUrl(decode(url)));
     }
 
     public boolean loadHtml(byte[] html) {
-        return onUi(() -> {
-            ++navigationGeneration;
-            web.loadDataWithBaseURL(null, decode(html), "text/html", "UTF-8", null);
-        });
+        return onUi(() -> web.loadDataWithBaseURL(null, decode(html), "text/html", "UTF-8", null));
     }
 
     public void setBounds(float x, float y, float width, float height, float cx, float cy, float cw, float ch) {
@@ -253,21 +286,27 @@ public final class InlayPortalHost {
             boolean visible = cw > 0 && ch > 0 && width > 0 && height > 0;
             clip.setVisibility(visible ? View.VISIBLE : View.GONE);
             if (!visible) return;
-            FrameLayout.LayoutParams outer = new FrameLayout.LayoutParams(Math.round(cw), Math.round(ch));
-            outer.leftMargin = Math.round(cx);
-            outer.topMargin = Math.round(cy);
+            float d = displayDensity();
+            int outerW = Math.round(cw * d);
+            int outerH = Math.round(ch * d);
+            int outerX = Math.round(cx * d);
+            int outerY = Math.round(cy * d);
+            FrameLayout.LayoutParams outer = new FrameLayout.LayoutParams(outerW, outerH);
+            outer.leftMargin = outerX;
+            outer.topMargin = outerY;
             clip.setLayoutParams(outer);
-            FrameLayout.LayoutParams inner = new FrameLayout.LayoutParams(Math.round(width), Math.round(height));
-            inner.leftMargin = Math.round(x - cx);
-            inner.topMargin = Math.round(y - cy);
+            FrameLayout.LayoutParams inner = new FrameLayout.LayoutParams(Math.round(width * d), Math.round(height * d));
+            inner.leftMargin = Math.round((x - cx) * d);
+            inner.topMargin = Math.round((y - cy) * d);
             web.setLayoutParams(inner);
         });
     }
 
     public void setCornerRadius(float value) {
         onUi(() -> {
-            radius = value;
-            web.setClipToOutline(value > 0);
+            float d = displayDensity();
+            radiusPx = value > 0.0f ? value * d : 0.0f;
+            web.setClipToOutline(radiusPx > 0.0f);
             web.invalidateOutline();
         });
     }
@@ -284,7 +323,6 @@ public final class InlayPortalHost {
     public boolean navAction(int action) {
         if (action < 0 || action > 2) return false;
         return onUi(() -> {
-            ++navigationGeneration;
             switch (action) {
                 case 0: web.goBack(); break;
                 case 1: web.goForward(); break;
@@ -313,7 +351,7 @@ public final class InlayPortalHost {
                 + JSONObject.quote(decode(message)) + ")}))", null));
     }
 
-    private static native boolean nativeOnNavCheck(long handle, byte[] url, boolean popup);
+    private static native int nativeOnNavCheck(long handle, byte[] url, boolean popup);
     private static native void nativeOnWebMessage(long handle, byte[] message);
     private static native void nativeOnTitleChanged(long handle, byte[] title);
     private static native void nativeOnLoadingChanged(long handle, boolean loading);

@@ -1966,43 +1966,170 @@ static bool bundle_name(EtchStr name) noexcept {
     return true;
 }
 
+void inlay_ui_free_bundle_assets(EtchContext* ctx, BundleAssetSet& set) noexcept {
+    for (uint32_t i = 0u; i < set.count; ++i) {
+        if (ctx && set.items[i].cached_tex.texture) {
+            etch_destroy_loaded_texture(ctx, &set.items[i].cached_tex);
+        }
+        SDL_free(set.items[i].data);
+    }
+    SDL_free(set.items);
+    set = {};
+}
+
+void inlay_ui_trim_bundle_textures(InlaySurface* s) noexcept {
+    if (!s || !s->etch) return;
+    auto& set = ext(s)->bundle_assets;
+    for (uint32_t i = 0u; i < set.count; ++i) {
+        if (set.items[i].cached_tex.texture) {
+            etch_destroy_loaded_texture(s->etch, &set.items[i].cached_tex);
+            set.items[i].cached_tex = {};
+        }
+        set.items[i].decode_attempted = false;
+    }
+}
+
+static bool bundle_ends_with_ci(const char* s, uint32_t len, const char* suf) noexcept {
+    const size_t slen = std::strlen(suf);
+    if (!s || len < slen) return false;
+    const char* p = s + (len - slen);
+    for (size_t i = 0u; i < slen; ++i) {
+        char a = p[i];
+        char b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResult* out) noexcept {
+    if (!s || !s->etch || !src.chars || src.length == 0u || !out) return false;
+    auto& set = ext(s)->bundle_assets;
+    if (set.count == 0u) return false;
+    uint32_t start = 0u;
+    while (start + 1u < src.length && src.chars[start] == '.' &&
+           (src.chars[start + 1u] == '/' || src.chars[start + 1u] == '\\')) {
+        start += 2u;
+        while (start < src.length && (src.chars[start] == '/' || src.chars[start] == '\\')) ++start;
+    }
+    const uint32_t rem = src.length - start;
+    if (rem == 0u || rem > inlay_bundle::max_name_bytes) return false;
+    char norm[inlay_bundle::max_name_bytes + 1u] = {};
+    for (uint32_t i = 0u; i < rem; ++i) {
+        norm[i] = (src.chars[start + i] == '\\') ? '/' : src.chars[start + i];
+    }
+    norm[rem] = '\0';
+
+    for (uint32_t i = 0u; i < set.count; ++i) {
+        auto& a = set.items[i];
+        if (a.kind != inlay_bundle::RecordImage || a.name_len != rem) continue;
+        if (std::memcmp(a.name, norm, rem) != 0) continue;
+        if (!a.decode_attempted) {
+            a.decode_attempted = true;
+            if (bundle_ends_with_ci(a.name, a.name_len, ".svg")) {
+                a.cached_tex = etch_load_svg_memory(s->etch, a.data, a.data_len, nullptr);
+            } else {
+                a.cached_tex = etch_load_texture_memory(s->etch, a.data, a.data_len, true);
+            }
+        }
+        if (a.cached_tex.texture && a.cached_tex.width > 0u && a.cached_tex.height > 0u) {
+            out->texture = a.cached_tex.texture;
+            out->width_px = static_cast<float>(a.cached_tex.width);
+            out->height_px = static_cast<float>(a.cached_tex.height);
+            out->radius_px = 0.f;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool bundle_add_asset(BundleAssetSet& set, EtchStr name, uint32_t kind,
+                             const unsigned char* payload, uint32_t payload_len) noexcept {
+    for (uint32_t i = 0u; i < set.count; ++i) {
+        if (set.items[i].name_len == name.length &&
+            std::memcmp(set.items[i].name, name.chars, name.length) == 0) {
+            return false;
+        }
+    }
+    if (!inlay_grow_pod(set.items, set.cap, set.count + 1u, 8u, inlay_bundle::max_records)) {
+        return false;
+    }
+    uint8_t* copy = static_cast<uint8_t*>(SDL_malloc(payload_len));
+    if (!copy) return false;
+    std::memcpy(copy, payload, payload_len);
+    auto& dst = set.items[set.count++];
+    dst = {};
+    std::memcpy(dst.name, name.chars, name.length);
+    dst.name[name.length] = '\0';
+    dst.name_len = name.length;
+    dst.kind = kind;
+    dst.data = copy;
+    dst.data_len = payload_len;
+    return true;
+}
+
 static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModuleSet& modules,
-                         EtchStr& entry, char* entry_name, bool& pretranspiled) {
+                         BundleAssetSet& assets, EtchStr& entry, char* entry_name, bool& pretranspiled) {
     using namespace inlay_bundle;
-    if (size < header_bytes || size > max_bundle_bytes || std::memcmp(bytes, "INLB", 4u) != 0 ||
-        bundle_u32(bytes + 4u) != version) return false;
+    if (size < header_bytes || size > max_bundle_bytes ||
+        std::memcmp(bytes, magic, 4u) != 0 || bundle_u32(bytes + 4u) != version) {
+        return false;
+    }
+    uint8_t expected_digest[digest_bytes] = {};
+    compute_bundle_digest(bytes, size, expected_digest);
+    if (!sha256_equal_ct(expected_digest, bytes + digest_offset)) return false;
+
     const uint32_t flags = bundle_u32(bytes + 8u);
     const uint32_t count = bundle_u32(bytes + 12u);
     const uint32_t entry_index = bundle_u32(bytes + 16u);
-    if ((flags & ~inlay_bundle::pretranspiled) || count > max_modules || entry_index >= count) return false;
+    if ((flags & ~inlay_bundle::pretranspiled) || count == 0u || count > max_records || entry_index >= count) {
+        return false;
+    }
     pretranspiled = (flags & inlay_bundle::pretranspiled) != 0u;
     size_t offset = header_bytes;
+    uint32_t module_count = 0u;
+    bool saw_entry = false;
     for (uint32_t i = 0u; i < count; ++i) {
         if (size - offset < record_bytes) return false;
         const uint32_t name_len = bundle_u32(bytes + offset);
-        const uint32_t source_len = bundle_u32(bytes + offset + 4u);
-        const uint32_t mod_flags = bundle_u32(bytes + offset + 8u);
+        const uint32_t payload_len = bundle_u32(bytes + offset + 4u);
+        const uint32_t kind = bundle_u32(bytes + offset + 8u);
         offset += record_bytes;
-        if (mod_flags || name_len > size - offset || source_len > max_source_bytes ||
-            source_len > size - offset - name_len) return false;
+        if (kind > RecordFont || name_len > size - offset || payload_len > size - offset - name_len) {
+            return false;
+        }
         const EtchStr name = {reinterpret_cast<const char*>(bytes + offset), name_len, false};
         offset += name_len;
-        const EtchStr source = {reinterpret_cast<const char*>(bytes + offset), source_len, false};
-        offset += source_len;
-        if (!bundle_name(name) || !bundle_utf8(source) || inlay_ui_equal(name, entry_name)) return false;
-        if (i == entry_index) {
-            for (uint32_t j = 0u; j < modules.count; ++j) {
-                if (inlay_ui_equal(name, modules.modules[j].name)) return false;
+        const unsigned char* payload = bytes + offset;
+        offset += payload_len;
+        if (!bundle_name(name)) return false;
+        if (kind == RecordModule) {
+            if (payload_len > max_source_bytes || module_count >= max_modules) return false;
+            const EtchStr source = {reinterpret_cast<const char*>(payload), payload_len, false};
+            if (!bundle_utf8(source) || inlay_ui_equal(name, entry_name)) return false;
+            ++module_count;
+            if (i == entry_index) {
+                for (uint32_t j = 0u; j < modules.count; ++j) {
+                    if (inlay_ui_equal(name, modules.modules[j].name)) return false;
+                }
+                std::memcpy(entry_name, name.chars, name.length);
+                entry_name[name.length] = '\0';
+                entry = source;
+                saw_entry = true;
+            } else {
+                const uint32_t before = modules.count;
+                if (!inlay_ui_register_module(modules, name, source, pretranspiled) || modules.count == before) {
+                    return false;
+                }
             }
-            std::memcpy(entry_name, name.chars, name.length);
-            entry = source;
         } else {
-            const uint32_t before = modules.count;
-            if (!inlay_ui_register_module(modules, name, source, pretranspiled) || modules.count == before)
-                return false;
+            if (i == entry_index || payload_len == 0u || payload_len > max_asset_bytes) return false;
+            if (!bundle_add_asset(assets, name, kind, payload, payload_len)) return false;
         }
     }
-    return offset == size;
+    return offset == size && saw_entry;
 }
 
 static bool extract_stack_location(const char* stack, char* out, size_t out_cap) noexcept {
@@ -2292,11 +2419,13 @@ extern "C" {
 INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, size_t size_bytes) {
     if (!s || s->running || s->drawing || !bytes) return false;
     RegisteredModuleSet modules = {};
+    BundleAssetSet assets = {};
     EtchStr entry = {};
     char name[inlay_bundle::max_name_bytes + 1u] = {};
     bool pretranspiled = false;
-    if (!parse_bundle(static_cast<const unsigned char*>(bytes), size_bytes, modules, entry, name, pretranspiled)) {
+    if (!parse_bundle(static_cast<const unsigned char*>(bytes), size_bytes, modules, assets, entry, name, pretranspiled)) {
         inlay_ui_free_modules(modules);
+        inlay_ui_free_bundle_assets(s->etch, assets);
         inlay_ui_record_reload_error(s, "Invalid Inlay bundle");
         return false;
     }
@@ -2304,6 +2433,43 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
     const bool reloading = s->loaded;
     const bool ok = load_script(s, entry, name, reloading, pretranspiled, &modules);
     inlay_ui_free_modules(modules);
+    if (ok) {
+        inlay_ui_free_bundle_assets(s->etch, ext(s)->bundle_assets);
+        ext(s)->bundle_assets = assets;
+        bool registered_any_font = false;
+        for (uint32_t i = 0u; i < ext(s)->bundle_assets.count; ++i) {
+            const auto& a = ext(s)->bundle_assets.items[i];
+            if (a.kind != inlay_bundle::RecordFont || !s->etch) continue;
+            const uint16_t fid = etch_load_font_memory(s->etch, a.data, a.data_len, uint16_t(ETCH_INVALID_FONT), 0);
+            if (fid == uint16_t(ETCH_INVALID_FONT)) continue;
+            if (inlay_surface_register_font(s, {a.name, a.name_len, false}, fid)) {
+                registered_any_font = true;
+            }
+            // Also register filename stem (e.g. "fonts/Inter.ttf" -> "Inter").
+            uint32_t slash = 0u;
+            for (uint32_t j = 0u; j < a.name_len; ++j) {
+                if (a.name[j] == '/') slash = j + 1u;
+            }
+            uint32_t dot = a.name_len;
+            for (uint32_t j = a.name_len; j > slash; --j) {
+                if (a.name[j - 1u] == '.') { dot = j - 1u; break; }
+            }
+            if (dot > slash) {
+                if (inlay_surface_register_font(s, {a.name + slash, dot - slash, false}, fid)) {
+                    registered_any_font = true;
+                }
+            }
+        }
+        if (registered_any_font && s->loaded && !s->stats.has_error) {
+            ext(s)->i18n_dirty = false;
+            const uint64_t rstart = SDL_GetPerformanceCounter();
+            inlay_ui_begin_tick(s, 1.0);
+            (void)inlay_ui_rebuild(s, false);
+            (void)inlay_ui_finish_tick_ex(s, rstart, true);
+        }
+    } else {
+        inlay_ui_free_bundle_assets(s->etch, assets);
+    }
     if (reloading) {
         ++s->stats.reloads;
         s->stats.last_reload_ms = double(SDL_GetPerformanceCounter() - start) * 1000.0 / s->frequency;

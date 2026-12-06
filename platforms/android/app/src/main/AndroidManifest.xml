@@ -20,7 +20,7 @@
         android:hardwareAccelerated="true"
         android:label="Inlay Mobile"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity

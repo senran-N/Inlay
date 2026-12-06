@@ -2480,7 +2480,26 @@ struct BundleSource {
     char name[inlay_bundle::max_name_bytes + 1u];
     SDL_Time modified;
     uint64_t size;
+    uint32_t kind;
 };
+
+uint32_t classify_bundle_file_kind(const char* fname) noexcept {
+    if (!fname || !fname[0]) return UINT32_MAX;
+    if (is_script_module_name(fname) || str_ends_with_ci(fname, ".mjs")) {
+        return inlay_bundle::RecordModule;
+    }
+    if (str_ends_with_ci(fname, ".png") || str_ends_with_ci(fname, ".jpg") ||
+        str_ends_with_ci(fname, ".jpeg") || str_ends_with_ci(fname, ".webp") ||
+        str_ends_with_ci(fname, ".svg") || str_ends_with_ci(fname, ".gif") ||
+        str_ends_with_ci(fname, ".tga")) {
+        return inlay_bundle::RecordImage;
+    }
+    if (str_ends_with_ci(fname, ".ttf") || str_ends_with_ci(fname, ".otf") ||
+        str_ends_with_ci(fname, ".ttc")) {
+        return inlay_bundle::RecordFont;
+    }
+    return UINT32_MAX;
+}
 
 struct BundleFiles {
     BundleSource* sources;
@@ -2533,11 +2552,15 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
         scan->ok = (!scan->prefix[0] ? copy_cstr(prefix, sizeof(prefix), fname) :
                     join_path(scan->prefix, fname, prefix, sizeof(prefix))) &&
                    scan_bundle_dir(scan->files, full, prefix, scan->depth + 1u);
-    } else if (info.type == SDL_PATHTYPE_FILE && is_script_module_name(fname)) {
+    } else if (info.type == SDL_PATHTYPE_FILE) {
+        const uint32_t kind = classify_bundle_file_kind(fname);
+        if (kind == UINT32_MAX) return SDL_ENUM_CONTINUE;
         auto& files = *scan->files;
+        const uint32_t max_sz = (kind == inlay_bundle::RecordModule)
+            ? inlay_bundle::max_source_bytes : inlay_bundle::max_asset_bytes;
         scan->ok = (!scan->prefix[0] ? copy_cstr(name, sizeof(name), fname) :
                     join_path(scan->prefix, fname, name, sizeof(name))) &&
-                   info.size <= inlay_bundle::max_source_bytes && files.count < inlay_bundle::max_modules;
+                   info.size <= max_sz && files.count < inlay_bundle::max_records;
         if (scan->ok && files.count == files.cap) {
             const uint32_t next = files.cap ? files.cap * 2u : 8u;
             auto* grown = static_cast<BundleSource*>(SDL_realloc(files.sources, size_t(next) * sizeof(BundleSource)));
@@ -2552,6 +2575,7 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
             copy_cstr(record.name, sizeof(record.name), name);
             record.size = info.size;
             record.modified = info.modify_time;
+            record.kind = kind;
         }
     }
     return scan->ok ? SDL_ENUM_CONTINUE : SDL_ENUM_FAILURE;
@@ -2602,7 +2626,7 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
     char* js = nullptr;
     uint32_t bytes = static_cast<uint32_t>(size);
     const uint32_t name_len = static_cast<uint32_t>(std::strlen(item.name));
-    if (transpile && !str_ends_with_ci(item.name, ".json")) {
+    if (item.kind == inlay_bundle::RecordModule && transpile && !str_ends_with_ci(item.name, ".json")) {
         const EtchStr input = {raw, bytes, true};
         const EtchStr filename = {item.name, name_len, true};
         char error[512] = {};
@@ -2617,7 +2641,7 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
     }
 
     ok = ok && out->len + inlay_bundle::record_bytes + name_len + size_t(bytes) <= inlay_bundle::max_bundle_bytes &&
-         bundle_u32(out, name_len) && bundle_u32(out, bytes) && bundle_u32(out, 0u) &&
+         bundle_u32(out, name_len) && bundle_u32(out, bytes) && bundle_u32(out, item.kind) &&
          byte_buf_append(out, item.name, name_len) && byte_buf_append(out, js ? js : raw, bytes);
     SDL_free(js);
     SDL_free(raw);
@@ -2640,12 +2664,21 @@ bool update_bundle(BundleProject* project) noexcept {
     uint32_t entry = 0u;
     while (entry < files.count && std::strcmp(project->entry, files.sources[entry].name) != 0) ++entry;
     ByteBuf packed = {};
-    bool ok = entry < files.count && byte_buf_append(&packed, "INLB", 4u) &&
+    const char zero_digest[inlay_bundle::digest_bytes] = {};
+    bool ok = entry < files.count &&
+              files.sources[entry].kind == inlay_bundle::RecordModule &&
+              byte_buf_append(&packed, inlay_bundle::magic, 4u) &&
               bundle_u32(&packed, inlay_bundle::version) &&
               bundle_u32(&packed, project->transpile ? inlay_bundle::pretranspiled : 0u) &&
-              bundle_u32(&packed, files.count) && bundle_u32(&packed, entry);
+              bundle_u32(&packed, files.count) && bundle_u32(&packed, entry) &&
+              byte_buf_append(&packed, zero_digest, sizeof(zero_digest));
     for (uint32_t i = 0u; ok && i < files.count; ++i) {
         ok = append_bundle_source(&packed, project->path.project_root, files.sources[i], project->transpile);
+    }
+    if (ok && packed.len >= inlay_bundle::header_bytes) {
+        uint8_t digest[inlay_bundle::digest_bytes] = {};
+        inlay_bundle::compute_bundle_digest(reinterpret_cast<const unsigned char*>(packed.data), packed.len, digest);
+        std::memcpy(packed.data + inlay_bundle::digest_offset, digest, sizeof(digest));
     }
     if (!ok) {
         SDL_free(files.sources);
@@ -2765,7 +2798,9 @@ void handle_http_request(HttpSocket client, BundleProject* project) noexcept {
         return;
     }
     const bool manifest = std::strcmp(path, "/manifest.json") == 0;
-    if (!manifest && std::strcmp(path, "/bundle.inlaybundle") != 0) {
+    const bool is_bundle = std::strcmp(path, "/bundle.inlaybundle") == 0 ||
+                           std::strcmp(path, "/app.inlaybundle") == 0;
+    if (!manifest && !is_bundle) {
         http_text(client, "404 Not Found", "Not found\n");
         return;
     }
@@ -3945,6 +3980,101 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                              "localStorage.length/.key/.clear enumerate and clear host DiskStorage");
             inlay_surface_destroy(ls_surf);
         }
+    }
+
+    // 7. `inlay-dev serve` loopback HTTP /health and /app.inlaybundle v2 round-trip (with SHA-256 + packaged PNG!).
+    {
+        // Restore valid locales/en.json so app.tsx bundles cleanly with assets/sample.png!
+        char en_json_p[kPathCap] = {};
+        if (join_path(dir, "locales/en.json", en_json_p, sizeof(en_json_p))) {
+            static constexpr char kEnOk[] = "{\"nav\":{\"home\":\"HTTP_SERVE_OK\"}}\n";
+            (void)SDL_SaveFile(en_json_p, kEnOk, sizeof(kEnOk) - 1u);
+        }
+        BundleProject srv_proj = {};
+        bool http_ok = init_bundle_project(&srv_proj, dir, true);
+#if defined(_WIN32)
+        WSADATA wsa = {};
+        const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        http_ok = http_ok && wsa_ok;
+#endif
+        HttpSocket listener = http_ok ? listen_http("127.0.0.1", "0") : kInvalidSocket;
+        uint16_t bound_port = 0u;
+        if (listener != kInvalidSocket) {
+            sockaddr_in sin = {};
+            socklen_t slen = sizeof(sin);
+            if (getsockname(listener, reinterpret_cast<sockaddr*>(&sin), &slen) == 0) {
+                bound_port = ntohs(sin.sin_port);
+            }
+        }
+        http_ok = http_ok && listener != kInvalidSocket && bound_port != 0u;
+        if (http_ok) {
+            struct ServeCtx { HttpSocket listener; BundleProject* proj; };
+            ServeCtx sctx = {listener, &srv_proj};
+            SDL_Thread* srv_thread = SDL_CreateThread([](void* ud) -> int {
+                auto* sc = static_cast<ServeCtx*>(ud);
+                for (int r = 0; r < 2; ++r) {
+                    const HttpSocket client = accept(sc->listener, nullptr, nullptr);
+                    if (client == kInvalidSocket) break;
+                    handle_http_request(client, sc->proj);
+                    close_http_socket(client);
+                }
+                return 0;
+            }, "inlay_dev_serve_test", &sctx);
+
+            auto http_get = [&](const char* req_path, ByteBuf& out) -> bool {
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(bound_port);
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+                const HttpSocket sock = socket(AF_INET, SOCK_STREAM, 0);
+                if (sock == kInvalidSocket) return false;
+                bool ok_req = (connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+                char req[256] = {};
+                const int rn = std::snprintf(req, sizeof(req),
+                    "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", req_path);
+                ok_req = ok_req && rn > 0 && send_http_bytes(sock, req, static_cast<size_t>(rn));
+                char chunk[4096];
+                while (ok_req) {
+                    const auto n = recv(sock, chunk, sizeof(chunk), 0);
+                    if (n <= 0) break;
+                    ok_req = byte_buf_append(&out, chunk, static_cast<size_t>(n));
+                }
+                close_http_socket(sock);
+                return ok_req;
+            };
+
+            ByteBuf health_resp = {};
+            const bool h_get = http_get("/health", health_resp);
+            ok &= test_check(h_get && health_resp.data &&
+                             std::strstr(health_resp.data, "200 OK") != nullptr &&
+                             std::strstr(health_resp.data, "\"ok\":true") != nullptr,
+                             "inlay-dev serve /health returns 200 OK JSON");
+            byte_buf_free(&health_resp);
+
+            ByteBuf bundle_resp = {};
+            const bool b_get = http_get("/app.inlaybundle", bundle_resp);
+            const char* hdr_end = (b_get && bundle_resp.data) ? std::strstr(bundle_resp.data, "\r\n\r\n") : nullptr;
+            const size_t body_off = hdr_end ? static_cast<size_t>((hdr_end + 4) - bundle_resp.data) : bundle_resp.len;
+            const size_t body_len = body_off < bundle_resp.len ? (bundle_resp.len - body_off) : 0u;
+            auto* http_surf = inlay_surface_create(inlay::to_c_context(host.ctx), nullptr);
+            const bool loaded_http = http_surf && body_len >= inlay_bundle::header_bytes &&
+                std::memcmp(bundle_resp.data + body_off, inlay_bundle::magic, 4u) == 0 &&
+                inlay_surface_load_bundle(http_surf, bundle_resp.data + body_off, body_len) &&
+                surface_nodes_contain_text(http_surf, "HTTP_SERVE_OK");
+            ok &= test_check(loaded_http,
+                             "inlay-dev serve /app.inlaybundle delivers SHA-256-verified v2 bundle that loads cleanly");
+            if (http_surf) inlay_surface_destroy(http_surf);
+            byte_buf_free(&bundle_resp);
+
+            if (srv_thread) SDL_WaitThread(srv_thread, nullptr);
+            close_http_socket(listener);
+        } else {
+            ok &= test_check(false, "inlay-dev serve loopback listener failed to bind");
+        }
+#if defined(_WIN32)
+        if (wsa_ok) WSACleanup();
+#endif
+        free_bundle_project(&srv_proj);
     }
 
     shutdown_host(&host);

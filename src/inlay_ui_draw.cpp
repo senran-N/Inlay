@@ -5547,10 +5547,15 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         etch_box(&box);
     } else if (n.kind == INLAY_UI_IMAGE) {
         InlayImageResult resolved = {};
-        const bool has_resolved = !(st.flags2 & Nf2HasSprite) && s->image_resolver_fn && cold && cold->src.len > 0u &&
+        bool has_resolved = !(st.flags2 & Nf2HasSprite) && s->image_resolver_fn && cold && cold->src.len > 0u &&
             s->image_resolver_fn(n.text, inlay_ui_slice(s, cold->src), &resolved, s->image_resolver_user_data) &&
             resolved.texture != nullptr && std::isfinite(resolved.width_px) && std::isfinite(resolved.height_px) &&
             resolved.width_px > 0.f && resolved.height_px > 0.f;
+        if (!has_resolved && !(st.flags2 & Nf2HasSprite) && cold && cold->src.len > 0u) {
+            has_resolved = inlay_ui_resolve_bundle_image(s, inlay_ui_slice(s, cold->src), &resolved) &&
+                resolved.texture != nullptr && std::isfinite(resolved.width_px) && std::isfinite(resolved.height_px) &&
+                resolved.width_px > 0.f && resolved.height_px > 0.f;
+        }
         if (((st.flags2 & Nf2HasSprite) && cold && cold->sprite_id != ETCH_INVALID_SPRITE) || has_resolved) {
             auto img = etch_image_desc_default();
             img.id = id;

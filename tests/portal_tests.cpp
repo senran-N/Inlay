@@ -560,12 +560,41 @@ int main(int argc, char **argv) {
         policy_ok &= !inlay_portal_capture_preview_rgba(sp, preview_rgba, 0u, 32u);
         policy_ok &= !inlay_portal_capture_preview_rgba(sp, preview_rgba, 64u, 0u);
 
-        // Cross-platform native backend descriptors
+        // Cross-platform native backend descriptors & non-mock post_message loopback guard
         const InlayPortalMacOSOptions mac_opt = inlay_portal_macos_options_default();
         const InlayPortalGtkOptions gtk_opt = inlay_portal_gtk_options_default();
+        const InlayPortalIosOptions ios_opt = inlay_portal_ios_options_default();
+        const InlayPortalAndroidOptions and_opt = inlay_portal_android_options_default();
         policy_ok &= mac_opt.struct_size == sizeof(InlayPortalMacOSOptions) &&
-                     gtk_opt.struct_size == sizeof(InlayPortalGtkOptions);
+                     gtk_opt.struct_size == sizeof(InlayPortalGtkOptions) &&
+                     ios_opt.struct_size == sizeof(InlayPortalIosOptions) &&
+                     and_opt.struct_size == sizeof(InlayPortalAndroidOptions);
         (void)inlay_portal_native_backend();
+
+        // Custom non-mock backend must NOT silently loop back post_message into incoming queue!
+        {
+          static const InlayPortalBackendVTable custom_vt = {
+              [](void *, uint32_t, uint32_t) -> void * { return reinterpret_cast<void *>(uintptr_t(0x1)); },
+              [](void *) {},
+              [](void *, EtchStr) -> bool { return true; },
+              [](void *, EtchStr) -> bool { return true; },
+              [](void *, uint32_t, uint32_t) -> bool { return true; },
+              [](void *, InlayPortalDirtyRect *, uint32_t) -> uint32_t { return 0u; },
+              nullptr, nullptr, nullptr, nullptr, nullptr,
+              [](void *, EtchRect, EtchRect) {}, [](void *, bool) {}, nullptr};
+          InlayPortalDesc cdesc = inlay_portal_desc_default();
+          cdesc.width = 128u;
+          cdesc.height = 64u;
+          cdesc.backend = &custom_vt;
+          cdesc.mode = INLAY_PORTAL_MODE_UNDERLAY;
+          InlayPortal *cp = inlay_portal_create(ctx, &cdesc);
+          policy_ok &= cp != nullptr;
+          if (cp) {
+            policy_ok &= !inlay_portal_post_message(cp, ETCH_STR_LIT("{\"ping\":1}"));
+            policy_ok &= inlay_portal_peek_message_size(cp) == 0u;
+            policy_ok &= inlay_portal_destroy(cp);
+          }
+        }
       }
       policy_ok &= inlay_portal_destroy(sp);
     }

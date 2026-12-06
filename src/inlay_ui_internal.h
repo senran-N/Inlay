@@ -1942,6 +1942,22 @@ struct RegisteredModuleSet {
     uint32_t cap;
 };
 
+struct BundleAsset {
+    char name[inlay_bundle::max_name_bytes + 1u];
+    uint32_t name_len;
+    uint32_t kind;
+    uint8_t* data;
+    uint32_t data_len;
+    EtchLoadedTexture cached_tex;
+    bool decode_attempted;
+};
+
+struct BundleAssetSet {
+    BundleAsset* items;
+    uint32_t count;
+    uint32_t cap;
+};
+
 bool inlay_ui_register_module(RegisteredModuleSet& set, EtchStr name, EtchStr source,
                               bool pretranspiled) noexcept;
 void inlay_ui_free_modules(RegisteredModuleSet& set) noexcept;
@@ -2271,6 +2287,7 @@ struct SurfaceStorage {
     uint64_t              pending_effects_tree_rev;
     uint64_t              drawn_tree_rev;
     uint64_t              drawn_frame;
+    BundleAssetSet        bundle_assets;
 };
 static_assert(std::is_standard_layout_v<SurfaceStorage>);
 static_assert(offsetof(SurfaceStorage, pub) == 0);
@@ -2623,6 +2640,9 @@ inline bool inlay_ui_effects_ready_to_flush(const InlaySurface* s) noexcept {
 void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global);
 bool inlay_ui_run_post_layout_effects(InlaySurface* s);
 bool inlay_ui_isolate_timer_exception(InlaySurface* s);
+void inlay_ui_free_bundle_assets(EtchContext* ctx, BundleAssetSet& set) noexcept;
+void inlay_ui_trim_bundle_textures(InlaySurface* s) noexcept;
+bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResult* out) noexcept;
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)
 bool inlay_ui_node_captures_pointer(const InlaySurface* s, const NodeStyle& st,

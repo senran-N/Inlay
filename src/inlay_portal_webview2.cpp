@@ -329,7 +329,7 @@ struct WebPortal {
   EventRegistrationToken nav_completed_token;
   EventRegistrationToken source_changed_token;
   bool has_nav_starting, has_new_window, has_web_message, has_perm_requested;
-  bool has_title_changed, has_nav_completed, has_source_changed;
+  bool has_title_changed, has_nav_completed, has_source_changed, has_bridge_script;
   InlayPortalHostHooks hooks;
   wchar_t *navigation;
   wchar_t **pending_init_scripts;
@@ -392,6 +392,7 @@ struct WebPortal {
         has_title_changed(false),
         has_nav_completed(false),
         has_source_changed(false),
+        has_bridge_script(false),
         hooks{},
         navigation(nullptr),
         pending_init_scripts(nullptr),
@@ -708,6 +709,14 @@ const char *permission_kind_name(COREWEBVIEW2_PERMISSION_KIND kind) noexcept {
 void attach_web_events(WebPortal *p) noexcept {
   if (!p->web)
     return;
+  if (!p->has_bridge_script) {
+    static constexpr wchar_t kWebView2BridgeScript[] =
+        L"window.__inlayPostMessage=function(m){"
+        L"var s=typeof m==='string'?m:JSON.stringify(m);"
+        L"window.chrome.webview.postMessage(s);};";
+    (void)p->web->AddScriptToExecuteOnDocumentCreated(kWebView2BridgeScript, nullptr);
+    p->has_bridge_script = true;
+  }
   if (p->pending_init_count > 0u) {
     for (uint32_t i = 0u; i < p->pending_init_count; ++i) {
       if (p->pending_init_scripts[i]) {

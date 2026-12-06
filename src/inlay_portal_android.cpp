@@ -2,6 +2,7 @@
 
 #if defined(__ANDROID__) && INLAY_ENABLE_PORTAL_ANDROID
 #include "inlay_internal.h"
+#include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_system.h>
 #include <jni.h>
 #include <cstdlib>
@@ -10,8 +11,10 @@
 namespace {
 struct AndroidPortal {
   jobject host;
-  jmethodID destroy, load_url, load_html, bounds, radius, eval, init, nav, can_nav, zoom, post, drain;
+  jmethodID destroy, load_url, load_html, bounds, radius, eval, init, nav, can_nav, zoom, post, drain, set_handle;
+  SDL_Mutex *hooks_mutex;
   InlayPortalHostHooks hooks;
+  bool hooks_cleared;
   EtchRect last_rect, last_clip;
   float last_radius;
 };
@@ -94,14 +97,21 @@ void *android_create(void *user, uint32_t width, uint32_t height) {
   methods.zoom = method("setZoom", "(F)Z");
   methods.post = method("postMessage", "([B)Z");
   methods.drain = method("drainEvents", "(J)V");
+  methods.set_handle = method("setNativeHandle", "(J)V");
   if (!found_create || !methods.destroy || !methods.load_url || !methods.load_html || !methods.bounds ||
       !methods.radius || !methods.eval || !methods.init || !methods.nav || !methods.can_nav ||
-      !methods.zoom || !methods.post || !methods.drain) {
+      !methods.zoom || !methods.post || !methods.drain || !methods.set_handle) {
     env->PopLocalFrame(nullptr);
     return nullptr;
   }
   auto *p = static_cast<AndroidPortal *>(std::malloc(sizeof(AndroidPortal)));
   if (!p) {
+    env->PopLocalFrame(nullptr);
+    return nullptr;
+  }
+  methods.hooks_mutex = SDL_CreateMutex();
+  if (!methods.hooks_mutex) {
+    std::free(p);
     env->PopLocalFrame(nullptr);
     return nullptr;
   }
@@ -121,10 +131,15 @@ void *android_create(void *user, uint32_t width, uint32_t height) {
   }
   env->PopLocalFrame(nullptr);
   if (!methods.host) {
+    SDL_DestroyMutex(methods.hooks_mutex);
     std::free(p);
     return nullptr;
   }
   *p = methods;
+  if (auto *cur_env = android_env()) {
+    cur_env->CallVoidMethod(p->host, p->set_handle, static_cast<jlong>(reinterpret_cast<intptr_t>(p)));
+    jni_ok(cur_env);
+  }
   return p;
 }
 
@@ -135,6 +150,7 @@ void android_destroy(void *backend) {
     jni_ok(env);
     env->DeleteGlobalRef(p->host);
   }
+  SDL_DestroyMutex(p->hooks_mutex);
   std::free(p);
 }
 
@@ -224,19 +240,27 @@ bool inlay_portal_android_add_init_script(void *p, EtchStr s) noexcept { return 
 bool inlay_portal_android_post_message(void *p, EtchStr s) noexcept { return android_text(p, &AndroidPortal::post, s); }
 bool inlay_portal_android_set_zoom(void *p, float zoom) noexcept { return android_bool(p, &AndroidPortal::zoom, jfloat(zoom)); }
 void inlay_portal_android_set_hooks(void *backend, const InlayPortalHostHooks *hooks) noexcept {
-  static_cast<AndroidPortal *>(backend)->hooks = hooks ? *hooks : InlayPortalHostHooks{};
+  auto *p = static_cast<AndroidPortal *>(backend);
+  SDL_LockMutex(p->hooks_mutex);
+  p->hooks = hooks ? *hooks : InlayPortalHostHooks{};
+  p->hooks_cleared = (hooks == nullptr);
+  SDL_UnlockMutex(p->hooks_mutex);
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
+extern "C" JNIEXPORT jint JNICALL
 Java_org_inlay_InlayPortalHost_nativeOnNavCheck(JNIEnv *env, jclass, jlong handle, jbyteArray url, jboolean popup) {
-  const auto hooks = portal_from_handle(handle)->hooks;
-  bool allow = false;
-  if (hooks.on_nav_check) {
+  auto *p = portal_from_handle(handle);
+  if (!p) return static_cast<jint>(INLAY_PORTAL_NAV_BLOCK);
+  SDL_LockMutex(p->hooks_mutex);
+  InlayPortalNavDecision decision = p->hooks_cleared ? INLAY_PORTAL_NAV_BLOCK : INLAY_PORTAL_NAV_ALLOW;
+  if (!p->hooks_cleared && p->hooks.on_nav_check) {
+    decision = INLAY_PORTAL_NAV_BLOCK;
     with_utf8(env, url, [&](EtchStr value) {
-      allow = hooks.on_nav_check(hooks.ctx, value, popup == JNI_TRUE) == INLAY_PORTAL_NAV_ALLOW;
+      decision = p->hooks.on_nav_check(p->hooks.ctx, value, popup == JNI_TRUE);
     });
   }
-  return jboolean(allow);
+  SDL_UnlockMutex(p->hooks_mutex);
+  return static_cast<jint>(decision);
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -1,6 +1,6 @@
-// Native macOS WKWebView underlay portal backend.
+// Native macOS WKWebView underlay portal backend (compiled with -fobjc-arc).
 // Compiled as Objective-C++ when INLAY_ENABLE_PORTAL_MACOS=ON on Apple platforms;
-// compiled as a lightweight C++ stub elsewhere so inlay_portal_macos_backend() links cleanly.
+// non-Apple builds compile src/inlay_portal_macos_stub.cpp instead.
 #include "inlay_internal.h"
 #if defined(__APPLE__) && defined(INLAY_ENABLE_PORTAL_MACOS) && INLAY_ENABLE_PORTAL_MACOS
 #import <Cocoa/Cocoa.h>
@@ -20,238 +20,305 @@ struct InlayPortalHostHooks {
   void *ctx;
 };
 
-struct MacPortal;
+namespace {
+NSString *mac_text(EtchStr s) {
+  return [[NSString alloc] initWithBytes:s.chars length:s.length encoding:NSUTF8StringEncoding];
+}
 
-@interface InlayWKDelegate : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
-@property (nonatomic, assign) MacPortal *owner;
-@end
+EtchStr mac_utf8(NSString *text) {
+  const char *bytes = text.UTF8String;
+  return bytes ? EtchStr{bytes, static_cast<uint32_t>(std::strlen(bytes)), false} : EtchStr{};
+}
+} // namespace
 
-struct MacPortal {
-  NSView *parent;
-  WKWebView *webview;
-  InlayWKDelegate *delegate;
+@interface InlayMacPortal : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler> {
+@public
   InlayPortalHostHooks hooks;
   float zoom_factor;
   float radius_logical;
   bool closed;
-};
+}
+@property(nonatomic, weak) NSView *parentView;
+@property(nonatomic, strong) WKWebView *webView;
+@end
 
-@implementation InlayWKDelegate
+@implementation InlayMacPortal
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
   (void)webView;
-  MacPortal *p = self.owner;
-  if (!p || p->closed || !p->hooks.on_nav_check) {
+  if (closed || !hooks.on_nav_check) {
     decisionHandler(WKNavigationActionPolicyAllow);
     return;
   }
   NSString *urlStr = action.request.URL.absoluteString ?: @"";
-  const char *utf8 = urlStr.UTF8String;
-  const EtchStr s = {utf8 ? utf8 : "", utf8 ? static_cast<uint32_t>(std::strlen(utf8)) : 0u, false};
   const bool isNew = (action.targetFrame == nil);
-  const InlayPortalNavDecision d = p->hooks.on_nav_check(p->hooks.ctx, s, isNew);
+  const InlayPortalNavDecision d = hooks.on_nav_check(hooks.ctx, mac_utf8(urlStr), isNew);
   decisionHandler(d == INLAY_PORTAL_NAV_ALLOW ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
+
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)nav {
   (void)webView; (void)nav;
-  MacPortal *p = self.owner;
-  if (p && !p->closed && p->hooks.on_loading_changed) p->hooks.on_loading_changed(p->hooks.ctx, true);
+  if (!closed && hooks.on_loading_changed) hooks.on_loading_changed(hooks.ctx, true);
 }
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)nav {
+  (void)nav;
+  if (closed) return;
+  if (hooks.on_source_changed && webView.URL.absoluteString) {
+    hooks.on_source_changed(hooks.ctx, mac_utf8(webView.URL.absoluteString));
+  }
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)nav {
   (void)nav;
-  MacPortal *p = self.owner;
-  if (!p || p->closed) return;
-  if (p->hooks.on_loading_changed) p->hooks.on_loading_changed(p->hooks.ctx, false);
-  if (p->hooks.on_title_changed && webView.title) {
-    const char *u = webView.title.UTF8String;
-    if (u) p->hooks.on_title_changed(p->hooks.ctx, {u, static_cast<uint32_t>(std::strlen(u)), false});
+  if (closed) return;
+  if (hooks.on_loading_changed) hooks.on_loading_changed(hooks.ctx, false);
+  if (hooks.on_title_changed && webView.title) {
+    hooks.on_title_changed(hooks.ctx, mac_utf8(webView.title));
   }
-  if (p->hooks.on_source_changed && webView.URL.absoluteString) {
-    const char *u = webView.URL.absoluteString.UTF8String;
-    if (u) p->hooks.on_source_changed(p->hooks.ctx, {u, static_cast<uint32_t>(std::strlen(u)), false});
+  if (hooks.on_source_changed && webView.URL.absoluteString) {
+    hooks.on_source_changed(hooks.ctx, mac_utf8(webView.URL.absoluteString));
   }
-  if (p->hooks.on_favicon_changed) {
+  if (hooks.on_favicon_changed) {
+    __weak InlayMacPortal *weakSelf = self;
     [webView evaluateJavaScript:@"(function(){var l=document.querySelector('link[rel*=\"icon\"]');return l&&l.href?l.href:'';})()"
               completionHandler:^(id res, NSError *err) {
                 (void)err;
-                MacPortal *mp = self.owner;
-                if (!mp || mp->closed || !mp->hooks.on_favicon_changed) return;
+                InlayMacPortal *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf->closed || !strongSelf->hooks.on_favicon_changed) return;
                 if ([res isKindOfClass:[NSString class]] && ((NSString *)res).length > 0) {
-                  const char *fu = ((NSString *)res).UTF8String;
-                  if (fu) mp->hooks.on_favicon_changed(mp->hooks.ctx, {fu, static_cast<uint32_t>(std::strlen(fu)), false});
+                  strongSelf->hooks.on_favicon_changed(strongSelf->hooks.ctx, mac_utf8((NSString *)res));
                 }
               }];
   }
 }
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
+  (void)webView; (void)nav; (void)error;
+  if (!closed && hooks.on_loading_changed) hooks.on_loading_changed(hooks.ctx, false);
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
+  [self webView:webView didFailNavigation:nav withError:error];
+}
+
 - (void)webView:(WKWebView *)webView requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
 initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type
 decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(macos(12.0)) {
   (void)webView; (void)frame;
-  MacPortal *p = self.owner;
-  if (!p || p->closed || !p->hooks.on_perm_check) {
+  if (closed || !hooks.on_perm_check) {
     decisionHandler(WKPermissionDecisionPrompt);
     return;
   }
-  NSString *origStr = [NSString stringWithFormat:@"%@://%@", origin.protocol ?: @"", origin.host ?: @""];
-  const char *ou = origStr.UTF8String;
-  const EtchStr orig = {ou ? ou : "", ou ? static_cast<uint32_t>(std::strlen(ou)) : 0u, false};
+  NSString *origStr = origin.port > 0
+      ? [NSString stringWithFormat:@"%@://%@:%ld", origin.protocol ?: @"", origin.host ?: @"", static_cast<long>(origin.port)]
+      : [NSString stringWithFormat:@"%@://%@", origin.protocol ?: @"", origin.host ?: @""];
   const char *kind = (type == WKMediaCaptureTypeCamera) ? "camera"
                    : (type == WKMediaCaptureTypeMicrophone) ? "microphone" : "camera+microphone";
-  const bool allow = p->hooks.on_perm_check(p->hooks.ctx, orig, {kind, static_cast<uint32_t>(std::strlen(kind)), true});
+  const bool allow = hooks.on_perm_check(hooks.ctx, mac_utf8(origStr),
+                                         {kind, static_cast<uint32_t>(std::strlen(kind)), true});
   decisionHandler(allow ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
 }
+
 - (void)userContentController:(WKUserContentController *)ctrl didReceiveScriptMessage:(WKScriptMessage *)message {
   (void)ctrl;
-  MacPortal *p = self.owner;
-  if (!p || p->closed || !p->hooks.on_web_message) return;
-  NSString *str = [message.body isKindOfClass:[NSString class]] ? (NSString *)message.body : [NSString stringWithFormat:@"%@", message.body];
-  const char *u = str.UTF8String;
-  if (u) p->hooks.on_web_message(p->hooks.ctx, {u, static_cast<uint32_t>(std::strlen(u)), false});
+  if (closed || !hooks.on_web_message) return;
+  NSString *text = nil;
+  if ([message.body isKindOfClass:[NSString class]]) {
+    text = (NSString *)message.body;
+  } else if (@available(macOS 10.15, *)) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:NSJSONWritingFragmentsAllowed error:nullptr];
+    if (data) text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  } else {
+    text = [message.body description];
+  }
+  if (text) hooks.on_web_message(hooks.ctx, mac_utf8(text));
 }
 @end
 
 namespace {
+InlayMacPortal *mac_portal(void *b) { return (__bridge InlayMacPortal *)b; }
+
 void *mac_create(void *ud, uint32_t w, uint32_t h) {
   if (!ud) return nullptr;
   InlayPortalMacOSOptions opts = inlay_portal_macos_options_default();
   if (!inlay_read_abi_struct(static_cast<const InlayPortalMacOSOptions *>(ud), &opts) || !opts.parent_nsview)
     return nullptr;
-  auto *p = static_cast<MacPortal *>(std::calloc(1u, sizeof(MacPortal)));
+  NSView *parent = (__bridge NSView *)opts.parent_nsview;
+  InlayMacPortal *p = [[InlayMacPortal alloc] init];
   if (!p) return nullptr;
-  p->parent = (__bridge NSView *)opts.parent_nsview;
+  p.parentView = parent;
   p->zoom_factor = 1.0f;
+  p->radius_logical = 0.0f;
+  p->closed = false;
+
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-  p->delegate = [[InlayWKDelegate alloc] init];
-  p->delegate.owner = p;
-  [cfg.userContentController addScriptMessageHandler:p->delegate name:@"inlay"];
+  [cfg.userContentController addScriptMessageHandler:p name:@"inlay"];
+  WKUserScript *bridge = [[WKUserScript alloc]
+      initWithSource:@"window.__inlayPostMessage=function(m){var s=typeof m==='string'?m:JSON.stringify(m);window.webkit.messageHandlers.inlay.postMessage(s);};"
+       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+    forMainFrameOnly:NO];
+  [cfg.userContentController addUserScript:bridge];
   if (@available(macOS 10.11, *)) {
     [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
   }
-  p->webview = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h) configuration:cfg];
-  p->webview.navigationDelegate = p->delegate;
-  p->webview.UIDelegate = p->delegate;
-  p->webview.wantsLayer = YES;
-  if (opts.transparent_background) [p->webview setValue:@NO forKey:@"drawsBackground"];
-  [p->parent addSubview:p->webview positioned:NSWindowBelow relativeTo:nil];
-  return p;
+  p.webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h) configuration:cfg];
+  p.webView.navigationDelegate = p;
+  p.webView.UIDelegate = p;
+  p.webView.wantsLayer = YES;
+  if (opts.transparent_background) [p.webView setValue:@NO forKey:@"drawsBackground"];
+  [parent addSubview:p.webView positioned:NSWindowBelow relativeTo:nil];
+  return (__bridge_retained void *)p;
 }
+
 void mac_destroy(void *b) {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p) return;
+  if (!b) return;
+  InlayMacPortal *p = (__bridge_transfer InlayMacPortal *)b;
   p->closed = true;
-  if (p->webview) {
-    [p->webview.configuration.userContentController removeScriptMessageHandlerForName:@"inlay"];
-    p->webview.navigationDelegate = nil;
-    p->webview.UIDelegate = nil;
-    [p->webview removeFromSuperview];
-    p->webview = nil;
+  if (p.webView) {
+    [p.webView.configuration.userContentController removeScriptMessageHandlerForName:@"inlay"];
+    p.webView.navigationDelegate = nil;
+    p.webView.UIDelegate = nil;
+    [p.webView stopLoading];
+    [p.webView removeFromSuperview];
+    p.webView = nil;
   }
-  if (p->delegate) {
-    p->delegate.owner = nullptr;
-    p->delegate = nil;
-  }
-  std::free(p);
 }
+
 bool mac_load_url(void *b, EtchStr s) {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || !p->webview || !s.chars || !s.length) return false;
-  NSString *ns = [[NSString alloc] initWithBytes:s.chars length:s.length encoding:NSUTF8StringEncoding];
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !s.chars || !s.length) return false;
+  NSString *ns = mac_text(s);
   NSURL *url = ns ? [NSURL URLWithString:ns] : nil;
   if (!url) return false;
-  [p->webview loadRequest:[NSURLRequest requestWithURL:url]];
+  [p.webView loadRequest:[NSURLRequest requestWithURL:url]];
   return true;
 }
+
 bool mac_load_html(void *b, EtchStr s) {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || !p->webview || !s.chars) return false;
-  NSString *ns = [[NSString alloc] initWithBytes:s.chars length:s.length encoding:NSUTF8StringEncoding];
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !s.chars) return false;
+  NSString *ns = mac_text(s);
   if (!ns) return false;
-  [p->webview loadHTMLString:ns baseURL:nil];
+  [p.webView loadHTMLString:ns baseURL:nil];
   return true;
 }
+
 bool mac_resize(void *, uint32_t, uint32_t) { return true; }
 uint32_t mac_poll(void *, InlayPortalDirtyRect *, uint32_t) { return 0u; }
 void mac_ack(void *, bool) {}
+
 void mac_bounds(void *b, EtchRect r, EtchRect clip) {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || !p->webview || !p->parent) return;
+  InlayMacPortal *p = mac_portal(b);
+  NSView *parent = p ? p.parentView : nil;
+  if (!p || !p.webView || !parent) return;
   const BOOL vis = (clip.w > 0.f && clip.h > 0.f && r.w > 0.f && r.h > 0.f);
-  p->webview.hidden = !vis;
+  p.webView.hidden = !vis;
   if (!vis) return;
-  const CGFloat ph = p->parent.bounds.size.height;
-  const CGFloat y = p->parent.isFlipped ? r.y : (ph - r.y - r.h);
-  p->webview.frame = NSMakeRect(r.x, y, r.w, r.h);
-  if (p->webview.layer) {
-    p->webview.layer.cornerRadius = p->radius_logical;
-    p->webview.layer.masksToBounds = (p->radius_logical > 0.f);
+  const CGFloat ph = parent.bounds.size.height;
+  const CGFloat y = parent.isFlipped ? r.y : (ph - r.y - r.h);
+  p.webView.frame = NSMakeRect(r.x, y, r.w, r.h);
+  if (p.webView.layer) {
+    p.webView.layer.cornerRadius = p->radius_logical;
+    p.webView.layer.masksToBounds = (p->radius_logical > 0.f);
   }
 }
+
 void mac_radius(void *b, float rad) {
-  auto *p = static_cast<MacPortal *>(b);
+  InlayMacPortal *p = mac_portal(b);
   if (p) p->radius_logical = (std::isfinite(rad) && rad > 0.f) ? rad : 0.f;
 }
+
 const InlayPortalBackendVTable mac_api = {
     mac_create, mac_destroy, mac_load_url, mac_load_html, mac_resize,
     mac_poll, nullptr, nullptr, nullptr, nullptr,
     nullptr, mac_bounds, mac_ack, mac_radius};
 } // namespace
 
+bool inlay_portal_macos_can_navigate(void *b, bool forward) noexcept {
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView) return false;
+  return forward ? p.webView.canGoForward : p.webView.canGoBack;
+}
+
 bool inlay_portal_macos_nav_action(void *b, int action) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || p->closed || !p->webview) return false;
-  if (action == 0) { [p->webview goBack]; return true; }
-  if (action == 1) { [p->webview goForward]; return true; }
-  if (action == 2) { [p->webview reload]; return true; }
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView) return false;
+  if (action == 0) return [p.webView goBack] != nil;
+  if (action == 1) return [p.webView goForward] != nil;
+  if (action == 2) return [p.webView reload] != nil;
   return false;
 }
-bool inlay_portal_macos_eval_script(void *b, EtchStr s) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || p->closed || !p->webview || !s.chars || !s.length) return false;
-  NSString *ns = [[NSString alloc] initWithBytes:s.chars length:s.length encoding:NSUTF8StringEncoding];
-  if (!ns) return false;
-  [p->webview evaluateJavaScript:ns completionHandler:nil];
+
+bool inlay_portal_macos_post_message(void *b, EtchStr msg) noexcept {
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !msg.chars || !msg.length) return false;
+  NSString *text = mac_text(msg);
+  if (!text) return false;
+  NSData *array = [NSJSONSerialization dataWithJSONObject:@[text] options:0 error:nullptr];
+  if (!array) return false;
+  NSString *argument = [[NSString alloc] initWithData:array encoding:NSUTF8StringEncoding];
+  NSString *script = [NSString stringWithFormat:
+      @"window.dispatchEvent(new MessageEvent('message',{data:JSON.parse(%@[0])}))", argument];
+  [p.webView evaluateJavaScript:script completionHandler:nil];
   return true;
 }
+
+bool inlay_portal_macos_eval_script(void *b, EtchStr s) noexcept {
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !s.chars || !s.length) return false;
+  NSString *ns = mac_text(s);
+  if (!ns) return false;
+  [p.webView evaluateJavaScript:ns completionHandler:nil];
+  return true;
+}
+
 bool inlay_portal_macos_add_init_script(void *b, EtchStr s) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || p->closed || !p->webview || !s.chars || !s.length) return false;
-  NSString *ns = [[NSString alloc] initWithBytes:s.chars length:s.length encoding:NSUTF8StringEncoding];
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !s.chars || !s.length) return false;
+  NSString *ns = mac_text(s);
   if (!ns) return false;
   WKUserScript *us = [[WKUserScript alloc] initWithSource:ns
                                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                          forMainFrameOnly:NO];
-  [p->webview.configuration.userContentController addUserScript:us];
+  [p.webView.configuration.userContentController addUserScript:us];
   return true;
 }
+
 bool inlay_portal_macos_set_zoom(void *b, float z) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || p->closed || !p->webview || !std::isfinite(z) || z <= 0.f) return false;
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView || !std::isfinite(z) || z <= 0.f) return false;
   p->zoom_factor = z;
   if (@available(macOS 11.0, *)) {
-    p->webview.pageZoom = z;
+    p.webView.pageZoom = z;
     return true;
   }
   return false;
 }
+
 bool inlay_portal_macos_open_devtools(void *b) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
-  if (!p || p->closed || !p->webview) return false;
+  InlayMacPortal *p = mac_portal(b);
+  if (!p || p->closed || !p.webView) return false;
   if (@available(macOS 13.3, *)) {
-    p->webview.inspectable = YES;
+    p.webView.inspectable = YES;
   }
-  [p->webview.configuration.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+  [p.webView.configuration.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
   return true;
 }
+
 void inlay_portal_macos_set_hooks(void *b, const InlayPortalHostHooks *hooks) noexcept {
-  auto *p = static_cast<MacPortal *>(b);
+  InlayMacPortal *p = mac_portal(b);
   if (p) p->hooks = hooks ? *hooks : InlayPortalHostHooks{};
 }
+
 extern "C" INLAY_API const InlayPortalBackendVTable *inlay_portal_macos_backend(void) {
   return &mac_api;
 }
 #else
 struct InlayPortalHostHooks;
+bool inlay_portal_macos_can_navigate(void *, bool) noexcept { return false; }
 bool inlay_portal_macos_nav_action(void *, int) noexcept { return false; }
+bool inlay_portal_macos_post_message(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_macos_eval_script(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_macos_add_init_script(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_macos_set_zoom(void *, float) noexcept { return false; }

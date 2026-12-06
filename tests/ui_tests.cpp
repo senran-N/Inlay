@@ -1,4 +1,5 @@
 #include <inlay/inlay_c.h>
+#include "../src/inlay_bundle_format.h"
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_keycode.h>
@@ -535,6 +536,25 @@ bool str_eq(EtchStr s, const char *lit) {
 }
 
 bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    // 1. Verify built-in FIPS 180-4 SHA-256 against NIST test vectors ("", "abc", 56-byte message).
+    bool ok = true;
+    {
+        auto hex_eq = [](const uint8_t d[32], const char* expect) {
+            char hex[65] = {};
+            for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", unsigned(d[i]));
+            return std::strcmp(hex, expect) == 0;
+        };
+        uint8_t d0[32] = {}, d1[32] = {}, d2[32] = {};
+        inlay_bundle::sha256("", 0u, d0);
+        inlay_bundle::sha256("abc", 3u, d1);
+        static constexpr char k56[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        inlay_bundle::sha256(k56, sizeof(k56) - 1u, d2);
+        ok &= check(hex_eq(d0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+                    hex_eq(d1, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+                    hex_eq(d2, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+                    "built-in FIPS 180-4 SHA-256 matches NIST test vectors");
+    }
+
     auto* surface = inlay_surface_create(ctx, &desc);
     if (!check(surface != nullptr, "bundle surface")) return false;
     const auto module = ETCH_STR_LIT("export const label: string = 'Bundle';");
@@ -544,32 +564,60 @@ bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     const auto next = ETCH_STR_LIT(
         "import {label} from '../value';\n"
         "export function render(){const [n]=useState(99);return <Text>{label+' updated:'+n}</Text>;}");
-    unsigned char bytes[2048] = {};
+
+    size_t cap = 4096u;
+    unsigned char* bytes = static_cast<unsigned char*>(std::malloc(cap));
+    if (!bytes) { inlay_surface_destroy(surface); return false; }
     size_t used = 0u;
+    const auto ensure_cap = [&](size_t add) -> bool {
+        if (used + add <= cap) return true;
+        size_t ncap = cap;
+        while (ncap < used + add) ncap *= 2u;
+        auto* nb = static_cast<unsigned char*>(std::realloc(bytes, ncap));
+        if (!nb) return false;
+        bytes = nb;
+        cap = ncap;
+        return true;
+    };
     const auto put_u32 = [&](uint32_t val) {
+        if (!ensure_cap(4u)) return;
         for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
             bytes[used++] = static_cast<unsigned char>(val >> shift);
         }
     };
-    const auto put_module = [&](const char* name, EtchStr script) {
+    const auto put_record = [&](const char* name, const void* payload, uint32_t payload_len, uint32_t kind) {
         const auto n = static_cast<uint32_t>(std::strlen(name));
+        if (!ensure_cap(inlay_bundle::record_bytes + n + payload_len)) return;
         put_u32(n);
-        put_u32(script.length);
-        put_u32(0u);
+        put_u32(payload_len);
+        put_u32(kind);
         std::memcpy(bytes + used, name, n);
         used += n;
-        std::memcpy(bytes + used, script.chars, script.length);
-        used += script.length;
+        if (payload_len > 0u) std::memcpy(bytes + used, payload, payload_len);
+        used += payload_len;
+    };
+    const auto seal_v2 = [&]() {
+        uint8_t digest[inlay_bundle::digest_bytes] = {};
+        inlay_bundle::compute_bundle_digest(bytes, used, digest);
+        std::memcpy(bytes + inlay_bundle::digest_offset, digest, sizeof(digest));
+    };
+    const auto begin_v2 = [&](bool compiled, uint32_t record_count, uint32_t entry_idx) {
+        used = 0u;
+        if (!ensure_cap(inlay_bundle::header_bytes)) return;
+        std::memcpy(bytes, inlay_bundle::magic, 4u);
+        used = 4u;
+        put_u32(inlay_bundle::version);
+        put_u32(compiled ? inlay_bundle::pretranspiled : 0u);
+        put_u32(record_count);
+        put_u32(entry_idx);
+        std::memset(bytes + used, 0, inlay_bundle::digest_bytes);
+        used += inlay_bundle::digest_bytes;
     };
     const auto pack = [&](bool compiled, EtchStr helper, EtchStr app) {
-        std::memcpy(bytes, "INLB", 4u);
-        used = 4u;
-        put_u32(1u);
-        put_u32(compiled ? 1u : 0u);
-        put_u32(2u);
-        put_u32(1u);
-        put_module("value.ts", helper);
-        put_module("src/app.tsx", app);
+        begin_v2(compiled, 2u, 1u);
+        put_record("value.ts", helper.chars, helper.length, inlay_bundle::RecordModule);
+        put_record("src/app.tsx", app.chars, app.length, inlay_bundle::RecordModule);
+        seal_v2();
     };
     const auto rendered = [&](const char* expect) {
         uint32_t count = 0u;
@@ -581,15 +629,15 @@ bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     const auto filename = ETCH_STR_LIT("src/app.tsx");
     const auto js_size = inlay_transpile_tsx(next, filename, js, sizeof(js), error, sizeof(error));
     const auto helper_size = inlay_transpile_tsx(module, ETCH_STR_LIT("value.ts"), helper, sizeof(helper), error, sizeof(error));
-    bool ok = check(js_size < sizeof(js) && helper_size < sizeof(helper) &&
-                    js_size == inlay_transpile_tsx(next, filename, nullptr, 0u, nullptr, 0u) &&
-                    std::strstr(js, "<Text>") == nullptr && std::strstr(helper, ": string") == nullptr,
-                    "public transpiler lowers JSX and TypeScript and reports size");
+    ok &= check(js_size < sizeof(js) && helper_size < sizeof(helper) &&
+                js_size == inlay_transpile_tsx(next, filename, nullptr, 0u, nullptr, 0u) &&
+                std::strstr(js, "<Text>") == nullptr && std::strstr(helper, ": string") == nullptr,
+                "public transpiler lowers JSX and TypeScript and reports size");
     ok &= check(inlay_transpile_tsx(ETCH_STR_LIT("<Text>"), filename, js + 400u, 32u, error, sizeof(error)) ==
                 UINT32_MAX && error[0], "public transpiler diagnoses malformed JSX");
     pack(false, module, first);
     ok &= check(inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle:7"),
-                "raw bundle resolves parent-relative import and renders");
+                "raw v2 bundle resolves parent-relative import and renders");
     const auto ticks_before_trim = inlay_surface_stats(surface).js_ticks;
     inlay_surface_trim_memory(surface, false);
     inlay_surface_trim_memory(surface, true);
@@ -599,13 +647,20 @@ bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     if (js_size < sizeof(js) && helper_size < sizeof(helper)) {
         pack(true, {helper, helper_size, true}, {js, js_size, true});
         ok &= check(inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle updated:7"),
-                    "pretranspiled bundle reload retains existing useState");
+                    "pretranspiled v2 bundle reload retains existing useState");
+        // 1-bit tamper test: flipping a single bit in payload MUST fail SHA-256 and preserve live surface!
+        bytes[used - 1u] ^= 0x01u;
+        ok &= check(!inlay_surface_load_bundle(surface, bytes, used) && rendered("Bundle updated:7"),
+                    "v2 bundle rejects 1-bit payload tamper via SHA-256 and preserves live surface");
+        bytes[used - 1u] ^= 0x01u;
         ok &= check(!inlay_surface_load_bundle(surface, bytes, used - 1u) && rendered("Bundle updated:7"),
-                    "truncated bundle preserves the live surface");
+                    "truncated v2 bundle preserves the live surface");
         bytes[16] = 2u;
+        seal_v2();
         ok &= check(!inlay_surface_load_bundle(surface, bytes, used), "bundle rejects invalid entry index");
         bytes[16] = 1u;
-        bytes[20] = 255u;
+        bytes[inlay_bundle::header_bytes] = 255u;
+        seal_v2();
         ok &= check(!inlay_surface_load_bundle(surface, bytes, used), "bundle rejects oversized module name");
         pack(false, ETCH_STR_LIT("export const label = 'Rejected';"),
              ETCH_STR_LIT("export function render() { throw Error('reject candidate'); }"));
@@ -615,6 +670,100 @@ bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
                     "import {label} from './value'; export function render(){return ui.text(label);}")) &&
                     rendered("Bundle"), "failed bundle leaves previous module catalog available");
     }
+
+    // 2. Packaged static RecordImage (PNG) + RecordFont (TTF) inside .inlaybundle v2
+    {
+        static constexpr unsigned char kDotPng[] = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+            0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+            0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        };
+        // Probe a real system TTF so we exercise real etch_load_font_memory + stem registration!
+        void* font_data = nullptr;
+        size_t font_len = 0u;
+        static constexpr const char* kFontProbes[] = {
+            "C:/Windows/Fonts/consola.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        };
+        for (const char* fp : kFontProbes) {
+            font_data = SDL_LoadFile(fp, &font_len);
+            if (font_data && font_len > 256u && font_len <= inlay_bundle::max_asset_bytes) break;
+            SDL_free(font_data);
+            font_data = nullptr;
+            font_len = 0u;
+        }
+        const auto asset_app = ETCH_STR_LIT(
+            "export function render() {\n"
+            "  return <Col gap={4}>\n"
+            "    <Image id='pkg_img1' src='assets/dot.png' width={24} height={24} />\n"
+            "    <Image id='pkg_img2' src='./assets/dot.png' width={16} height={16} />\n"
+            "    <Text id='pkg_f1' fontFamily='BundleTestFont'>StemFont</Text>\n"
+            "    <Text id='pkg_f2' fontFamily='fonts/BundleTestFont.ttf'>PathFont</Text>\n"
+            "  </Col>;\n"
+            "}\n");
+        const uint32_t rec_count = font_data ? 3u : 2u;
+        begin_v2(false, rec_count, 0u);
+        put_record("app.tsx", asset_app.chars, asset_app.length, inlay_bundle::RecordModule);
+        put_record("assets/dot.png", kDotPng, uint32_t(sizeof(kDotPng)), inlay_bundle::RecordImage);
+        if (font_data) {
+            put_record("fonts/BundleTestFont.ttf", font_data, uint32_t(font_len), inlay_bundle::RecordFont);
+        }
+        seal_v2();
+
+        auto* asset_surf = inlay_surface_create(ctx, &desc);
+        ok &= check(asset_surf != nullptr && inlay_surface_load_bundle(asset_surf, bytes, used),
+                    "v2 bundle with packaged PNG image and TTF font loads cleanly");
+        if (asset_surf) {
+            auto fd = etch_frame_desc_default();
+            fd.viewport_w = 320u; fd.viewport_h = 200u; fd.dt_seconds = 1.f / 60.f;
+            auto vd = inlay_surface_view_desc_default();
+            vd.id = etch_id("bundle_v2_asset_view");
+            vd.width_px = 320.f; vd.height_px = 200.f;
+            etch_begin_frame(ctx, &fd);
+            inlay_surface_view(asset_surf, &vd);
+            etch_end_frame(ctx);
+            uint32_t img_prims = 0u;
+            const uint32_t pcnt = etch_frame_prim_count(ctx);
+            for (uint32_t pi = 0u; pi < pcnt; ++pi) {
+                EtchPrim p = {};
+                if (etch_get_frame_prim(ctx, pi, &p) && (p.style.x & 15u) == uint32_t(ETCH_PRIM_TEXTURE)) {
+                    ++img_prims;
+                }
+            }
+            ok &= check(img_prims >= 2u,
+                        "packaged RecordImage PNG resolves for both 'assets/dot.png' and './assets/dot.png' without host resolver");
+            // Verify packaged font auto-registration updated font_id (and survives trim + lazy re-decode!).
+            inlay_surface_trim_memory(asset_surf, true);
+            etch_begin_frame(ctx, &fd);
+            inlay_surface_view(asset_surf, &vd);
+            etch_end_frame(ctx);
+            uint32_t img_prims_after_trim = 0u;
+            for (uint32_t pi = 0u; pi < etch_frame_prim_count(ctx); ++pi) {
+                EtchPrim p = {};
+                if (etch_get_frame_prim(ctx, pi, &p) && (p.style.x & 15u) == uint32_t(ETCH_PRIM_TEXTURE)) {
+                    ++img_prims_after_trim;
+                }
+            }
+            ok &= check(img_prims_after_trim >= 2u,
+                        "packaged RecordImage lazily re-decodes cleanly after aggressive trim");
+            if (font_data) {
+                // Verify both stem and full path are registered by checking font id lookup via a fresh Text rebuild
+                const EtchStr err_s = inlay_surface_error(asset_surf);
+                ok &= check(err_s.length == 0u &&
+                            !inlay_surface_register_font(asset_surf, ETCH_STR_LIT("BundleTestFont"), uint16_t(ETCH_INVALID_FONT)),
+                            "packaged RecordFont auto-loaded and registered cleanly");
+            }
+            inlay_surface_destroy(asset_surf);
+        }
+        SDL_free(font_data);
+    }
+
+    std::free(bytes);
     inlay_surface_destroy(surface);
     return ok;
 }

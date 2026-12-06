@@ -126,6 +126,11 @@ void *ios_create(void *user, uint32_t width, uint32_t height) {
   WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
   config.allowsInlineMediaPlayback = opts.allows_inline_media_playback;
   [config.userContentController addScriptMessageHandler:p name:@"inlay"];
+  WKUserScript *bridge = [[WKUserScript alloc]
+      initWithSource:@"window.__inlayPostMessage=function(m){var s=typeof m==='string'?m:JSON.stringify(m);window.webkit.messageHandlers.inlay.postMessage(s);};"
+       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+    forMainFrameOnly:NO];
+  [config.userContentController addUserScript:bridge];
   p.clipView = [[UIView alloc] initWithFrame:CGRectZero];
   p.clipView.clipsToBounds = YES;
   p.clipView.hidden = YES;

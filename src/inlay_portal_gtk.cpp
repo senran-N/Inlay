@@ -27,6 +27,40 @@ struct GtkPortal {
 };
 
 namespace {
+constexpr char kGtkBridgeInitScript[] =
+    "window.__inlayPostMessage=function(m){"
+    "var s=typeof m==='string'?m:JSON.stringify(m);"
+    "window.webkit.messageHandlers.inlay.postMessage(s);};";
+
+gboolean on_decide_policy(WebKitWebView *, WebKitPolicyDecision *decision,
+                          WebKitPolicyDecisionType type, gpointer ud) {
+  auto *p = static_cast<GtkPortal *>(ud);
+  if (!p || p->closed || !p->hooks.on_nav_check) return FALSE;
+  if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+      type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+    return FALSE;
+  }
+  auto *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+  WebKitNavigationAction *action = nav_dec ? webkit_navigation_policy_decision_get_navigation_action(nav_dec) : nullptr;
+  WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : nullptr;
+  const char *uri = req ? webkit_uri_request_get_uri(req) : nullptr;
+  const EtchStr s = {uri ? uri : "", uri ? static_cast<uint32_t>(std::strlen(uri)) : 0u, false};
+  const bool is_new = (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION);
+  const InlayPortalNavDecision d = p->hooks.on_nav_check(p->hooks.ctx, s, is_new);
+  if (d == INLAY_PORTAL_NAV_ALLOW) webkit_policy_decision_use(decision);
+  else webkit_policy_decision_ignore(decision);
+  return TRUE;
+}
+
+void on_script_message(WebKitUserContentManager *, JSCValue *val, gpointer ud) {
+  auto *p = static_cast<GtkPortal *>(ud);
+  if (!p || p->closed || !p->hooks.on_web_message || !val) return;
+  char *text = jsc_value_is_string(val) ? jsc_value_to_string(val) : jsc_value_to_json(val, 0u);
+  if (!text) return;
+  p->hooks.on_web_message(p->hooks.ctx, {text, static_cast<uint32_t>(std::strlen(text)), false});
+  g_free(text);
+}
+
 void on_load_changed(WebKitWebView *view, WebKitLoadEvent ev, gpointer ud) {
   auto *p = static_cast<GtkPortal *>(ud);
   if (!p || p->closed) return;
@@ -68,8 +102,19 @@ void *gtk_create(void *ud, uint32_t w, uint32_t h) {
   p->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
   if (!p->webview) { std::free(p); return nullptr; }
   gtk_widget_set_size_request(GTK_WIDGET(p->webview), static_cast<int>(w), static_cast<int>(h));
+  g_signal_connect(p->webview, "decide-policy", G_CALLBACK(on_decide_policy), p);
   g_signal_connect(p->webview, "load-changed", G_CALLBACK(on_load_changed), p);
   g_signal_connect(p->webview, "permission-request", G_CALLBACK(on_permission_request), p);
+  if (WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(p->webview)) {
+    webkit_user_content_manager_register_script_message_handler(ucm, "inlay", nullptr);
+    g_signal_connect(ucm, "script-message-received::inlay", G_CALLBACK(on_script_message), p);
+    if (WebKitUserScript *bridge = webkit_user_script_new(
+            kGtkBridgeInitScript, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr)) {
+      webkit_user_content_manager_add_script(ucm, bridge);
+      webkit_user_script_unref(bridge);
+    }
+  }
   if (GTK_IS_FIXED(p->parent)) {
     gtk_fixed_put(GTK_FIXED(p->parent), GTK_WIDGET(p->webview), 0, 0);
   }
@@ -80,6 +125,10 @@ void gtk_destroy(void *b) {
   if (!p) return;
   p->closed = true;
   if (p->webview) {
+    if (WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(p->webview)) {
+      g_signal_handlers_disconnect_by_data(ucm, p);
+      webkit_user_content_manager_unregister_script_message_handler(ucm, "inlay", nullptr);
+    }
     g_signal_handlers_disconnect_by_data(p->webview, p);
     if (p->parent && GTK_IS_FIXED(p->parent)) {
       gtk_fixed_remove(GTK_FIXED(p->parent), GTK_WIDGET(p->webview));
@@ -127,6 +176,12 @@ const InlayPortalBackendVTable gtk_api = {
     nullptr, gtk_bounds, gtk_ack, nullptr};
 } // namespace
 
+bool inlay_portal_gtk_can_navigate(void *b, bool forward) noexcept {
+  auto *p = static_cast<GtkPortal *>(b);
+  if (!p || p->closed || !p->webview) return false;
+  return forward ? (webkit_web_view_can_go_forward(p->webview) != FALSE)
+                 : (webkit_web_view_can_go_back(p->webview) != FALSE);
+}
 bool inlay_portal_gtk_nav_action(void *b, int action) noexcept {
   auto *p = static_cast<GtkPortal *>(b);
   if (!p || p->closed || !p->webview) return false;
@@ -134,6 +189,48 @@ bool inlay_portal_gtk_nav_action(void *b, int action) noexcept {
   if (action == 1) { webkit_web_view_go_forward(p->webview); return true; }
   if (action == 2) { webkit_web_view_reload(p->webview); return true; }
   return false;
+}
+bool inlay_portal_gtk_post_message(void *b, EtchStr msg) noexcept {
+  auto *p = static_cast<GtkPortal *>(b);
+  if (!p || p->closed || !p->webview || !msg.chars || !msg.length) return false;
+  static constexpr char kPrefix[] = "window.dispatchEvent(new MessageEvent('message',{data:JSON.parse(\"";
+  static constexpr char kSuffix[] = "\")}));";
+  const size_t cap = (sizeof(kPrefix) - 1u) + size_t(msg.length) * 6u + (sizeof(kSuffix) - 1u) + 1u;
+  char *buf = static_cast<char *>(std::malloc(cap));
+  if (!buf) return false;
+  size_t pos = 0u;
+  std::memcpy(buf + pos, kPrefix, sizeof(kPrefix) - 1u);
+  pos += sizeof(kPrefix) - 1u;
+  static constexpr char kHex[] = "0123456789abcdef";
+  for (uint32_t i = 0u; i < msg.length; ++i) {
+    const unsigned char c = static_cast<unsigned char>(msg.chars[i]);
+    if (c == '"' || c == '\\') { buf[pos++] = '\\'; buf[pos++] = static_cast<char>(c); }
+    else if (c == '\b') { buf[pos++] = '\\'; buf[pos++] = 'b'; }
+    else if (c == '\f') { buf[pos++] = '\\'; buf[pos++] = 'f'; }
+    else if (c == '\n') { buf[pos++] = '\\'; buf[pos++] = 'n'; }
+    else if (c == '\r') { buf[pos++] = '\\'; buf[pos++] = 'r'; }
+    else if (c == '\t') { buf[pos++] = '\\'; buf[pos++] = 't'; }
+    else if (c < 0x20u) {
+      buf[pos++] = '\\'; buf[pos++] = 'u'; buf[pos++] = '0'; buf[pos++] = '0';
+      buf[pos++] = kHex[(c >> 4u) & 0xFu]; buf[pos++] = kHex[c & 0xFu];
+    } else if (c == 0xE2u && i + 2u < msg.length &&
+               static_cast<unsigned char>(msg.chars[i + 1u]) == 0x80u &&
+               (static_cast<unsigned char>(msg.chars[i + 2u]) == 0xA8u ||
+                static_cast<unsigned char>(msg.chars[i + 2u]) == 0xA9u)) {
+      buf[pos++] = '\\'; buf[pos++] = 'u'; buf[pos++] = '2'; buf[pos++] = '0'; buf[pos++] = '2';
+      buf[pos++] = (static_cast<unsigned char>(msg.chars[i + 2u]) == 0xA8u) ? '8' : '9';
+      i += 2u;
+    } else {
+      buf[pos++] = static_cast<char>(c);
+    }
+  }
+  std::memcpy(buf + pos, kSuffix, sizeof(kSuffix) - 1u);
+  pos += sizeof(kSuffix) - 1u;
+  buf[pos] = '\0';
+  webkit_web_view_evaluate_javascript(p->webview, buf, static_cast<gssize>(pos),
+                                      nullptr, nullptr, nullptr, nullptr, nullptr);
+  std::free(buf);
+  return true;
 }
 bool inlay_portal_gtk_eval_script(void *b, EtchStr s) noexcept {
   auto *p = static_cast<GtkPortal *>(b);
@@ -179,7 +276,9 @@ extern "C" INLAY_API const InlayPortalBackendVTable *inlay_portal_gtk_backend(vo
 }
 #else
 struct InlayPortalHostHooks;
+bool inlay_portal_gtk_can_navigate(void *, bool) noexcept { return false; }
 bool inlay_portal_gtk_nav_action(void *, int) noexcept { return false; }
+bool inlay_portal_gtk_post_message(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_gtk_eval_script(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_gtk_add_init_script(void *, EtchStr) noexcept { return false; }
 bool inlay_portal_gtk_set_zoom(void *, float) noexcept { return false; }

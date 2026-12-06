@@ -8,6 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Add `InlayI18n` localization catalog (`inlay_i18n_*`, `inlay_surface_load_locale_json`, `inlay_surface_set_locale`, `inlay_surface_set_ui_strings`), table-driven CLDR cardinal plurals (including Romance `many` at 1,000,000 and South Slavic fractional rules), OS number/date formatters, first-class `.json` ES module imports with ambient `.inlay/inlay-json.d.ts` declarations, logical CSS utilities (`ps-*`/`pe-*`/`ms-*`/`me-*`/`start-*`/`end-*`), custom `fontFamily` registration (`inlay_surface_register_font`, `inlay_surface_load_font_file`), and `aria-*` / `role` / `lang` accessibility props.
+- Add `.inlaybundle` v2 (`"INLY"`, 52-byte header) with built-in zero-dependency FIPS 180-4 SHA-256 integrity verification, packaged static `RecordImage` assets (lazy GPU decode fallback for `<Image src>`), and packaged `RecordFont` assets (auto-loaded via `etch_load_font_memory` and registered by relative path and filename stem).
+- Inject uniform `window.__inlayPostMessage` bridge across all five native Portal backends (WebView2, macOS WKWebView, iOS WKWebView, Linux WebKitGTK, and Android WebView), and wire disk-backed `localStorage`, file-based image loading, and debug-only `INLAY_DEV_SERVER_URL` HTTP bundle pulling (`/app.inlaybundle` + `/health`) in `platforms/shared/mobile_host.cpp`.
+
+### Changed
+
+- Redesign TSX rendering around lazy top-down VNode resolution (`<Ctx.Provider>` JSX children, `<ErrorBoundary>` JSX children, true descendant-skipping `memo`, post-layout `useEffect`, and HMR-preserving `useReducer`).
+- Harden JS runtime with non-fatal runtime error isolation, WHATWG timer argument forwarding and negative/undefined delay clamping, OS CSPRNG `crypto.randomUUID` / `crypto.getRandomValues`, expanded TypeScript stripping, and host `localStorage` key enumeration.
+- Upgrade `<Modal>`/`<Popover>` focus trapping and responsive widths, dynamic-pool `<Form>` validation (email/number/url/UTF-8 NFA `pattern`) with uncontrolled defaults, searchable `<Combobox>` filtering, persistent-hue `<ColorPicker>` with editable hex and keyboard navigation, `<NavigationStack>` safe-area deduplication and RTL swipe support, and clickable `<Swipeable>` action trays with symmetric scroll-axis lockout.
+- Stage `INLAY_IOS_APP_BUNDLE_FILE` as `app.inlaybundle` in `platforms/ios/CMakeLists.txt` and disable cleartext traffic in release Android builds (`src/main/AndroidManifest.xml`), allowing cleartext only in `src/debug/AndroidManifest.xml`.
+
+### Fixed
+
+- Preserve hoisted host VNode immutability during `__inlay_resolve`, defer post-layout `useEffect` flushes during pre-layout `inlay_surface_dispatch`, isolate throwing effects/cleanups and due timers so sibling effects and timers are never stranded or starved, and remove the non-CSPRNG SplitMix64 fallback from `crypto.randomUUID`.
+- Canonicalize project root and candidate paths (`GetFinalPathNameByHandleW` / `realpath`) in `inlay-dev`'s image path-traversal guard to block symlink/junction escapes, make `inlay_surface_load_locale_json` transactional across host and live catalogs, preserve BCP-47 private-use tags like `en-x-a`, and preserve class methods named `abstract()`.
+- Re-lookup `UncontrolledControlSlot` and `SelectStateSlot` safely across custom `<SelectTrigger>`/`<Option>` child draws, prevent exiting `<Select>` option rows and stale focused rows from clobbering clicks or keyboard-highlighted selection, rebuild `<Combobox>` filtered options before evaluating same-frame Enter submission, decode full UTF-8 codepoints in the Form NFA pattern matcher, honor local `dir="ltr"` subtrees on `<NavigationStack>`, and require symmetric horizontal capture threshold on `<Swipeable>`.
+- Close Linux WebKitGTK `"decide-policy"` origin-allowlist bypass and add `"inlay"` script messaging + navigation/postMessage parity on macOS (`-fobjc-arc`) and GTK, prevent non-mock `inlay_portal_post_message` loopback, and scale Android Portal bounds/corner radius by display density while allowing synchronous main-frame POST navigation when approved.
+
+### Removed
+
+- Remove legacy non-core GenUI, DTCG token, streaming, and SVG/MathML export APIs under the 0.x preview architecture policy, enforced by `cmake/check_repo_guardrails.cmake`.
+
 ## [0.1.2] - 2026-12-06
 
 Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).

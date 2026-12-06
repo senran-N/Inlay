@@ -5690,6 +5690,7 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     inlay_i18n_destroy(storage->i18n);
     inlay_i18n_destroy(storage->host_i18n);
     SDL_free(storage->registered_fonts);
+    inlay_ui_free_bundle_assets(s->etch, storage->bundle_assets);
     SDL_free(storage);
 }
 
@@ -5711,6 +5712,7 @@ INLAY_API void inlay_surface_trim_memory(InlaySurface* s, bool aggressive) {
         storage->memo_cache_cap = 0u;
         inlay_ui_free_content_widget_caches(s);
         inlay_ui_free_svg_icon_cache(s);
+        inlay_ui_trim_bundle_textures(s);
         SDL_free(s->jsx_buf);
         s->jsx_buf = nullptr;
         s->jsx_cap = 0u;
