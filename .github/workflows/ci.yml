@@ -59,16 +59,21 @@ jobs:
       - name: Install SDL3 and HarfBuzz via vcpkg
         shell: pwsh
         run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3 harfbuzz `
+            --vcpkg-root "$env:VCPKG_INSTALLATION_ROOT" `
             --triplet x64-windows `
             --x-install-root=C:\vcpkg_installed
 
       - name: Configure (Release)
         shell: pwsh
         run: |
+          $vcpkgRoot = ($env:VCPKG_INSTALLATION_ROOT -replace '\\', '/')
           cmake -S Inlay -B build-inlay -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_PREFIX_PATH="C:/vcpkg_installed/x64-windows" `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_INSTALLED_DIR="C:/vcpkg_installed" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DINLAY_BUILD_TESTS=ON `
             -DINLAY_BUILD_EXAMPLES=ON `
             -DINLAY_BUILD_TOOLS=ON `
@@ -114,7 +119,7 @@ jobs:
             fonts-dejavu-core fonts-noto-core \
             libvulkan-dev mesa-vulkan-drivers vulkan-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
-            libxi-dev libxfixes-dev libxss-dev libwayland-dev \
+            libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
             libxkbcommon-dev libdbus-1-dev libudev-dev \
             libasound2-dev libpulse-dev libdrm-dev libgbm-dev
 
@@ -161,8 +166,8 @@ jobs:
         run: ctest --test-dir build-inlay --output-on-failure
 
   macos:
-    name: macOS 14 (Apple Silicon + WKWebView Portal + Metal)
-    runs-on: macos-14
+    name: macOS 15 (Apple Silicon + WKWebView Portal + Metal)
+    runs-on: macos-15
     steps:
       - name: Checkout Inlay
         uses: actions/checkout@v4
@@ -202,7 +207,7 @@ jobs:
 
   ios:
     name: Apple iOS Simulator (arm64, Metal, WKWebView Portal)
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       SDL_RELEASE: release-3.4.22
       HB_RELEASE: "10.4.0"
@@ -227,7 +232,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ios-sim-deps
-          key: ios-sim-arm64-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v1
+          key: ios-sim-arm64-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v2
 
       - name: Build SDL3 & HarfBuzz for iOS Simulator (arm64)
         if: steps.cache-ios-deps.outputs.cache-hit != 'true'
@@ -249,6 +254,7 @@ jobs:
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
             -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
           cmake --build "${{ runner.temp }}/hb-ios" --parallel
@@ -305,7 +311,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/android-deps-${{ matrix.abi }}
-          key: android-${{ matrix.abi }}-r29-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v1
+          key: android-${{ matrix.abi }}-r29-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v2
 
       - name: Build SDL3 & HarfBuzz for Android (${{ matrix.abi }})
         if: steps.cache-android-deps.outputs.cache-hit != 'true'
@@ -325,6 +331,7 @@ jobs:
           cmake -S "${{ runner.temp }}/hb-src" -B "${{ runner.temp }}/hb-build" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" -DANDROID_ABI="${{ matrix.abi }}" \
             -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
             -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
           cmake --build "${{ runner.temp }}/hb-build" --parallel
