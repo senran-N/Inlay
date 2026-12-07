@@ -51,12 +51,14 @@ jobs:
           arch: x64
 
       - name: Cache vcpkg packages
+        id: cache-vcpkg
         uses: actions/cache@v4
         with:
           path: C:\vcpkg_installed
           key: vcpkg-win-x64-sdl3-harfbuzz-v1
 
       - name: Install SDL3 and HarfBuzz via vcpkg
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT

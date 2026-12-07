@@ -1029,8 +1029,9 @@ function onCommand(n,s){s.command=n;}
         auto* live = static_cast<InlaySurface*>(user);
         const auto action = [](InlaySurface*, EtchStr, void*) {};
         const auto policy = inlay_action_policy_default();
-        const bool changed = inlay_surface_bind_action(live, ETCH_STR_LIT("during-get"), action, nullptr) |
-            inlay_surface_set_action_policy(live, ETCH_STR_LIT("report"), &policy);
+        const bool bind_changed = inlay_surface_bind_action(live, ETCH_STR_LIT("during-get"), action, nullptr);
+        const bool policy_changed = inlay_surface_set_action_policy(live, ETCH_STR_LIT("report"), &policy);
+        const bool changed = bind_changed || policy_changed;
         if (cap == 0u) return false;
         out[0] = changed ? '1' : '0';
         *length = 1u;
