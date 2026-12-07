@@ -14,12 +14,6 @@ bool inlay_jsx_transpile(const char* src, size_t src_len,
                          char** io_buf, size_t* io_cap, size_t* out_len,
                          char* err_buf, size_t err_cap);
 
-// Reusable host row/tree model internals (src/inlay_model.cpp, available with or without script engine).
-bool inlay_ui_model_read(const InlayModel* model, uint32_t index, InlayModelRow* out_row) noexcept;
-bool inlay_ui_model_replay_scroll_delta(const InlayModel* model, uint64_t since_rev,
-                                        uint32_t first_visible, int64_t* out_row_delta) noexcept;
-void inlay_ui_model_bind_context_if_unset(InlayModel* model, EtchContext* ctx) noexcept;
-
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include <SDL3/SDL_timer.h>
 #include <quickjs.h>
@@ -1248,6 +1242,7 @@ struct DiffViewCacheEntry {
     uint8_t mode;
     bool collapse_unchanged;
     bool word_diff;
+    bool dark;
     uint32_t context_lines;
     EtchTextBuffer* left_buf;
     EtchTextBuffer* right_buf;
@@ -2512,9 +2507,9 @@ inline void inlay_ui_init_cold_visual(ColdVisualStyle& c) noexcept {
     c.ga_opacity = 1.f;
     c.ga_scale = 1.f;
     c.fw_border_width = 1.f;
-    c.fw_ring_width = 2.f;
-    c.focus_ring_width = 2.f;
-    c.static_ring_width = 2.f;
+    c.fw_ring_width = -1.f;
+    c.focus_ring_width = -1.f;
+    c.static_ring_width = -1.f;
     c.transform = {0.f, 0.f, 1.f, 1.f, 0.f};
     c.svg_vb[0] = 0.f; c.svg_vb[1] = 0.f; c.svg_vb[2] = 24.f; c.svg_vb[3] = 24.f;
     c.svg_stroke_width = 2.f;
@@ -2710,7 +2705,7 @@ inline bool inlay_ui_resolve_image(InlaySurface* s, EtchStr alt, EtchStr src, In
 
 template <typename SlotT>
 inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t& cap,
-                                          uint32_t init_cap, uint32_t hard_cap,
+                                          uint32_t init_cap, uint32_t soft_cap, uint32_t hard_cap,
                                           uint32_t element_id, uint64_t frame_counter,
                                           bool* out_created = nullptr) noexcept {
     for (uint32_t i = 0u; i < count; ++i) {
@@ -2720,7 +2715,8 @@ inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t
             return i;
         }
     }
-    if (inlay_grow_pod(arr, cap, count + 1u, init_cap, hard_cap)) {
+    const uint32_t eff_hard = hard_cap >= soft_cap ? hard_cap : soft_cap;
+    if (count < soft_cap && inlay_grow_pod(arr, cap, count + 1u, init_cap, eff_hard)) {
         const uint32_t idx = count++;
         arr[idx] = {};
         arr[idx].element_id = element_id;
@@ -2728,19 +2724,30 @@ inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t
         if (out_created) *out_created = true;
         return idx;
     }
-    if (count == 0u) {
-        if (out_created) *out_created = false;
-        return INLAY_UI_NONE;
+    uint32_t victim = INLAY_UI_NONE;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (arr[i].last_used_frame < frame_counter &&
+            (victim == INLAY_UI_NONE || arr[i].last_used_frame < arr[victim].last_used_frame)) {
+            victim = i;
+        }
     }
-    uint32_t victim = 0u;
-    for (uint32_t i = 1u; i < count; ++i) {
-        if (arr[i].last_used_frame < arr[victim].last_used_frame) victim = i;
+    if (victim != INLAY_UI_NONE) {
+        arr[victim] = {};
+        arr[victim].element_id = element_id;
+        arr[victim].last_used_frame = frame_counter;
+        if (out_created) *out_created = true;
+        return victim;
     }
-    arr[victim] = {};
-    arr[victim].element_id = element_id;
-    arr[victim].last_used_frame = frame_counter;
-    if (out_created) *out_created = true;
-    return victim;
+    if (inlay_grow_pod(arr, cap, count + 1u, init_cap, eff_hard)) {
+        const uint32_t idx = count++;
+        arr[idx] = {};
+        arr[idx].element_id = element_id;
+        arr[idx].last_used_frame = frame_counter;
+        if (out_created) *out_created = true;
+        return idx;
+    }
+    if (out_created) *out_created = false;
+    return INLAY_UI_NONE;
 }
 
 // Core widget rendering, box population & error card (src/inlay_ui_draw.cpp)

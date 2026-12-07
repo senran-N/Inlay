@@ -9827,6 +9827,379 @@ bool test_wave4_p2_caps_and_fastpath(EtchContext *ctx, const InlaySurfaceDesc &d
     return ok;
 }
 
+bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
+    bool ok = true;
+    desc.max_tick_ms = 80.0f;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 800;
+    frame.viewport_h = 600;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("wave4b_audit_fixes");
+    view.width_px = 800.f;
+    view.height_px = 600.f;
+
+    auto step = [&](InlaySurface *s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto click_pt = [&](InlaySurface *s, float x, float y) {
+        frame.pointer_pos = {x, y};
+        frame.pointer_down = false; step(s);
+        frame.pointer_down = true;  step(s);
+        frame.pointer_down = false; step(s);
+        step(s);
+    };
+    auto has_text = [](InlaySurface *s, const char *needle) {
+        uint32_t cnt = 0u;
+        const auto *nodes = inlay_surface_nodes(s, &cnt);
+        const size_t nlen = std::strlen(needle);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (nodes[i].text.chars && nodes[i].text.length == nlen &&
+                std::memcmp(nodes[i].text.chars, needle, nlen) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Props Proxy `has` trap growing NativeVNode pool during __inlay_vnode_clean
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        ok &= check(s != nullptr, "W4B-1 create surface");
+        if (s) {
+            static const char kProxyScript[] = R"TSX(
+                function InnerComp() { return <Text>InnerProxyComp</Text>; }
+                export function render() {
+                    const keep: unknown[] = [];
+                    const growingProps = new Proxy({}, {
+                        has(target, prop) {
+                            for (let i = 0; i < 200; ++i) {
+                                keep.push(<Box><Text>{'grow_' + i}</Text></Box>);
+                            }
+                            return prop in target;
+                        }
+                    });
+                    const pureProxied = h('box', growingProps, <Text>ProxyPureOK</Text>);
+                    const dirtyProxied = h('box', growingProps, <InnerComp />);
+                    const cPure = globalThis.__inlay_vnode_clean(pureProxied);
+                    const cDirty = globalThis.__inlay_vnode_clean(dirtyProxied);
+                    return (
+                        <Col width={400} height={200}>
+                            <Text>{`proxy_clean:${cPure}:${cDirty}`}</Text>
+                            {pureProxied}
+                            {dirtyProxied}
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kProxyScript, uint32_t(sizeof(kProxyScript) - 1u), true}),
+                        "W4B-1 load props Proxy VNodePool growth script");
+            step(s);
+            ok &= check(has_text(s, "proxy_clean:true:false"),
+                        "W4B-1 __inlay_vnode_clean survives props Proxy growing VNodePool");
+            ok &= check(has_text(s, "ProxyPureOK") && has_text(s, "InnerProxyComp"),
+                        "W4B-1 proxied VNode children remain retained across pool reallocation");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 2. Editable <DiffView> preserves unsynced user edits across light/dark theme switch
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            const EtchTheme light_th = etch_theme_light();
+            const EtchTheme dark_th = etch_theme_dark();
+            etch_set_theme(&light_th, ctx);
+            static const char kDiffScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    return (
+                        <Col width={720} height={260}>
+                            <DiffView
+                                id="dv_theme_edit"
+                                editable={true}
+                                mode="split"
+                                oldText={"alpha\nbeta"}
+                                newText={"alpha\ngamma"}
+                                onChange={(txt: string) => { s.edited = txt; }}
+                                width={700}
+                                height={220}
+                            />
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kDiffScript, uint32_t(sizeof(kDiffScript) - 1u), true}),
+                        "W4B-2 load editable DiffView script");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t dv_eid = find_surface_eid(nodes, cnt, view.id, "dv_theme_edit");
+            const uint32_t right_id = etch_id_index(dv_eid, 0xDF02u);
+            const EtchRect rb = etch_element_bounds(right_id);
+            ok &= check(rb.w > 20.f && rb.h > 20.f, "W4B-2 editable DiffView right editor laid out");
+            if (rb.w > 20.f) {
+                click_pt(s, rb.x + rb.w * 0.5f, rb.y + 18.f);
+                SDL_Event tev = {};
+                tev.type = SDL_EVENT_TEXT_INPUT;
+                tev.text.text = "FIRST";
+                etch_process_event(ctx, &tev);
+                step(s);
+                step(s);
+                const EtchStr sj1 = inlay_surface_state_json(s);
+                ok &= check(sj1.chars && std::strstr(sj1.chars, "FIRST") != nullptr,
+                            "W4B-2 editable DiffView records initial unsynced edit");
+
+                // Switch light -> dark WITHOUT syncing newText prop; unsynced edit MUST survive!
+                etch_set_theme(&dark_th, ctx);
+                step(s);
+                step(s);
+                SDL_Event tev2 = {};
+                tev2.type = SDL_EVENT_TEXT_INPUT;
+                tev2.text.text = "_SECOND";
+                etch_process_event(ctx, &tev2);
+                step(s);
+                step(s);
+                const EtchStr sj2 = inlay_surface_state_json(s);
+                ok &= check(sj2.chars && std::strstr(sj2.chars, "FIRST") != nullptr &&
+                                std::strstr(sj2.chars, "_SECOND") != nullptr,
+                            "W4B-2 dark theme toggle preserves unsynced editable DiffView buffer");
+            }
+            etch_set_theme(&light_th, ctx);
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 3. 65 simultaneously rendered timed <Toast> widgets all fire without LRU thrashing
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kToastScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    const fired = (s.fired as Record<string, number>) || {};
+                    const items = [];
+                    for (let i = 0; i < 65; ++i) {
+                        const key = 't' + i;
+                        items.push(
+                            <Toast
+                                key={key}
+                                id={key}
+                                open={!fired[key]}
+                                durationMs={20}
+                                text={'Toast ' + i}
+                                onDismiss={() => {
+                                    const next = Object.assign({}, (s.fired as Record<string, number>) || {});
+                                    next[key] = 1;
+                                    s.fired = next;
+                                    s.firedCount = Object.keys(next).length;
+                                }}
+                            />
+                        );
+                    }
+                    return <Col width={400} height={200}>{items}</Col>;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kToastScript, uint32_t(sizeof(kToastScript) - 1u), true}),
+                        "W4B-3 load 65 simultaneous timed Toasts script");
+            bool all_fired = false;
+            for (int iter = 0; iter < 50; ++iter) {
+                step(s);
+                const EtchStr sj = inlay_surface_state_json(s);
+                if (sj.chars && std::strstr(sj.chars, "\"firedCount\":65") != nullptr) {
+                    all_fired = true;
+                    break;
+                }
+                SDL_Delay(5u);
+            }
+            ok &= check(all_fired, "W4B-3 all 65 simultaneous timed toasts dismiss without evicting toast 0 / 64");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 4 & 5. <Text disabled onClick> blocks clicks; <Text onHover> fires without onClick & stays passive to parent clicks
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kTextScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    return (
+                        <Col padding={10} gap={8} width={400} height={220}>
+                            <Text id="t_dis" disabled={true} onClick={() => { s.disClicks = ((s.disClicks as number) || 0) + 1; }}>
+                                Disabled Clickable Text
+                            </Text>
+                            <Text id="t_hov" onHover={(h: boolean) => { s.hovLog = ((s.hovLog as string) || '') + (h ? '1' : '0'); }}>
+                                Hover Only Text
+                            </Text>
+                            <Box id="parent_clk" padding={6} onClick={() => { s.parentClicks = ((s.parentClicks as number) || 0) + 1; }}>
+                                <Text id="t_hov_child" onHover={(h: boolean) => { s.childHov = h ? 1 : 0; }}>
+                                    Hover Child In Clickable Box
+                                </Text>
+                            </Box>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kTextScript, uint32_t(sizeof(kTextScript) - 1u), true}),
+                        "W4B-4/5 load Text disabled & hover-only script");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const EtchRect b_dis = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "t_dis"));
+            const EtchRect b_hov = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "t_hov"));
+            const EtchRect b_ch = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "t_hov_child"));
+            ok &= check(b_dis.w > 10.f && b_hov.w > 10.f && b_ch.w > 10.f,
+                        "W4B-4/5 text widgets laid out");
+            if (b_dis.w > 10.f && b_hov.w > 10.f && b_ch.w > 10.f) {
+                click_pt(s, b_dis.x + b_dis.w * 0.5f, b_dis.y + b_dis.h * 0.5f);
+                // Hover enter then leave on hover-only Text
+                frame.pointer_down = false;
+                frame.pointer_pos = {b_hov.x + b_hov.w * 0.5f, b_hov.y + b_hov.h * 0.5f};
+                step(s);
+                step(s);
+                frame.pointer_pos = {780.f, 580.f};
+                step(s);
+                step(s);
+                // Click hover-only Text inside clickable parent Box -> parent click MUST fire
+                click_pt(s, b_ch.x + b_ch.w * 0.5f, b_ch.y + b_ch.h * 0.5f);
+
+                const EtchStr sj = inlay_surface_state_json(s);
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"disClicks\"") == nullptr,
+                            "W4B-4 <Text disabled onClick> suppresses click dispatch");
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"hovLog\":\"10\"") != nullptr,
+                            "W4B-5 <Text onHover> dispatches hover enter and leave without onClick");
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"parentClicks\":1") != nullptr,
+                            "W4B-5 hover-only <Text> remains passive and does not steal parent Box clicks");
+            }
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 6. <Doc onSelectionChange> UTF-8 multi-byte snap near byte 4095 emits ZERO embedded NUL
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        InlayDoc *doc = inlay_doc_create(ctx, nullptr);
+        if (s && doc) {
+            // 4094 'a' bytes + 3-byte UTF-8 '中' (0xE4 0xB8 0xAD) spanning bytes 4094..4096 + "TAIL"
+            char raw_md[4120] = {};
+            std::memset(raw_md, 'a', 4094u);
+            raw_md[4094] = '\xE4';
+            raw_md[4095] = '\xB8';
+            raw_md[4096] = '\xAD';
+            std::memcpy(raw_md + 4097, "TAIL", 4u);
+            const uint32_t md_len = 4101u;
+            ok &= check(inlay_doc_set_utf8(doc, {raw_md, md_len, false}), "W4B-6 load 4101-byte UTF-8 boundary doc");
+            ok &= check(inlay_surface_bind_document(s, ETCH_STR_LIT("u8sel_doc"), doc), "W4B-6 bind doc");
+
+            struct SelPayloadProbe {
+                bool fired;
+                bool has_embedded_nul;
+                uint32_t payload_len;
+            } probe = {};
+            ok &= check(inlay_surface_bind_action(
+                            s, ETCH_STR_LIT("u8_sel"),
+                            [](InlaySurface *, EtchStr payload, void *ud) noexcept {
+                                auto *p = static_cast<SelPayloadProbe *>(ud);
+                                p->fired = true;
+                                p->payload_len = payload.length;
+                                if (payload.chars && payload.length > 0u) {
+                                    if (std::memchr(payload.chars, '\0', payload.length) != nullptr ||
+                                        std::strstr(payload.chars, "\\u0000") != nullptr) {
+                                        p->has_embedded_nul = true;
+                                    }
+                                }
+                            },
+                            &probe),
+                        "W4B-6 bind selection action");
+
+            static const char kDocScript[] = R"TSX(
+                export function render() {
+                    return <Doc id="doc_u8" document="u8sel_doc" width={520} height={240} onSelectionChange="u8_sel" />;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kDocScript, uint32_t(sizeof(kDocScript) - 1u), true}),
+                        "W4B-6 load Doc selection script");
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t doc_eid = find_surface_eid(nodes, cnt, view.id, "doc_u8");
+            const uint32_t doc_vid = etch_id_index(doc_eid, 0xD0C0u);
+            inlay_doc_view_set_selection(doc, doc_vid, 0u, md_len);
+            step(s);
+            ok &= check(probe.fired && probe.payload_len > 8000u && !probe.has_embedded_nul,
+                        "W4B-6 <Doc onSelectionChange> UTF-8 boundary snap at byte 4095 emits zero embedded NUL");
+            inlay_surface_bind_document(s, ETCH_STR_LIT("u8sel_doc"), nullptr);
+        }
+        if (doc) inlay_doc_destroy(doc);
+        if (s) inlay_surface_destroy(s);
+    }
+
+    // 7. ring-0, focus:ring-0, and focus-within:ring-0 suppress ring shadows while unset width still defaults to 2px
+    {
+        auto measure_prims = [&](const char *tsx_src, const char *focus_id) -> uint32_t {
+            auto *s = inlay_surface_create(ctx, &desc);
+            if (!s) return UINT32_MAX;
+            const bool loaded = inlay_surface_set_script(s, {tsx_src, uint32_t(std::strlen(tsx_src)), true});
+            if (!loaded) { inlay_surface_destroy(s); return UINT32_MAX; }
+            step(s);
+            step(s);
+            if (focus_id) {
+                uint32_t cnt = 0u;
+                const auto *nodes = inlay_surface_nodes(s, &cnt);
+                const uint32_t fid = find_surface_eid(nodes, cnt, view.id, focus_id);
+                etch_begin_frame(ctx, &frame);
+                inlay_surface_view(s, &view);
+                etch_request_focus(fid);
+                etch_end_frame(ctx);
+                step(s);
+                step(s);
+            }
+            const uint32_t prims = etch_frame_prim_count(ctx);
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(s, &view);
+            etch_request_focus(0u);
+            etch_end_frame(ctx);
+            inlay_surface_destroy(s);
+            return prims;
+        };
+
+        const uint32_t p_plain = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} bg='#334455' width={80} height={24} /></Col>;}",
+            nullptr);
+        const uint32_t p_plain_foc = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} bg='#334455' width={80} height={24} /></Col>;}",
+            "b");
+        const uint32_t p_ring0 = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} cls='ring-2 ring-danger ring-0' bg='#334455' width={80} height={24} /></Col>;}",
+            nullptr);
+        const uint32_t p_ring_def = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} cls='ring-danger' bg='#334455' width={80} height={24} /></Col>;}",
+            nullptr);
+        const uint32_t p_fring0 = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} cls='focus:ring-danger focus:ring-0' bg='#334455' width={80} height={24} /></Col>;}",
+            "b");
+        const uint32_t p_fring_def = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='b' onClick={() => {}} cls='focus:ring-danger' bg='#334455' width={80} height={24} /></Col>;}",
+            "b");
+        const uint32_t p_fw_zero = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='p' cls='focus-within:ring-danger focus-within:ring-0' bg='#334455' width={100} height={36}><Box id='c' onClick={() => {}} width={40} height={16} /></Box></Col>;}",
+            "c");
+        const uint32_t p_fw_def = measure_prims(
+            "export function render(){return <Col padding={12} width={200} height={80}><Box id='p' cls='focus-within:ring-danger' bg='#334455' width={100} height={36}><Box id='c' onClick={() => {}} width={40} height={16} /></Box></Col>;}",
+            "c");
+
+        ok &= check(p_plain != UINT32_MAX && p_ring0 == p_plain && p_ring_def > p_plain,
+                    "W4B-7 ring-0 suppresses static ring while ring-danger defaults to 2px");
+        ok &= check(p_fring0 == p_plain_foc && p_fring_def > p_plain_foc,
+                    "W4B-7 focus:ring-0 suppresses focus ring while focus:ring-danger defaults to 2px");
+        ok &= check(p_fw_def > p_fw_zero,
+                    "W4B-7 focus-within:ring-0 suppresses ring relative to focus-within:ring-danger");
+    }
+
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -10154,6 +10527,7 @@ int main(int argc, char **argv) {
     ok &= test_wave4_p0_logic_hardening(context, functional_desc);
     ok &= test_wave4_p1_behavioral_parity(context, functional_desc);
     ok &= test_wave4_p2_caps_and_fastpath(context, functional_desc);
+    ok &= test_wave4b_logic_audit_fixes(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

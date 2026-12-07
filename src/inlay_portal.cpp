@@ -283,7 +283,7 @@ struct OriginParts {
   uint32_t scheme_len;
   const char *host;
   uint32_t host_len;
-  uint16_t port_num;
+  int32_t port_num;
 };
 bool extract_origin(const char *s, uint32_t len, OriginParts *out,
                     bool require_origin_only) noexcept {
@@ -343,7 +343,7 @@ bool extract_origin(const char *s, uint32_t len, OriginParts *out,
   }
   if (host_end == host_start)
     return false;
-  uint16_t port_num = 0u;
+  int32_t port_num = -1;
   if (port) {
     if (port_len == 0u)
       return false;
@@ -355,16 +355,14 @@ bool extract_origin(const char *s, uint32_t len, OriginParts *out,
       if (parsed > 65535u)
         return false;
     }
-    if (parsed < 1u)
-      return false;
     const bool is_http = ascii_ieq(s, scheme_len, "http", 4u) ||
                          ascii_ieq(s, scheme_len, "ws", 2u);
     const bool is_https = ascii_ieq(s, scheme_len, "https", 5u) ||
                           ascii_ieq(s, scheme_len, "wss", 3u);
     if ((is_http && parsed == 80u) || (is_https && parsed == 443u)) {
-      port_num = 0u;
+      port_num = -1;
     } else {
-      port_num = static_cast<uint16_t>(parsed);
+      port_num = static_cast<int32_t>(parsed);
     }
   }
   out->scheme = s;
@@ -489,8 +487,10 @@ InlayPortalNavDecision evaluate_navigation_policy(InlayPortal *p, EtchStr url,
 bool deliver_incoming_message(InlayPortal *p, EtchStr msg) noexcept {
   if (!enqueue_message(p, msg.chars, msg.length))
     return false;
+  SDL_LockMutex(p->policy_mutex);
   const InlayPortalMessageFn msg_fn = p->policy.on_message;
   void *const user_data = p->policy.user_data;
+  SDL_UnlockMutex(p->policy_mutex);
   if (msg_fn && !p->dispatching_message) {
     p->dispatching_message = true;
     msg_fn(p, msg, user_data);
@@ -547,7 +547,7 @@ void derive_favicon_from_url(InlayPortal *p, EtchStr url) noexcept {
        ascii_ieq(parts.scheme, parts.scheme_len, "https", 5u))) {
     char pbuf[8] = {};
     uint32_t plen = 0u;
-    if (parts.port_num != 0u) {
+    if (parts.port_num >= 0) {
       const int pn = std::snprintf(pbuf, sizeof(pbuf), ":%u", unsigned(parts.port_num));
       if (pn > 0 && static_cast<size_t>(pn) < sizeof(pbuf)) plen = static_cast<uint32_t>(pn);
     }
@@ -604,12 +604,18 @@ void fill_portal_state(const InlayPortal *p, InlayPortalState *out) noexcept {
   out->favicon_url = p->favicon_url ? EtchStr{p->favicon_url, p->favicon_url_len, false} : EtchStr{};
 }
 void notify_state_change(InlayPortal *p) noexcept {
-  if (!p || p->dispatching_state || !p->policy.on_state_change)
+  if (!p || p->dispatching_state)
+    return;
+  SDL_LockMutex(p->policy_mutex);
+  const InlayPortalStateChangeFn state_fn = p->policy.on_state_change;
+  void *const user_data = p->policy.user_data;
+  SDL_UnlockMutex(p->policy_mutex);
+  if (!state_fn)
     return;
   InlayPortalState st = {};
   fill_portal_state(p, &st);
   p->dispatching_state = true;
-  p->policy.on_state_change(p, &st, p->policy.user_data);
+  state_fn(p, &st, user_data);
   p->dispatching_state = false;
 }
 void portal_hook_title_changed(void *ctx, EtchStr title) noexcept {

@@ -419,6 +419,63 @@ bool check_math_and_diagram_invariants(EtchContext* ctx) noexcept {
     return ok;
 }
 
+bool check_model_move_replay_invariants() noexcept {
+    bool ok = true;
+    const auto fail = [&](const char* msg, int64_t detail = 0) noexcept {
+        std::fprintf(stderr, "inlay model property FAILED [%s] detail=%lld\n", msg, static_cast<long long>(detail));
+        ok = false;
+    };
+    auto dummy_read = [](uint32_t, InlayModelRow*, void*) noexcept -> bool { return true; };
+    InlayModel* m = inlay_model_create(dummy_read, nullptr);
+    if (!m) return false;
+
+    // Exact post-removal two-row move case: 6 rows -> REMOVE(0,2) -> REMOVE(2,2) leaves 2 rows -> MOVE(0, 3, 2).
+    // Destination 3 MUST clamp to 2 - 2 = 0 (matching Python formal verifier), NOT replay verbatim as 3!
+    inlay_model_set_count(m, 6u);
+    const uint64_t rev_base = inlay_model_revision(m);
+    inlay_model_notify_remove(m, 0u, 2u); // 4 rows remain
+    inlay_model_notify_remove(m, 2u, 2u); // 2 rows remain
+    const uint64_t rev_after_removes = inlay_model_revision(m);
+    inlay_model_notify_move(m, 0u, 3u, 2u); // clamped dst = 0
+
+    InlayModelChange last = {};
+    if (!inlay_model_last_change(m, &last) || last.kind != INLAY_MODEL_CHANGE_MOVE ||
+        last.first_row != 0u || last.count != 2u || last.dst_row != 0u) {
+        fail("post_removal_move_dst_not_clamped_to_0", static_cast<int64_t>(last.dst_row));
+    }
+    int64_t move_only_delta = 99;
+    const bool move_only_changed = inlay_ui_model_replay_scroll_delta(m, rev_after_removes, 0u, &move_only_delta);
+    if (move_only_changed || move_only_delta != 0) {
+        fail("post_removal_move_replay_nonzero", move_only_delta);
+    }
+    int64_t full_delta = 99;
+    const bool full_changed = inlay_ui_model_replay_scroll_delta(m, rev_base, 3u, &full_delta);
+    if (!full_changed || full_delta != -2) {
+        fail("post_removal_full_replay_mismatch", full_delta);
+    }
+
+    // Second clamping check: 6 rows -> REMOVE(0,2) leaves 4 rows -> MOVE(0, 3, 2) clamps dst to 4 - 2 = 2 (NOT 3).
+    inlay_model_set_count(m, 6u);
+    inlay_model_notify_remove(m, 0u, 2u);
+    const uint64_t rev_four = inlay_model_revision(m);
+    inlay_model_notify_move(m, 0u, 3u, 2u);
+    int64_t clamp2_delta = 99;
+    const bool clamp2_changed = inlay_ui_model_replay_scroll_delta(m, rev_four, 0u, &clamp2_delta);
+    if (!clamp2_changed || clamp2_delta != 2) {
+        fail("four_row_move_clamp_to_2_mismatch", clamp2_delta);
+    }
+
+    // Out-of-range source range (from_index + count > model->count) MUST be ignored without bumping revision.
+    const uint64_t rev_before_bad = inlay_model_revision(m);
+    inlay_model_notify_move(m, 3u, 0u, 2u); // 3 + 2 > 4 -> invalid
+    if (inlay_model_revision(m) != rev_before_bad) {
+        fail("oob_source_move_mutated_revision", static_cast<int64_t>(inlay_model_revision(m) - rev_before_bad));
+    }
+
+    inlay_model_destroy(m);
+    return ok;
+}
+
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 struct HostRecord {
     uint32_t action_calls;
@@ -577,6 +634,7 @@ int main() {
     ok &= check_markdown_streaming_and_details(ctx);
     ok &= check_portal_invariants(ctx);
     ok &= check_math_and_diagram_invariants(ctx);
+    ok &= check_model_move_replay_invariants();
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
     ok &= check_surface_hmr_timers_bubbling_invariants(ctx);
 #endif

@@ -1713,8 +1713,13 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     if (JS_HasException(s->js)) return;
 
     if (kind == INLAY_UI_TEXT) {
+        if (pm & PmDisabled) {
+            if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
+            if (JS_HasException(s->js)) return;
+        }
         if (pm & PmClick) {
             parse_clickable_events(s, props, st, node_index);
+            if (JS_HasException(s->js)) return;
         }
         if ((pm & PmTextExtras) == 0u) return;
         float fs = st.font_size;
@@ -2394,7 +2399,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
          kind == INLAY_UI_TOGGLE || kind == INLAY_UI_SLIDER || kind == INLAY_UI_COMBOBOX ||
          kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_MENU ||
          kind == INLAY_UI_TAB || kind == INLAY_UI_SELECT || kind == INLAY_UI_OPTION ||
-         kind == INLAY_UI_MENU_ITEM)) {
+         kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_LINK || kind == INLAY_UI_SPAN)) {
         if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
     }
 
@@ -3970,8 +3975,11 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                 JS_FreeCString(s->js, tchars);
             }
         }
-        props = vn.props;
-        props_empty = JS_IsUndefined(props);
+        props_empty = JS_IsUndefined(vn.props);
+        if (valid_tag && !props_empty) {
+            props = JS_DupValue(s->js, vn.props);
+            props_owned = true;
+        }
         vn_has_key = (vn.flags & NvnHasKey) != 0u;
         vn_key = vn.key;
     } else {
@@ -4293,7 +4301,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         bool children_owned = false;
         if (vn_idx != INLAY_UI_NONE) {
             auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
-            children = (pool && vn_idx < pool->count) ? pool->items[vn_idx].children : JS_UNDEFINED;
+            if (pool && vn_idx < pool->count) {
+                children = JS_DupValue(s->js, pool->items[vn_idx].children);
+                children_owned = true;
+            }
         } else {
             children = JS_GetProperty(s->js, value, atoms.children);
             children_owned = true;

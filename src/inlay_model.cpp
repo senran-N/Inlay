@@ -165,8 +165,10 @@ INLAY_API void inlay_model_notify_remove(InlayModel* model, uint32_t index, uint
 }
 
 INLAY_API void inlay_model_notify_move(InlayModel* model, uint32_t from_index, uint32_t to_index, uint32_t count) {
-    if (!model || count == 0u) return;
-    model_record_change(model, INLAY_MODEL_CHANGE_MOVE, from_index, count, to_index);
+    if (!model || count == 0u || from_index >= model->count || count > model->count - from_index) return;
+    const uint32_t max_dst = model->count - count;
+    const uint32_t clamped_dst = to_index <= max_dst ? to_index : max_dst;
+    model_record_change(model, INLAY_MODEL_CHANGE_MOVE, from_index, count, clamped_dst);
 }
 
 INLAY_API bool inlay_model_last_change(const InlayModel* model, InlayModelChange* out) {

@@ -2569,6 +2569,10 @@ bool scan_bundle_dir(BundleFiles* files, const char* dir, const char* prefix, ui
 SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirname, const char* fname) {
     auto* scan = static_cast<BundleScan*>(userdata);
     if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
+    if (!fname || !fname[0] || std::strchr(fname, '/') != nullptr || std::strchr(fname, '\\') != nullptr) {
+        scan->ok = false;
+        return SDL_ENUM_FAILURE;
+    }
     char full[kPathCap] = {};
     SDL_PathInfo info = {};
     scan->ok = join_path(dirname, fname, full, sizeof(full));
@@ -3534,7 +3538,7 @@ bool dev_read_safe_image_bytes(const char* root, EtchStr src, uint8_t** out_byte
         if (slen == 0u || slen >= sizeof(seg)) { close(dir_fd); return false; }
         std::memcpy(seg, p, slen);
         seg[slen] = '\0';
-        const int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (is_last ? 0 : O_DIRECTORY);
+        const int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (is_last ? O_NONBLOCK : O_DIRECTORY);
         const int next_fd = openat(dir_fd, seg, flags);
         close(dir_fd);
         if (next_fd < 0) return false;
@@ -4280,6 +4284,16 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         if (wsa_ok) WSACleanup();
 #endif
         free_bundle_project(&srv_proj);
+    }
+
+    // 10. Reject literal backslashes in enumerated bundle entry names before joining/normalizing paths
+    {
+        BundleFiles bf = {};
+        BundleScan bscan = {&bf, "assets", 1u, true};
+        const SDL_EnumerationResult eres = scan_bundle_file(&bscan, "assets", "icons\\logo.png");
+        ok &= test_check(eres == SDL_ENUM_FAILURE && !bscan.ok && bf.count == 0u,
+                         "bundle scan rejects literal backslash in enumerated filename before join_path");
+        SDL_free(bf.sources);
     }
 
     shutdown_host(&host);

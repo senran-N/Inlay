@@ -6,6 +6,8 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.view.View;
 import android.view.ViewOutlineProvider;
@@ -25,12 +27,16 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 
 public final class InlayPortalHost {
     private static final int MAX_PENDING_EVENTS = 128;
+    private static final int MAX_PENDING_POPUPS = 4;
+    private static final long POPUP_PROXY_TIMEOUT_MS = 5000L;
     private static final int MAX_TEXT = 256 * 1024;
     private static final int MESSAGE = 1, TITLE = 2, LOADING = 3, SOURCE = 4;
     private static final int NAV_ALLOW = 0, NAV_BLOCK = 1, NAV_OPEN_EXTERNAL = 2;
@@ -41,7 +47,9 @@ public final class InlayPortalHost {
     private static String processProfile;
 
     private final Activity activity;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ArrayDeque<Event> events = new ArrayDeque<>();
+    private final HashSet<WebView> pendingPopups = new HashSet<>();
     private final Object handleLock = new Object();
     private FrameLayout clip;
     private WebView web;
@@ -256,17 +264,31 @@ public final class InlayPortalHost {
                     }
                     return false;
                 }
-                WebView popupProxy = new WebView(activity);
+                if (pendingPopups.size() >= MAX_PENDING_POPUPS) return false;
+                final WebView popupProxy = new WebView(activity);
+                popupProxy.getSettings().setJavaScriptEnabled(false);
+                popupProxy.getSettings().setAllowFileAccess(false);
+                popupProxy.getSettings().setAllowContentAccess(false);
+                pendingPopups.add(popupProxy);
+                final Runnable[] timeoutTask = new Runnable[1];
+                timeoutTask[0] = () -> disposePopupProxy(popupProxy, null);
+                uiHandler.postDelayed(timeoutTask[0], POPUP_PROXY_TIMEOUT_MS);
+                popupProxy.setWebChromeClient(new WebChromeClient() {
+                    @Override
+                    public void onCloseWindow(WebView window) {
+                        disposePopupProxy(popupProxy, timeoutTask[0]);
+                    }
+                });
                 popupProxy.setWebViewClient(new WebViewClient() {
                     private boolean handled = false;
                     private boolean handleUrl(String target) {
                         if (handled) return true;
                         handled = true;
-                        if (target != null && !evaluateNavigation(target, true) && !closed && web != null) {
+                        if (target != null && !target.isEmpty() &&
+                                !evaluateNavigation(target, true) && !closed && web != null) {
                             web.loadUrl(target);
                         }
-                        popupProxy.stopLoading();
-                        popupProxy.destroy();
+                        disposePopupProxy(popupProxy, timeoutTask[0]);
                         return true;
                     }
                     @Override
@@ -278,6 +300,34 @@ public final class InlayPortalHost {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, String url) {
                         return handleUrl(url);
+                    }
+                    @Override
+                    public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                        if (!handled && url != null && !url.isEmpty() && !"about:blank".equalsIgnoreCase(url)) {
+                            handleUrl(url);
+                        }
+                    }
+                    @Override
+                    public void onPageFinished(WebView v, String url) {
+                        if (!handled && (url == null || !"about:blank".equalsIgnoreCase(url))) {
+                            handled = true;
+                            disposePopupProxy(popupProxy, timeoutTask[0]);
+                        }
+                    }
+                    @Override
+                    public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
+                        if (!handled) {
+                            handled = true;
+                            disposePopupProxy(popupProxy, timeoutTask[0]);
+                        }
+                    }
+                    @SuppressWarnings("deprecation")
+                    @Override
+                    public void onReceivedError(WebView v, int errorCode, String description, String failingUrl) {
+                        if (!handled) {
+                            handled = true;
+                            disposePopupProxy(popupProxy, timeoutTask[0]);
+                        }
                     }
                 });
                 WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
@@ -345,6 +395,22 @@ public final class InlayPortalHost {
         return true;
     }
 
+    private void disposePopupProxy(WebView popupProxy, Runnable timeoutTask) {
+        if (timeoutTask != null) {
+            uiHandler.removeCallbacks(timeoutTask);
+        }
+        if (popupProxy == null || !pendingPopups.remove(popupProxy)) {
+            return;
+        }
+        try {
+            popupProxy.stopLoading();
+            popupProxy.setWebViewClient(new WebViewClient());
+            popupProxy.setWebChromeClient(null);
+            popupProxy.destroy();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public void destroyPortal() {
         synchronized (handleLock) {
             closed = true;
@@ -354,6 +420,11 @@ public final class InlayPortalHost {
             events.clear();
         }
         activity.runOnUiThread(() -> {
+            uiHandler.removeCallbacksAndMessages(null);
+            for (WebView popup : new ArrayList<>(pendingPopups)) {
+                disposePopupProxy(popup, null);
+            }
+            pendingPopups.clear();
             if (clip != null && clip.getParent() instanceof FrameLayout) {
                 ((FrameLayout) clip.getParent()).removeView(clip);
             }

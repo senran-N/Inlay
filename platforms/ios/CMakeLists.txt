@@ -70,6 +70,7 @@ if (INLAY_IOS_APP_BUNDLE_FILE AND EXISTS "${INLAY_IOS_APP_BUNDLE_FILE}")
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_ios_bundle_src}" "${_staged_ios_bundle}"
             DEPENDS "${_ios_bundle_src}"
             COMMENT "Staging iOS bundle as app.inlaybundle"
+            VERBATIM
         )
         list(APPEND _app_resources "${_staged_ios_bundle}")
     endif ()

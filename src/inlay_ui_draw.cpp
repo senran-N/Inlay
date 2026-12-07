@@ -636,7 +636,7 @@ void dispatch_dnd_and_keys(InlaySurface* s, const ColdVisualStyle* cold, uint32_
             const bool hov = etch_os_drag_hovering(id);
             const uint32_t dh_idx = inlay_ui_lru_acquire_slot(
                 s->drag_hover_states, s->drag_hover_state_count, s->drag_hover_state_cap,
-                8u, 64u, id, s->frame_counter);
+                8u, 64u, s->desc.max_nodes, id, s->frame_counter);
             if (dh_idx != INLAY_UI_NONE) {
                 DragHoverSlot* dh = &s->drag_hover_states[dh_idx];
                 if (dh->hovering != hov) {
@@ -2354,15 +2354,15 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
             ring_sh.offset = {0.f, 0.f};
             ring_sh.blur_px = 0.f;
             if (show_focus_ring) {
-                ring_sh.spread_px = cold->focus_ring_width > 0.f ? cold->focus_ring_width : 2.f;
+                ring_sh.spread_px = cold->focus_ring_width >= 0.f ? cold->focus_ring_width : 2.f;
                 ring_sh.color = inlay_ui_resolve_color(cold->focus_ring_color, theme, theme.focus_ring);
             } else if (show_fw_ring) {
-                ring_sh.spread_px = cold->fw_ring_width > 0.f ? cold->fw_ring_width : 2.f;
+                ring_sh.spread_px = cold->fw_ring_width >= 0.f ? cold->fw_ring_width : 2.f;
                 ring_sh.color = cold->fw_ring.set
                     ? inlay_ui_resolve_color(cold->fw_ring, theme, theme.focus_ring)
                     : theme.focus_ring;
             } else {
-                ring_sh.spread_px = cold->static_ring_width > 0.f ? cold->static_ring_width : 2.f;
+                ring_sh.spread_px = cold->static_ring_width >= 0.f ? cold->static_ring_width : 2.f;
                 ring_sh.color = inlay_ui_resolve_color(cold->static_ring_color, theme, theme.focus_ring);
             }
             if (ring_sh.spread_px > 0.f) {
@@ -5773,11 +5773,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     } else {
         // INLAY_UI_TEXT (plus standalone INLAY_UI_SPAN / INLAY_UI_LINK)
         const InheritedTextStyle* inh = inlay_ui_current_text_inherit(s);
-        const bool text_interactive = n.kind == INLAY_UI_LINK || (st.flags & NfClickable) != 0u ||
-            has_event(st.action, st.handler) ||
-            (extra && (has_event(extra->dbl_action, extra->dbl_handler) ||
-                       has_event(extra->rclick_action, extra->rclick_handler) ||
-                       has_event(extra->long_press_action, extra->long_press_handler)));
+        const bool text_captures_pointer = n.kind == INLAY_UI_LINK ||
+            inlay_ui_node_captures_pointer(s, st, cold, extra);
+        const bool text_has_hover = cold && has_event(cold->on_hover_action, cold->on_hover_handler);
+        const bool text_interactive = text_captures_pointer || text_has_hover;
         const bool need_wrapper = text_interactive ||
             (cold && ((cold->cflags3 & Cf3MobileLayout) != 0u || (cold->cflags & CfHasMargin) != 0u ||
                       (cold->cflags2 & (Cf2HasInsets | Cf2HasHeroId)) != 0u ||
@@ -5788,9 +5787,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (need_wrapper) {
             auto wbox = etch_box_desc_default();
             wbox.id = text_interactive ? id : etch_id_index(id, 0x7E01u);
+            if (cold && has_event(cold->on_focus_action, cold->on_focus_handler)) wbox.focusable = true;
             if (cold && (cold->cflags & CfPointerPassthrough) != 0u) {
                 wbox.hitbox_behavior = ETCH_HITBOX_PASSTHROUGH;
-            } else if (!text_interactive) {
+            } else if (!text_captures_pointer) {
                 wbox.hitbox_behavior = ETCH_HITBOX_PASSIVE;
             }
             const bool fg = (st.flags & NfHasFlexGrow) != 0u && st.flex_grow > 0.f;
@@ -5870,9 +5870,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     for (uint32_t ci = 0u; ci < rctx.clickable_count; ++ci) {
                         const uint32_t sp_id = rctx.clickables[ci].span_id;
                         const uint32_t sp_ni = rctx.clickables[ci].node_idx;
+                        const auto& sp_st = s->tree.styles[sp_ni];
+                        if ((st.flags & NfDisabled) != 0u || (sp_st.flags & NfDisabled) != 0u) continue;
                         if (etch_hovered(sp_id)) etch_set_cursor(ETCH_CURSOR_HAND);
                         if (etch_clicked(sp_id)) {
-                            const auto& sp_st = s->tree.styles[sp_ni];
                             const ColdVisualStyle* sp_c = inlay_ui_get_cold(s, sp_st);
                             if (has_event(sp_st.action, sp_st.handler)) {
                                 EtchStr payload = ETCH_STR_LIT("null");

@@ -266,7 +266,11 @@ def model_replay_scroll_delta_py(
     return delta != 0, delta
 
 
-def verify_model_scroll_replay(handle_move: bool = True, check_wrap: bool = True) -> tuple[bool, int, str]:
+def verify_model_scroll_replay(
+    handle_move: bool = True,
+    check_wrap: bool = True,
+    clamp_move_dst: bool = True,
+) -> tuple[bool, int, str]:
     cap = 16
     ops = [
         ("INSERT", 0, 2, 0),
@@ -332,7 +336,8 @@ def verify_model_scroll_replay(handle_move: bool = True, check_wrap: bool = True
                         del rows[first_row : first_row + cnt]
                         dst = min(dst_row, len(rows))
                         rows[dst:dst] = moved
-                        rec = (kind, first_row, cnt, dst, rev)
+                        rec_dst = dst if clamp_move_dst else dst_row
+                        rec = (kind, first_row, cnt, rec_dst, rev)
                         if not had_reset and cnt > 0 and first_row != dst:
                             if first_row <= expected_vis < first_row + cnt:
                                 expected_vis = dst + (expected_vis - first_row)
@@ -539,6 +544,7 @@ def extract_origin_py(
     url: str,
     stop_on_backslash: bool = True,
     canonicalize_port: bool = True,
+    preserve_port_zero: bool = True,
 ) -> tuple[str, str, int] | None:
     if len(url) < 4 or not url[0].isascii() or not url[0].isalpha():
         return None
@@ -583,16 +589,16 @@ def extract_origin_py(
             host = hostport.lower()
     if not host:
         return None
-    port_num = 0
+    port_num = -1
     if port_str is not None:
         if not port_str or not port_str.isascii() or not port_str.isdigit():
             return None
         parsed = int(port_str)
-        if parsed < 1 or parsed > 65535:
+        if parsed > 65535 or (not preserve_port_zero and parsed < 1):
             return None
         if canonicalize_port:
             if (scheme in ("http", "ws") and parsed == 80) or (scheme in ("https", "wss") and parsed == 443):
-                port_num = 0
+                port_num = -1
             else:
                 port_num = parsed
         else:
@@ -603,18 +609,20 @@ def extract_origin_py(
 def verify_extract_origin(
     stop_on_backslash: bool = True,
     canonicalize_port: bool = True,
+    preserve_port_zero: bool = True,
 ) -> tuple[bool, int, str]:
     cases: list[tuple[str, tuple[str, str, int] | None]] = [
-        ("https://evil.com\\@trusted.com/", ("https", "evil.com", 0)),
-        ("https://user@evil.com\\foo", ("https", "evil.com", 0)),
-        ("https://user:pass@trusted.com:0443/path", ("https", "trusted.com", 0)),
-        ("https://trusted.com/", ("https", "trusted.com", 0)),
-        ("http://[::1]:0080/a", ("http", "[::1]", 0)),
-        ("http://[::1]/b", ("http", "[::1]", 0)),
-        ("wss://api.example:443/ws", ("wss", "api.example", 0)),
-        ("ws://api.example:0080/ws", ("ws", "api.example", 0)),
+        ("https://evil.com\\@trusted.com/", ("https", "evil.com", -1)),
+        ("https://user@evil.com\\foo", ("https", "evil.com", -1)),
+        ("https://user:pass@trusted.com:0443/path", ("https", "trusted.com", -1)),
+        ("https://trusted.com/", ("https", "trusted.com", -1)),
+        ("http://[::1]:0080/a", ("http", "[::1]", -1)),
+        ("http://[::1]/b", ("http", "[::1]", -1)),
+        ("wss://api.example:443/ws", ("wss", "api.example", -1)),
+        ("ws://api.example:0080/ws", ("ws", "api.example", -1)),
         ("https://trusted.com:8443/x", ("https", "trusted.com", 8443)),
-        ("https://trusted.com:0/", None),
+        ("https://trusted.com:0/", ("https", "trusted.com", 0)),
+        ("https://trusted.com:00/x", ("https", "trusted.com", 0)),
         ("https://trusted.com:65536/", None),
         ("https://trusted.com:/", None),
         ("https://[::1/", None),
@@ -622,16 +630,47 @@ def verify_extract_origin(
     ]
     checked = 0
     for url, expected in cases:
-        got = extract_origin_py(url, stop_on_backslash=stop_on_backslash, canonicalize_port=canonicalize_port)
+        got = extract_origin_py(
+            url,
+            stop_on_backslash=stop_on_backslash,
+            canonicalize_port=canonicalize_port,
+            preserve_port_zero=preserve_port_zero,
+        )
         checked += 1
         if got != expected:
             return False, checked, f"COUNTEREXAMPLE: extract_origin({url!r}) -> {got!r}, want {expected!r}"
     # Verify canonical equality of :0443 vs implicit HTTPS
-    a = extract_origin_py("https://trusted.com:0443/", stop_on_backslash=stop_on_backslash, canonicalize_port=canonicalize_port)
-    b = extract_origin_py("https://trusted.com/", stop_on_backslash=stop_on_backslash, canonicalize_port=canonicalize_port)
+    a = extract_origin_py(
+        "https://trusted.com:0443/",
+        stop_on_backslash=stop_on_backslash,
+        canonicalize_port=canonicalize_port,
+        preserve_port_zero=preserve_port_zero,
+    )
+    b = extract_origin_py(
+        "https://trusted.com/",
+        stop_on_backslash=stop_on_backslash,
+        canonicalize_port=canonicalize_port,
+        preserve_port_zero=preserve_port_zero,
+    )
     checked += 1
     if a != b:
         return False, checked, f"COUNTEREXAMPLE: :0443 origin {a!r} != default HTTPS origin {b!r}"
+    # Verify explicit :0 matches :00 and never collides with absent/default HTTPS port (-1)
+    z1 = extract_origin_py(
+        "https://trusted.com:0/path",
+        stop_on_backslash=stop_on_backslash,
+        canonicalize_port=canonicalize_port,
+        preserve_port_zero=preserve_port_zero,
+    )
+    z2 = extract_origin_py(
+        "https://trusted.com:00",
+        stop_on_backslash=stop_on_backslash,
+        canonicalize_port=canonicalize_port,
+        preserve_port_zero=preserve_port_zero,
+    )
+    checked += 1
+    if z1 is None or z1 != z2 or z1 == b:
+        return False, checked, f"COUNTEREXAMPLE: explicit :0 origin mismatch z1={z1!r}, z2={z2!r}, default={b!r}"
     return True, checked, f"VERIFIED {checked} WHATWG authority/IPv6/port canonicalization cases"
 
 
@@ -679,8 +718,15 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
 
     # [5] InlayModel ring & scroll-anchor replay
     replay_body = extract_brace_block(model_src, r"bool\s+inlay_ui_model_replay_scroll_delta\s*\(")
+    notify_move_body = extract_brace_block(model_src, r"INLAY_API\s+void\s+inlay_model_notify_move\s*\(")
     model_handles_move = bool(re.search(r"INLAY_MODEL_CHANGE_MOVE", replay_body))
     model_checks_wrap = bool(re.search(r"history\[oldest\]\.revision\s*>\s*since_rev\s*\+\s*1u", replay_body))
+    model_clamps_move_dst = bool(
+        re.search(r"from_index\s*>=\s*model->count", notify_move_body)
+        and re.search(r"count\s*>\s*model->count\s*-\s*from_index", notify_move_body)
+        and re.search(r"model->count\s*-\s*count", notify_move_body)
+        and re.search(r"to_index\s*<=\s*max_dst", notify_move_body)
+    )
 
     # [6] InlayI18n open-addressing + transactional dual-catalog merge
     upsert_body = extract_brace_block(i18n_src, r"bool\s+catalog_upsert\s*\(")
@@ -704,9 +750,13 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     origin_stops_bs = bool(m_bs and m_at and m_bs.start() < m_at.start())
     origin_canon_port = bool(
         re.search(r"parsed\s*>\s*65535u", origin_body)
-        and re.search(r"parsed\s*<\s*1u", origin_body)
         and re.search(r"is_http\s*&&\s*parsed\s*==\s*80u", origin_body)
         and re.search(r"is_https\s*&&\s*parsed\s*==\s*443u", origin_body)
+        and re.search(r"port_num\s*=\s*-1\s*;", origin_body)
+    )
+    origin_preserves_port_zero = bool(
+        not re.search(r"parsed\s*<\s*1u", origin_body)
+        and re.search(r"int32_t\s+port_num\s*=\s*-1\s*;", origin_body)
     )
 
     return {
@@ -720,10 +770,12 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
         "presence_body": presence_body,
         "model_handles_move": model_handles_move,
         "model_checks_wrap": model_checks_wrap,
+        "model_clamps_move_dst": model_clamps_move_dst,
         "i18n_rehash_guard": i18n_rehash_guard,
         "i18n_transactional": i18n_transactional,
         "origin_stops_bs": origin_stops_bs,
         "origin_canon_port": origin_canon_port,
+        "origin_preserves_port_zero": origin_preserves_port_zero,
     }
 
 
@@ -763,20 +815,24 @@ def main() -> int:
         )
         mutations.append(("reloc-boundary-slot", ok4b, m4b))
 
-        ok5a, _, m5a = verify_model_scroll_replay(handle_move=False, check_wrap=True)
+        ok5a, _, m5a = verify_model_scroll_replay(handle_move=False, check_wrap=True, clamp_move_dst=True)
         mutations.append(("model-no-move", ok5a, m5a))
-        ok5b, _, m5b = verify_model_scroll_replay(handle_move=True, check_wrap=False)
+        ok5b, _, m5b = verify_model_scroll_replay(handle_move=True, check_wrap=False, clamp_move_dst=True)
         mutations.append(("model-no-wrap", ok5b, m5b))
+        ok5c, _, m5c = verify_model_scroll_replay(handle_move=True, check_wrap=True, clamp_move_dst=False)
+        mutations.append(("model-move-dst", ok5c, m5c))
 
         ok6a, _, m6a = verify_i18n_catalog_model(rehash_before_full=False, transactional_dual=True)
         mutations.append(("i18n-no-rehash", ok6a, m6a))
         ok6b, _, m6b = verify_i18n_catalog_model(rehash_before_full=True, transactional_dual=False)
         mutations.append(("i18n-partial-commit", ok6b, m6b))
 
-        ok7a, _, m7a = verify_extract_origin(stop_on_backslash=False, canonicalize_port=True)
+        ok7a, _, m7a = verify_extract_origin(stop_on_backslash=False, canonicalize_port=True, preserve_port_zero=True)
         mutations.append(("origin-backslash", ok7a, m7a))
-        ok7b, _, m7b = verify_extract_origin(stop_on_backslash=True, canonicalize_port=False)
+        ok7b, _, m7b = verify_extract_origin(stop_on_backslash=True, canonicalize_port=False, preserve_port_zero=True)
         mutations.append(("origin-port-canon", ok7b, m7b))
+        ok7c, _, m7c = verify_extract_origin(stop_on_backslash=True, canonicalize_port=True, preserve_port_zero=False)
+        mutations.append(("origin-port-zero", ok7c, m7c))
 
         all_caught = True
         for name, passed, msg in mutations:
@@ -790,8 +846,10 @@ def main() -> int:
         f"portal_cancel_clears={src['cancel_clears_down']}, "
         f"haptic_staged_guard={src['haptic_fixed']}, timer_id_guard={src['timer_id_guard']}, "
         f"model_move={src['model_handles_move']}, model_wrap={src['model_checks_wrap']}, "
+        f"model_move_clamp={src['model_clamps_move_dst']}, "
         f"i18n_rehash={src['i18n_rehash_guard']}, i18n_tx={src['i18n_transactional']}, "
-        f"origin_bs={src['origin_stops_bs']}, origin_port={src['origin_canon_port']}"
+        f"origin_bs={src['origin_stops_bs']}, origin_port={src['origin_canon_port']}, "
+        f"origin_port0={src['origin_preserves_port_zero']}"
     )
 
     all_ok = True
@@ -822,6 +880,7 @@ def main() -> int:
     ok, _, msg = verify_model_scroll_replay(
         handle_move=bool(src["model_handles_move"]),
         check_wrap=bool(src["model_checks_wrap"]),
+        clamp_move_dst=bool(src["model_clamps_move_dst"]),
     )
     checks.append(("[5] InlayModel ring & replay:    ", ok, msg))
 
@@ -834,6 +893,7 @@ def main() -> int:
     ok, _, msg = verify_extract_origin(
         stop_on_backslash=bool(src["origin_stops_bs"]),
         canonicalize_port=bool(src["origin_canon_port"]),
+        preserve_port_zero=bool(src["origin_preserves_port_zero"]),
     )
     checks.append(("[7] Portal extract_origin:       ", ok, msg))
 

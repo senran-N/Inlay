@@ -666,6 +666,58 @@ static void on_low_memory(EtchContext*, void* ud) noexcept {
 }
 
 #if !defined(NDEBUG)
+enum class ChunkedScanStatus : uint8_t {
+    Incomplete = 0,
+    Complete = 1,
+    Invalid = 2,
+};
+
+static ChunkedScanStatus scan_chunked_body_complete(const char* src, size_t slen, size_t max_bytes) noexcept {
+    size_t pos = 0u;
+    size_t decoded_total = 0u;
+    for (;;) {
+        const size_t line_start = pos;
+        while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
+        if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
+        size_t chunk_sz = 0u;
+        size_t q = line_start;
+        bool has_digit = false;
+        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
+        while (q < pos) {
+            const char c = src[q];
+            uint32_t d = 0u;
+            if (c >= '0' && c <= '9') d = uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
+            else break;
+            has_digit = true;
+            if (chunk_sz > (max_bytes / 16u) + 16u) return ChunkedScanStatus::Invalid;
+            chunk_sz = (chunk_sz << 4u) | d;
+            ++q;
+        }
+        if (!has_digit) return ChunkedScanStatus::Invalid;
+        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
+        if (q < pos && src[q] != ';') return ChunkedScanStatus::Invalid;
+        pos += 2u; // CRLF
+        if (chunk_sz == 0u) {
+            for (;;) {
+                if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
+                if (src[pos] == '\r' && src[pos + 1u] == '\n') {
+                    return ChunkedScanStatus::Complete;
+                }
+                while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
+                if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
+                pos += 2u;
+            }
+        }
+        if (chunk_sz > max_bytes - decoded_total) return ChunkedScanStatus::Invalid;
+        decoded_total += chunk_sz;
+        if (pos + chunk_sz + 2u > slen) return ChunkedScanStatus::Incomplete;
+        if (src[pos + chunk_sz] != '\r' || src[pos + chunk_sz + 1u] != '\n') return ChunkedScanStatus::Invalid;
+        pos += chunk_sz + 2u;
+    }
+}
+
 static bool decode_chunked_body(const char* src, size_t slen, size_t max_bytes,
                                 char*& out_buf, size_t& out_len) noexcept {
     out_buf = nullptr;
@@ -846,6 +898,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
             bool headers_done = false;
             bool status_ok = false;
             bool is_chunked = false;
+            bool has_transfer_encoding = false;
             bool has_content_length = false;
             size_t content_length = 0u;
 
@@ -886,21 +939,55 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                         has_content_length = true;
                         content_length = cl;
                     } else if (klen == 17u && mobile_ascii_iprefix(hdr + ls, klen, "transfer-encoding")) {
-                        for (size_t i = 0u; i + 7u <= vlen; ++i) {
-                            if (mobile_ascii_iprefix(hdr + vs + i, vlen - i, "chunked")) {
+                        has_transfer_encoding = true;
+                        if (vlen == 0u) return false;
+                        size_t pos = vs;
+                        bool saw_token = false;
+                        while (pos <= ve) {
+                            size_t comma = pos;
+                            while (comma < ve && hdr[comma] != ',') ++comma;
+                            size_t ts = pos;
+                            size_t te = comma;
+                            while (ts < te && (hdr[ts] == ' ' || hdr[ts] == '\t')) ++ts;
+                            while (te > ts && (hdr[te - 1u] == ' ' || hdr[te - 1u] == '\t')) --te;
+                            if (ts >= te) return false;
+                            saw_token = true;
+                            if ((te - ts) == 7u && mobile_ascii_iprefix(hdr + ts, 7u, "chunked")) {
+                                if (is_chunked) return false;
                                 is_chunked = true;
-                                break;
+                            } else {
+                                return false;
                             }
+                            if (comma >= ve) break;
+                            pos = comma + 1u;
                         }
+                        if (!saw_token) return false;
                     }
                 }
-                if (is_chunked && has_content_length) return false;
+                if (has_transfer_encoding && has_content_length) return false;
+                if (has_transfer_encoding && !is_chunked) return false;
                 status_ok = true;
                 return true;
             };
 
+            bool body_complete = false;
+            auto check_body_complete = [&]() noexcept -> bool {
+                if (has_content_length) {
+                    if (blen > content_length) { sent_ok = false; return true; }
+                    if (blen == content_length) { body_complete = true; return true; }
+                    return false;
+                }
+                if (is_chunked) {
+                    const ChunkedScanStatus cs = scan_chunked_body_complete(
+                        raw_body ? raw_body : "", blen, kMaxDevBundleBytes);
+                    if (cs == ChunkedScanStatus::Complete) { body_complete = true; return true; }
+                    if (cs == ChunkedScanStatus::Invalid) { sent_ok = false; return true; }
+                }
+                return false;
+            };
+
             char chunk[8192];
-            while (sent_ok) {
+            while (sent_ok && !body_complete) {
                 const auto n = recv(sock, chunk, sizeof(chunk), 0);
                 if (n < 0) { sent_ok = false; break; }
                 if (n == 0) break;
@@ -930,6 +1017,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                             sent_ok = false;
                             break;
                         }
+                        if (check_body_complete()) break;
                     } else if (hlen > kMaxHttpHeaderBytes) {
                         sent_ok = false;
                         break;
@@ -938,6 +1026,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                     const size_t wire_cap = is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
                     if (blen + got > wire_cap) { sent_ok = false; break; }
                     if (!buf_append(raw_body, blen, bcap, chunk, got)) { sent_ok = false; break; }
+                    if (check_body_complete()) break;
                 }
             }
 #if defined(_WIN32)

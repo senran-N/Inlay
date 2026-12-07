@@ -341,6 +341,25 @@ int main(int argc, char **argv) {
       policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("http://localhost:8080/mcp"));
       policy_ok &= str_eq(inlay_portal_current_url(sp), "http://localhost:8080/mcp");
 
+      // Explicit port :0 preserved via -1 sentinel for absent/default ports.
+      {
+        InlayPortalPolicy zpol = inlay_portal_policy_default();
+        zpol.allowed_origins_csv = ETCH_STR_LIT("https://zero-port.example:0");
+        inlay_portal_set_policy(sp, &zpol);
+        policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("https://zero-port.example:0/ok"));
+        policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("https://zero-port.example:00/ok2"));
+        InlayPortalState zst = inlay_portal_state_default();
+        policy_ok &= inlay_portal_state(sp, &zst) &&
+                     str_eq(zst.favicon_url, "https://zero-port.example:0/favicon.ico");
+        policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://zero-port.example/default-port"));
+        policy_ok &= !inlay_portal_load_url(sp, ETCH_STR_LIT("https://zero-port.example:443/explicit-443"));
+        // Restore prior URL for subsequent assertions.
+        InlayPortalPolicy restore = inlay_portal_policy_default();
+        restore.allowed_origins_csv = ETCH_STR_LIT("http://localhost:8080");
+        inlay_portal_set_policy(sp, &restore);
+        policy_ok &= inlay_portal_load_url(sp, ETCH_STR_LIT("http://localhost:8080/mcp"));
+      }
+
       // on_navigate callback: BLOCK, OPEN_EXTERNAL, and ALLOW override.
       PolicyProbe probe = {};
       pol = inlay_portal_policy_default();
@@ -626,32 +645,85 @@ int main(int argc, char **argv) {
           }
         }
 
-        // Cross-thread policy replacement safety smoke.
+        // Cross-thread policy replacement safety smoke (including state & message callback + userdata snapshot pairing).
         {
+          static SDL_AtomicInt null_ud_mismatches = {};
+          SDL_SetAtomicInt(&null_ud_mismatches, 0);
+          struct PairTag {
+            uint32_t expected_id;
+            SDL_AtomicInt mismatches;
+            SDL_AtomicInt calls;
+          };
           struct PolicyRaceCtx {
             InlayPortal *portal;
             SDL_AtomicInt stop;
-          } rctx = {sp, {}};
+            PairTag tag_a;
+            PairTag tag_b;
+          } rctx = {sp, {}, {0xAA11u, {}, {}}, {0xBB22u, {}, {}}};
           SDL_SetAtomicInt(&rctx.stop, 0);
+          SDL_SetAtomicInt(&rctx.tag_a.mismatches, 0);
+          SDL_SetAtomicInt(&rctx.tag_a.calls, 0);
+          SDL_SetAtomicInt(&rctx.tag_b.mismatches, 0);
+          SDL_SetAtomicInt(&rctx.tag_b.calls, 0);
           SDL_Thread *mut_th = SDL_CreateThread(
               [](void *ud) -> int {
                 auto *rc = static_cast<PolicyRaceCtx *>(ud);
-                for (int i = 0; i < 400 && !SDL_GetAtomicInt(&rc->stop); ++i) {
+                auto s_a = [](InlayPortal *, const InlayPortalState *, void *u) noexcept {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xAA11u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&t->calls, 1);
+                };
+                auto s_b = [](InlayPortal *, const InlayPortalState *, void *u) noexcept {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xBB22u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&t->calls, 1);
+                };
+                auto m_a = [](InlayPortal *, EtchStr, void *u) noexcept {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xAA11u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&t->calls, 1);
+                };
+                auto m_b = [](InlayPortal *, EtchStr, void *u) noexcept {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xBB22u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&t->calls, 1);
+                };
+                for (int i = 0; i < 600 && !SDL_GetAtomicInt(&rc->stop); ++i) {
                   InlayPortalPolicy tp = inlay_portal_policy_default();
-                  tp.allowed_origins_csv = (i & 1)
-                                               ? ETCH_STR_LIT("https://app.inlay.dev,http://localhost:8080")
-                                               : ETCH_STR_LIT("https://app.inlay.dev:443");
+                  const int mode = i % 3;
+                  if (mode == 0) {
+                    tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev,http://localhost:8080");
+                    tp.on_state_change = s_a;
+                    tp.on_message = m_a;
+                    tp.user_data = &rc->tag_a;
+                  } else if (mode == 1) {
+                    tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev:443");
+                    tp.on_state_change = s_b;
+                    tp.on_message = m_b;
+                    tp.user_data = &rc->tag_b;
+                  } else {
+                    tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev");
+                  }
                   inlay_portal_set_policy(rc->portal, &tp);
                 }
                 return 0;
               },
               "portal_policy_race", &rctx);
           for (int i = 0; i < 400; ++i) {
-            (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://app.inlay.dev/ok"));
+            (void)inlay_portal_load_url(sp, (i & 1) ? ETCH_STR_LIT("https://app.inlay.dev/ok1")
+                                                    : ETCH_STR_LIT("https://app.inlay.dev/ok2"));
+            (void)inlay_portal_post_message(sp, ETCH_STR_LIT("{\"race\":true}"));
             (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\@app.inlay.dev/"));
           }
           SDL_SetAtomicInt(&rctx.stop, 1);
           if (mut_th) SDL_WaitThread(mut_th, nullptr);
+          policy_ok &= SDL_GetAtomicInt(&null_ud_mismatches) == 0 &&
+                       SDL_GetAtomicInt(&rctx.tag_a.mismatches) == 0 &&
+                       SDL_GetAtomicInt(&rctx.tag_b.mismatches) == 0;
           inlay_portal_set_policy(sp, nullptr);
         }
       }

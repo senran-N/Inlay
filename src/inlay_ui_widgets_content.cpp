@@ -1041,12 +1041,31 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     ce.left_buf = etch_create_text_buffer({lb.data ? lb.data : "", lb.len, false}, lb.len + 64u);
     ce.right_buf = etch_create_text_buffer({rb.data ? rb.data : "", rb.len, false}, rb.len + 64u);
     ce.unified_buf = etch_create_text_buffer({ub.data ? ub.data : "", ub.len, false}, ub.len + 64u);
+    ce.dark = dark;
     SDL_free(lb.data);
     SDL_free(rb.data);
     SDL_free(ub.data);
     SDL_free(ops);
     SDL_free(old_l);
     SDL_free(new_l);
+}
+
+void retheme_diff_cache_colors(DiffViewCacheEntry& ce, bool dark) noexcept {
+    const EtchColor word_del_bg = dark ? etch_rgba8(239, 68, 68, 95) : etch_rgba8(220, 38, 38, 62);
+    const EtchColor word_add_bg = dark ? etch_rgba8(34, 197, 94, 92) : etch_rgba8(22, 163, 74, 58);
+    const EtchColor ov_del_col = dark ? etch_rgba8(248, 113, 113, 210) : etch_rgba8(220, 38, 38, 195);
+    const EtchColor ov_add_col = dark ? etch_rgba8(74, 222, 128, 210) : etch_rgba8(22, 163, 74, 195);
+    for (uint32_t i = 0u; i < ce.left_hl_count; ++i) ce.left_hls[i].background = word_del_bg;
+    for (uint32_t i = 0u; i < ce.right_hl_count; ++i) ce.right_hls[i].background = word_add_bg;
+    for (uint32_t i = 0u; i < ce.unified_hl_count; ++i) {
+        const uint32_t li = ce.unified_hls[i].line_index;
+        const bool is_del = ce.unified_meta && li < ce.unified_line_count && ce.unified_meta[li].kind == -1;
+        ce.unified_hls[i].background = is_del ? word_del_bg : word_add_bg;
+    }
+    for (uint32_t i = 0u; i < ce.marker_count; ++i) {
+        ce.markers[i].color = (ce.markers[i].lane == 0u) ? ov_del_col : ov_add_col;
+    }
+    ce.dark = dark;
 }
 
 } // namespace
@@ -1723,9 +1742,15 @@ void inlay_ui_draw_doc_widget(InlaySurface* s, const InlayUiNode& node, const No
         uint32_t plen = 0u, mlen = 0u;
         if (sel.active) {
             plen = inlay_doc_view_copy_plain_text(document, vd.id, plain_buf, sizeof(plain_buf));
-            if (plen >= sizeof(plain_buf)) plen = sizeof(plain_buf) - 1u;
+            if (plen >= sizeof(plain_buf)) {
+                plain_buf[sizeof(plain_buf) - 1u] = '\0';
+                plen = static_cast<uint32_t>(std::strlen(plain_buf));
+            }
             mlen = inlay_doc_view_copy_markdown(document, vd.id, md_buf, sizeof(md_buf));
-            if (mlen >= sizeof(md_buf)) mlen = sizeof(md_buf) - 1u;
+            if (mlen >= sizeof(md_buf)) {
+                md_buf[sizeof(md_buf) - 1u] = '\0';
+                mlen = static_cast<uint32_t>(std::strlen(md_buf));
+            }
         }
         const uint32_t cap = frame_json_cap(plen + mlen, 160u);
         auto jb = frame_json_begin(s->etch, cap);
@@ -2838,7 +2863,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     bool cslot_created = false;
     const uint32_t cslot_idx = inlay_ui_lru_acquire_slot(
         s->color_picker_states, s->color_picker_state_count, s->color_picker_state_cap,
-        4u, 32u, id, s->frame_counter, &cslot_created);
+        4u, 32u, s->desc.max_nodes, id, s->frame_counter, &cslot_created);
     ColorPickerSlot* cslot = (cslot_idx != INLAY_UI_NONE) ? &s->color_picker_states[cslot_idx] : nullptr;
     if (cslot && cslot_created) {
         cslot->h = 217.f;
@@ -3229,8 +3254,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
     uint64_t dh = inlay_fnv1a_64(old_s.chars, old_s.length);
     dh ^= inlay_fnv1a_64(new_s.chars, new_s.length) * 1099511628211ull;
     dh ^= uint64_t(spec.mode) | (uint64_t(spec.collapse_unchanged ? 1u : 0u) << 2) |
-          (uint64_t(spec.word_diff ? 1u : 0u) << 3) | (uint64_t(spec.context_lines) << 4) |
-          (uint64_t(dark ? 1u : 0u) << 12);
+          (uint64_t(spec.word_diff ? 1u : 0u) << 3) | (uint64_t(spec.context_lines) << 4);
 
     DiffViewCacheEntry* ce = nullptr;
     for (uint32_t i = 0u; i < s->diff_cache_count; ++i) {
@@ -3263,6 +3287,8 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
         ce->collapse_unchanged = spec.collapse_unchanged;
         ce->word_diff = spec.word_diff;
         ce->context_lines = spec.context_lines;
+    } else if (ce->dark != dark) {
+        retheme_diff_cache_colors(*ce, dark);
     }
 
     const uint32_t uni_ed_id = etch_id_index(id, 0xDF10u);

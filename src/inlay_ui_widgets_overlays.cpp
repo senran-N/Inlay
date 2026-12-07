@@ -952,6 +952,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             if (s->toast_timers[ti].element_id == id) {
                 s->toast_timers[ti].opened_ms = 0.0;
                 s->toast_timers[ti].fired = false;
+                s->toast_timers[ti].last_used_frame = 0u;
                 break;
             }
         }
@@ -962,7 +963,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     if (spec.open && spec.duration_ms > 0u) {
         const uint32_t tslot_idx = inlay_ui_lru_acquire_slot(
             s->toast_timers, s->toast_timer_count, s->toast_timer_cap,
-            8u, 64u, id, s->frame_counter);
+            8u, 64u, s->desc.max_nodes, id, s->frame_counter);
         ToastTimerSlot* tslot = (tslot_idx != INLAY_UI_NONE) ? &s->toast_timers[tslot_idx] : nullptr;
         if (tslot) {
             const double now = inlay_ui_now_ms(s);
@@ -1882,7 +1883,7 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
 
     const uint32_t hslot_idx = inlay_ui_lru_acquire_slot(
         s->hover_card_states, s->hover_card_state_count, s->hover_card_state_cap,
-        8u, 64u, id, s->frame_counter);
+        8u, 64u, s->desc.max_nodes, id, s->frame_counter);
     HoverCardStateSlot* hslot = (hslot_idx != INLAY_UI_NONE) ? &s->hover_card_states[hslot_idx] : nullptr;
     bool open = false;
     if (hslot) {
@@ -2026,7 +2027,7 @@ void inlay_ui_draw_portal_widget(InlaySurface* s, const InlayUiNode& node, const
         bool pslot_created = false;
         const uint32_t pslot_idx = inlay_ui_lru_acquire_slot(
             s->portal_sync_slots, s->portal_sync_slot_count, s->portal_sync_slot_cap,
-            4u, 32u, id, s->frame_counter, &pslot_created);
+            4u, 32u, s->desc.max_nodes, id, s->frame_counter, &pslot_created);
         PortalSyncSlot* slot = (pslot_idx != INLAY_UI_NONE) ? &s->portal_sync_slots[pslot_idx] : nullptr;
         if (slot && pslot_created) slot->applied_zoom = 1.f;
         if (slot) {

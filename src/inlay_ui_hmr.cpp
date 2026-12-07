@@ -478,15 +478,21 @@ static int vnode_value_is_clean(JSContext* ctx, SurfaceStorage* stg, VNodePool* 
     if (void* op = JS_GetOpaque(val, stg->vnode_class_id)) {
         const uintptr_t h = reinterpret_cast<uintptr_t>(op);
         if (!pool || h == 0u || h > pool->count) return 0;
-        const NativeVNode& vn = pool->items[h - 1u];
-        if (!JS_IsString(vn.tag)) return 0;
-        if (!JS_IsUndefined(vn.props) && !JS_IsNull(vn.props)) {
-            if (!JS_IsObject(vn.props)) return 0;
-            const int has_act = JS_HasProperty(ctx, vn.props, stg->atoms.actions);
+        const size_t idx = static_cast<size_t>(h - 1u);
+        if (!JS_IsString(pool->items[idx].tag)) return 0;
+        if (!JS_IsUndefined(pool->items[idx].props) && !JS_IsNull(pool->items[idx].props)) {
+            if (!JS_IsObject(pool->items[idx].props)) return 0;
+            JSValue props = JS_DupValue(ctx, pool->items[idx].props);
+            const int has_act = JS_HasProperty(ctx, props, stg->atoms.actions);
+            JS_FreeValue(ctx, props);
             if (has_act < 0) return -1;
             if (has_act != 0) return 0;
         }
-        return vnode_value_is_clean(ctx, stg, pool, vn.children, depth + 1u);
+        if (h > pool->count || !JS_IsString(pool->items[idx].tag)) return 0;
+        JSValue children = JS_DupValue(ctx, pool->items[idx].children);
+        const int r = vnode_value_is_clean(ctx, stg, pool, children, depth + 1u);
+        JS_FreeValue(ctx, children);
+        return r;
     }
     if (JS_IsArray(val)) {
         const JSValue lv = JS_GetProperty(ctx, val, stg->atoms.length);
