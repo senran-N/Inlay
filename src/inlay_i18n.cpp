@@ -647,6 +647,7 @@ void resolve_fraction_bounds(const InlayNumberFormatDesc& d, uint8_t currency_de
     *out_max = max_f;
 }
 
+#if !defined(__APPLE__)
 uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[384], uint32_t* out_frac) noexcept {
     if (v == 0.0) v = 0.0;
     int n = std::snprintf(out, 384u, "%.*f", max_f, v);
@@ -689,6 +690,7 @@ uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[384],
     *out_frac = actual_frac;
     return len;
 }
+#endif
 
 #if defined(_WIN32)
 

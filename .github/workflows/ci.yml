@@ -117,7 +117,7 @@ jobs:
             libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
             libwebkitgtk-6.0-dev \
             fonts-dejavu-core fonts-noto-core \
-            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
             libxkbcommon-dev libdbus-1-dev libudev-dev \
@@ -159,11 +159,20 @@ jobs:
       - name: Run CTest (Lavapipe Vulkan)
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
-          SDL_VIDEO_DRIVER: offscreen
+          SDL_VIDEO_DRIVER: x11
           SDL_GPU_DRIVER: vulkan
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-        run: ctest --test-dir build-inlay --output-on-failure
+          SDL_LOGGING: gpu=verbose
+        run: |
+          set -euo pipefail
+          ls -la /usr/share/vulkan/icd.d/
+          LVP_ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' | head -n 1)"
+          echo "Using Lavapipe ICD: ${LVP_ICD}"
+          if [ -n "${LVP_ICD}" ]; then
+            export VK_ICD_FILENAMES="${LVP_ICD}"
+            export VK_DRIVER_FILES="${LVP_ICD}"
+          fi
+          vulkaninfo --summary || true
+          xvfb-run -a -s "-screen 0 1280x960x24" ctest --test-dir build-inlay --output-on-failure
 
   macos:
     name: macOS 15 (Apple Silicon + WKWebView Portal + Metal)
