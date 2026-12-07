@@ -926,6 +926,8 @@ void resolve_badge_palette(uint8_t variant, bool dark, const EtchTheme& theme,
 struct ClickableSpanRef {
     uint32_t span_id;
     uint32_t node_idx;
+    uint32_t click_node_idx;
+    bool hoverable;
 };
 
 struct RichSpanCollectCtx {
@@ -953,6 +955,7 @@ struct InlineStyleState {
     float bg_radius;
     bool underline;
     bool strikethrough;
+    bool disabled;
     uint32_t click_id;
     uint32_t click_node_idx;
 };
@@ -966,6 +969,7 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
     const uint32_t cid = etch_id_index(parent_eid, nd.id);
 
     InlineStyleState cur = inherited;
+    cur.disabled = cur.disabled || ((st.flags & NfDisabled) != 0u);
     if ((st.flags & NfHasSize) && st.font_size > 0.f) cur.font_size = st.font_size;
     if (st.flags & NfHasFontId) cur.font_id = st.font_id;
     if (cold && (cold->cflags & CfHasLetterSpacing)) cur.letter_spacing = cold->letter_spacing;
@@ -1003,23 +1007,23 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
         }
     }
 
-    if (nd.kind == INLAY_UI_LINK) {
+    const bool is_link = (nd.kind == INLAY_UI_LINK);
+    const bool is_clickable = is_link || has_event(st.action, st.handler);
+    const bool is_hoverable = cold && has_event(cold->on_hover_action, cold->on_hover_handler);
+    if (is_link) {
         if (!eff_fg.set) cur.color = ctx.theme.accent;
         cur.underline = true;
         cur.hover_bg = {ctx.theme.accent.r, ctx.theme.accent.g, ctx.theme.accent.b, 26u};
+    }
+    if (is_clickable || (is_hoverable && !cur.disabled)) {
         cur.click_id = cid;
-        cur.click_node_idx = node_idx;
-        if (ctx.clickable_count < ctx.clickable_cap) {
-            ctx.clickables[ctx.clickable_count++] = {cid, node_idx};
-        }
-    } else if (has_event(st.action, st.handler)) {
-        cur.click_id = cid;
-        cur.click_node_idx = node_idx;
-        if (cold && cold->hover_bg.set) {
+        if (is_clickable) cur.click_node_idx = node_idx;
+        if (!is_link && cold && cold->hover_bg.set) {
             cur.hover_bg = inlay_ui_resolve_color(cold->hover_bg, ctx.theme, {});
         }
+        inlay_ui_stamp_drawn(ctx.s, node_idx, cid);
         if (ctx.clickable_count < ctx.clickable_cap) {
-            ctx.clickables[ctx.clickable_count++] = {cid, node_idx};
+            ctx.clickables[ctx.clickable_count++] = {cid, node_idx, cur.click_node_idx, is_hoverable};
         }
     }
 
@@ -3759,7 +3763,16 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (cold && cold->focus_border_color.set) {
             input.focus_border_color = inlay_ui_resolve_color(cold->focus_border_color, theme, input.focus_border_color);
         }
-        if (st.flags & NfHasBorderWidth) input.border_width = std::fmax(0.f, st.border_width);
+        if (st.flags & NfHasBorderWidth) {
+            input.border_width = std::fmax(0.f, st.border_width);
+            if (input.border_width == 0.f && !(cold && cold->focus_border_color.set)) {
+                input.focus_border_width = 0.f;
+            }
+        }
+        if (cold && (cold->focus_ring_width == 0.f ||
+                     (cold->focus_ring_width < 0.f && cold->static_ring_width == 0.f))) {
+            input.focus_glow_blur = 0.f;
+        }
         if (st.flags & NfRadiusSet) input.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_input_px);
         if (cold && (cold->cflags & CfHasContinuousCorners)) {
             input.continuous_corners = (cold->cflags & CfContinuousCorners) != 0u;
@@ -5787,7 +5800,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (need_wrapper) {
             auto wbox = etch_box_desc_default();
             wbox.id = text_interactive ? id : etch_id_index(id, 0x7E01u);
-            if (cold && has_event(cold->on_focus_action, cold->on_focus_handler)) wbox.focusable = true;
+            if (!disabled && cold && has_event(cold->on_focus_action, cold->on_focus_handler)) wbox.focusable = true;
             if (cold && (cold->cflags & CfPointerPassthrough) != 0u) {
                 wbox.hitbox_behavior = ETCH_HITBOX_PASSTHROUGH;
             } else if (!text_captures_pointer) {
@@ -5829,9 +5842,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                            : ((inh && inh->has_letter_spacing) ? inh->letter_spacing : 0.f);
 
         bool span_clicked = false;
+        uint8_t span_bubbled = 0u;
         if ((st.flags2 & Nf2RichInline) != 0u && n.first_child != INLAY_UI_NONE) {
             constexpr uint32_t kMaxRichSpans = 128u;
-            constexpr uint32_t kMaxClickableSpans = 32u;
+            constexpr uint32_t kMaxClickableSpans = 64u;
             auto* spans = static_cast<EtchTextSpan*>(
                 etch_frame_arena_alloc(s->etch, size_t(kMaxRichSpans) * sizeof(EtchTextSpan), alignof(EtchTextSpan)));
             ClickableSpanRef clickables[kMaxClickableSpans] = {};
@@ -5845,6 +5859,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 root_ist.font_id = eff_fid;
                 root_ist.letter_spacing = eff_ls;
                 root_ist.underline = (n.kind == INLAY_UI_LINK);
+                root_ist.disabled = disabled;
+                root_ist.click_node_idx = INLAY_UI_NONE;
                 for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
                     collect_rich_spans_rec(rctx, at, id, root_ist, 0u);
                 }
@@ -5870,22 +5886,43 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     for (uint32_t ci = 0u; ci < rctx.clickable_count; ++ci) {
                         const uint32_t sp_id = rctx.clickables[ci].span_id;
                         const uint32_t sp_ni = rctx.clickables[ci].node_idx;
+                        const uint32_t click_ni = rctx.clickables[ci].click_node_idx;
+                        const bool sp_hoverable = rctx.clickables[ci].hoverable;
                         const auto& sp_st = s->tree.styles[sp_ni];
                         if ((st.flags & NfDisabled) != 0u || (sp_st.flags & NfDisabled) != 0u) continue;
-                        if (etch_hovered(sp_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-                        if (etch_clicked(sp_id)) {
-                            const ColdVisualStyle* sp_c = inlay_ui_get_cold(s, sp_st);
-                            if (has_event(sp_st.action, sp_st.handler)) {
-                                EtchStr payload = ETCH_STR_LIT("null");
-                                if (sp_c && (sp_c->cflags2 & Cf2HasLabelStr) && sp_c->label_str.len > 0u) {
-                                    const EtchStr href = inlay_ui_slice(s, sp_c->label_str);
-                                    payload = input_json(s->etch, href.chars, href.length);
-                                }
-                                inlay_ui_queue_event(s, events, inlay_ui_slice(s, sp_st.action),
-                                                     sp_st.handler, payload, true);
-                                ext(s)->child_consumed_mask |= ConsumeClick;
-                                span_clicked = true;
+                        const ColdVisualStyle* sp_c = inlay_ui_get_cold(s, sp_st);
+                        if (sp_hoverable) {
+                            dispatch_hover_focus(s, sp_c, sp_id, events);
+                        }
+                        const bool sp_clickable = (click_ni != INLAY_UI_NONE) &&
+                                                  (s->tree.styles[click_ni].flags & NfDisabled) == 0u;
+                        if (etch_hovered(sp_id)) {
+                            if (sp_c && (sp_c->cflags & CfHasCursor)) {
+                                etch_set_cursor(sp_c->cursor);
+                            } else if (sp_clickable) {
+                                etch_set_cursor(ETCH_CURSOR_HAND);
                             }
+                        }
+                        if (sp_clickable) {
+                            if (etch_clicked(sp_id)) {
+                                const auto& cl_st = s->tree.styles[click_ni];
+                                const ColdVisualStyle* cl_c = inlay_ui_get_cold(s, cl_st);
+                                if (has_event(cl_st.action, cl_st.handler)) {
+                                    EtchStr payload = ETCH_STR_LIT("null");
+                                    if (cl_c && (cl_c->cflags2 & Cf2HasLabelStr) && cl_c->label_str.len > 0u) {
+                                        const EtchStr href = inlay_ui_slice(s, cl_c->label_str);
+                                        payload = input_json(s->etch, href.chars, href.length);
+                                    }
+                                    inlay_ui_queue_event(s, events, inlay_ui_slice(s, cl_st.action),
+                                                         cl_st.handler, payload, true);
+                                    ext(s)->child_consumed_mask |= ConsumeClick;
+                                    span_clicked = true;
+                                }
+                            }
+                        } else {
+                            if (etch_clicked(sp_id)) span_bubbled |= ConsumeClick;
+                            if (etch_double_clicked(sp_id)) span_bubbled |= ConsumeDblClick;
+                            if (etch_right_clicked(sp_id)) span_bubbled |= ConsumeRClick;
                         }
                     }
                 }
@@ -5914,7 +5951,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
 
         if (need_wrapper) etch_end_box();
         if (!span_clicked && text_interactive) {
-            dispatch_box_interaction(s, st, cold, extra, id, events);
+            dispatch_box_interaction(s, st, cold, extra, id, events, 0u, span_bubbled);
+        } else if (!span_clicked && span_bubbled != 0u) {
+            ext(s)->child_bubbled_mask |= span_bubbled;
         }
         if (cold && (cold->cflags & CfHasCursor) && etch_hovered(id)) {
             etch_set_cursor(cold->cursor);

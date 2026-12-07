@@ -2724,9 +2724,12 @@ inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t
         if (out_created) *out_created = true;
         return idx;
     }
+    // Protect slots active in the current OR previous frame so prepending a new widget
+    // never cascades eviction across not-yet-visited sibling widgets in the current frame.
+    const uint64_t min_protected = frame_counter > 1u ? (frame_counter - 1u) : frame_counter;
     uint32_t victim = INLAY_UI_NONE;
     for (uint32_t i = 0u; i < count; ++i) {
-        if (arr[i].last_used_frame < frame_counter &&
+        if (arr[i].last_used_frame < min_protected &&
             (victim == INLAY_UI_NONE || arr[i].last_used_frame < arr[victim].last_used_frame)) {
             victim = i;
         }

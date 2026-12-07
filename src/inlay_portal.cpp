@@ -460,21 +460,19 @@ InlayPortalNavDecision evaluate_navigation_policy(InlayPortal *p, EtchStr url,
   SDL_LockMutex(p->policy_mutex);
   const InlayPortalNavFn nav_fn = p->policy.on_navigate;
   void *const user_data = p->policy.user_data;
+  const bool allow_new_windows = p->policy.allow_new_windows;
   if (nav_fn) {
     SDL_UnlockMutex(p->policy_mutex);
     SDL_AddAtomicInt(&p->dispatching_policy_count, 1);
     const InlayPortalNavDecision decision = nav_fn(p, url, is_new_window, user_data);
     SDL_AddAtomicInt(&p->dispatching_policy_count, -1);
-    SDL_LockMutex(p->policy_mutex);
-    const bool allow_new_windows = p->policy.allow_new_windows;
-    SDL_UnlockMutex(p->policy_mutex);
     if (is_new_window && !allow_new_windows &&
         decision == INLAY_PORTAL_NAV_ALLOW)
       return INLAY_PORTAL_NAV_BLOCK;
     return decision;
   }
   InlayPortalNavDecision decision = INLAY_PORTAL_NAV_ALLOW;
-  if (is_new_window && !p->policy.allow_new_windows) {
+  if (is_new_window && !allow_new_windows) {
     decision = INLAY_PORTAL_NAV_BLOCK;
   } else if (p->allowed_origins_len > 0u &&
              !origin_in_allowlist(url, p->allowed_origins, p->allowed_origins_len)) {

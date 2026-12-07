@@ -13,6 +13,7 @@
 #include <jni.h>
 #endif
 #if !defined(NDEBUG)
+#include "mobile_http_framing.h"
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -666,58 +667,6 @@ static void on_low_memory(EtchContext*, void* ud) noexcept {
 }
 
 #if !defined(NDEBUG)
-enum class ChunkedScanStatus : uint8_t {
-    Incomplete = 0,
-    Complete = 1,
-    Invalid = 2,
-};
-
-static ChunkedScanStatus scan_chunked_body_complete(const char* src, size_t slen, size_t max_bytes) noexcept {
-    size_t pos = 0u;
-    size_t decoded_total = 0u;
-    for (;;) {
-        const size_t line_start = pos;
-        while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
-        if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
-        size_t chunk_sz = 0u;
-        size_t q = line_start;
-        bool has_digit = false;
-        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
-        while (q < pos) {
-            const char c = src[q];
-            uint32_t d = 0u;
-            if (c >= '0' && c <= '9') d = uint32_t(c - '0');
-            else if (c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
-            else break;
-            has_digit = true;
-            if (chunk_sz > (max_bytes / 16u) + 16u) return ChunkedScanStatus::Invalid;
-            chunk_sz = (chunk_sz << 4u) | d;
-            ++q;
-        }
-        if (!has_digit) return ChunkedScanStatus::Invalid;
-        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
-        if (q < pos && src[q] != ';') return ChunkedScanStatus::Invalid;
-        pos += 2u; // CRLF
-        if (chunk_sz == 0u) {
-            for (;;) {
-                if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
-                if (src[pos] == '\r' && src[pos + 1u] == '\n') {
-                    return ChunkedScanStatus::Complete;
-                }
-                while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
-                if (pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
-                pos += 2u;
-            }
-        }
-        if (chunk_sz > max_bytes - decoded_total) return ChunkedScanStatus::Invalid;
-        decoded_total += chunk_sz;
-        if (pos + chunk_sz + 2u > slen) return ChunkedScanStatus::Incomplete;
-        if (src[pos + chunk_sz] != '\r' || src[pos + chunk_sz + 1u] != '\n') return ChunkedScanStatus::Invalid;
-        pos += chunk_sz + 2u;
-    }
-}
-
 static bool decode_chunked_body(const char* src, size_t slen, size_t max_bytes,
                                 char*& out_buf, size_t& out_len) noexcept {
     out_buf = nullptr;
@@ -729,34 +678,23 @@ static bool decode_chunked_body(const char* src, size_t slen, size_t max_bytes,
         while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
         if (pos + 1u >= slen) { SDL_free(out_buf); out_buf = nullptr; return false; }
         size_t chunk_sz = 0u;
-        size_t q = line_start;
-        bool has_digit = false;
-        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
-        while (q < pos) {
-            const char c = src[q];
-            uint32_t d = 0u;
-            if (c >= '0' && c <= '9') d = uint32_t(c - '0');
-            else if (c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
-            else break;
-            has_digit = true;
-            if (chunk_sz > (max_bytes / 16u) + 16u) { SDL_free(out_buf); out_buf = nullptr; return false; }
-            chunk_sz = (chunk_sz << 4u) | d;
-            ++q;
+        if (!inlay_mobile_http::parse_chunk_size_line(src, line_start, pos, max_bytes, &chunk_sz)) {
+            SDL_free(out_buf);
+            out_buf = nullptr;
+            return false;
         }
-        if (!has_digit) { SDL_free(out_buf); out_buf = nullptr; return false; }
-        while (q < pos && (src[q] == ' ' || src[q] == '\t')) ++q;
-        if (q < pos && src[q] != ';') { SDL_free(out_buf); out_buf = nullptr; return false; }
         pos += 2u; // CRLF
         if (chunk_sz == 0u) {
-            // Skip optional trailers until terminating CRLF.
+            // Skip validated trailers until terminating CRLF and reject trailing garbage.
             while (pos + 1u < slen) {
                 if (src[pos] == '\r' && src[pos + 1u] == '\n') {
                     pos += 2u;
-                    return true;
+                    if (pos == slen) return true;
+                    break;
                 }
+                const size_t ts = pos;
                 while (pos + 1u < slen && !(src[pos] == '\r' && src[pos + 1u] == '\n')) ++pos;
-                if (pos + 1u >= slen) break;
+                if (pos + 1u >= slen || !inlay_mobile_http::validate_header_line_syntax(src, ts, pos)) break;
                 pos += 2u;
             }
             SDL_free(out_buf);
@@ -897,91 +835,27 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
             size_t blen = 0u, bcap = 0u;
             bool headers_done = false;
             bool status_ok = false;
-            bool is_chunked = false;
-            bool has_transfer_encoding = false;
-            bool has_content_length = false;
-            size_t content_length = 0u;
+            inlay_mobile_http::MobileHttpHeaderInfo hinfo = {};
+            inlay_mobile_http::ChunkedScanState chunked_state = {};
 
             auto parse_headers = [&]() noexcept -> bool {
-                if (hlen < 12u) return false;
-                const bool http11 = (std::memcmp(hdr, "HTTP/1.1 200", 12u) == 0);
-                const bool http10 = (std::memcmp(hdr, "HTTP/1.0 200", 12u) == 0);
-                if ((!http11 && !http10) || (hlen > 12u && hdr[12] != ' ' && hdr[12] != '\r')) return false;
-                size_t cur = 0u;
-                while (cur + 1u < hlen && !(hdr[cur] == '\r' && hdr[cur + 1u] == '\n')) ++cur;
-                cur += 2u;
-                while (cur + 1u < hlen) {
-                    const size_t ls = cur;
-                    while (cur + 1u < hlen && !(hdr[cur] == '\r' && hdr[cur + 1u] == '\n')) ++cur;
-                    const size_t le = cur;
-                    cur += 2u;
-                    if (le <= ls) break;
-                    size_t col = ls;
-                    while (col < le && hdr[col] != ':') ++col;
-                    if (col >= le) continue;
-                    const size_t klen = col - ls;
-                    size_t vs = col + 1u;
-                    while (vs < le && (hdr[vs] == ' ' || hdr[vs] == '\t')) ++vs;
-                    size_t ve = le;
-                    while (ve > vs && (hdr[ve - 1u] == ' ' || hdr[ve - 1u] == '\t')) --ve;
-                    const size_t vlen = ve - vs;
-                    if (klen == 14u && mobile_ascii_iprefix(hdr + ls, klen, "content-length")) {
-                        if (vlen == 0u) return false;
-                        size_t cl = 0u;
-                        for (size_t i = 0u; i < vlen; ++i) {
-                            const char c = hdr[vs + i];
-                            if (c < '0' || c > '9') return false;
-                            if (cl > kMaxDevBundleBytes / 10u + 1u) return false;
-                            cl = cl * 10u + size_t(c - '0');
-                        }
-                        if (cl > kMaxDevBundleBytes) return false;
-                        if (has_content_length && content_length != cl) return false;
-                        has_content_length = true;
-                        content_length = cl;
-                    } else if (klen == 17u && mobile_ascii_iprefix(hdr + ls, klen, "transfer-encoding")) {
-                        has_transfer_encoding = true;
-                        if (vlen == 0u) return false;
-                        size_t pos = vs;
-                        bool saw_token = false;
-                        while (pos <= ve) {
-                            size_t comma = pos;
-                            while (comma < ve && hdr[comma] != ',') ++comma;
-                            size_t ts = pos;
-                            size_t te = comma;
-                            while (ts < te && (hdr[ts] == ' ' || hdr[ts] == '\t')) ++ts;
-                            while (te > ts && (hdr[te - 1u] == ' ' || hdr[te - 1u] == '\t')) --te;
-                            if (ts >= te) return false;
-                            saw_token = true;
-                            if ((te - ts) == 7u && mobile_ascii_iprefix(hdr + ts, 7u, "chunked")) {
-                                if (is_chunked) return false;
-                                is_chunked = true;
-                            } else {
-                                return false;
-                            }
-                            if (comma >= ve) break;
-                            pos = comma + 1u;
-                        }
-                        if (!saw_token) return false;
-                    }
-                }
-                if (has_transfer_encoding && has_content_length) return false;
-                if (has_transfer_encoding && !is_chunked) return false;
-                status_ok = true;
-                return true;
+                status_ok = inlay_mobile_http::parse_mobile_http_headers(
+                    hdr, hlen, kMaxDevBundleBytes, &hinfo);
+                return status_ok;
             };
 
             bool body_complete = false;
             auto check_body_complete = [&]() noexcept -> bool {
-                if (has_content_length) {
-                    if (blen > content_length) { sent_ok = false; return true; }
-                    if (blen == content_length) { body_complete = true; return true; }
+                if (hinfo.has_content_length) {
+                    if (blen > hinfo.content_length) { sent_ok = false; return true; }
+                    if (blen == hinfo.content_length) { body_complete = true; return true; }
                     return false;
                 }
-                if (is_chunked) {
-                    const ChunkedScanStatus cs = scan_chunked_body_complete(
-                        raw_body ? raw_body : "", blen, kMaxDevBundleBytes);
-                    if (cs == ChunkedScanStatus::Complete) { body_complete = true; return true; }
-                    if (cs == ChunkedScanStatus::Invalid) { sent_ok = false; return true; }
+                if (hinfo.is_chunked) {
+                    const auto cs = inlay_mobile_http::advance_chunked_scan(
+                        chunked_state, raw_body ? raw_body : "", blen, kMaxDevBundleBytes);
+                    if (cs == inlay_mobile_http::ChunkedScanStatus::Complete) { body_complete = true; return true; }
+                    if (cs == inlay_mobile_http::ChunkedScanStatus::Invalid) { sent_ok = false; return true; }
                 }
                 return false;
             };
@@ -1011,7 +885,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                         hlen = sep_pos + 2u;
                         headers_done = true;
                         if (!parse_headers()) { sent_ok = false; break; }
-                        const size_t wire_cap = is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
+                        const size_t wire_cap = hinfo.is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
                         if (rem > wire_cap) { sent_ok = false; break; }
                         if (rem > 0u && !buf_append(raw_body, blen, bcap, hdr + body_off, rem)) {
                             sent_ok = false;
@@ -1023,7 +897,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                         break;
                     }
                 } else {
-                    const size_t wire_cap = is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
+                    const size_t wire_cap = hinfo.is_chunked ? kMaxChunkedWireBytes : kMaxDevBundleBytes;
                     if (blen + got > wire_cap) { sent_ok = false; break; }
                     if (!buf_append(raw_body, blen, bcap, chunk, got)) { sent_ok = false; break; }
                     if (check_body_complete()) break;
@@ -1035,7 +909,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
             close(sock);
 #endif
             if (sent_ok && headers_done && status_ok) {
-                if (is_chunked) {
+                if (hinfo.is_chunked) {
                     char* decoded = nullptr;
                     size_t dlen = 0u;
                     if (decode_chunked_body(raw_body ? raw_body : "", blen, kMaxDevBundleBytes, decoded, dlen) &&
@@ -1047,7 +921,7 @@ static bool try_pull_dev_server_bundle(MobileHostApp* app) noexcept {
                         }
                     }
                     SDL_free(decoded);
-                } else if (raw_body && blen > 0u && (!has_content_length || blen == content_length)) {
+                } else if (raw_body && blen > 0u && (!hinfo.has_content_length || blen == hinfo.content_length)) {
                     loaded = inlay_surface_load_bundle(app->surface, raw_body, blen);
                     if (loaded) {
                         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Loaded dev-server bundle from %s (%zu bytes)",

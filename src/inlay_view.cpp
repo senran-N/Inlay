@@ -1385,6 +1385,20 @@ uint32_t utf8_clamp(const char* s, uint32_t len, uint32_t pos) noexcept {
  return pos;
 }
 
+uint32_t utf8_trim_truncated_end(const char* s, uint32_t len) noexcept {
+ uint32_t i = len;
+ while (i > 0u && (static_cast<uint8_t>(s[i - 1u]) & 0xC0u) == 0x80u) --i;
+ if (i == 0u) return 0u;
+ const uint8_t lead = static_cast<uint8_t>(s[i - 1u]);
+ uint32_t need = 1u;
+ if ((lead & 0x80u) == 0u) need = 1u;
+ else if ((lead & 0xE0u) == 0xC0u) need = 2u;
+ else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+ else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+ const uint32_t avail = len - (i - 1u);
+ return avail < need ? (i - 1u) : len;
+}
+
 uint32_t utf8_next(const char* s, uint32_t len, uint32_t pos) noexcept {
  size_t p = pos;
  (void)inlay_utf8_next(s, len, &p);
@@ -4308,13 +4322,18 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
   const uint32_t ov_hi = hi < r_hi ? (hi - r_lo) : row.doc_text_length;
   const auto& blk = doc->blocks[row.block];
   const bool new_blk = row.block != prev_blk;
+  const bool sep_nl = !new_blk && row.offset > 0u &&
+   ((blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC)
+     ? (doc->ast_text[doc->block_meta[row.block].pool_offset + row.offset - 1u] == '\n')
+     : (source.chars[row.offset - 1u] == '\n'));
+  const bool line_start = new_blk || sep_nl;
   if (new_blk && in_code_fence) {
    out.write_lit("\n```");
    in_code_fence = false;
   }
   if (emitted_any) {
    if (new_blk) out.write_lit("\n\n");
-   else out.write_lit("\n");
+   else if (sep_nl) out.write_lit("\n");
   }
   emitted_any = true;
   prev_blk = row.block;
@@ -4330,11 +4349,13 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    continue;
   }
 
-  for (uint16_t q = 0; q < blk.quote_depth; ++q) out.write_lit("> ");
+  if (line_start) {
+   for (uint16_t q = 0; q < blk.quote_depth; ++q) out.write_lit("> ");
+  }
   if (blk.kind == INLAY_HEADING && ov_lo == 0u && row.first) {
    for (uint32_t h = 0; h < blk.level && h < 6u; ++h) out.write_lit("#");
    out.write_lit(" ");
-  } else if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && ov_lo == 0u) {
+  } else if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && line_start && ov_lo == 0u) {
    const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
     ? &doc->list_items[row.list_item_index] : nullptr;
    const uint32_t ind = meta && meta->list_depth > 1u ? uint32_t(meta->list_depth - 1u) * 2u : 0u;
@@ -4358,8 +4379,8 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    uint32_t src_a = row.offset, src_b = row.offset + row.length;
    if (src_b > src_a && source.chars[src_b - 1u] == '\n') --src_b;
    if (src_b > src_a && source.chars[src_b - 1u] == '\r') --src_b;
-   if (blk.quote_depth) src_a += strip_quote_prefix(source.chars + src_a, src_b - src_a, blk.quote_depth);
-   if (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) {
+   if (line_start && blk.quote_depth) src_a += strip_quote_prefix(source.chars + src_a, src_b - src_a, blk.quote_depth);
+   if (line_start && (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST)) {
     EtchStr line = {source.chars + src_a, src_b - src_a, false};
     const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
      ? &doc->list_items[row.list_item_index] : nullptr;
@@ -4371,7 +4392,11 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
   }
  }
  if (in_code_fence) out.write_lit("\n```");
- if (out_buf && cap > 0u) out_buf[out.len < cap - 1u ? out.len : (cap - 1u)] = 0;
+ if (out_buf && cap > 0u) {
+  uint32_t cp = out.len < cap - 1u ? out.len : (cap - 1u);
+  if (out.len > cp) cp = utf8_trim_truncated_end(out_buf, cp);
+  out_buf[cp] = 0;
+ }
  return out.len;
 }
 
@@ -4542,7 +4567,11 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
  }
 
  close_open_block();
- if (out_buf && cap > 0u) out_buf[out.len < cap - 1u ? out.len : (cap - 1u)] = '\0';
+ if (out_buf && cap > 0u) {
+  uint32_t cp = out.len < cap - 1u ? out.len : (cap - 1u);
+  if (out.len > cp) cp = utf8_trim_truncated_end(out_buf, cp);
+  out_buf[cp] = '\0';
+ }
  return out.len;
 }
 

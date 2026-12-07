@@ -3870,13 +3870,23 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                         JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
                         return INLAY_UI_NONE;
                     }
-                    const uint32_t idx = s->tree.node_count++;
+                    const bool has_key = (vn.flags & NvnHasKey) != 0u;
+                    const JSValue key_val = has_key ? JS_DupValue(s->js, vn.key) : JS_UNDEFINED;
                     uint32_t nid = 0u;
-                    if ((vn.flags & NvnHasKey) == 0u ||
-                        !hash_js_val_id(s, vn.key, 0x811c9dc5u ^ 0x6b65793au, &nid)) {
+                    if (!has_key ||
+                        !hash_js_val_id(s, key_val, 0x811c9dc5u ^ 0x6b65793au, &nid)) {
                         nid = hash_slot_id(sibling_slot, INLAY_UI_TEXT);
                     }
-                    const EtchStr txt = JS_IsString(vn.children) ? inlay_ui_copy_text(s, vn.children) : EtchStr{};
+                    if (has_key) JS_FreeValue(s->js, key_val);
+                    if (JS_HasException(s->js)) return INLAY_UI_NONE;
+                    // Reacquire VNodePool slot by index: key coercion may run JS and relocate pool->items or mutate children.
+                    pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+                    const JSValue child_val = (pool && vn_idx < pool->count)
+                        ? JS_DupValue(s->js, pool->items[vn_idx].children)
+                        : JS_UNDEFINED;
+                    const EtchStr txt = JS_IsString(child_val) ? inlay_ui_copy_text(s, child_val) : EtchStr{};
+                    JS_FreeValue(s->js, child_val);
+                    const uint32_t idx = s->tree.node_count++;
                     s->tree.nodes[idx] = {INLAY_UI_TEXT, nid, INLAY_UI_NONE, INLAY_UI_NONE, txt};
                     inlay_ui_init_node_style(s->tree.styles[idx]);
                     s->tree.node_extra_idx[idx] = INLAY_UI_NONE;
@@ -3958,7 +3968,6 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     bool props_owned = false;
     bool props_empty = false;
     bool vn_has_key = false;
-    JSValue vn_key = JS_UNDEFINED;
     if (vn_idx != INLAY_UI_NONE) {
         auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
         const NativeVNode& vn = pool->items[vn_idx];
@@ -3981,7 +3990,6 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             props_owned = true;
         }
         vn_has_key = (vn.flags & NvnHasKey) != 0u;
-        vn_key = vn.key;
     } else {
         const JSValue tag_v = JS_GetProperty(s->js, value, atoms.tag);
         if (JS_IsString(tag_v)) {
@@ -4013,10 +4021,21 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     const PropsSummary ps = props_empty ? PropsSummary{} : scan_props_summary(s, props);
 
     // Assign stable node ID and root-relative path ID BEFORE parsing extended widgets.
-    const bool explicit_id = props_empty
-        ? (vn_has_key && hash_js_val_id(s, vn_key, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id))
-        : ((ps.has_id && hash_string_prop_atom(s, props, atoms.id, 2166136261u, &s->tree.nodes[index].id)) ||
-           (ps.has_key && hash_string_prop_atom(s, props, atoms.key, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id)));
+    bool explicit_id = false;
+    if (props_empty) {
+        if (vn_has_key && vn_idx != INLAY_UI_NONE) {
+            auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
+            if (pool && vn_idx < pool->count && (pool->items[vn_idx].flags & NvnHasKey) != 0u) {
+                const JSValue key_val = JS_DupValue(s->js, pool->items[vn_idx].key);
+                explicit_id = hash_js_val_id(s, key_val, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id);
+                JS_FreeValue(s->js, key_val);
+            }
+        }
+    } else {
+        explicit_id =
+            (ps.has_id && hash_string_prop_atom(s, props, atoms.id, 2166136261u, &s->tree.nodes[index].id)) ||
+            (ps.has_key && hash_string_prop_atom(s, props, atoms.key, 0x811c9dc5u ^ 0x6b65793au, &s->tree.nodes[index].id));
+    }
     if (!explicit_id) {
         s->tree.nodes[index].id = hash_slot_id(sibling_slot, kind);
     }

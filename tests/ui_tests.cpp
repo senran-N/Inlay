@@ -10076,8 +10076,50 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
         inlay_surface_destroy(s);
     }
 
-    // 6. <Doc onSelectionChange> UTF-8 multi-byte snap near byte 4095 emits ZERO embedded NUL
+    // 6. <Doc onSelectionChange> UTF-8 multi-byte snap near byte 4095 emits valid UTF-8 and ZERO embedded NUL
     {
+        auto bounded_contains = [](const char *hay, uint32_t hlen, const char *needle, uint32_t nlen) noexcept -> bool {
+            if (!hay || !needle || nlen == 0u || nlen > hlen) return false;
+            for (uint32_t i = 0u; i + nlen <= hlen; ++i) {
+                if (std::memcmp(hay + i, needle, nlen) == 0) return true;
+            }
+            return false;
+        };
+        auto is_valid_utf8_bytes = [](const char *s, uint32_t len) noexcept -> bool {
+            uint32_t i = 0u;
+            while (i < len) {
+                const uint8_t b0 = static_cast<uint8_t>(s[i]);
+                if (b0 < 0x80u) {
+                    ++i;
+                } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+                    if (i + 1u >= len) return false;
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+                    if ((b1 & 0xC0u) != 0x80u) return false;
+                    i += 2u;
+                } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+                    if (i + 2u >= len) return false;
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+                    const uint8_t b2 = static_cast<uint8_t>(s[i + 2u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+                    if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
+                    if (b0 == 0xEDu && b1 >= 0xA0u) return false; // UTF-16 surrogate
+                    i += 3u;
+                } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+                    if (i + 3u >= len) return false;
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+                    const uint8_t b2 = static_cast<uint8_t>(s[i + 2u]);
+                    const uint8_t b3 = static_cast<uint8_t>(s[i + 3u]);
+                    if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+                    if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
+                    if (b0 == 0xF4u && b1 >= 0x90u) return false; // > U+10FFFF
+                    i += 4u;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         auto *s = inlay_surface_create(ctx, &desc);
         InlayDoc *doc = inlay_doc_create(ctx, nullptr);
         if (s && doc) {
@@ -10095,22 +10137,30 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
             struct SelPayloadProbe {
                 bool fired;
                 bool has_embedded_nul;
+                bool valid_utf8;
                 uint32_t payload_len;
             } probe = {};
+            struct ProbeCtx {
+                SelPayloadProbe *p;
+                bool (*contains_fn)(const char *, uint32_t, const char *, uint32_t) noexcept;
+                bool (*utf8_fn)(const char *, uint32_t) noexcept;
+            } pctx = {&probe, bounded_contains, is_valid_utf8_bytes};
             ok &= check(inlay_surface_bind_action(
                             s, ETCH_STR_LIT("u8_sel"),
                             [](InlaySurface *, EtchStr payload, void *ud) noexcept {
-                                auto *p = static_cast<SelPayloadProbe *>(ud);
+                                auto *c = static_cast<ProbeCtx *>(ud);
+                                auto *p = c->p;
                                 p->fired = true;
                                 p->payload_len = payload.length;
                                 if (payload.chars && payload.length > 0u) {
                                     if (std::memchr(payload.chars, '\0', payload.length) != nullptr ||
-                                        std::strstr(payload.chars, "\\u0000") != nullptr) {
+                                        c->contains_fn(payload.chars, payload.length, "\\u0000", 6u)) {
                                         p->has_embedded_nul = true;
                                     }
+                                    p->valid_utf8 = c->utf8_fn(payload.chars, payload.length);
                                 }
                             },
-                            &probe),
+                            &pctx),
                         "W4B-6 bind selection action");
 
             static const char kDocScript[] = R"TSX(
@@ -10127,8 +10177,26 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
             const uint32_t doc_vid = etch_id_index(doc_eid, 0xD0C0u);
             inlay_doc_view_set_selection(doc, doc_vid, 0u, md_len);
             step(s);
-            ok &= check(probe.fired && probe.payload_len > 8000u && !probe.has_embedded_nul,
-                        "W4B-6 <Doc onSelectionChange> UTF-8 boundary snap at byte 4095 emits zero embedded NUL");
+            ok &= check(probe.fired && probe.payload_len > 8000u && !probe.has_embedded_nul && probe.valid_utf8,
+                        "W4B-6 <Doc onSelectionChange> UTF-8 boundary snap at byte 4095 emits valid UTF-8 and zero NUL");
+
+            // Direct API check on both 1-of-3 and 2-of-3 UTF-8 boundary splits for copy_markdown & copy_html.
+            char md_out[4096] = {};
+            (void)inlay_doc_view_copy_markdown(doc, doc_vid, md_out, sizeof(md_out));
+            const uint32_t md_out_len = static_cast<uint32_t>(std::strlen(md_out));
+            ok &= check(md_out_len == 4094u && is_valid_utf8_bytes(md_out, md_out_len),
+                        "W4B-6 inlay_doc_view_copy_markdown snaps 1-of-3 split UTF-8 at byte 4095");
+            char md_out2[4097] = {};
+            (void)inlay_doc_view_copy_markdown(doc, doc_vid, md_out2, sizeof(md_out2));
+            const uint32_t md_out2_len = static_cast<uint32_t>(std::strlen(md_out2));
+            ok &= check(md_out2_len == 4094u && is_valid_utf8_bytes(md_out2, md_out2_len),
+                        "W4B-6 inlay_doc_view_copy_markdown snaps 2-of-3 split UTF-8 at byte 4096");
+            char html_out[4099] = {}; // "<p>" (3 bytes) + 4094 'a' = 4097 -> byte 4097 is 0xE4 (1-of-3 split at cap-1=4098)
+            (void)inlay_doc_view_copy_html(doc, doc_vid, html_out, sizeof(html_out));
+            const uint32_t html_out_len = static_cast<uint32_t>(std::strlen(html_out));
+            ok &= check(html_out_len == 4097u && is_valid_utf8_bytes(html_out, html_out_len),
+                        "W4B-6 inlay_doc_view_copy_html snaps split UTF-8 at truncation boundary");
+
             inlay_surface_bind_document(s, ETCH_STR_LIT("u8sel_doc"), nullptr);
         }
         if (doc) inlay_doc_destroy(doc);
@@ -10195,6 +10263,378 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
                     "W4B-7 focus:ring-0 suppresses focus ring while focus:ring-danger defaults to 2px");
         ok &= check(p_fw_def > p_fw_zero,
                     "W4B-7 focus-within:ring-0 suppresses ring relative to focus-within:ring-danger");
+
+        const uint32_t p_inp_def = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' width={140} height={32} /></Col>;}",
+            "inp");
+        const uint32_t p_inp_fring0 = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='focus:ring-0' width={140} height={32} /></Col>;}",
+            "inp");
+        const uint32_t p_inp_ring0 = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='ring-0' width={140} height={32} /></Col>;}",
+            "inp");
+        const uint32_t p_inp_bare = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' variant='bare' width={140} height={32} /></Col>;}",
+            "inp");
+        const uint32_t p_inp_bare_cls = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='border-0 bg-transparent focus:ring-0' width={140} height={32} /></Col>;}",
+            "inp");
+        const uint32_t p_inp_override = measure_prims(
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='ring-0 focus:ring-2' width={140} height={32} /></Col>;}",
+            "inp");
+        ok &= check(p_inp_def != UINT32_MAX && p_inp_fring0 < p_inp_def && p_inp_ring0 == p_inp_fring0,
+                    "Input cls='focus:ring-0' and 'ring-0' suppress native focus glow");
+        ok &= check(p_inp_bare_cls == p_inp_bare && p_inp_override == p_inp_def,
+                    "Input cls='border-0 bg-transparent focus:ring-0' matches bare and focus:ring-2 overrides ring-0");
+    }
+
+    // 8. Props-free native <Text> with object key that reallocates VNodePool during key coercion
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kObjKeyScript[] = R"TSX(
+                const sink: unknown[] = [];
+                export function render() {
+                    let targetNode: unknown = null;
+                    const evilKey = {
+                        toString() {
+                            for (let i = 0; i < 1024; ++i) {
+                                sink.push(<Text>{'pad_' + i}</Text>);
+                            }
+                            if (targetNode) {
+                                // Access props getter which frees internal vn.key slot during coercion.
+                                void (targetNode as Record<string, unknown>).props;
+                            }
+                            return 'stable_reallocated_key';
+                        }
+                    };
+                    targetNode = <Text key={evilKey}>SURVIVED_VNODE_REALLOC</Text>;
+                    return <Col width={320} height={80}>{targetNode}</Col>;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kObjKeyScript, uint32_t(sizeof(kObjKeyScript) - 1u), true}),
+                        "Native Text object key reallocating VNodePool loads cleanly");
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            bool found_text = false;
+            for (uint32_t i = 0u; i < cnt && nodes; ++i) {
+                if (nodes[i].text.length == 22u &&
+                    std::memcmp(nodes[i].text.chars, "SURVIVED_VNODE_REALLOC", 22u) == 0) {
+                    found_text = true;
+                    break;
+                }
+            }
+            ok &= check(found_text && !inlay_surface_stats(s).has_error,
+                        "Native Text object key retains children text across VNodePool reallocation");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 9. Prepending a 65th open keyed <Toast> preserves existing 64 timers instead of cascading eviction
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kPrependToastScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    const fired = (s.fired as Record<string, number>) || {};
+                    const items = [];
+                    if (s.prepended) {
+                        items.push(
+                            <Toast
+                                key="t_prepended"
+                                id="t_prepended"
+                                open={!fired['t_prepended']}
+                                durationMs={5000}
+                                text="Prepended"
+                                onDismiss={() => {
+                                    const next = Object.assign({}, (s.fired as Record<string, number>) || {});
+                                    next['t_prepended'] = 1;
+                                    s.fired = next;
+                                    s.prependedFired = 1;
+                                }}
+                            />
+                        );
+                    }
+                    for (let i = 0; i < 64; ++i) {
+                        const key = 'old_' + i;
+                        items.push(
+                            <Toast
+                                key={key}
+                                id={key}
+                                open={!fired[key]}
+                                durationMs={180}
+                                text={'Old ' + i}
+                                onDismiss={() => {
+                                    const next = Object.assign({}, (s.fired as Record<string, number>) || {});
+                                    next[key] = 1;
+                                    s.fired = next;
+                                    s.oldFired = ((s.oldFired as number) || 0) + 1;
+                                }}
+                            />
+                        );
+                    }
+                    return <Col width={400} height={200}>{items}</Col>;
+                }
+                export function onEvent(name: string, _payload: unknown, s: Record<string, unknown>) {
+                    if (name === 'prepend') s.prepended = true;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kPrependToastScript, uint32_t(sizeof(kPrependToastScript) - 1u), true}),
+                        "Prepend 65th Toast script loads");
+            step(s);
+            SDL_Delay(110u);
+            step(s);
+            const EtchStr sj_mid = inlay_surface_state_json(s);
+            ok &= check(sj_mid.chars && std::strstr(sj_mid.chars, "\"oldFired\"") == nullptr,
+                        "64 existing toasts have not expired yet at 110ms");
+            ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("prepend"), ETCH_STR_LIT("null")),
+                        "Prepend 65th toast before existing 64");
+            step(s);
+            SDL_Delay(100u); // 210ms total (>180ms if preserved, only 100ms <180ms if evicted & restarted!)
+            step(s);
+            step(s);
+            const EtchStr sj_end = inlay_surface_state_json(s);
+            ok &= check(sj_end.chars && std::strstr(sj_end.chars, "\"oldFired\":64") != nullptr &&
+                            std::strstr(sj_end.chars, "\"prependedFired\"") == nullptr,
+                        "Prepending 65th open keyed Toast preserves all 64 existing timers without restart");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 10. Reopening a timed <Toast> during its exit animation resets timer & fired flag
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kReopenToastScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    const isOpen = s.open !== false;
+                    return (
+                        <Col width={400} height={200}>
+                            <Toast
+                                id="t_reopen"
+                                open={isOpen}
+                                durationMs={55}
+                                text="Reopenable Toast"
+                                onDismiss={() => {
+                                    s.open = false;
+                                    s.dismisses = ((s.dismisses as number) || 0) + 1;
+                                }}
+                            />
+                        </Col>
+                    );
+                }
+                export function onEvent(name: string, _payload: unknown, s: Record<string, unknown>) {
+                    if (name === 'reopen') s.open = true;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kReopenToastScript, uint32_t(sizeof(kReopenToastScript) - 1u), true}),
+                        "Reopen timed Toast during exit animation script loads");
+            step(s);
+            SDL_Delay(75u);
+            step(s);
+            step(s);
+            const EtchStr sj1 = inlay_surface_state_json(s);
+            ok &= check(sj1.chars && std::strstr(sj1.chars, "\"dismisses\":1") != nullptr,
+                        "Timed Toast auto-dismisses first time and enters exit animation");
+            // Reopen immediately on next frame while exit animation is still visible.
+            ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("reopen"), ETCH_STR_LIT("null")),
+                        "Reopen Toast during active exit animation");
+            step(s);
+            SDL_Delay(75u);
+            step(s);
+            step(s);
+            const EtchStr sj2 = inlay_surface_state_json(s);
+            ok &= check(sj2.chars && std::strstr(sj2.chars, "\"dismisses\":2") != nullptr,
+                        "Reopened Toast during exit animation resets timer and auto-dismisses a second time");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 11. 65 simultaneously drawn <DiffView>s preserve unsynced edits in active entries
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kDiff65Script[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    const items = [];
+                    if (s.prependExtra) {
+                        items.push(
+                            <DiffView
+                                key="dv_extra"
+                                id="dv_extra"
+                                mode="split"
+                                oldText={"x0\nx1"}
+                                newText={"x0\nx2"}
+                                width={300}
+                                height={40}
+                            />
+                        );
+                    }
+                    items.push(
+                        <DiffView
+                            key="dv_0"
+                            id="dv_0"
+                            editable={true}
+                            mode="split"
+                            oldText={"alpha\nbeta"}
+                            newText={"alpha\ngamma"}
+                            onChange={(txt: string) => { s.dv0Edited = txt; }}
+                            width={700}
+                            height={180}
+                        />
+                    );
+                    for (let i = 1; i < 64; ++i) {
+                        const key = 'dv_' + i;
+                        items.push(
+                            <DiffView
+                                key={key}
+                                id={key}
+                                mode="split"
+                                oldText={'a' + i}
+                                newText={'b' + i}
+                                width={200}
+                                height={24}
+                            />
+                        );
+                    }
+                    return <Col width={720} height={560}>{items}</Col>;
+                }
+                export function onEvent(name: string, _payload: unknown, s: Record<string, unknown>) {
+                    if (name === 'add65') s.prependExtra = true;
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(s, {kDiff65Script, uint32_t(sizeof(kDiff65Script) - 1u), true}),
+                        "65 simultaneous DiffViews script loads");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t dv0_eid = find_surface_eid(nodes, cnt, view.id, "dv_0");
+            const uint32_t right_id = etch_id_index(dv0_eid, 0xDF02u);
+            const EtchRect rb = etch_element_bounds(right_id);
+            ok &= check(rb.w > 20.f && rb.h > 20.f, "65 DiffViews first editable right editor laid out");
+            if (rb.w > 20.f) {
+                click_pt(s, rb.x + rb.w * 0.5f, rb.y + 18.f);
+                SDL_Event tev = {};
+                tev.type = SDL_EVENT_TEXT_INPUT;
+                tev.text.text = "KEEP1";
+                etch_process_event(ctx, &tev);
+                step(s);
+                step(s);
+                const EtchStr sj1 = inlay_surface_state_json(s);
+                ok &= check(sj1.chars && std::strstr(sj1.chars, "KEEP1") != nullptr,
+                            "DiffView 0 records unsynced edit before 65th DiffView mounts");
+
+                // Prepend 65th DiffView so all 65 draw simultaneously.
+                ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("add65"), ETCH_STR_LIT("null")),
+                            "Prepend 65th DiffView");
+                step(s);
+                step(s);
+
+                // Focus dv_0 right editor and append more text — KEEP1 MUST still be present!
+                const auto *nodes2 = inlay_surface_nodes(s, &cnt);
+                const uint32_t dv0_eid2 = find_surface_eid(nodes2, cnt, view.id, "dv_0");
+                const uint32_t right_id2 = etch_id_index(dv0_eid2, 0xDF02u);
+                etch_begin_frame(ctx, &frame);
+                inlay_surface_view(s, &view);
+                etch_request_focus(right_id2);
+                etch_end_frame(ctx);
+                SDL_Event tev2 = {};
+                tev2.type = SDL_EVENT_TEXT_INPUT;
+                tev2.text.text = "_KEEP2";
+                etch_process_event(ctx, &tev2);
+                step(s);
+                step(s);
+                const EtchStr sj2 = inlay_surface_state_json(s);
+                ok &= check(sj2.chars && std::strstr(sj2.chars, "KEEP1") != nullptr &&
+                                std::strstr(sj2.chars, "_KEEP2") != nullptr,
+                            "65 simultaneously drawn DiffViews preserve unsynced edits without active eviction");
+            }
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 12 & 13. <Text disabled onFocus> cannot take focus; inline rich-text <Text onHover> dispatches hover passively
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kFocusAndInlineHoverScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    return (
+                        <Col padding={10} gap={10} width={480} height={240}>
+                            <Text id="t_dis_foc" disabled={true} onFocus={(f: boolean) => { s.disFoc = ((s.disFoc as number) || 0) + (f ? 1 : 10); }}>
+                                Disabled Focusable Text
+                            </Text>
+                            <Text id="t_en_foc" onFocus={(f: boolean) => { if (f) s.enFoc = ((s.enFoc as number) || 0) + 1; }}>
+                                Enabled Focusable Text
+                            </Text>
+                            <Box id="rich_box" padding={8} onClick={() => { s.richBoxClicks = ((s.richBoxClicks as number) || 0) + 1; }}>
+                                <Text id="rich_p">
+                                    {'Before '}
+                                    <Text id="rich_inline_hov" onHover={(h: boolean) => { s.inlineHov = ((s.inlineHov as string) || '') + (h ? '1' : '0'); }}>
+                                        INLINE_HOVER
+                                    </Text>
+                                    {' after'}
+                                </Text>
+                            </Box>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(
+                            s, {kFocusAndInlineHoverScript, uint32_t(sizeof(kFocusAndInlineHoverScript) - 1u), true}),
+                        "Text disabled onFocus & rich-text inline onHover script loads");
+            step(s);
+            step(s);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const uint32_t dis_foc_eid = find_surface_eid(nodes, cnt, view.id, "t_dis_foc");
+            const uint32_t en_foc_eid = find_surface_eid(nodes, cnt, view.id, "t_en_foc");
+            const uint32_t inline_hov_eid = find_surface_eid(nodes, cnt, view.id, "rich_inline_hov");
+            const EtchRect b_dis_foc = etch_element_bounds(dis_foc_eid);
+            const EtchRect b_inline_hov = etch_element_bounds(inline_hov_eid);
+
+            // Clicking and Tab-focusing disabled <Text onFocus> must NOT focus it; Tab must land on enabled <Text onFocus>.
+            click_pt(s, b_dis_foc.x + b_dis_foc.w * 0.5f, b_dis_foc.y + b_dis_foc.h * 0.5f);
+            SDL_Event tab_ev = {};
+            tab_ev.type = SDL_EVENT_KEY_DOWN;
+            tab_ev.key.key = SDLK_TAB;
+            etch_process_event(ctx, &tab_ev);
+            step(s);
+            step(s);
+            const bool dis_focused = etch_focused(dis_foc_eid);
+            const bool en_focused = etch_focused(en_foc_eid);
+            ok &= check(!dis_focused && en_focused,
+                        "<Text disabled onFocus> does not take keyboard focus while enabled <Text onFocus> does");
+
+            // Hover enter, click (must bubble to parent Box!), then hover leave on rich-text inline <Text onHover>.
+            ok &= check(b_inline_hov.w > 10.f && b_inline_hov.h > 4.f,
+                        "Rich-text inline <Text onHover> registers span hit region");
+            if (b_inline_hov.w > 10.f && b_inline_hov.h > 4.f) {
+                frame.pointer_down = false;
+                frame.pointer_pos = {b_inline_hov.x + b_inline_hov.w * 0.5f, b_inline_hov.y + b_inline_hov.h * 0.5f};
+                step(s);
+                step(s);
+                click_pt(s, b_inline_hov.x + b_inline_hov.w * 0.5f, b_inline_hov.y + b_inline_hov.h * 0.5f);
+                frame.pointer_pos = {780.f, 580.f};
+                step(s);
+                step(s);
+                const EtchStr sj = inlay_surface_state_json(s);
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"disFoc\"") == nullptr &&
+                                std::strstr(sj.chars, "\"enFoc\":1") != nullptr,
+                            "<Text disabled onFocus> suppresses focus callback while enabled dispatches");
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"inlineHov\":\"10\"") != nullptr,
+                            "Rich-text inline <Text onHover> dispatches enter and leave transitions");
+                ok &= check(sj.chars && std::strstr(sj.chars, "\"richBoxClicks\":1") != nullptr,
+                            "Rich-text inline <Text onHover> remains passive and forwards click to parent Box");
+            }
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(s, &view);
+            etch_request_focus(0u);
+            etch_end_frame(ctx);
+        }
+        inlay_surface_destroy(s);
     }
 
     return ok;

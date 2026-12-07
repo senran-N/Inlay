@@ -946,8 +946,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     const ToastSpec& spec = s->tree.toast_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
-    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x70A5u), spec.open, etch_spring_spec_snappy());
-    if (!pres.visible) {
+    if (!spec.open) {
         for (uint32_t ti = 0u; ti < s->toast_timer_count; ++ti) {
             if (s->toast_timers[ti].element_id == id) {
                 s->toast_timers[ti].opened_ms = 0.0;
@@ -956,8 +955,9 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
                 break;
             }
         }
-        return;
     }
+    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x70A5u), spec.open, etch_spring_spec_snappy());
+    if (!pres.visible) return;
     inlay_ui_stamp_drawn(s, index, id);
 
     if (spec.open && spec.duration_ms > 0u) {

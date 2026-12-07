@@ -677,6 +677,65 @@ def verify_extract_origin(
 # ---------------------------------------------------------------------------
 # Source-to-Model Fidelity Inspection
 # ---------------------------------------------------------------------------
+def check_model_clamps_move_dst(notify_move_body: str, record_change_body: str) -> bool:
+    if not (
+        re.search(r"from_index\s*>=\s*model->count", notify_move_body)
+        and re.search(r"count\s*>\s*model->count\s*-\s*from_index", notify_move_body)
+    ):
+        return False
+    m_max = re.search(r"\b(\w+)\s*=\s*model->count\s*-\s*count\s*;", notify_move_body)
+    if not m_max:
+        return False
+    max_var = re.escape(m_max.group(1))
+    m_clamp = re.search(
+        rf"\b(\w+)\s*=\s*(?:to_index\s*<=?\s*{max_var}\s*\?\s*to_index\s*:\s*{max_var}"
+        rf"|std::min\s*\(\s*to_index\s*,\s*{max_var}\s*\))\s*;",
+        notify_move_body,
+    )
+    if not m_clamp:
+        return False
+    clamped_var = re.escape(m_clamp.group(1))
+    passes_clamped = bool(
+        re.search(
+            rf"model_record_change\s*\(\s*model\s*,\s*INLAY_MODEL_CHANGE_MOVE\s*,\s*from_index\s*,\s*count\s*,\s*{clamped_var}\s*\)\s*;",
+            notify_move_body,
+        )
+    )
+    records_dst_into_history = bool(
+        re.search(
+            r"InlayModelChange\s+(\w+)\s*=\s*\{\s*kind\s*,\s*first_row\s*,\s*count\s*,\s*dst_row\s*,",
+            record_change_body,
+        )
+        and re.search(r"model->history\s*\[\s*model->history_head\s*\]\s*=\s*\w+\s*;", record_change_body)
+    )
+    return passes_clamped and records_dst_into_history
+
+
+def check_origin_preserves_port_zero(origin_body: str) -> bool:
+    if re.search(r"parsed\s*<\s*1u?\b|parsed\s*==\s*0u?\b|!\s*parsed\b", origin_body):
+        return False
+    if not re.search(r"int32_t\s+port_num\s*=\s*-1\s*;", origin_body):
+        return False
+    m_canon = re.search(
+        r"if\s*\(\s*\(\s*is_http\s*&&\s*parsed\s*==\s*80u\s*\)\s*\|\|\s*"
+        r"\(\s*is_https\s*&&\s*parsed\s*==\s*443u\s*\)\s*\)\s*\{\s*"
+        r"port_num\s*=\s*-1\s*;\s*\}\s*else\s*\{\s*"
+        r"port_num\s*=\s*static_cast<\s*int32_t\s*>\s*\(\s*parsed\s*\)\s*;\s*\}",
+        origin_body,
+    )
+    if not m_canon:
+        return False
+    tail = origin_body[m_canon.end() :]
+    m_out = re.search(r"out->port_num\s*=\s*port_num\s*;", tail)
+    if not m_out:
+        return False
+    between = tail[: m_out.start()]
+    # Ensure port_num is never overwritten or collapsed (e.g. `if (port_num == 0) port_num = -1;`) before return.
+    if re.search(r"(?<!->)\bport_num\s*=", between):
+        return False
+    return True
+
+
 def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     portal_src = strip_cpp_comments((repo_root / "src" / "inlay_portal.cpp").read_text(encoding="utf-8"))
     bridge_src = strip_cpp_comments((repo_root / "src" / "inlay_ui_bridge.cpp").read_text(encoding="utf-8"))
@@ -718,15 +777,11 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
 
     # [5] InlayModel ring & scroll-anchor replay
     replay_body = extract_brace_block(model_src, r"bool\s+inlay_ui_model_replay_scroll_delta\s*\(")
+    record_change_body = extract_brace_block(model_src, r"void\s+model_record_change\s*\(")
     notify_move_body = extract_brace_block(model_src, r"INLAY_API\s+void\s+inlay_model_notify_move\s*\(")
     model_handles_move = bool(re.search(r"INLAY_MODEL_CHANGE_MOVE", replay_body))
     model_checks_wrap = bool(re.search(r"history\[oldest\]\.revision\s*>\s*since_rev\s*\+\s*1u", replay_body))
-    model_clamps_move_dst = bool(
-        re.search(r"from_index\s*>=\s*model->count", notify_move_body)
-        and re.search(r"count\s*>\s*model->count\s*-\s*from_index", notify_move_body)
-        and re.search(r"model->count\s*-\s*count", notify_move_body)
-        and re.search(r"to_index\s*<=\s*max_dst", notify_move_body)
-    )
+    model_clamps_move_dst = check_model_clamps_move_dst(notify_move_body, record_change_body)
 
     # [6] InlayI18n open-addressing + transactional dual-catalog merge
     upsert_body = extract_brace_block(i18n_src, r"bool\s+catalog_upsert\s*\(")
@@ -754,10 +809,7 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
         and re.search(r"is_https\s*&&\s*parsed\s*==\s*443u", origin_body)
         and re.search(r"port_num\s*=\s*-1\s*;", origin_body)
     )
-    origin_preserves_port_zero = bool(
-        not re.search(r"parsed\s*<\s*1u", origin_body)
-        and re.search(r"int32_t\s+port_num\s*=\s*-1\s*;", origin_body)
-    )
+    origin_preserves_port_zero = check_origin_preserves_port_zero(origin_body)
 
     return {
         "tracks_disabled_down": tracks_disabled_down,
@@ -768,6 +820,9 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
         "store_memo_body": store_memo_body,
         "splice_memo_body": splice_memo_body,
         "presence_body": presence_body,
+        "notify_move_body": notify_move_body,
+        "record_change_body": record_change_body,
+        "origin_body": origin_body,
         "model_handles_move": model_handles_move,
         "model_checks_wrap": model_checks_wrap,
         "model_clamps_move_dst": model_clamps_move_dst,
@@ -821,6 +876,17 @@ def main() -> int:
         mutations.append(("model-no-wrap", ok5b, m5b))
         ok5c, _, m5c = verify_model_scroll_replay(handle_move=True, check_wrap=True, clamp_move_dst=False)
         mutations.append(("model-move-dst", ok5c, m5c))
+        mut_raw_to = re.sub(
+            r"model_record_change\s*\(\s*model\s*,\s*INLAY_MODEL_CHANGE_MOVE\s*,\s*from_index\s*,\s*count\s*,\s*clamped_dst\s*\)",
+            "model_record_change(model, INLAY_MODEL_CHANGE_MOVE, from_index, count, to_index)",
+            str(src["notify_move_body"]),
+        )
+        ok5d, _, m5d = verify_model_scroll_replay(
+            handle_move=True,
+            check_wrap=True,
+            clamp_move_dst=check_model_clamps_move_dst(mut_raw_to, str(src["record_change_body"])),
+        )
+        mutations.append(("model-src-raw-to", ok5d, m5d))
 
         ok6a, _, m6a = verify_i18n_catalog_model(rehash_before_full=False, transactional_dual=True)
         mutations.append(("i18n-no-rehash", ok6a, m6a))
@@ -833,6 +899,28 @@ def main() -> int:
         mutations.append(("origin-port-canon", ok7b, m7b))
         ok7c, _, m7c = verify_extract_origin(stop_on_backslash=True, canonicalize_port=True, preserve_port_zero=False)
         mutations.append(("origin-port-zero", ok7c, m7c))
+        mut_port0_assign = re.sub(
+            r"port_num\s*=\s*static_cast<\s*int32_t\s*>\s*\(\s*parsed\s*\)\s*;",
+            "port_num = parsed ? static_cast<int32_t>(parsed) : -1;",
+            str(src["origin_body"]),
+        )
+        ok7d, _, m7d = verify_extract_origin(
+            stop_on_backslash=True,
+            canonicalize_port=True,
+            preserve_port_zero=check_origin_preserves_port_zero(mut_port0_assign),
+        )
+        mutations.append(("origin-src-p0-asgn", ok7d, m7d))
+        mut_port0_out = re.sub(
+            r"out->port_num\s*=\s*port_num\s*;",
+            "out->port_num = port_num > 0 ? port_num : -1;",
+            str(src["origin_body"]),
+        )
+        ok7e, _, m7e = verify_extract_origin(
+            stop_on_backslash=True,
+            canonicalize_port=True,
+            preserve_port_zero=check_origin_preserves_port_zero(mut_port0_out),
+        )
+        mutations.append(("origin-src-p0-out", ok7e, m7e))
 
         all_caught = True
         for name, passed, msg in mutations:

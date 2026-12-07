@@ -1,5 +1,6 @@
 #include <inlay/inlay.h>
 #include "../src/inlay_internal.h"
+#include "../platforms/shared/mobile_http_framing.h"
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_init.h>
 #include <cmath>
@@ -626,6 +627,117 @@ bool check_surface_hmr_timers_bubbling_invariants(EtchContext* ctx) noexcept {
 
 } // namespace
 
+bool check_mobile_http_framing_invariants() noexcept {
+    bool ok = true;
+    const auto fail = [&](const char* msg, size_t detail = 0u) noexcept {
+        std::fprintf(stderr, "inlay mobile_http property FAILED [%s] detail=%zu\n", msg, detail);
+        ok = false;
+    };
+    using namespace inlay_mobile_http;
+    constexpr size_t kMaxBytes = 1024u * 1024u;
+
+    // 1. Folded (obs-fold) continuation lines & malformed colon-less header lines MUST be rejected.
+    const char* bad_headers[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n , gzip\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\tgzip\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n X-Folded: true\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nMALFORMED_NO_COLON\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n",
+        "HTTP/1.1 200 OK\r\n: empty-name\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: 1\nTransfer-Encoding: gzip\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n",
+    };
+    for (size_t i = 0u; i < sizeof(bad_headers) / sizeof(bad_headers[0]); ++i) {
+        MobileHttpHeaderInfo info = {};
+        if (parse_mobile_http_headers(bad_headers[i], std::strlen(bad_headers[i]), kMaxBytes, &info)) {
+            fail("accepted_malformed_or_folded_header", i);
+        }
+    }
+
+    // Valid framing headers accepted.
+    {
+        const char* ok_chunked = "HTTP/1.1 200 OK\r\nX-Dev: 1\r\nTransfer-Encoding: CHUNKED\r\n";
+        MobileHttpHeaderInfo info = {};
+        if (!parse_mobile_http_headers(ok_chunked, std::strlen(ok_chunked), kMaxBytes, &info) ||
+            !info.is_chunked || !info.has_transfer_encoding || info.has_content_length) {
+            fail("rejected_valid_chunked_headers");
+        }
+        const char* ok_cl = "HTTP/1.0 200 OK\r\nContent-Length: 42\r\n";
+        if (!parse_mobile_http_headers(ok_cl, std::strlen(ok_cl), kMaxBytes, &info) ||
+            info.is_chunked || !info.has_content_length || info.content_length != 42u) {
+            fail("rejected_valid_content_length_headers");
+        }
+        // Small max_body_bytes boundary: digit > max_body_bytes must reject without underflow.
+        if (parse_mobile_http_headers(ok_cl, std::strlen(ok_cl), 3u, &info)) {
+            fail("accepted_content_length_exceeding_small_cap");
+        }
+    }
+
+    // 2. Incremental O(N) chunked framing scanner across 12,000 tiny chunks + split CRLFs + trailers.
+    {
+        constexpr size_t kChunkCount = 12000u;
+        const char* trailer = "0;ext=1\r\nX-Check: ok\r\n\r\n";
+        const size_t trailer_len = std::strlen(trailer);
+        const size_t wire_len = kChunkCount * 6u + trailer_len;
+        auto* wire = static_cast<char*>(std::malloc(wire_len));
+        if (!wire) return false;
+        for (size_t i = 0u; i < kChunkCount; ++i) {
+            std::memcpy(wire + i * 6u, "1\r\na\r\n", 6u);
+        }
+        std::memcpy(wire + kChunkCount * 6u, trailer, trailer_len);
+
+        ChunkedScanState st = {};
+        size_t prev_pos = 0u;
+        ChunkedScanStatus last_status = ChunkedScanStatus::Incomplete;
+        for (size_t fed = 1u; fed <= wire_len; fed = (fed + 3u < wire_len || fed == wire_len) ? (fed + 3u) : wire_len) {
+            last_status = advance_chunked_scan(st, wire, fed, kMaxBytes);
+            if (st.pos < prev_pos) {
+                fail("chunked_state_pos_regressed", fed);
+                break;
+            }
+            prev_pos = st.pos;
+            if (fed < wire_len && last_status != ChunkedScanStatus::Incomplete) {
+                fail("chunked_premature_status", fed);
+                break;
+            }
+            if (fed == wire_len) break;
+        }
+        if (last_status != ChunkedScanStatus::Complete || st.pos != wire_len || st.decoded_total != kChunkCount) {
+            fail("chunked_many_small_chunks_failed", st.decoded_total);
+        }
+        std::free(wire);
+    }
+
+    // 3. Byte-by-byte split CRLF + folded trailer rejection + trailing garbage rejection.
+    {
+        const char* good = "4;foo=bar\r\nTest\r\n0\r\nX-T: 1\r\n\r\n";
+        const size_t glen = std::strlen(good);
+        ChunkedScanState st = {};
+        for (size_t fed = 1u; fed <= glen; ++fed) {
+            const auto cs = advance_chunked_scan(st, good, fed, kMaxBytes);
+            if (fed < glen && cs != ChunkedScanStatus::Incomplete) fail("byte_by_byte_early_finish", fed);
+            if (fed == glen && cs != ChunkedScanStatus::Complete) fail("byte_by_byte_did_not_complete", fed);
+        }
+
+        const char* bad_folded_trailer = "1\r\nx\r\n0\r\nX-T: 1\r\n folded\r\n\r\n";
+        ChunkedScanState st_ft = {};
+        if (advance_chunked_scan(st_ft, bad_folded_trailer, std::strlen(bad_folded_trailer), kMaxBytes) !=
+            ChunkedScanStatus::Invalid) {
+            fail("accepted_folded_chunk_trailer");
+        }
+
+        const char* bad_trailing = "1\r\nx\r\n0\r\n\r\nEXTRA";
+        ChunkedScanState st_tr = {};
+        if (advance_chunked_scan(st_tr, bad_trailing, std::strlen(bad_trailing), kMaxBytes) !=
+            ChunkedScanStatus::Invalid) {
+            fail("accepted_trailing_garbage_after_chunked_end");
+        }
+    }
+
+    return ok;
+}
+
 int main() {
     EtchContext* ctx = create_headless_ctx();
     if (!ctx) return 1;
@@ -635,6 +747,7 @@ int main() {
     ok &= check_portal_invariants(ctx);
     ok &= check_math_and_diagram_invariants(ctx);
     ok &= check_model_move_replay_invariants();
+    ok &= check_mobile_http_framing_invariants();
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
     ok &= check_surface_hmr_timers_bubbling_invariants(ctx);
 #endif

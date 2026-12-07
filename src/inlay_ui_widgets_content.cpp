@@ -3261,19 +3261,32 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
         if (s->diff_cache[i].element_id == id) { ce = &s->diff_cache[i]; break; }
     }
     if (!ce) {
-        if (s->diff_cache_count < 64u && inlay_grow_pod(s->diff_cache, s->diff_cache_cap, s->diff_cache_count + 1u, 8u, 64u)) {
+        const uint32_t eff_hard = s->desc.max_nodes >= 64u ? s->desc.max_nodes : 64u;
+        if (s->diff_cache_count < 64u &&
+            inlay_grow_pod(s->diff_cache, s->diff_cache_cap, s->diff_cache_count + 1u, 8u, eff_hard)) {
             ce = &s->diff_cache[s->diff_cache_count++];
             *ce = {};
             ce->element_id = id;
-        } else if (s->diff_cache_count > 0u) {
-            uint32_t victim = 0u;
-            for (uint32_t i = 1u; i < s->diff_cache_count; ++i) {
-                if (s->diff_cache[i].last_used_frame < s->diff_cache[victim].last_used_frame) victim = i;
+        } else {
+            const uint64_t min_protected = s->frame_counter > 1u ? (s->frame_counter - 1u) : s->frame_counter;
+            uint32_t victim = INLAY_UI_NONE;
+            for (uint32_t i = 0u; i < s->diff_cache_count; ++i) {
+                if (s->diff_cache[i].last_used_frame < min_protected &&
+                    (victim == INLAY_UI_NONE ||
+                     s->diff_cache[i].last_used_frame < s->diff_cache[victim].last_used_frame)) {
+                    victim = i;
+                }
             }
-            ce = &s->diff_cache[victim];
-            free_diff_cache_entry(*ce);
-            *ce = {};
-            ce->element_id = id;
+            if (victim != INLAY_UI_NONE) {
+                ce = &s->diff_cache[victim];
+                free_diff_cache_entry(*ce);
+                *ce = {};
+                ce->element_id = id;
+            } else if (inlay_grow_pod(s->diff_cache, s->diff_cache_cap, s->diff_cache_count + 1u, 8u, eff_hard)) {
+                ce = &s->diff_cache[s->diff_cache_count++];
+                *ce = {};
+                ce->element_id = id;
+            }
         }
     }
     if (!ce) return;

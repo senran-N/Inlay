@@ -214,7 +214,7 @@ public final class InlayPortalHost {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) enqueue(LOADING, null, false);
+                if (request != null && request.isForMainFrame()) enqueue(LOADING, null, false);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -293,7 +293,8 @@ public final class InlayPortalHost {
                     }
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
-                        Uri u = req != null ? req.getUrl() : null;
+                        if (req == null || !req.isForMainFrame()) return false;
+                        Uri u = req.getUrl();
                         return handleUrl(u != null ? u.toString() : null);
                     }
                     @SuppressWarnings("deprecation")
@@ -316,7 +317,7 @@ public final class InlayPortalHost {
                     }
                     @Override
                     public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
-                        if (!handled) {
+                        if (!handled && req != null && req.isForMainFrame()) {
                             handled = true;
                             disposePopupProxy(popupProxy, timeoutTask[0]);
                         }

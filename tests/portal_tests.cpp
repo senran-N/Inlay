@@ -1,4 +1,5 @@
 #include <SDL3/SDL_thread.h>
+#include <SDL3/SDL_timer.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -645,10 +646,16 @@ int main(int argc, char **argv) {
           }
         }
 
-        // Cross-thread policy replacement safety smoke (including state & message callback + userdata snapshot pairing).
+        // Cross-thread policy replacement safety smoke (synchronized start + separate state/message/nav callback assertions).
         {
           static SDL_AtomicInt null_ud_mismatches = {};
+          static SDL_AtomicInt state_cb_count = {};
+          static SDL_AtomicInt msg_cb_count = {};
+          static SDL_AtomicInt nav_cb_count = {};
           SDL_SetAtomicInt(&null_ud_mismatches, 0);
+          SDL_SetAtomicInt(&state_cb_count, 0);
+          SDL_SetAtomicInt(&msg_cb_count, 0);
+          SDL_SetAtomicInt(&nav_cb_count, 0);
           struct PairTag {
             uint32_t expected_id;
             SDL_AtomicInt mismatches;
@@ -656,10 +663,14 @@ int main(int argc, char **argv) {
           };
           struct PolicyRaceCtx {
             InlayPortal *portal;
+            SDL_AtomicInt ready;
+            SDL_AtomicInt go;
             SDL_AtomicInt stop;
             PairTag tag_a;
             PairTag tag_b;
-          } rctx = {sp, {}, {0xAA11u, {}, {}}, {0xBB22u, {}, {}}};
+          } rctx = {sp, {}, {}, {}, {0xAA11u, {}, {}}, {0xBB22u, {}, {}}};
+          SDL_SetAtomicInt(&rctx.ready, 0);
+          SDL_SetAtomicInt(&rctx.go, 0);
           SDL_SetAtomicInt(&rctx.stop, 0);
           SDL_SetAtomicInt(&rctx.tag_a.mismatches, 0);
           SDL_SetAtomicInt(&rctx.tag_a.calls, 0);
@@ -672,36 +683,69 @@ int main(int argc, char **argv) {
                   auto *t = static_cast<PairTag *>(u);
                   if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
                   else if (t->expected_id != 0xAA11u) SDL_AddAtomicInt(&t->mismatches, 1);
-                  else SDL_AddAtomicInt(&t->calls, 1);
+                  else {
+                    SDL_AddAtomicInt(&t->calls, 1);
+                    SDL_AddAtomicInt(&state_cb_count, 1);
+                  }
                 };
                 auto s_b = [](InlayPortal *, const InlayPortalState *, void *u) noexcept {
                   auto *t = static_cast<PairTag *>(u);
                   if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
                   else if (t->expected_id != 0xBB22u) SDL_AddAtomicInt(&t->mismatches, 1);
-                  else SDL_AddAtomicInt(&t->calls, 1);
+                  else {
+                    SDL_AddAtomicInt(&t->calls, 1);
+                    SDL_AddAtomicInt(&state_cb_count, 1);
+                  }
                 };
                 auto m_a = [](InlayPortal *, EtchStr, void *u) noexcept {
                   auto *t = static_cast<PairTag *>(u);
                   if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
                   else if (t->expected_id != 0xAA11u) SDL_AddAtomicInt(&t->mismatches, 1);
-                  else SDL_AddAtomicInt(&t->calls, 1);
+                  else {
+                    SDL_AddAtomicInt(&t->calls, 1);
+                    SDL_AddAtomicInt(&msg_cb_count, 1);
+                  }
                 };
                 auto m_b = [](InlayPortal *, EtchStr, void *u) noexcept {
                   auto *t = static_cast<PairTag *>(u);
                   if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
                   else if (t->expected_id != 0xBB22u) SDL_AddAtomicInt(&t->mismatches, 1);
-                  else SDL_AddAtomicInt(&t->calls, 1);
+                  else {
+                    SDL_AddAtomicInt(&t->calls, 1);
+                    SDL_AddAtomicInt(&msg_cb_count, 1);
+                  }
                 };
-                for (int i = 0; i < 600 && !SDL_GetAtomicInt(&rc->stop); ++i) {
+                auto n_a = [](InlayPortal *, EtchStr url, bool, void *u) noexcept -> InlayPortalNavDecision {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xAA11u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&nav_cb_count, 1);
+                  const bool ok_u = url.chars && url.length >= 21u &&
+                                    std::memcmp(url.chars, "https://app.inlay.dev", 21u) == 0;
+                  return ok_u ? INLAY_PORTAL_NAV_ALLOW : INLAY_PORTAL_NAV_BLOCK;
+                };
+                auto n_b = [](InlayPortal *, EtchStr url, bool, void *u) noexcept -> InlayPortalNavDecision {
+                  auto *t = static_cast<PairTag *>(u);
+                  if (!t) SDL_AddAtomicInt(&null_ud_mismatches, 1);
+                  else if (t->expected_id != 0xBB22u) SDL_AddAtomicInt(&t->mismatches, 1);
+                  else SDL_AddAtomicInt(&nav_cb_count, 1);
+                  const bool ok_u = url.chars && url.length >= 21u &&
+                                    std::memcmp(url.chars, "https://app.inlay.dev", 21u) == 0;
+                  return ok_u ? INLAY_PORTAL_NAV_ALLOW : INLAY_PORTAL_NAV_BLOCK;
+                };
+                auto apply_mode = [&](int mode) noexcept {
                   InlayPortalPolicy tp = inlay_portal_policy_default();
-                  const int mode = i % 3;
                   if (mode == 0) {
                     tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev,http://localhost:8080");
+                    tp.allow_new_windows = false;
+                    tp.on_navigate = n_a;
                     tp.on_state_change = s_a;
                     tp.on_message = m_a;
                     tp.user_data = &rc->tag_a;
                   } else if (mode == 1) {
                     tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev:443");
+                    tp.allow_new_windows = true;
+                    tp.on_navigate = n_b;
                     tp.on_state_change = s_b;
                     tp.on_message = m_b;
                     tp.user_data = &rc->tag_b;
@@ -709,21 +753,39 @@ int main(int argc, char **argv) {
                     tp.allowed_origins_csv = ETCH_STR_LIT("https://app.inlay.dev");
                   }
                   inlay_portal_set_policy(rc->portal, &tp);
+                };
+                apply_mode(0);
+                SDL_SetAtomicInt(&rc->ready, 1);
+                while (!SDL_GetAtomicInt(&rc->go) && !SDL_GetAtomicInt(&rc->stop)) {
+                  SDL_Delay(0);
+                }
+                for (int i = 0; !SDL_GetAtomicInt(&rc->stop); ++i) {
+                  apply_mode(i % 3);
                 }
                 return 0;
               },
               "portal_policy_race", &rctx);
-          for (int i = 0; i < 400; ++i) {
-            (void)inlay_portal_load_url(sp, (i & 1) ? ETCH_STR_LIT("https://app.inlay.dev/ok1")
-                                                    : ETCH_STR_LIT("https://app.inlay.dev/ok2"));
-            (void)inlay_portal_post_message(sp, ETCH_STR_LIT("{\"race\":true}"));
-            (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\@app.inlay.dev/"));
+          policy_ok &= (mut_th != nullptr);
+          if (mut_th) {
+            while (!SDL_GetAtomicInt(&rctx.ready)) {
+              SDL_Delay(0);
+            }
+            SDL_SetAtomicInt(&rctx.go, 1);
+            for (int i = 0; i < 400; ++i) {
+              (void)inlay_portal_load_url(sp, (i & 1) ? ETCH_STR_LIT("https://app.inlay.dev/ok1")
+                                                      : ETCH_STR_LIT("https://app.inlay.dev/ok2"));
+              (void)inlay_portal_post_message(sp, ETCH_STR_LIT("{\"race\":true}"));
+              (void)inlay_portal_load_url(sp, ETCH_STR_LIT("https://evil.com\\@app.inlay.dev/"));
+            }
+            SDL_SetAtomicInt(&rctx.stop, 1);
+            SDL_WaitThread(mut_th, nullptr);
           }
-          SDL_SetAtomicInt(&rctx.stop, 1);
-          if (mut_th) SDL_WaitThread(mut_th, nullptr);
           policy_ok &= SDL_GetAtomicInt(&null_ud_mismatches) == 0 &&
                        SDL_GetAtomicInt(&rctx.tag_a.mismatches) == 0 &&
-                       SDL_GetAtomicInt(&rctx.tag_b.mismatches) == 0;
+                       SDL_GetAtomicInt(&rctx.tag_b.mismatches) == 0 &&
+                       SDL_GetAtomicInt(&state_cb_count) > 0 &&
+                       SDL_GetAtomicInt(&msg_cb_count) > 0 &&
+                       SDL_GetAtomicInt(&nav_cb_count) > 0;
           inlay_portal_set_policy(sp, nullptr);
         }
       }
