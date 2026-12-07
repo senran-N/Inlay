@@ -10637,6 +10637,114 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
         inlay_surface_destroy(s);
     }
 
+    // 14. Rich inline spans inside <Text disabled> and disabled <Link> emit neither clicks nor hover/interactive state
+    {
+        auto *s = inlay_surface_create(ctx, &desc);
+        if (s) {
+            static const char kDisabledRichSpanScript[] = R"TSX(
+                export function render(s: Record<string, unknown>) {
+                    return (
+                        <Col padding={10} gap={10} width={480} height={240}>
+                            <Text id="dis_nested_root">
+                                <Text disabled={true}>
+                                    <Text
+                                        id="dis_nested_btn"
+                                        onClick={() => { s.nestedClicks = ((s.nestedClicks as number) || 0) + 1; }}
+                                        onHover={(h: boolean) => { if (h) s.nestedHover = ((s.nestedHover as number) || 0) + 1; }}
+                                    >
+                                        NestedDisabledClick
+                                    </Text>
+                                </Text>
+                            </Text>
+                            <Text id="dis_inner_root">
+                                <Text onClick={() => { s.outerClicks = ((s.outerClicks as number) || 0) + 1; }}>
+                                    <Text disabled={true}>DisabledInnerChild</Text>
+                                </Text>
+                            </Text>
+                            <Text id="dis_link_root">
+                                <Link
+                                    id="dis_link_inline"
+                                    disabled={true}
+                                    href="https://a"
+                                    onClick={() => { s.disLinkClicks = ((s.disLinkClicks as number) || 0) + 1; }}
+                                    onHover={(h: boolean) => { if (h) s.disLinkHover = ((s.disLinkHover as number) || 0) + 1; }}
+                                >
+                                    DisabledInlineLink
+                                </Link>
+                            </Text>
+                            <Text id="en_link_root">
+                                <Link
+                                    id="en_link_inline"
+                                    href="https://ok"
+                                    onClick={() => { s.enLinkClicks = ((s.enLinkClicks as number) || 0) + 1; }}
+                                >
+                                    EnabledInlineLink
+                                </Link>
+                            </Text>
+                        </Col>
+                    );
+                }
+            )TSX";
+            ok &= check(inlay_surface_set_script(
+                            s, {kDisabledRichSpanScript, uint32_t(sizeof(kDisabledRichSpanScript) - 1u), true}),
+                        "Disabled nested rich span & disabled inline Link script loads");
+            frame.pointer_down = false;
+            frame.pointer_pos = {780.f, 580.f};
+            step(s);
+            step(s);
+            const uint32_t base_prims = etch_frame_prim_count(ctx);
+            uint32_t cnt = 0u;
+            const auto *nodes = inlay_surface_nodes(s, &cnt);
+            const auto text_rect = [&](const char *nid) -> EtchRect {
+                const uint32_t eid = find_surface_eid(nodes, cnt, view.id, nid);
+                EtchA11yNode an = {};
+                if (etch_find_a11y_node(eid, &an, ctx, nullptr)) return an.bounds;
+                return etch_element_bounds(eid);
+            };
+            const EtchRect b_nested = text_rect("dis_nested_root");
+            const EtchRect b_inner = text_rect("dis_inner_root");
+            const EtchRect b_dis_link = text_rect("dis_link_root");
+            const EtchRect b_en_link = text_rect("en_link_root");
+            const EtchRect b_dis_nested_span = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "dis_nested_btn"));
+            const EtchRect b_dis_link_span = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "dis_link_inline"));
+            const EtchRect b_en_link_span = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "en_link_inline"));
+
+            ok &= check(b_nested.w > 10.f && b_inner.w > 10.f && b_dis_link.w > 10.f && b_en_link.w > 10.f,
+                        "Disabled & enabled rich text roots lay out with non-zero bounds");
+            ok &= check(b_dis_nested_span.w == 0.f && b_dis_link_span.w == 0.f && b_en_link_span.w > 10.f,
+                        "Disabled nested span & disabled inline Link register no interactive span hitbox while enabled Link does");
+
+            // Hover disabled inline Link: must NOT emit hover_bg primitive (prim count stays equal to baseline)
+            frame.pointer_pos = {b_dis_link.x + b_dis_link.w * 0.5f, b_dis_link.y + b_dis_link.h * 0.5f};
+            step(s);
+            step(s);
+            const uint32_t dis_link_hover_prims = etch_frame_prim_count(ctx);
+            // Hover enabled inline Link: MUST emit hover_bg primitive (prim count increases over baseline)
+            frame.pointer_pos = {b_en_link.x + b_en_link.w * 0.5f, b_en_link.y + b_en_link.h * 0.5f};
+            step(s);
+            step(s);
+            const uint32_t en_link_hover_prims = etch_frame_prim_count(ctx);
+            ok &= check(dis_link_hover_prims == base_prims && en_link_hover_prims > base_prims,
+                        "Disabled inline Link emits no hover highlight while enabled inline Link does");
+
+            // Click all three disabled targets, then click the enabled Link
+            click_pt(s, b_nested.x + b_nested.w * 0.5f, b_nested.y + b_nested.h * 0.5f);
+            click_pt(s, b_inner.x + b_inner.w * 0.5f, b_inner.y + b_inner.h * 0.5f);
+            click_pt(s, b_dis_link.x + b_dis_link.w * 0.5f, b_dis_link.y + b_dis_link.h * 0.5f);
+            click_pt(s, b_en_link.x + b_en_link.w * 0.5f, b_en_link.y + b_en_link.h * 0.5f);
+            const EtchStr sj = inlay_surface_state_json(s);
+            ok &= check(sj.chars &&
+                            std::strstr(sj.chars, "\"nestedClicks\"") == nullptr &&
+                            std::strstr(sj.chars, "\"nestedHover\"") == nullptr &&
+                            std::strstr(sj.chars, "\"outerClicks\"") == nullptr &&
+                            std::strstr(sj.chars, "\"disLinkClicks\"") == nullptr &&
+                            std::strstr(sj.chars, "\"disLinkHover\"") == nullptr &&
+                            std::strstr(sj.chars, "\"enLinkClicks\":1") != nullptr,
+                        "Disabled nested span, disabled inner child, and disabled inline Link suppress clicks/hover while enabled Link fires");
+        }
+        inlay_surface_destroy(s);
+    }
+
     return ok;
 }
 

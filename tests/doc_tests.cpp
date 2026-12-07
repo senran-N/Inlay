@@ -3404,6 +3404,161 @@ int main(int argc,char** argv) {
   if (!i18n_ok) std::fprintf(stderr, "i18n/format/ui_strings test FAILED\n");
   ok &= i18n_ok;
  }
+
+ // Wrapped continuation row copy_markdown & synthetic block/table copy_markdown/copy_html
+ {
+  bool copy_edge_ok = true;
+  EtchFrameDesc cf = etch_frame_desc_default();
+  cf.viewport_w = 480;
+  cf.viewport_h = 320;
+
+  // 1. Long wrapped list item & blockquote: selecting mid-line row 1 (starting with " - " / " > ")
+  // must NOT emit a spurious bullet or strip markers/leading spaces.
+  {
+   InlayDoc* wdoc = inlay_doc_create(ctx, nullptr);
+   const EtchStr wrapped_md = ETCH_STR_LIT(
+    "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa - tail-marker-preserved\n\n"
+    "> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > keep-gt-prefix\n");
+   copy_edge_ok &= wdoc && inlay_doc_set_utf8(wdoc, wrapped_md);
+   if (wdoc) {
+    InlayDocViewDesc wv = inlay_doc_view_desc_default();
+    wv.id = etch_id("doc-wrap-copy-md");
+    wv.width_px = 80.f;
+    wv.height_px = 0.f;
+    etch_begin_frame(ctx, &cf);
+    inlay_doc_view(wdoc, &wv);
+    etch_end_frame(ctx);
+    const auto& vm = wdoc->views[0];
+    uint32_t list_cont_row = UINT32_MAX, quote_cont_row = UINT32_MAX;
+    for (uint32_t r = 0u; r < vm.count; ++r) {
+     const auto& rw = vm.rows[r];
+     if (rw.block == 0u && !rw.first && list_cont_row == UINT32_MAX) list_cont_row = r;
+     if (rw.block == 1u && !rw.first && quote_cont_row == UINT32_MAX) quote_cont_row = r;
+    }
+    copy_edge_ok &= (list_cont_row != UINT32_MAX && quote_cont_row != UINT32_MAX);
+    if (list_cont_row != UINT32_MAX) {
+     const auto& r1 = vm.rows[list_cont_row];
+     copy_edge_ok &= (r1.length >= 24u && std::memcmp(wdoc->source + r1.offset, " - tail-marker-preserved", 24u) == 0);
+     char out_md[256] = {};
+     inlay_doc_view_set_selection(wdoc, wv.id, r1.doc_text_offset, r1.doc_text_offset + r1.doc_text_length);
+     inlay_doc_view_copy_markdown(wdoc, wv.id, out_md, uint32_t(sizeof(out_md)));
+     if (std::strcmp(out_md, " - tail-marker-preserved") != 0) {
+      std::fprintf(stderr, "wrapped list row1 copy_markdown FAIL: got '%s'\n", out_md);
+      copy_edge_ok = false;
+     }
+     // Starting 1 byte into row 1 ("- tail-marker-preserved") must preserve exact text without stripping "- "
+     inlay_doc_view_set_selection(wdoc, wv.id, r1.doc_text_offset + 1u, r1.doc_text_offset + r1.doc_text_length);
+     inlay_doc_view_copy_markdown(wdoc, wv.id, out_md, uint32_t(sizeof(out_md)));
+     if (std::strcmp(out_md, "- tail-marker-preserved") != 0) {
+      std::fprintf(stderr, "wrapped list row1+1 copy_markdown FAIL: got '%s'\n", out_md);
+      copy_edge_ok = false;
+     }
+    }
+    if (quote_cont_row != UINT32_MAX) {
+     const auto& q1 = vm.rows[quote_cont_row];
+     copy_edge_ok &= (q1.length >= 17u && std::memcmp(wdoc->source + q1.offset, " > keep-gt-prefix", 17u) == 0);
+     char out_md[256] = {};
+     inlay_doc_view_set_selection(wdoc, wv.id, q1.doc_text_offset, q1.doc_text_offset + q1.doc_text_length);
+     inlay_doc_view_copy_markdown(wdoc, wv.id, out_md, uint32_t(sizeof(out_md)));
+     if (std::strcmp(out_md, ">  > keep-gt-prefix") != 0) {
+      std::fprintf(stderr, "wrapped quote row1 copy_markdown FAIL: got '%s'\n", out_md);
+      copy_edge_ok = false;
+     }
+     inlay_doc_view_set_selection(wdoc, wv.id, q1.doc_text_offset + 1u, q1.doc_text_offset + q1.doc_text_length);
+     inlay_doc_view_copy_markdown(wdoc, wv.id, out_md, uint32_t(sizeof(out_md)));
+     if (std::strcmp(out_md, "> > keep-gt-prefix") != 0) {
+      std::fprintf(stderr, "wrapped quote row1+1 copy_markdown FAIL: got '%s'\n", out_md);
+      copy_edge_ok = false;
+     }
+    }
+    inlay_doc_destroy(wdoc);
+   }
+  }
+
+  // 2. Synthetic INLAY_TABLE (HTML <table>) & synthetic non-table block:
+  // copy_markdown and copy_html must read from doc->ast_text + pool_offset, never source.chars[row.offset].
+  {
+   InlayDoc* tdoc = inlay_doc_create(ctx, nullptr);
+   const EtchStr tbl_src = ETCH_STR_LIT(
+    "WRONG_SOURCE_PREFIX_0123456789\n\n"
+    "<table><tr><th>ColA</th><th>ColB</th></tr><tr><td>Val&lt;1&gt;</td><td>Val&amp;2</td></tr></table>\n");
+   copy_edge_ok &= tdoc && inlay_doc_set_utf8(tdoc, tbl_src);
+   if (tdoc) {
+    InlayDocViewDesc tv = inlay_doc_view_desc_default();
+    tv.id = etch_id("doc-synth-table-copy");
+    tv.width_px = 420.f;
+    tv.height_px = 0.f;
+    etch_begin_frame(ctx, &cf);
+    inlay_doc_view(tdoc, &tv);
+    etch_end_frame(ctx);
+    const InlayDocSelection s0 = inlay_doc_view_find_text(tdoc, tv.id, ETCH_STR_LIT("ColA"), 0u);
+    const InlayDocSelection s1 = inlay_doc_view_find_text(tdoc, tv.id, ETCH_STR_LIT("Val&2"), 0u);
+    copy_edge_ok &= s0.active && s1.active && s1.focus > s0.anchor;
+    if (s0.active && s1.active) {
+     inlay_doc_view_set_selection(tdoc, tv.id, s0.anchor, s1.focus);
+     char md_out[256] = {};
+     char html_out[512] = {};
+     inlay_doc_view_copy_markdown(tdoc, tv.id, md_out, uint32_t(sizeof(md_out)));
+     inlay_doc_view_copy_html(tdoc, tv.id, html_out, uint32_t(sizeof(html_out)));
+     if (std::strcmp(md_out, "ColA\tColB\nVal<1>\tVal&2") != 0) {
+      std::fprintf(stderr, "synth table copy_markdown FAIL: got '%s'\n", md_out);
+      copy_edge_ok = false;
+     }
+     if (std::strcmp(html_out, "<table>\n<tr><th>ColA</th><th>ColB</th></tr>\n<tr><td>Val&lt;1&gt;</td><td>Val&amp;2</td></tr>\n</table>") != 0) {
+      std::fprintf(stderr, "synth table copy_html FAIL: got '%s'\n", html_out);
+      copy_edge_ok = false;
+     }
+    }
+    inlay_doc_destroy(tdoc);
+   }
+
+   // Synthetic non-table block copy_markdown must NOT read source.chars[row.offset]
+   InlayDoc* sdoc = inlay_doc_create(ctx, nullptr);
+   copy_edge_ok &= sdoc && inlay_doc_set_utf8(sdoc, ETCH_STR_LIT("WRONG_SOURCE_BYTES\n\nPlaceholder\n"));
+   if (sdoc && inlay_doc_block_count(sdoc) >= 2u) {
+    const char* stxt = "Synthetic alpha\nSynthetic beta";
+    const uint32_t slen = uint32_t(std::strlen(stxt));
+    if (sdoc->ast_text_capacity < sdoc->ast_text_size + slen) {
+     auto* mem = static_cast<char*>(std::realloc(sdoc->ast_text, sdoc->ast_text_size + slen + 64u));
+     if (mem) { sdoc->ast_text = mem; sdoc->ast_text_capacity = sdoc->ast_text_size + slen + 64u; }
+    }
+    if (sdoc->ast_text) {
+     const uint32_t po = sdoc->ast_text_size;
+     std::memcpy(sdoc->ast_text + po, stxt, slen);
+     sdoc->ast_text_size += slen;
+     sdoc->blocks[1].flags |= INLAY_BLOCK_FLAG_SYNTHETIC;
+     sdoc->blocks[1].content_offset = 0u;
+     sdoc->blocks[1].content_length = slen;
+     sdoc->block_meta[1].pool_offset = po;
+     sdoc->block_meta[1].pool_length = slen;
+     ++sdoc->revision;
+     InlayDocViewDesc sv = inlay_doc_view_desc_default();
+     sv.id = etch_id("doc-synth-para-copy");
+     sv.width_px = 420.f;
+     sv.height_px = 0.f;
+     etch_begin_frame(ctx, &cf);
+     inlay_doc_view(sdoc, &sv);
+     etch_end_frame(ctx);
+     const InlayDocSelection f0 = inlay_doc_view_find_text(sdoc, sv.id, ETCH_STR_LIT("Synthetic alpha"), 0u);
+     const InlayDocSelection f1 = inlay_doc_view_find_text(sdoc, sv.id, ETCH_STR_LIT("Synthetic beta"), 0u);
+     copy_edge_ok &= f0.active && f1.active;
+     if (f0.active && f1.active) {
+      inlay_doc_view_set_selection(sdoc, sv.id, f0.anchor, f1.focus);
+      char md_out[256] = {};
+      inlay_doc_view_copy_markdown(sdoc, sv.id, md_out, uint32_t(sizeof(md_out)));
+      if (std::strcmp(md_out, "Synthetic alpha\nSynthetic beta") != 0) {
+       std::fprintf(stderr, "synth para copy_markdown FAIL: got '%s'\n", md_out);
+       copy_edge_ok = false;
+      }
+     }
+    }
+    inlay_doc_destroy(sdoc);
+   }
+  }
+
+  if (!copy_edge_ok) std::fprintf(stderr, "wrapped/synthetic copy_markdown/copy_html test FAILED\n");
+  ok &= copy_edge_ok;
+ }
  inlay_doc_destroy(reference);inlay_doc_destroy(streamed);etch_destroy_context(ctx);
  ok &= flow_document(nullptr);
  std::printf("32KB streaming equivalence: %s\n",ok ? "PASS" : "FAIL");return ok ? 0 : 1;

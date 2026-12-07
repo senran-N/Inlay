@@ -4321,12 +4321,14 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
   const uint32_t ov_lo = lo > r_lo ? (lo - r_lo) : 0u;
   const uint32_t ov_hi = hi < r_hi ? (hi - r_lo) : row.doc_text_length;
   const auto& blk = doc->blocks[row.block];
+  const bool synth_blk = (blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC) != 0u;
   const bool new_blk = row.block != prev_blk;
-  const bool sep_nl = !new_blk && row.offset > 0u &&
-   ((blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC)
+  const bool prev_is_nl = row.offset > 0u &&
+   (synth_blk
      ? (doc->ast_text[doc->block_meta[row.block].pool_offset + row.offset - 1u] == '\n')
      : (source.chars[row.offset - 1u] == '\n'));
-  const bool line_start = new_blk || sep_nl;
+  const bool sep_nl = !new_blk && prev_is_nl;
+  const bool src_line_start = row.first || prev_is_nl;
   if (new_blk && in_code_fence) {
    out.write_lit("\n```");
    in_code_fence = false;
@@ -4349,13 +4351,13 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    continue;
   }
 
-  if (line_start) {
+  if (new_blk || prev_is_nl) {
    for (uint16_t q = 0; q < blk.quote_depth; ++q) out.write_lit("> ");
   }
   if (blk.kind == INLAY_HEADING && ov_lo == 0u && row.first) {
    for (uint32_t h = 0; h < blk.level && h < 6u; ++h) out.write_lit("#");
    out.write_lit(" ");
-  } else if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && line_start && ov_lo == 0u) {
+  } else if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && src_line_start && ov_lo == 0u) {
    const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
     ? &doc->list_items[row.list_item_index] : nullptr;
    const uint32_t ind = meta && meta->list_depth > 1u ? uint32_t(meta->list_depth - 1u) * 2u : 0u;
@@ -4373,14 +4375,14 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    }
   }
 
-  if (blk.kind == INLAY_TABLE) {
+  if (blk.kind == INLAY_TABLE || synth_blk) {
    out.write(m->plain_text + r_lo + ov_lo, ov_hi - ov_lo);
   } else {
    uint32_t src_a = row.offset, src_b = row.offset + row.length;
    if (src_b > src_a && source.chars[src_b - 1u] == '\n') --src_b;
    if (src_b > src_a && source.chars[src_b - 1u] == '\r') --src_b;
-   if (line_start && blk.quote_depth) src_a += strip_quote_prefix(source.chars + src_a, src_b - src_a, blk.quote_depth);
-   if (line_start && (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST)) {
+   if (src_line_start && blk.quote_depth) src_a += strip_quote_prefix(source.chars + src_a, src_b - src_a, blk.quote_depth);
+   if (src_line_start && (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST)) {
     EtchStr line = {source.chars + src_a, src_b - src_a, false};
     const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
      ? &doc->list_items[row.list_item_index] : nullptr;
@@ -4511,7 +4513,9 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
   }
 
   if (blk.kind == INLAY_TABLE) {
-   EtchStr line = table_line(source, row, blk.quote_depth);
+   const bool synth_t = (blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC) != 0u;
+   const EtchStr tsrc = synth_t ? block_code_str(doc, row.block) : source;
+   EtchStr line = table_line(tsrc, row, synth_t ? 0u : blk.quote_depth);
    const uint32_t columns = m->rows[row.block_first_row].table_columns;
    uint32_t start = 0u;
    table_row_range(&line, &start);
@@ -4520,17 +4524,32 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
    for (uint32_t col = 0u; col < columns && start < line.length; ++col) {
     const uint32_t stop = table_cell_end(line, start);
     if (col > 0u) ++cell_pcur;
-    const uint32_t abs_a = uint32_t((line.chars + start) - source.chars);
-    const uint32_t abs_b = uint32_t((line.chars + stop) - source.chars);
-    const uint32_t need = extract_inline_range_plain(m, source, abs_a, abs_b, true, nullptr);
-    const uint32_t c_lo = ov_lo > cell_pcur ? (ov_lo - cell_pcur) : 0u;
-    const uint32_t c_hi = ov_hi < cell_pcur + need ? (ov_hi - cell_pcur) : need;
-    if (c_hi > c_lo) {
-     out.write_lit(row.first ? "<th>" : "<td>");
-     emit_inline_html_slice(m, source, abs_a, abs_b, c_lo, c_hi, true, &out);
-     out.write_lit(row.first ? "</th>" : "</td>");
+    if (synth_t) {
+     uint32_t a = start, b = stop;
+     while (a < b && (line.chars[a] == ' ' || line.chars[a] == '\t')) ++a;
+     while (b > a && (line.chars[b - 1u] == ' ' || line.chars[b - 1u] == '\t')) --b;
+     const uint32_t need = b - a;
+     const uint32_t c_lo = ov_lo > cell_pcur ? (ov_lo - cell_pcur) : 0u;
+     const uint32_t c_hi = ov_hi < cell_pcur + need ? (ov_hi - cell_pcur) : need;
+     if (c_hi > c_lo) {
+      out.write_lit(row.first ? "<th>" : "<td>");
+      md_out_write_html_escaped(&out, line.chars + a + c_lo, c_hi - c_lo);
+      out.write_lit(row.first ? "</th>" : "</td>");
+     }
+     cell_pcur += need;
+    } else {
+     const uint32_t abs_a = uint32_t((line.chars + start) - source.chars);
+     const uint32_t abs_b = uint32_t((line.chars + stop) - source.chars);
+     const uint32_t need = extract_inline_range_plain(m, source, abs_a, abs_b, true, nullptr);
+     const uint32_t c_lo = ov_lo > cell_pcur ? (ov_lo - cell_pcur) : 0u;
+     const uint32_t c_hi = ov_hi < cell_pcur + need ? (ov_hi - cell_pcur) : need;
+     if (c_hi > c_lo) {
+      out.write_lit(row.first ? "<th>" : "<td>");
+      emit_inline_html_slice(m, source, abs_a, abs_b, c_lo, c_hi, true, &out);
+      out.write_lit(row.first ? "</th>" : "</td>");
+     }
+     cell_pcur += need;
     }
-    cell_pcur += need;
     start = stop + 1u;
    }
    out.write_lit("</tr>\n");

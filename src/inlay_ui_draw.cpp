@@ -970,6 +970,11 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
 
     InlineStyleState cur = inherited;
     cur.disabled = cur.disabled || ((st.flags & NfDisabled) != 0u);
+    if (cur.disabled) {
+        cur.click_id = 0u;
+        cur.click_node_idx = INLAY_UI_NONE;
+        cur.hover_bg = {};
+    }
     if ((st.flags & NfHasSize) && st.font_size > 0.f) cur.font_size = st.font_size;
     if (st.flags & NfHasFontId) cur.font_id = st.font_id;
     if (cold && (cold->cflags & CfHasLetterSpacing)) cur.letter_spacing = cold->letter_spacing;
@@ -1013,9 +1018,11 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
     if (is_link) {
         if (!eff_fg.set) cur.color = ctx.theme.accent;
         cur.underline = true;
-        cur.hover_bg = {ctx.theme.accent.r, ctx.theme.accent.g, ctx.theme.accent.b, 26u};
+        if (!cur.disabled) {
+            cur.hover_bg = {ctx.theme.accent.r, ctx.theme.accent.g, ctx.theme.accent.b, 26u};
+        }
     }
-    if (is_clickable || (is_hoverable && !cur.disabled)) {
+    if (!cur.disabled && (is_clickable || is_hoverable)) {
         cur.click_id = cid;
         if (is_clickable) cur.click_node_idx = node_idx;
         if (!is_link && cold && cold->hover_bg.set) {
