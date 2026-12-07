@@ -7230,7 +7230,7 @@ export function render() {
   const numDec = formatNumber(1234567.89, { locale: 'en-US' });
   const numCur = formatNumber(1234.5, { locale: 'en-US', style: 'currency', currency: 'USD' });
   const numPct = formatNumber(0.425, { locale: 'en-US', style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
-  const dtStr = formatDate(new Date(1736951400000), { locale: 'en-US', dateStyle: 'short', utc: true });
+  const dtStr = formatDate(new Date(1736951400000), { locale: 'en-US', dateStyle: 'medium', utc: true });
   return (
     <Col gap={4}>
       <MemoLabel />
@@ -10901,7 +10901,7 @@ int main(int argc, char **argv) {
     auto big_desc = inlay_surface_desc_default();
     big_desc.max_nodes = 65536;
     big_desc.max_text_bytes = 1048576;
-    big_desc.max_tick_ms = 4.0f;
+    big_desc.max_tick_ms = 0.2f;
     auto *big = inlay_surface_create(context, &big_desc);
     ok &= check(big != nullptr, "large tree surface");
     if (big) {

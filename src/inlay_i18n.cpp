@@ -779,13 +779,29 @@ void win_build_medium_date_pattern(const wchar_t* long_pat, wchar_t out[128]) no
 
 #elif defined(__APPLE__)
 
+bool cf_is_known_language(const char* norm, uint32_t nlen) noexcept {
+    uint32_t lang_len = 0u;
+    while (lang_len < nlen && norm[lang_len] != '-') ++lang_len;
+    if (lang_len == 0u) return false;
+    CFArrayRef codes = CFLocaleCopyISOLanguageCodes();
+    if (!codes) return true;
+    CFStringRef lang = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(norm),
+                                               CFIndex(lang_len), kCFStringEncodingASCII, false);
+    bool found = false;
+    if (lang) {
+        found = CFArrayContainsValue(codes, CFRangeMake(0, CFArrayGetCount(codes)), lang);
+        CFRelease(lang);
+    }
+    CFRelease(codes);
+    return found;
+}
+
 CFLocaleRef cf_create_locale(EtchStr locale) noexcept {
     if (!locale.chars || locale.length == 0u) return CFLocaleCopyCurrent();
     char norm[32] = {};
     const uint32_t nlen = inlay_i18n_normalize_locale(locale, norm);
-    if (nlen == 0u) {
-        CFStringRef en = CFSTR("en-US");
-        return CFLocaleCreate(kCFAllocatorDefault, en);
+    if (nlen == 0u || !cf_is_known_language(norm, nlen)) {
+        return CFLocaleCreate(kCFAllocatorDefault, CFSTR("en-US"));
     }
     CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(norm),
                                             CFIndex(nlen), kCFStringEncodingUTF8, false);

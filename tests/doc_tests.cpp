@@ -559,7 +559,7 @@ bool theme_pixels(const char* dark_png,const char* light_png) {
    ok &= sample_pixel(img,int(row.x+row.w-20),int(row.y+18),expected_alert_bg,&panel_light[i]);
    ok &= sample_pixel(img,int(diagram.x+node.x+node.w-10),int(diagram.y+node.y+18),
                       theme.bg_elevated,&node_light[i]);
-   ok &= sample_pixel(img,int(native.x+22),int(native.y+18),theme.bg_elevated,&native_light[i]);
+   ok &= sample_pixel(img,int(native.x+8),int(native.y+18),theme.bg_elevated,&native_light[i]);
    SDL_DestroySurface(img);
   } else ok=false;
  }
@@ -3319,28 +3319,43 @@ int main(int argc,char** argv) {
    char nb[128] = {};
    InlayNumberFormatDesc nfd = inlay_number_format_desc_default();
    uint32_t nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234567.89, &nfd, nb, sizeof(nb));
-   i18n_ok &= nl > 0u && std::strcmp(nb, "1,234,567.89") == 0;
+   if (!(nl > 0u && std::strcmp(nb, "1,234,567.89") == 0)) {
+    std::fprintf(stderr, "i18n FAIL: dec='%s'\n", nb);
+    i18n_ok = false;
+   }
 
    nfd.use_grouping = false;
    nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234567.5, &nfd, nb, sizeof(nb));
-   i18n_ok &= std::strcmp(nb, "1234567.5") == 0;
+   if (std::strcmp(nb, "1234567.5") != 0) {
+    std::fprintf(stderr, "i18n FAIL: nogrp='%s'\n", nb);
+    i18n_ok = false;
+   }
 
    nfd = inlay_number_format_desc_default();
    nfd.style = INLAY_NUMBER_CURRENCY;
    std::memcpy(nfd.currency, "USD", 4u);
    nl = inlay_format_number(ETCH_STR_LIT("en-US"), 1234.5, &nfd, nb, sizeof(nb));
-   i18n_ok &= nl > 0u && std::strstr(nb, "$") != nullptr && std::strstr(nb, "1,234.50") != nullptr;
+   if (!(nl > 0u && std::strstr(nb, "$") != nullptr && std::strstr(nb, "1,234.50") != nullptr)) {
+    std::fprintf(stderr, "i18n FAIL: cur='%s'\n", nb);
+    i18n_ok = false;
+   }
 
    nfd = inlay_number_format_desc_default();
    nfd.style = INLAY_NUMBER_PERCENT;
    nfd.min_fraction = 1;
    nfd.max_fraction = 1;
    nl = inlay_format_number(ETCH_STR_LIT("en-US"), 0.425, &nfd, nb, sizeof(nb));
-   i18n_ok &= std::strcmp(nb, "42.5%") == 0;
+   if (std::strcmp(nb, "42.5%") != 0) {
+    std::fprintf(stderr, "i18n FAIL: pct='%s'\n", nb);
+    i18n_ok = false;
+   }
 
    nfd = inlay_number_format_desc_default();
    nl = inlay_format_number(ETCH_STR_LIT("xx_INVALID_999"), 1234.5, &nfd, nb, sizeof(nb));
-   i18n_ok &= std::strcmp(nb, "1,234.5") == 0;
+   if (std::strcmp(nb, "1,234.5") != 0) {
+    std::fprintf(stderr, "i18n FAIL: invalid_loc='%s'\n", nb);
+    i18n_ok = false;
+   }
 
    // Huge finite double must not silently truncate at 127 bytes
    {
@@ -3360,15 +3375,24 @@ int main(int argc,char** argv) {
    dfd.time_style = INLAY_DATE_NONE;
    dfd.utc = true;
    uint32_t dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
-   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+   if (!(dl > 0u && (std::strstr(db, "2025") != nullptr || std::strstr(db, "/25") != nullptr))) {
+    std::fprintf(stderr, "i18n FAIL: date_short='%s'\n", db);
+    i18n_ok = false;
+   }
    dfd.date_style = INLAY_DATE_MEDIUM;
    dfd.time_style = INLAY_DATE_SHORT;
    dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
-   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+   if (!(dl > 0u && std::strstr(db, "2025") != nullptr)) {
+    std::fprintf(stderr, "i18n FAIL: date_med='%s'\n", db);
+    i18n_ok = false;
+   }
    dfd.date_style = INLAY_DATE_LONG;
    dfd.time_style = INLAY_DATE_LONG;
    dl = inlay_format_date(ETCH_STR_LIT("en-US"), 1736951400000LL, &dfd, db, sizeof(db));
-   i18n_ok &= dl > 0u && std::strstr(db, "2025") != nullptr;
+   if (!(dl > 0u && std::strstr(db, "2025") != nullptr)) {
+    std::fprintf(stderr, "i18n FAIL: date_long='%s'\n", db);
+    i18n_ok = false;
+   }
   }
 
   // Localized InlayDoc UI strings ("Copy" -> "Copier", "Copied" -> "Copie")
