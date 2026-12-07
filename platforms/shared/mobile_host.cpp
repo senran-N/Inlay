@@ -58,10 +58,6 @@ struct MobileHostApp {
     bool dark_theme = true;
 };
 
-// ============================================================================
-// Disk-Backed localStorage Persistence (<SDL_GetPrefPath>/storage.json)
-// ============================================================================
-
 static void mobile_storage_free(MobileDiskStorage* st) noexcept {
     if (!st) return;
     for (uint32_t i = 0u; i < st->count; ++i) {
@@ -420,10 +416,6 @@ static uint32_t mobile_storage_keys(EtchStr* out_keys, uint32_t cap, void* ud) n
     return st->count;
 }
 
-// ============================================================================
-// Actions, Image Loading & Optional Debug HTTP Dev-Server Bundle Pull
-// ============================================================================
-
 static bool json_has_token(EtchStr s, const char* needle) noexcept {
     if (!s.chars || s.length == 0u || !needle) return false;
     const size_t nlen = std::strlen(needle);
@@ -683,9 +675,8 @@ static bool decode_chunked_body(const char* src, size_t slen, size_t max_bytes,
             out_buf = nullptr;
             return false;
         }
-        pos += 2u; // CRLF
+        pos += 2u;
         if (chunk_sz == 0u) {
-            // Skip validated trailers until terminating CRLF and reject trailing garbage.
             while (pos + 1u < slen) {
                 if (src[pos] == '\r' && src[pos + 1u] == '\n') {
                     pos += 2u;

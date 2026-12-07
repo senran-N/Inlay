@@ -3032,7 +3032,6 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     }
     etch_end_box();
 
-    // 4. Preview + Editable Hex Input
     const EtchColor pre_col = hsv_to_rgb(cur_h, cur_s, cur_v);
     const uint32_t hex_id = etch_id_index(id, 0xC003u);
     char fallback_hex[16] = {};

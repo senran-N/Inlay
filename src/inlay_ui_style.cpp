@@ -1773,7 +1773,6 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             if (eff_w < min_req_w || len == 0u) continue;
         }
 
-        // Parse optional direction variant prefix (`rtl:` / `ltr:`).
         if (starts_with(tok, len, "rtl:")) {
             if (out_saw_dir) *out_saw_dir = true;
             if (!is_rtl || len <= 4u) continue;
@@ -2483,7 +2482,6 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             }
         }
 
-        // ---- Margin (`m/mx/my/mt/mr/mb/ml/ms/me-*` and negative `-m*`) ----
         {
             const bool neg = (len > 3u && tok[0] == '-' && tok[1] == 'm');
             const char* mt = neg ? (tok + 1u) : tok;
@@ -2624,7 +2622,6 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 st.flags |= NfHasBorderWidth;
                 continue;
             }
-            // Side-specific widths (`border-t/r/b/l/s/e/x/y`, optional `-N`).
             if (rl >= 1u && (r[0] == 't' || r[0] == 'r' || r[0] == 'b' || r[0] == 'l' ||
                              r[0] == 's' || r[0] == 'e' || r[0] == 'x' || r[0] == 'y')) {
                 float sw = 1.0f;
@@ -2653,7 +2650,6 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             continue;
         }
 
-        // ---- Static / Focus Ring (`ring`, `ring-*`) ----
         if (inlay_ui_str_eq(tok, len, "ring")) {
             ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
             if (!cold) return;
@@ -3246,8 +3242,8 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     const uint8_t ct_bp = inlay_ui_responsive_width_bucket(ct_w);
     bool is_rtl = inlay_ui_ext(s)->build_is_rtl;
     if (const ColdVisualStyle* own_cold = inlay_ui_get_cold(s, st)) {
-        if (own_cold->dir_override == 1u) is_rtl = false;
-        else if (own_cold->dir_override == 2u) is_rtl = true;
+        if (own_cold->dir_override == InlayDirOverride::Ltr) is_rtl = false;
+        else if (own_cold->dir_override == InlayDirOverride::Rtl) is_rtl = true;
     }
     if (st.cold_idx != INLAY_UI_NONE || cls_len > kClsCacheMaxStrLen || vp_bp != ct_bp) {
         bool saw_responsive = false;
@@ -3267,7 +3263,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     const uint8_t key_bits = static_cast<uint8_t>(((st.flags & NfColumn) != 0u ? 1u : 0u) |
                                                   (default_col_kind ? 2u : 0u) |
                                                   ((ct_bp & 0x07u) << 3));
-    const uint8_t rtl_bit = is_rtl ? 1u : 0u;
+    const uint8_t rtl_bit = is_rtl ? kClsDirRtl : 0u;
     const uint64_t h = cls_hash64(cls, cls_len) ^ (is_rtl ? 0x9E3779B97F4A7C15ULL : 0ULL);
     const uint32_t base_slot = static_cast<uint32_t>(h & (kClsCacheSets - 1u)) * kClsCacheWays;
 
@@ -3275,7 +3271,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
         for (uint32_t w = 0u; w < kClsCacheWays; ++w) {
             auto& e = s->cls_cache[base_slot + w];
             if ((e.key_flags & 0x80u) != 0u && e.hash == h && e.str_len == uint16_t(cls_len) &&
-                (e.key_flags & 0x3Bu) == key_bits && (e.dir_flags & 0x01u) == rtl_bit &&
+                (e.key_flags & 0x3Bu) == key_bits && (e.dir_flags & kClsDirRtl) == rtl_bit &&
                 std::memcmp(s->cls_cache_strs + e.str_off, cls, cls_len) == 0)
             {
                 e.last_hit = ++s->cls_cache_clock;
@@ -3284,7 +3280,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
                 if ((e.key_flags & 0x40u) != 0u) {
                     inlay_ui_note_responsive_cls(s);
                 }
-                if ((e.dir_flags & 0x02u) != 0u) {
+                if ((e.dir_flags & kClsDirDependent) != 0u) {
                     inlay_ui_note_dir_cls(s);
                 }
                 if ((e.key_flags & 0x04u) != 0u) {
@@ -3345,7 +3341,7 @@ void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
     s->cls_cache_str_used += uint32_t(cls_len);
     dst.style = st;
     dst.style.cold_idx = INLAY_UI_NONE;
-    dst.dir_flags = static_cast<uint8_t>(rtl_bit | (saw_dir ? 0x02u : 0x00u));
+    dst.dir_flags = static_cast<uint8_t>(rtl_bit | (saw_dir ? kClsDirDependent : 0u));
     const uint8_t resp_bit = saw_responsive ? 0x40u : 0x00u;
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     if (cold) {
@@ -3511,10 +3507,6 @@ float inlay_ui_tween_scalar(InlaySurface* s, uint32_t element_id, uint16_t prop_
                       trans.delay_sec > 0.0f ? trans.delay_sec : 0.0f);
 }
 
-// ============================================================================
-// 10. Uncontrolled Widget State Slots, Dynamic Form Pool & Pattern Matcher
-// ============================================================================
-
 UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint32_t element_id) noexcept {
     if (!s || element_id == 0u) return nullptr;
     auto* e = inlay_ui_ext(s);
@@ -3670,7 +3662,6 @@ struct RegexClass {
             lo = 128u;
         }
         RegexCpRange* data = range_data();
-        // Find insertion point in sorted non-overlapping ranges and merge overlapping/adjacent entries.
         uint32_t ins = 0u;
         while (ins < range_cnt && data[ins].hi + 1u < lo) ++ins;
         uint32_t merge_end = ins;
@@ -3821,7 +3812,7 @@ struct RegexCompiler {
     }
 
     void parse_char_class() noexcept {
-        ++pos; // skip '['
+        ++pos;
         const uint8_t cid = alloc_class();
         if (err) return;
         RegexClass& cl = classes[cid];
@@ -4013,7 +4004,6 @@ struct RegexCompiler {
         for (uint32_t i = 0u; i + 1u < bcnt; ++i) {
             ops[branch_jmps[i]].out1 = merge_pc;
         }
-        // Prepend (bcnt - 1) Split dispatchers before first_start, chaining to each branch.
         for (uint32_t i = bcnt - 1u; i > 0u; --i) {
             const uint16_t target = static_cast<uint16_t>(branch_starts[i] + 1u);
             const uint16_t next_s = static_cast<uint16_t>(first_start + 1u);
@@ -4051,7 +4041,7 @@ void regex_add_eps(const RegexCompiler& rc, uint64_t set[4], uint16_t start_pc,
     }
 }
 
-} // namespace
+}
 
 bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept {
     if (!pattern.chars || pattern.length == 0u) return true;

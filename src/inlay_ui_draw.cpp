@@ -1383,7 +1383,8 @@ uint32_t collect_presence_plan(PresPlan& pl, uint32_t first_orig, uint32_t depth
         }
         if (const CoreNodeExtra* cx = get_core_extra(pl.s, orig)) {
             ++pl.extra_count;
-            pl.text_bytes += cx->field_name.len + cx->field_error.len +
+            pl.text_bytes += cx->field_name.len + cx->form_reset_key.len + cx->editor_ghost_text.len +
+                             cx->field_error.len +
                              cx->slot_props_json.len + cx->tab_badge.len;
         }
         if (nd.first_child != INLAY_UI_NONE) {
@@ -1557,6 +1558,8 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
             cx.long_press_action = {};
             cx.password_text = {};
             cx.field_name = copy_slice(cx.field_name);
+            cx.form_reset_key = copy_slice(cx.form_reset_key);
+            cx.editor_ghost_text = copy_slice(cx.editor_ghost_text);
             cx.field_error = copy_slice(cx.field_error);
             cx.field_pattern = {};
             cx.default_val_str = {};
@@ -2528,8 +2531,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     const CoreNodeExtra* extra = get_core_extra(s, index);
     const bool prev_draw_rtl = ext(s)->draw_is_rtl;
-    if (cold && cold->dir_override != 0u) {
-        ext(s)->draw_is_rtl = (cold->dir_override == 2u);
+    if (cold && cold->dir_override != InlayDirOverride::Inherit) {
+        ext(s)->draw_is_rtl = (cold->dir_override == InlayDirOverride::Rtl);
     }
     const bool dark = inlay_is_dark_theme(theme);
     const bool disabled = (st.flags & NfDisabled) != 0u;
@@ -2826,8 +2829,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (form_state) {
                 form_state_idx = static_cast<uint32_t>(form_state - ext(s)->form_states);
             }
-            const uint64_t rhash = (extra && extra->field_name.len > 0u)
-                ? inlay_fnv1a_64(s->tree.text + extra->field_name.off, extra->field_name.len)
+            const uint64_t rhash = (extra && extra->form_reset_key.len > 0u)
+                ? inlay_fnv1a_64(s->tree.text + extra->form_reset_key.off, extra->form_reset_key.len)
                 : 0u;
             if (form_state && form_state->reset_key_hash != rhash) {
                 form_state->reset_key_hash = rhash;
@@ -3403,7 +3406,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
 
             // Change-tracked inline completion sync (avoids clobbering accept/dismiss & zero idle redraws).
             const EtchStr ghost_str = (extra && (extra->flags & CefEditorHasGhost) != 0u)
-                ? inlay_ui_slice(s, extra->field_name) : EtchStr{};
+                ? inlay_ui_slice(s, extra->editor_ghost_text) : EtchStr{};
             const uint64_t ghost_hash = ghost_str.length > 0u
                 ? inlay_fnv1a_64(ghost_str.chars, ghost_str.length) : 0u;
             if (es) {
@@ -4426,7 +4429,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
         etch_end_box();
     } else if (n.kind == INLAY_UI_COMBOBOX || n.kind == INLAY_UI_SELECT) {
-        // Unified composable <Select> / searchable <Combobox> supporting JSX <Option> children and items={[...]}.
         const bool is_searchable = (extra && (extra->flags2 & Cef2Searchable)) ? true
                                  : (extra && (extra->flags2 & Cef2NotSearchable)) ? false
                                  : (n.kind == INLAY_UI_COMBOBOX);
@@ -4571,7 +4573,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         const bool sel_valid = !(extra && (extra->flags & CefInputRequired)) || (active_opt_idx >= 0 && active_val.length > 0u);
         const bool sel_show_err = !sel_valid && sel_form && sel_form->show_errors;
 
-        // Outer wrapper retains `id` so etch_element_bounds(id) matches trigger bounds.
         auto wrap = etch_box_desc_default();
         wrap.id = id;
         wrap.axis = ETCH_AXIS_ROW;
@@ -4592,7 +4593,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (cold && (cold->cflags & CfHasMargin)) wrap.margin = cold->margin;
         etch_begin_box(&wrap);
 
-        // Trigger control
         auto trig = etch_box_desc_default();
         trig.axis = ETCH_AXIS_ROW;
         trig.align_y = ETCH_ALIGN_Y_CENTER;
@@ -4768,7 +4768,6 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 return !use_items_pool && (s->tree.styles[opt_nodes[oi]].flags & NfDisabled) != 0u;
             };
 
-            // Keyboard navigation & same-frame Enter commit over freshly filtered options (0 JS ticks)
             if (is_open && !pop_inactive && vis_count > 0u && sslot) {
                 if (filter_changed || sslot->highlight_idx < 0 || sslot->highlight_idx >= int32_t(vis_count)) {
                     int32_t def_hl = 0;

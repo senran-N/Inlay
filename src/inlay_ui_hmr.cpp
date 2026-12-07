@@ -2696,7 +2696,7 @@ MemoBlobOffsets compute_memo_blob_offsets(uint32_t node_count, uint32_t cold_cou
     return o;
 }
 
-} // namespace
+}
 
 uint32_t inlay_ui_splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t memo_rev, uint32_t sibling_slot) {
     auto* e = ext(s);
@@ -2777,6 +2777,8 @@ uint32_t inlay_ui_splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_
         cx.password_text = memo_abs_slice(cx.password_text, base_text);
         cx.submit_action = memo_abs_slice(cx.submit_action, base_text);
         cx.field_name = memo_abs_slice(cx.field_name, base_text);
+        cx.form_reset_key = memo_abs_slice(cx.form_reset_key, base_text);
+        cx.editor_ghost_text = memo_abs_slice(cx.editor_ghost_text, base_text);
         cx.field_error = memo_abs_slice(cx.field_error, base_text);
         cx.field_pattern = memo_abs_slice(cx.field_pattern, base_text);
         cx.default_val_str = memo_abs_slice(cx.default_val_str, base_text);
@@ -2891,6 +2893,8 @@ void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t mem
                 !memo_slice_in_range(cx.password_text, text_start, text_end) ||
                 !memo_slice_in_range(cx.submit_action, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_name, text_start, text_end) ||
+                !memo_slice_in_range(cx.form_reset_key, text_start, text_end) ||
+                !memo_slice_in_range(cx.editor_ghost_text, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_error, text_start, text_end) ||
                 !memo_slice_in_range(cx.field_pattern, text_start, text_end) ||
                 !memo_slice_in_range(cx.default_val_str, text_start, text_end) ||
@@ -2938,6 +2942,8 @@ void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t mem
         cx.password_text = memo_rel_slice(cx.password_text, text_start);
         cx.submit_action = memo_rel_slice(cx.submit_action, text_start);
         cx.field_name = memo_rel_slice(cx.field_name, text_start);
+        cx.form_reset_key = memo_rel_slice(cx.form_reset_key, text_start);
+        cx.editor_ghost_text = memo_rel_slice(cx.editor_ghost_text, text_start);
         cx.field_error = memo_rel_slice(cx.field_error, text_start);
         cx.field_pattern = memo_rel_slice(cx.field_pattern, text_start);
         cx.default_val_str = memo_rel_slice(cx.default_val_str, text_start);
@@ -3083,7 +3089,6 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
             staged_slots[staged_slot_count++] = fid;
         }
         (void)append_bundle_font_alias(staged_fonts, staged_font_count, staged_font_cap, a.name, a.name_len, fid);
-        // Also register filename stem (e.g. "fonts/Inter.ttf" -> "Inter").
         uint32_t slash = 0u;
         for (uint32_t j = 0u; j < a.name_len; ++j) {
             if (a.name[j] == '/') slash = j + 1u;

@@ -2605,7 +2605,7 @@ struct TsStripper {
                             }
                             erase_span(id_start, p);
                             i = p;
-                            continue; // stay stmt_start
+                            continue;
                         }
                     }
                     if (is_ts_ident_kw(id, id_len, "public") || is_ts_ident_kw(id, id_len, "private") ||
@@ -2791,7 +2791,7 @@ struct TsStripper {
                             while (n2 < end && is_ident_part(src[n2])) ++n2;
                             if (is_ts_ident_kw(src + nxt, n2 - nxt, "class")) {
                                 erase_span(id_start, i);
-                                continue; // keep stmt_start = true so `class` runs next
+                                continue;
                             }
                         }
                     }
@@ -3022,7 +3022,6 @@ struct TsStripper {
                     continue;
                 }
 
-                // `catch (e: unknown)` / `catch (err: any)`
                 if (is_ts_ident_kw(id, id_len, "catch")) {
                     const size_t lp = skip_ws_comments(i);
                     if (lp < end && src[lp] == '(') {

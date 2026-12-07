@@ -297,11 +297,6 @@ public final class InlayPortalHost {
                         Uri u = req.getUrl();
                         return handleUrl(u != null ? u.toString() : null);
                     }
-                    @SuppressWarnings("deprecation")
-                    @Override
-                    public boolean shouldOverrideUrlLoading(WebView v, String url) {
-                        return handleUrl(url);
-                    }
                     @Override
                     public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                         if (!handled && url != null && !url.isEmpty() && !"about:blank".equalsIgnoreCase(url)) {
@@ -318,14 +313,6 @@ public final class InlayPortalHost {
                     @Override
                     public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
                         if (!handled && req != null && req.isForMainFrame()) {
-                            handled = true;
-                            disposePopupProxy(popupProxy, timeoutTask[0]);
-                        }
-                    }
-                    @SuppressWarnings("deprecation")
-                    @Override
-                    public void onReceivedError(WebView v, int errorCode, String description, String failingUrl) {
-                        if (!handled) {
                             handled = true;
                             disposePopupProxy(popupProxy, timeoutTask[0]);
                         }
@@ -370,7 +357,6 @@ public final class InlayPortalHost {
         }
     }
 
-    // SDL calls this from the portal's owning thread.
     public void drainEvents(long handle) {
         for (int i = 0; i < MAX_PENDING_EVENTS; ++i) {
             Event event;

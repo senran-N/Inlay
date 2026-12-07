@@ -3925,7 +3925,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     ok &= test_check(state_after_mod.chars && std::strstr(state_after_mod.chars, "\"probe\":77") != nullptr,
                      "surface state JSON preserved across dependency HMR");
 
-    // 4. Syntax-error resilience: write broken JSX to app.tsx, verify live tree stays intact, then recover.
     size_t saved_app_len = 0u;
     auto* saved_app = static_cast<char*>(SDL_LoadFile(app_path, &saved_app_len));
     ok &= test_check(saved_app != nullptr && saved_app_len > 0u, "backup valid app.tsx");
@@ -3956,7 +3955,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         step_frames(2u);
     }
 
-    // 5. First-class .json module imports: typed .d.ts generation, HMR reload, malformed JSON safety & bundle round-trip.
     {
         char locales_dir[kPathCap] = {};
         char en_json_path[kPathCap] = {};
@@ -4005,7 +4003,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          surface_nodes_contain_text(host.surface, "JSON_ZH_HOME"),
                          "imported .json modules render and register into i18n catalog");
 
-        // Verify .inlaybundle packs .json modules without mangling them and loads from disk.
         auto* json_bundled = inlay_surface_create(inlay::to_c_context(host.ctx), nullptr);
         ok &= test_check(write_bundle(dir, json_bundle_path, true) &&
                          inlay_surface_load_bundle_file(json_bundled, json_bundle_path) &&
@@ -4014,7 +4011,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          "pack transpiled project with .json modules and load from disk");
         inlay_surface_destroy(json_bundled);
 
-        // Edit locales/en.json -> triggers HMR and updates rendered text.
         static constexpr char kEnJsonV2[] = "{\n  \"nav\": { \"home\": \"JSON_HOME_V2\" }\n}\n";
         ok &= test_check(SDL_SaveFile(en_json_path, kEnJsonV2, sizeof(kEnJsonV2) - 1u),
                          "edit locales/en.json on disk");
@@ -4024,7 +4020,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          surface_nodes_contain_text(host.surface, "JSON_HOME_V2"),
                          ".json file edit triggers HMR reload");
 
-        // Malformed .json rejected safely while preserving live tree.
         static constexpr char kBadJson[] = "{ \"nav\": alert(1) }\n";
         ok &= test_check(SDL_SaveFile(en_json_path, kBadJson, sizeof(kBadJson) - 1u),
                          "write malformed locales/en.json");
@@ -4033,7 +4028,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         ok &= test_check(jerr.has_error && surface_nodes_contain_text(host.surface, "JSON_HOME_V2"),
                          "malformed .json rejected safely without corrupting live tree");
 
-        // Verify root tsconfig.json was NOT registered as a script module.
         bool saw_tsconfig = false;
         for (uint32_t mi = 0u; mi < host.watcher.module_count; ++mi) {
             if (str_ieq(path_basename(host.watcher.modules[mi].rel_path), "tsconfig.json")) {
@@ -4043,7 +4037,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         ok &= test_check(!saw_tsconfig, "root tsconfig.json excluded from script module catalog");
     }
 
-    // 6. InlayImageLoader path-safety (including symlink/junction escape) & asset loading + DiskStorage key enumeration.
     {
         char assets_dir[kPathCap] = {};
         char sample_png[kPathCap] = {};
@@ -4063,7 +4056,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             dev_resolve_safe_image_path(dir, ETCH_STR_LIT("assets/sample.png"), out_p, sizeof(out_p)),
             "dev_resolve_safe_image_path rejects traversal/absolute paths and accepts project-relative paths");
 
-        // Verify a symlink / directory junction escaping the project root is rejected.
         char outside_dir[kPathCap] = {};
         char outside_png[kPathCap] = {};
         char link_dir[kPathCap] = {};
@@ -4100,7 +4092,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             (void)SDL_RemovePath(outside_dir);
         }
 
-        // Verify handle-bound read helper reads valid PNG bytes and rejects traversal/absolute paths.
         {
             uint8_t* img_bytes = nullptr;
             size_t img_size = 0u;
@@ -4118,7 +4109,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             SDL_free(img_bytes);
         }
 
-        // Bundle packer parity: 0-byte image asset and >max_name_bytes path must fail packing explicitly.
         {
             char empty_png[kPathCap] = {};
             char bad_bundle[kPathCap] = {};
@@ -4161,7 +4151,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          img_res.width_px == 32.f && img_res.height_px == 32.f,
                          "dev_image_resolver loads project-relative PNG via InlayImageLoader");
 
-        // Verify DiskStorage key enumeration hook backs localStorage.length / .key(i) / .clear().
         ok &= test_check(storage_hook_set(ETCH_STR_LIT("host_k1"), ETCH_STR_LIT("v1"), &host.storage) &&
                          storage_hook_set(ETCH_STR_LIT("host_k2"), ETCH_STR_LIT("v2"), &host.storage),
                          "seed DiskStorage with two host keys");
@@ -4191,9 +4180,7 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         }
     }
 
-    // 7. `inlay-dev serve` loopback HTTP /health and /app.inlaybundle v2 round-trip (with SHA-256 + packaged PNG).
     {
-        // Restore valid locales/en.json so app.tsx bundles cleanly with assets/sample.png.
         char en_json_p[kPathCap] = {};
         if (join_path(dir, "locales/en.json", en_json_p, sizeof(en_json_p))) {
             static constexpr char kEnOk[] = "{\"nav\":{\"home\":\"HTTP_SERVE_OK\"}}\n";
@@ -4286,7 +4273,6 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         free_bundle_project(&srv_proj);
     }
 
-    // 10. Reject literal backslashes in enumerated bundle entry names before joining/normalizing paths
     {
         BundleFiles bf = {};
         BundleScan bscan = {&bf, "assets", 1u, true};

@@ -1,7 +1,4 @@
 #pragma once
-// Pure zero-allocation HTTP/1.x response framing parser & incremental O(N) chunked scanner
-// shared by platforms/shared/mobile_host.cpp and regression tests.
-// Orthodox C++20: zero STL containers, zero exceptions, zero RTTI.
 
 #include <cstddef>
 #include <cstdint>
@@ -19,9 +16,6 @@ inline bool ascii_ieq_lit(const char* s, size_t len, const char* lit, size_t lit
     return true;
 }
 
-// Validates a single HTTP/1.x header or trailer line (without trailing CRLF).
-// Explicitly rejects obs-fold continuations (leading SP/HTAB), colon-less lines,
-// empty/whitespace/CTL header names, and bare CR/LF/NUL bytes inside values.
 inline bool validate_header_line_syntax(const char* buf, size_t ls, size_t le,
                                         size_t* out_colon = nullptr) noexcept {
     if (!buf || le <= ls) return false;
@@ -47,7 +41,6 @@ struct MobileHttpHeaderInfo {
     size_t content_length = 0u;
 };
 
-// Parses HTTP/1.0 or HTTP/1.1 200 response headers up to (and including) the last header's CRLF.
 inline bool parse_mobile_http_headers(const char* hdr, size_t hlen, size_t max_body_bytes,
                                       MobileHttpHeaderInfo* out) noexcept {
     if (!hdr || !out || hlen < 12u) return false;
@@ -180,8 +173,6 @@ inline bool parse_chunk_size_line(const char* src, size_t line_start, size_t lin
     return true;
 }
 
-// Advances incremental chunked transfer-coding validation across recv() reads in O(N) total time.
-// Safe across buffer reallocations because all state is stored as byte offsets.
 inline ChunkedScanStatus advance_chunked_scan(ChunkedScanState& st, const char* src, size_t slen,
                                               size_t max_bytes) noexcept {
     if (st.phase == ChunkedScanPhase::Invalid) return ChunkedScanStatus::Invalid;
@@ -237,7 +228,6 @@ inline ChunkedScanStatus advance_chunked_scan(ChunkedScanState& st, const char* 
             st.chunk_remaining = 0u;
             st.phase = ChunkedScanPhase::SizeLine;
         } else {
-            // ChunkedScanPhase::Trailers
             if (st.pos + 1u >= slen) return ChunkedScanStatus::Incomplete;
             if (st.scan_cursor < st.pos) st.scan_cursor = st.pos;
             if (st.scan_cursor == st.pos && src[st.pos] == '\r' && src[st.pos + 1u] == '\n') {
@@ -266,4 +256,4 @@ inline ChunkedScanStatus advance_chunked_scan(ChunkedScanState& st, const char* 
     }
 }
 
-} // namespace inlay_mobile_http
+}

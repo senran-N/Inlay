@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Name internal layout direction states, separate form reset keys and editor completions from field names, and type the invariant verifier's source inspection results.
 - Redesign TSX rendering around lazy top-down VNode resolution (`<Ctx.Provider>` JSX children, `<ErrorBoundary>` JSX children, true descendant-skipping `memo`, post-layout `useEffect`, and HMR-preserving `useReducer`).
 - Harden JS runtime with non-fatal runtime error isolation, WHATWG timer argument forwarding and negative/undefined delay clamping, OS CSPRNG `crypto.randomUUID` / `crypto.getRandomValues`, expanded TypeScript stripping, and host `localStorage` key enumeration.
 - Upgrade `<Modal>`/`<Popover>` focus trapping and responsive widths, dynamic-pool `<Form>` validation (email/number/url/UTF-8 NFA `pattern`) with uncontrolled defaults, searchable `<Combobox>` filtering, persistent-hue `<ColorPicker>` with editable hex and keyboard navigation, `<NavigationStack>` safe-area deduplication and RTL swipe support, and clickable `<Swipeable>` action trays with symmetric scroll-axis lockout.

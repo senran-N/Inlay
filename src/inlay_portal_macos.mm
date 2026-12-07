@@ -1,6 +1,3 @@
-// Native macOS WKWebView underlay portal backend (compiled with -fobjc-arc).
-// Compiled as Objective-C++ when INLAY_ENABLE_PORTAL_MACOS=ON on Apple platforms;
-// non-Apple builds compile src/inlay_portal_macos_stub.cpp instead.
 #include "inlay_internal.h"
 #include "inlay_portal_mobile.h"
 #if defined(__APPLE__) && defined(INLAY_ENABLE_PORTAL_MACOS) && INLAY_ENABLE_PORTAL_MACOS
@@ -19,7 +16,7 @@ EtchStr mac_utf8(NSString *text) {
   const char *bytes = text.UTF8String;
   return bytes ? EtchStr{bytes, static_cast<uint32_t>(std::strlen(bytes)), false} : EtchStr{};
 }
-} // namespace
+}
 
 @interface InlayMacPortal : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler> {
 @public

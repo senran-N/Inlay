@@ -25,7 +25,6 @@ enum RecordKind : uint32_t {
     RecordFont = 2u
 };
 
-// Built-in zero-dependency FIPS 180-4 SHA-256 implementation.
 struct Sha256Ctx {
     uint32_t state[8];
     uint64_t total_bytes;
@@ -145,7 +144,6 @@ inline bool sha256_equal_ct(const uint8_t a[32], const uint8_t b[32]) noexcept {
     return diff == 0u;
 }
 
-// Computes SHA-256 over a v2 bundle with the 32-byte digest field at [20..52) treated as zero.
 inline void compute_bundle_digest(const unsigned char* bytes, size_t size, uint8_t out[32]) noexcept {
     Sha256Ctx ctx = {};
     sha256_init(&ctx);
@@ -158,4 +156,4 @@ inline void compute_bundle_digest(const unsigned char* bytes, size_t size, uint8
     sha256_final(&ctx, out);
 }
 
-} // namespace inlay_bundle
+}

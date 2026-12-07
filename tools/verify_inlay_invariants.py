@@ -24,6 +24,7 @@ import itertools
 import pathlib
 import re
 import sys
+from dataclasses import dataclass
 
 
 def strip_cpp_comments(text: str) -> str:
@@ -51,9 +52,6 @@ def extract_brace_block(src: str, anchor_pattern: str) -> str:
     return ""
 
 
-# ---------------------------------------------------------------------------
-# [1] Portal input lifecycle BFS
-# ---------------------------------------------------------------------------
 def verify_portal_input_bfs(
     track_pointer_down_while_disabled: bool,
     clear_pointer_down_on_cancel: bool = False,
@@ -117,9 +115,6 @@ def verify_portal_input_bfs(
     return True, len(visited), f"VERIFIED {len(visited)} reachable states (depth<={MAX_DEPTH}, P1+P2)"
 
 
-# ---------------------------------------------------------------------------
-# [2] Timer slot snapshot ABA BFS
-# ---------------------------------------------------------------------------
 def verify_timer_slot_aba_bfs(check_id_on_dispatch: bool = True) -> tuple[bool, int, str]:
     actions = ("noop", "cancel_other", "cancel_and_reschedule_other")
     checked = 0
@@ -154,9 +149,6 @@ def verify_timer_slot_aba_bfs(check_id_on_dispatch: bool = True) -> tuple[bool, 
     return True, checked, f"VERIFIED all {checked} timer callback re-entrancy interleavings"
 
 
-# ---------------------------------------------------------------------------
-# [4] Structural Relocation Completeness Checker
-# ---------------------------------------------------------------------------
 def parse_core_extra_reloc_fields(internal_h_src: str) -> list[tuple[str, str]]:
     block = extract_brace_block(internal_h_src, r"struct\s+CoreNodeExtra\s*\{")
     fields: list[tuple[str, str]] = []
@@ -187,7 +179,6 @@ def verify_relocation_completeness(
 
     for ftype, fname in fields:
         esc = re.escape(fname)
-        # Check store_memo_native: either explicitly rejected OR range-checked + relocated in both store and splice.
         rejected_in_store = bool(
             re.search(rf"cx\.{esc}\s*!=\s*INLAY_UI_NONE", store_memo_body)
             or re.search(rf"cx\.{esc}\.len\s*>\s*0u", store_memo_body)
@@ -208,7 +199,6 @@ def verify_relocation_completeness(
                     f"COUNTEREXAMPLE: CoreNodeExtra::{fname} ({ftype}) not rejected in inlay_ui_store_memo_native"
                 )
 
-        # Check capture_presence_snapshot: MUST assign cx.<fname> = ...
         if not re.search(rf"\bcx\.{esc}\s*=", presence_body):
             return False, len(fields), (
                 f"COUNTEREXAMPLE: CoreNodeExtra::{fname} ({ftype}) not cleared or relocated in capture_presence_snapshot"
@@ -217,9 +207,6 @@ def verify_relocation_completeness(
     return True, len(fields), f"VERIFIED all {len(fields)} CoreNodeExtra fields + boundary_slot across memo & presence"
 
 
-# ---------------------------------------------------------------------------
-# [5] InlayModel Change-History Ring Buffer & Scroll-Anchor Replay Model
-# ---------------------------------------------------------------------------
 def model_replay_scroll_delta_py(
     history: list[tuple[str, int, int, int, int]],
     head: int,
@@ -313,7 +300,6 @@ def verify_model_scroll_replay(
                             if clamped < expected_vis:
                                 expected_vis += cnt
                             elif clamped == expected_vis and expected_vis < len(rows):
-                                # Top-edge / scrolled-to-top insert intentionally stays put and reveals inserted rows.
                                 anchor = rows[expected_vis]
                     elif kind == "REMOVE":
                         avail = max(0, len(rows) - first_row)
@@ -328,7 +314,7 @@ def verify_model_scroll_replay(
                                 expected_vis -= min(rem, expected_vis - first_row)
                             if expected_vis < len(rows) and anchor not in rows:
                                 anchor = rows[expected_vis]
-                    else:  # MOVE
+                    else:
                         if first_row + cnt > len(rows):
                             rev -= 1
                             continue
@@ -370,7 +356,6 @@ def verify_model_scroll_replay(
                             f"pos={init_vis + delta} actual={rows.index(anchor)}"
                         )
 
-    # Ring wrap-around check (> 16 changes evicts oldest revision > since_rev + 1)
     history = [("", 0, 0, 0, 0)] * cap
     head = 0
     hcnt = 0
@@ -393,9 +378,6 @@ def verify_model_scroll_replay(
     return True, checked, f"VERIFIED {checked} INSERT/REMOVE/MOVE/RESET & wrap-around states"
 
 
-# ---------------------------------------------------------------------------
-# [6] InlayI18n Open-Addressing + Transactional Dual-Catalog Merge Model
-# ---------------------------------------------------------------------------
 def verify_i18n_catalog_model(
     rehash_before_full: bool = True,
     transactional_dual: bool = True,
@@ -407,7 +389,6 @@ def verify_i18n_catalog_model(
             self.slots: list[int] = [0] * cap
 
         def _hash(self, k: str) -> int:
-            # Force frequent hash collisions modulo small power-of-two tables.
             return sum(ord(c) for c in k) & 3
 
         def _rehash(self, needed: int) -> None:
@@ -467,7 +448,6 @@ def verify_i18n_catalog_model(
             return dict(self.entries)
 
     checked = 0
-    # 1. Colliding keys + overwrites + rehash invariants
     cat = MiniCatalog(4)
     ref: dict[str, str] = {}
     for i in range(18):
@@ -482,7 +462,6 @@ def verify_i18n_catalog_model(
             if got != rv:
                 return False, checked, f"COUNTEREXAMPLE: lookup mismatch for {rk}: got={got}, want={rv}"
 
-    # 2. Transactional dual-catalog merge under simulated second-catalog failure & HMR reload
     host_cat = MiniCatalog(4)
     live_cat = MiniCatalog(4)
     host_cat.upsert("title", "HostV1")
@@ -528,7 +507,6 @@ def verify_i18n_catalog_model(
     if not ok2 or host_cat.find("title") != "HostV2" or live_cat.find("title") != "HostV2" or live_cat.find("script_only") != "ScriptV1":
         return False, checked, "COUNTEREXAMPLE: committed dual merge lost existing or updated keys"
 
-    # HMR reload clones host_cat -> live_cat: host keys persist, stale script_only keys vanish.
     live_cat = host_cat.clone()
     checked += 1
     if live_cat.find("title") != "HostV2" or live_cat.find("script_only") is not None:
@@ -537,9 +515,6 @@ def verify_i18n_catalog_model(
     return True, checked, f"VERIFIED {checked} hash-probe, rehash, atomic dual-merge & HMR isolation checks"
 
 
-# ---------------------------------------------------------------------------
-# [7] Portal extract_origin WHATWG Authority Delimiter & Port Canonicalization
-# ---------------------------------------------------------------------------
 def extract_origin_py(
     url: str,
     stop_on_backslash: bool = True,
@@ -639,7 +614,6 @@ def verify_extract_origin(
         checked += 1
         if got != expected:
             return False, checked, f"COUNTEREXAMPLE: extract_origin({url!r}) -> {got!r}, want {expected!r}"
-    # Verify canonical equality of :0443 vs implicit HTTPS
     a = extract_origin_py(
         "https://trusted.com:0443/",
         stop_on_backslash=stop_on_backslash,
@@ -655,7 +629,6 @@ def verify_extract_origin(
     checked += 1
     if a != b:
         return False, checked, f"COUNTEREXAMPLE: :0443 origin {a!r} != default HTTPS origin {b!r}"
-    # Verify explicit :0 matches :00 and never collides with absent/default HTTPS port (-1)
     z1 = extract_origin_py(
         "https://trusted.com:0/path",
         stop_on_backslash=stop_on_backslash,
@@ -674,9 +647,6 @@ def verify_extract_origin(
     return True, checked, f"VERIFIED {checked} WHATWG authority/IPv6/port canonicalization cases"
 
 
-# ---------------------------------------------------------------------------
-# Source-to-Model Fidelity Inspection
-# ---------------------------------------------------------------------------
 def check_model_clamps_move_dst(notify_move_body: str, record_change_body: str) -> bool:
     if not (
         re.search(r"from_index\s*>=\s*model->count", notify_move_body)
@@ -730,13 +700,35 @@ def check_origin_preserves_port_zero(origin_body: str) -> bool:
     if not m_out:
         return False
     between = tail[: m_out.start()]
-    # Ensure port_num is never overwritten or collapsed (e.g. `if (port_num == 0) port_num = -1;`) before return.
     if re.search(r"(?<!->)\bport_num\s*=", between):
         return False
     return True
 
 
-def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
+@dataclass
+class RepoSources:
+    tracks_disabled_down: bool
+    cancel_clears_down: bool
+    timer_id_guard: bool
+    haptic_fixed: bool
+    core_extra_fields: list[tuple[str, str]]
+    store_memo_body: str
+    splice_memo_body: str
+    presence_body: str
+    notify_move_body: str
+    record_change_body: str
+    origin_body: str
+    model_handles_move: bool
+    model_checks_wrap: bool
+    model_clamps_move_dst: bool
+    i18n_rehash_guard: bool
+    i18n_transactional: bool
+    origin_stops_bs: bool
+    origin_canon_port: bool
+    origin_preserves_port_zero: bool
+
+
+def inspect_repo_sources(repo_root: pathlib.Path) -> RepoSources:
     portal_src = strip_cpp_comments((repo_root / "src" / "inlay_portal.cpp").read_text(encoding="utf-8"))
     bridge_src = strip_cpp_comments((repo_root / "src" / "inlay_ui_bridge.cpp").read_text(encoding="utf-8"))
     ui_src = strip_cpp_comments((repo_root / "src" / "inlay_ui.cpp").read_text(encoding="utf-8"))
@@ -746,7 +738,6 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     model_src = strip_cpp_comments((repo_root / "src" / "inlay_model.cpp").read_text(encoding="utf-8"))
     i18n_src = strip_cpp_comments((repo_root / "src" / "inlay_i18n.cpp").read_text(encoding="utf-8"))
 
-    # [1] Portal input lifecycle
     m_cancel = re.search(r"void cancel_portal_input\([^)]*\)[\s\S]*?\n\}", portal_src)
     cancel_clears_down = bool(m_cancel and re.search(r"pointer_down\s*=\s*false\s*;", m_cancel.group(0)))
     m_inj = re.search(
@@ -755,7 +746,6 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     )
     tracks_disabled_down = bool(m_inj and re.search(r"p->pointer_down\s*=\s*down\s*;", m_inj.group(1)))
 
-    # [2] Timer ABA guard
     timer_id_guard = bool(
         re.search(
             r"if\s*\(timer\.id\s*!=\s*due\[di\]\.id\s*\|\|\s*JS_IsUndefined\(timer\.function\)\)\s*continue\s*;",
@@ -763,19 +753,16 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
         )
     )
 
-    # [3] HMR haptic isolation
     m_hap = re.search(r"if\s*\(magic == MobileHaptic\)\s*\{([\s\S]*?)return JS_UNDEFINED;", bridge_src)
     haptic_fixed = bool(
         m_hap and re.search(r"if\s*\(!ext\(s\)->host_surface\)\s*etch_trigger_haptic\(style\)\s*;", m_hap.group(1))
     )
 
-    # [4] Structural relocation completeness
     core_extra_fields = parse_core_extra_reloc_fields(internal_h)
     store_memo_body = extract_brace_block(hmr_src, r"void\s+inlay_ui_store_memo_native\s*\(")
     splice_memo_body = extract_brace_block(hmr_src, r"uint32_t\s+inlay_ui_splice_memo_native\s*\(")
     presence_body = extract_brace_block(draw_src, r"void\s+capture_presence_snapshot\s*\(")
 
-    # [5] InlayModel ring & scroll-anchor replay
     replay_body = extract_brace_block(model_src, r"bool\s+inlay_ui_model_replay_scroll_delta\s*\(")
     record_change_body = extract_brace_block(model_src, r"void\s+model_record_change\s*\(")
     notify_move_body = extract_brace_block(model_src, r"INLAY_API\s+void\s+inlay_model_notify_move\s*\(")
@@ -783,7 +770,6 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     model_checks_wrap = bool(re.search(r"history\[oldest\]\.revision\s*>\s*since_rev\s*\+\s*1u", replay_body))
     model_clamps_move_dst = check_model_clamps_move_dst(notify_move_body, record_change_body)
 
-    # [6] InlayI18n open-addressing + transactional dual-catalog merge
     upsert_body = extract_brace_block(i18n_src, r"bool\s+catalog_upsert\s*\(")
     load_json_body = extract_brace_block(i18n_src, r"bool\s+inlay_i18n_load_json\s*\(")
     dual_merge_body = extract_brace_block(i18n_src, r"bool\s+inlay_surface_load_locale_json\s*\(")
@@ -798,7 +784,6 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
         and re.search(r"prepare_merge\(\s*e->i18n\s*,\s*live_merged", dual_merge_body)
     )
 
-    # [7] Portal extract_origin WHATWG authority delimiter & port canonicalization
     origin_body = extract_brace_block(portal_src, r"bool\s+extract_origin\s*\(")
     m_bs = re.search(r"ch\s*==\s*'\\\\'", origin_body)
     m_at = re.search(r"s\[k\]\s*==\s*'@'", origin_body)
@@ -811,27 +796,27 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> dict[str, object]:
     )
     origin_preserves_port_zero = check_origin_preserves_port_zero(origin_body)
 
-    return {
-        "tracks_disabled_down": tracks_disabled_down,
-        "cancel_clears_down": cancel_clears_down,
-        "timer_id_guard": timer_id_guard,
-        "haptic_fixed": haptic_fixed,
-        "core_extra_fields": core_extra_fields,
-        "store_memo_body": store_memo_body,
-        "splice_memo_body": splice_memo_body,
-        "presence_body": presence_body,
-        "notify_move_body": notify_move_body,
-        "record_change_body": record_change_body,
-        "origin_body": origin_body,
-        "model_handles_move": model_handles_move,
-        "model_checks_wrap": model_checks_wrap,
-        "model_clamps_move_dst": model_clamps_move_dst,
-        "i18n_rehash_guard": i18n_rehash_guard,
-        "i18n_transactional": i18n_transactional,
-        "origin_stops_bs": origin_stops_bs,
-        "origin_canon_port": origin_canon_port,
-        "origin_preserves_port_zero": origin_preserves_port_zero,
-    }
+    return RepoSources(
+        tracks_disabled_down=tracks_disabled_down,
+        cancel_clears_down=cancel_clears_down,
+        timer_id_guard=timer_id_guard,
+        haptic_fixed=haptic_fixed,
+        core_extra_fields=core_extra_fields,
+        store_memo_body=store_memo_body,
+        splice_memo_body=splice_memo_body,
+        presence_body=presence_body,
+        notify_move_body=notify_move_body,
+        record_change_body=record_change_body,
+        origin_body=origin_body,
+        model_handles_move=model_handles_move,
+        model_checks_wrap=model_checks_wrap,
+        model_clamps_move_dst=model_clamps_move_dst,
+        i18n_rehash_guard=i18n_rehash_guard,
+        i18n_transactional=i18n_transactional,
+        origin_stops_bs=origin_stops_bs,
+        origin_canon_port=origin_canon_port,
+        origin_preserves_port_zero=origin_preserves_port_zero,
+    )
 
 
 def main() -> int:
@@ -852,21 +837,21 @@ def main() -> int:
         ok2, _, m2 = verify_timer_slot_aba_bfs(check_id_on_dispatch=False)
         mutations.append(("timer-aba", ok2, m2))
 
-        fields_mut = list(src["core_extra_fields"]) + [("TextSlice", "synthetic_unrelocated")]  # type: ignore[arg-type]
+        fields_mut = src.core_extra_fields + [("TextSlice", "synthetic_unrelocated")]
         ok4a, _, m4a = verify_relocation_completeness(
             fields_mut,
-            str(src["store_memo_body"]),
-            str(src["splice_memo_body"]),
-            str(src["presence_body"]),
+            src.store_memo_body,
+            src.splice_memo_body,
+            src.presence_body,
         )
         mutations.append(("reloc-missing-field", ok4a, m4a))
 
-        store_no_eb = re.sub(r"if\s*\(\s*st\.boundary_slot\s*!=\s*0u\s*\)\s*return\s*;", "", str(src["store_memo_body"]))
+        store_no_eb = re.sub(r"if\s*\(\s*st\.boundary_slot\s*!=\s*0u\s*\)\s*return\s*;", "", src.store_memo_body)
         ok4b, _, m4b = verify_relocation_completeness(
-            src["core_extra_fields"],  # type: ignore[arg-type]
+            src.core_extra_fields,
             store_no_eb,
-            str(src["splice_memo_body"]),
-            str(src["presence_body"]),
+            src.splice_memo_body,
+            src.presence_body,
         )
         mutations.append(("reloc-boundary-slot", ok4b, m4b))
 
@@ -879,12 +864,12 @@ def main() -> int:
         mut_raw_to = re.sub(
             r"model_record_change\s*\(\s*model\s*,\s*INLAY_MODEL_CHANGE_MOVE\s*,\s*from_index\s*,\s*count\s*,\s*clamped_dst\s*\)",
             "model_record_change(model, INLAY_MODEL_CHANGE_MOVE, from_index, count, to_index)",
-            str(src["notify_move_body"]),
+            src.notify_move_body,
         )
         ok5d, _, m5d = verify_model_scroll_replay(
             handle_move=True,
             check_wrap=True,
-            clamp_move_dst=check_model_clamps_move_dst(mut_raw_to, str(src["record_change_body"])),
+            clamp_move_dst=check_model_clamps_move_dst(mut_raw_to, src.record_change_body),
         )
         mutations.append(("model-src-raw-to", ok5d, m5d))
 
@@ -902,7 +887,7 @@ def main() -> int:
         mut_port0_assign = re.sub(
             r"port_num\s*=\s*static_cast<\s*int32_t\s*>\s*\(\s*parsed\s*\)\s*;",
             "port_num = parsed ? static_cast<int32_t>(parsed) : -1;",
-            str(src["origin_body"]),
+            src.origin_body,
         )
         ok7d, _, m7d = verify_extract_origin(
             stop_on_backslash=True,
@@ -913,7 +898,7 @@ def main() -> int:
         mut_port0_out = re.sub(
             r"out->port_num\s*=\s*port_num\s*;",
             "out->port_num = port_num > 0 ? port_num : -1;",
-            str(src["origin_body"]),
+            src.origin_body,
         )
         ok7e, _, m7e = verify_extract_origin(
             stop_on_backslash=True,
@@ -930,58 +915,58 @@ def main() -> int:
         return 0 if all_caught else 1
 
     print(
-        f"Source inspection: portal_tracks_disabled_down={src['tracks_disabled_down']}, "
-        f"portal_cancel_clears={src['cancel_clears_down']}, "
-        f"haptic_staged_guard={src['haptic_fixed']}, timer_id_guard={src['timer_id_guard']}, "
-        f"model_move={src['model_handles_move']}, model_wrap={src['model_checks_wrap']}, "
-        f"model_move_clamp={src['model_clamps_move_dst']}, "
-        f"i18n_rehash={src['i18n_rehash_guard']}, i18n_tx={src['i18n_transactional']}, "
-        f"origin_bs={src['origin_stops_bs']}, origin_port={src['origin_canon_port']}, "
-        f"origin_port0={src['origin_preserves_port_zero']}"
+        f"Source inspection: portal_tracks_disabled_down={src.tracks_disabled_down}, "
+        f"portal_cancel_clears={src.cancel_clears_down}, "
+        f"haptic_staged_guard={src.haptic_fixed}, timer_id_guard={src.timer_id_guard}, "
+        f"model_move={src.model_handles_move}, model_wrap={src.model_checks_wrap}, "
+        f"model_move_clamp={src.model_clamps_move_dst}, "
+        f"i18n_rehash={src.i18n_rehash_guard}, i18n_tx={src.i18n_transactional}, "
+        f"origin_bs={src.origin_stops_bs}, origin_port={src.origin_canon_port}, "
+        f"origin_port0={src.origin_preserves_port_zero}"
     )
 
     all_ok = True
     checks: list[tuple[str, bool, str]] = []
 
     ok, _, msg = verify_portal_input_bfs(
-        track_pointer_down_while_disabled=bool(src["tracks_disabled_down"]),
-        clear_pointer_down_on_cancel=bool(src["cancel_clears_down"]),
+        track_pointer_down_while_disabled=src.tracks_disabled_down,
+        clear_pointer_down_on_cancel=src.cancel_clears_down,
     )
     checks.append(("[1] Portal input BFS:            ", ok, msg))
 
-    ok, _, msg = verify_timer_slot_aba_bfs(check_id_on_dispatch=bool(src["timer_id_guard"]))
+    ok, _, msg = verify_timer_slot_aba_bfs(check_id_on_dispatch=src.timer_id_guard)
     checks.append(("[2] Timer slot ABA BFS:          ", ok, msg))
 
-    if bool(src["haptic_fixed"]):
+    if src.haptic_fixed:
         checks.append(("[3] HMR haptic isolation:        ", True, "VERIFIED host_surface guard suppresses eager OS haptics during staged HMR"))
     else:
         checks.append(("[3] HMR haptic isolation:        ", False, "COUNTEREXAMPLE: js_mobile_helper(MobileHaptic) missing host_surface guard"))
 
     ok, _, msg = verify_relocation_completeness(
-        src["core_extra_fields"],  # type: ignore[arg-type]
-        str(src["store_memo_body"]),
-        str(src["splice_memo_body"]),
-        str(src["presence_body"]),
+        src.core_extra_fields,
+        src.store_memo_body,
+        src.splice_memo_body,
+        src.presence_body,
     )
     checks.append(("[4] Structural relocation:       ", ok, msg))
 
     ok, _, msg = verify_model_scroll_replay(
-        handle_move=bool(src["model_handles_move"]),
-        check_wrap=bool(src["model_checks_wrap"]),
-        clamp_move_dst=bool(src["model_clamps_move_dst"]),
+        handle_move=src.model_handles_move,
+        check_wrap=src.model_checks_wrap,
+        clamp_move_dst=src.model_clamps_move_dst,
     )
     checks.append(("[5] InlayModel ring & replay:    ", ok, msg))
 
     ok, _, msg = verify_i18n_catalog_model(
-        rehash_before_full=bool(src["i18n_rehash_guard"]),
-        transactional_dual=bool(src["i18n_transactional"]),
+        rehash_before_full=src.i18n_rehash_guard,
+        transactional_dual=src.i18n_transactional,
     )
     checks.append(("[6] InlayI18n hash & dual-merge: ", ok, msg))
 
     ok, _, msg = verify_extract_origin(
-        stop_on_backslash=bool(src["origin_stops_bs"]),
-        canonicalize_port=bool(src["origin_canon_port"]),
-        preserve_port_zero=bool(src["origin_preserves_port_zero"]),
+        stop_on_backslash=src.origin_stops_bs,
+        canonicalize_port=src.origin_canon_port,
+        preserve_port_zero=src.origin_preserves_port_zero,
     )
     checks.append(("[7] Portal extract_origin:       ", ok, msg))
 

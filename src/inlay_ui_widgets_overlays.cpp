@@ -438,7 +438,6 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
     const MenuSpec& spec = s->tree.menu_specs[st.ext_idx];
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
-    // Check for composable <DropdownMenu> with <MenuItem> / <MenuSeparator> JSX children.
     bool has_composable_items = false;
     uint32_t total_menu_items = 0u;
     uint32_t total_triggers = 0u;

@@ -402,6 +402,9 @@ enum GridAutoMode : uint8_t {
 };
 
 // Cold visual/layout/compositing properties allocated lazily only when a node uses them.
+enum class InlayDirMode : uint8_t { Unset = 0u, Ltr = 1u, Rtl = 2u, Auto = 3u };
+enum class InlayDirOverride : uint8_t { Inherit = 0u, Ltr = 1u, Rtl = 2u };
+
 struct ColdVisualStyle {
     uint32_t cflags;
     uint32_t cflags2;
@@ -523,7 +526,7 @@ struct ColdVisualStyle {
     TextSlice on_text_action;
     uint32_t on_text_handler;
     uint32_t dnd_idx; // Index into InlaySurface::dnd_specs or INLAY_UI_NONE
-    uint8_t dir_override; // 0 = inherit, 1 = ltr, 2 = rtl
+    InlayDirOverride dir_override;
 };
 
 // ============================================================================
@@ -1459,13 +1462,16 @@ struct ColorTweenSlot {
     bool active;
 };
 
+constexpr uint8_t kClsDirRtl = 0x01u;
+constexpr uint8_t kClsDirDependent = 0x02u;
+
 struct ClsCacheEntry {
     uint64_t hash;
     uint32_t str_off;
     uint32_t last_hit;
     uint16_t str_len;
     uint8_t key_flags; // bit0=init_col, bit1=default_col_kind, bit2=has_cold, bit7=valid
-    uint8_t dir_flags; // bit0=is_rtl, bit1=uses_dir_cls
+    uint8_t dir_flags;
     NodeStyle style;
     ColdVisualStyle cold;
 };
@@ -1620,10 +1626,12 @@ struct CoreNodeExtra {
     TextSlice password_text;
     TextSlice submit_action;
     uint32_t submit_handler;
-    TextSlice field_name;      // Input/Control field name, Form resetKey, or CodeEditor ghostText/inlineCompletion
+    TextSlice field_name;
+    TextSlice form_reset_key;
+    TextSlice editor_ghost_text;
     TextSlice field_error;     // Input error text, Form onInvalid action, or CodeEditor searchQuery
-    TextSlice field_pattern;   // Input validation regex pattern
-    TextSlice default_val_str; // Uncontrolled string defaultValue for Input/Select/Combobox
+    TextSlice field_pattern;
+    TextSlice default_val_str;
     TextSlice slot_props_json; // Serialized JSON props for <Slot>
     uint32_t invalid_handler;  // Form onInvalid handler (INLAY_UI_NONE if none)
     uint32_t min_length;       // Input minLength
@@ -2294,7 +2302,7 @@ struct SurfaceStorage {
     bool                  last_high_contrast;
     bool                  i18n_dirty;
     char                  staged_locale[32];
-    uint8_t               staged_dir_mode; // 0=none, 1=ltr, 2=rtl, 3=auto
+    InlayDirMode          staged_dir_mode;
     bool                  build_is_rtl;
     bool                  draw_is_rtl;
     bool                  pending_effects;
@@ -2573,7 +2581,6 @@ inline constexpr uint8_t kReadsPrefsScale  = 1u << 2;
 inline constexpr uint8_t kReadsPrefsTheme  = 1u << 3;
 inline constexpr uint8_t kReadsPrefsAll    = 0x0Fu;
 
-// i18n, locale/RTL, system preferences, font family & A11y helpers (src/inlay_i18n.cpp & src/inlay_ui_bridge.cpp)
 uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, size_t len) noexcept;
 bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) noexcept;
 bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept;
@@ -2703,6 +2710,10 @@ inline bool inlay_ui_resolve_image(InlaySurface* s, EtchStr alt, EtchStr src, In
     return inlay_ui_resolve_bundle_image(s, src, out) && out->texture != nullptr;
 }
 
+inline bool slot_inactive_before_previous_frame(uint64_t last_used, uint64_t frame_counter) noexcept {
+    return last_used < (frame_counter > 1u ? frame_counter - 1u : frame_counter);
+}
+
 template <typename SlotT>
 inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t& cap,
                                           uint32_t init_cap, uint32_t soft_cap, uint32_t hard_cap,
@@ -2724,12 +2735,9 @@ inline uint32_t inlay_ui_lru_acquire_slot(SlotT*& arr, uint32_t& count, uint32_t
         if (out_created) *out_created = true;
         return idx;
     }
-    // Protect slots active in the current OR previous frame so prepending a new widget
-    // never cascades eviction across not-yet-visited sibling widgets in the current frame.
-    const uint64_t min_protected = frame_counter > 1u ? (frame_counter - 1u) : frame_counter;
     uint32_t victim = INLAY_UI_NONE;
     for (uint32_t i = 0u; i < count; ++i) {
-        if (arr[i].last_used_frame < min_protected &&
+        if (slot_inactive_before_previous_frame(arr[i].last_used_frame, frame_counter) &&
             (victim == INLAY_UI_NONE || arr[i].last_used_frame < arr[victim].last_used_frame)) {
             victim = i;
         }

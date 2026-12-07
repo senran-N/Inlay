@@ -755,7 +755,6 @@ struct InlayDCompClipGeom {
 };
 InlayDCompClipGeom inlay_dcomp_compute_clip(EtchRect bounds,EtchRect visible_bounds,float radius_logical,float dpi_scale) noexcept;
 
-// Reusable host row/tree model internals (src/inlay_model.cpp, available with or without script engine).
 bool inlay_ui_model_read(const InlayModel* model, uint32_t index, InlayModelRow* out_row) noexcept;
 bool inlay_ui_model_replay_scroll_delta(const InlayModel* model, uint64_t since_rev,
                                         uint32_t first_visible, int64_t* out_row_delta) noexcept;

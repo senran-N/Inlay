@@ -1666,7 +1666,6 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     if (default_col) st.flags |= NfColumn;
     if (pm == PmNone && (kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL)) return;
 
-    // Pre-apply explicit `axis` and `dir` before `cls` so axis/direction utilities resolve accurately.
     if (pm & PmAxis) {
         peek_str_prop(s, props, "axis", [&](const char* c, size_t n) noexcept {
             if (inlay_ui_str_eq(c, n, "row") || inlay_ui_str_eq(c, n, "horizontal")) st.flags &= ~NfColumn;
@@ -2449,7 +2448,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         if (reset_key.len > 0u || has_event(inv_action, inv_handler)) {
             if (auto* cx = ensure_core_extra(s, node_index)) {
-                cx->field_name = reset_key;
+                cx->form_reset_key = reset_key;
                 cx->field_error = inv_action;
                 cx->invalid_handler = inv_handler;
             }
@@ -2484,7 +2483,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (flags) {
             if (auto* options = ensure_core_extra(s, node_index)) {
                 options->flags |= flags;
-                options->field_name = ghost_sl;
+                options->editor_ghost_text = ghost_sl;
                 options->field_error = search_sl;
             }
         }
@@ -3861,17 +3860,26 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
             if (pool && vh <= pool->count) {
                 vn_idx = static_cast<uint32_t>(vh - 1u);
-                const NativeVNode& vn = pool->items[vn_idx];
-                if (!stg->memo_used && !stg->eb_used &&
-                    (vn.flags & NvnValidKind) != 0u && vn.kind == INLAY_UI_TEXT &&
-                    JS_IsUndefined(vn.props) &&
-                    (JS_IsString(vn.children) || JS_IsUndefined(vn.children))) {
+                bool plain_text;
+                bool has_key = false;
+                JSValue key_val = JS_UNDEFINED;
+                {
+                    const NativeVNode& vn = pool->items[vn_idx];
+                    plain_text = !stg->memo_used && !stg->eb_used &&
+                        (vn.flags & NvnValidKind) != 0u && vn.kind == INLAY_UI_TEXT &&
+                        JS_IsUndefined(vn.props) &&
+                        (JS_IsString(vn.children) || JS_IsUndefined(vn.children));
+                    if (plain_text && (vn.flags & NvnHasKey) != 0u) {
+                        has_key = true;
+                        key_val = JS_DupValue(s->js, vn.key);
+                    }
+                }
+                if (plain_text) {
                     if (s->tree.node_count == s->desc.max_nodes || !ensure_node_capacity(s)) {
+                        JS_FreeValue(s->js, key_val);
                         JS_ThrowInternalError(s->js, "UI node/depth capacity exceeded");
                         return INLAY_UI_NONE;
                     }
-                    const bool has_key = (vn.flags & NvnHasKey) != 0u;
-                    const JSValue key_val = has_key ? JS_DupValue(s->js, vn.key) : JS_UNDEFINED;
                     uint32_t nid = 0u;
                     if (!has_key ||
                         !hash_js_val_id(s, key_val, 0x811c9dc5u ^ 0x6b65793au, &nid)) {
@@ -3879,7 +3887,6 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                     }
                     if (has_key) JS_FreeValue(s->js, key_val);
                     if (JS_HasException(s->js)) return INLAY_UI_NONE;
-                    // Reacquire VNodePool slot by index: key coercion may run JS and relocate pool->items or mutate children.
                     pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
                     const JSValue child_val = (pool && vn_idx < pool->count)
                         ? JS_DupValue(s->js, pool->items[vn_idx].children)

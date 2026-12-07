@@ -816,9 +816,6 @@ INLAY_API InlayPortalGtkOptions inlay_portal_gtk_options_default(void);
 INLAY_API const InlayPortalBackendVTable* inlay_portal_gtk_backend(void);
 INLAY_API const InlayPortalBackendVTable* inlay_portal_native_backend(void);
 
-/* ============================================================================
- * Internationalization (InlayI18n), CLDR Plurals, OS Formatters & UI Strings
- * ============================================================================ */
 typedef struct InlayI18n InlayI18n;
 
 typedef enum InlayPluralCategory {

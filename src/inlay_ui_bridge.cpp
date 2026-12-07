@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -2095,10 +2096,6 @@ static JSValue js_mobile_helper(JSContext* js, JSValueConst, int argc, JSValueCo
     return object;
 }
 
-// ============================================================================
-// System Preferences, Locale, RTL, i18n, Formatters & Localized UI Strings
-// ============================================================================
-
 struct PrefsSnapshot {
     uint64_t locale_hash;
     uint64_t i18n_rev;
@@ -2180,16 +2177,16 @@ void inlay_ui_parse_dir_prop(InlaySurface* s, JSValueConst props, NodeStyle& st)
     peek_str_prop(s, props, "dir", [&](const char* c, size_t n) {
         if (inlay_ui_str_eq(c, n, "rtl")) {
             ext(s)->build_is_rtl = true;
-            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 2u;
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = InlayDirOverride::Rtl;
             return true;
         }
         if (inlay_ui_str_eq(c, n, "ltr")) {
             ext(s)->build_is_rtl = false;
-            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 1u;
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = InlayDirOverride::Ltr;
             return true;
         }
         if (inlay_ui_str_eq(c, n, "auto")) {
-            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = 0u;
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->dir_override = InlayDirOverride::Inherit;
             return true;
         }
         return false;
@@ -2307,12 +2304,12 @@ static JSValue js_set_locale(JSContext* js, JSValueConst, int argc, JSValueConst
     return JS_TRUE;
 }
 
-struct DirEffect { uint8_t mode; }; // 1=ltr, 2=rtl, 3=auto
+struct DirEffect { InlayDirMode mode; };
 static void apply_dir_effect(InlaySurface* live, const DirEffect& eff) {
     if (!live || !live->etch) return;
-    if (eff.mode == 1u) etch_set_layout_direction(live->etch, ETCH_LAYOUT_LTR);
-    else if (eff.mode == 2u) etch_set_layout_direction(live->etch, ETCH_LAYOUT_RTL);
-    else if (eff.mode == 3u) etch_reset_layout_direction(live->etch);
+    if (eff.mode == InlayDirMode::Ltr) etch_set_layout_direction(live->etch, ETCH_LAYOUT_LTR);
+    else if (eff.mode == InlayDirMode::Rtl) etch_set_layout_direction(live->etch, ETCH_LAYOUT_RTL);
+    else if (eff.mode == InlayDirMode::Auto) etch_reset_layout_direction(live->etch);
     etch_request_redraw(live->etch);
 }
 
@@ -2324,12 +2321,12 @@ static JSValue js_set_layout_direction(JSContext* js, JSValueConst, int argc, JS
     size_t len = 0u;
     const char* str = JS_ToCStringLen(js, &len, argv[0]);
     if (!str) return JS_EXCEPTION;
-    uint8_t mode = 0u;
-    if (inlay_ui_str_eq(str, len, "ltr")) mode = 1u;
-    else if (inlay_ui_str_eq(str, len, "rtl")) mode = 2u;
-    else if (inlay_ui_str_eq(str, len, "auto")) mode = 3u;
+    InlayDirMode mode = InlayDirMode::Unset;
+    if (inlay_ui_str_eq(str, len, "ltr")) mode = InlayDirMode::Ltr;
+    else if (inlay_ui_str_eq(str, len, "rtl")) mode = InlayDirMode::Rtl;
+    else if (inlay_ui_str_eq(str, len, "auto")) mode = InlayDirMode::Auto;
     JS_FreeCString(js, str);
-    if (mode == 0u) {
+    if (mode == InlayDirMode::Unset) {
         return JS_ThrowRangeError(js, "Unknown layout direction; expected 'ltr', 'rtl', or 'auto'");
     }
     auto* e = ext(s);
@@ -2339,8 +2336,8 @@ static JSValue js_set_layout_direction(JSContext* js, JSValueConst, int argc, JS
         if (auto* eff = stage_effect<DirEffect, apply_dir_effect>(s)) eff->mode = mode;
     } else if (s->etch) {
         const EtchLayoutDirection prev_dir = etch_active_layout_direction(s->etch);
-        if (mode == 1u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_LTR);
-        else if (mode == 2u) etch_set_layout_direction(s->etch, ETCH_LAYOUT_RTL);
+        if (mode == InlayDirMode::Ltr) etch_set_layout_direction(s->etch, ETCH_LAYOUT_LTR);
+        else if (mode == InlayDirMode::Rtl) etch_set_layout_direction(s->etch, ETCH_LAYOUT_RTL);
         else etch_reset_layout_direction(s->etch);
         if (etch_active_layout_direction(s->etch) != prev_dir) {
             e->i18n_dirty = true;
@@ -2696,140 +2693,104 @@ static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueC
     }
     if (!JS_IsObject(argv[0])) return JS_ThrowTypeError(js, "setUiStrings expects an object or null");
 
-    struct StrSlot { const char* camel; const char* snake; const char* cstr; size_t len; };
-    StrSlot slots[] = {
-        {"copy", "copy", nullptr, 0u},
-        {"copied", "copied", nullptr, 0u},
-        {"selectPlaceholder", "select_placeholder", nullptr, 0u},
-        {"menuLabel", "menu_label", nullptr, 0u},
-        {"backLabel", "back_label", nullptr, 0u},
-        {"prevLabel", "prev_label", nullptr, 0u},
-        {"nextLabel", "next_label", nullptr, 0u},
-        {"fieldRequired", "field_required", nullptr, 0u},
-        {"fieldTooShort", "field_too_short", nullptr, 0u},
-        {"fieldTooLong", "field_too_long", nullptr, 0u},
-        {"formValidationFailed", "form_validation_failed", nullptr, 0u},
-        {"noResults", "no_results", nullptr, 0u},
-        {"searchPlaceholder", "search_placeholder", nullptr, 0u},
-        {"closeLabel", "close_label", nullptr, 0u},
-        // Etch shared UI strings (indices 14..22)
-        {"cut", "cut", nullptr, 0u},
-        {"paste", "paste", nullptr, 0u},
-        {"selectAll", "select_all", nullptr, 0u},
-        {"undo", "undo", nullptr, 0u},
-        {"redo", "redo", nullptr, 0u},
-        {"on", "on", nullptr, 0u},
-        {"off", "off", nullptr, 0u},
-        {"increase", "increase", nullptr, 0u},
-        {"decrease", "decrease", nullptr, 0u}
+    InlayUiStringsDesc inlay_desc = inlay_ui_strings_desc_default();
+    EtchUiStringsDesc etch_desc = etch_ui_strings_desc_default();
+    struct StrSlot {
+        const char* camel;
+        const char* snake;
+        EtchStr& target;
+        const char* cstr = nullptr;
     };
+    StrSlot inlay_slots[] = {
+        {"copy", "copy", inlay_desc.copy},
+        {"copied", "copied", inlay_desc.copied},
+        {"selectPlaceholder", "select_placeholder", inlay_desc.select_placeholder},
+        {"menuLabel", "menu_label", inlay_desc.menu_label},
+        {"backLabel", "back_label", inlay_desc.back_label},
+        {"prevLabel", "prev_label", inlay_desc.prev_label},
+        {"nextLabel", "next_label", inlay_desc.next_label},
+        {"fieldRequired", "field_required", inlay_desc.field_required},
+        {"fieldTooShort", "field_too_short", inlay_desc.field_too_short},
+        {"fieldTooLong", "field_too_long", inlay_desc.field_too_long},
+        {"formValidationFailed", "form_validation_failed", inlay_desc.form_validation_failed},
+        {"noResults", "no_results", inlay_desc.no_results},
+        {"searchPlaceholder", "search_placeholder", inlay_desc.search_placeholder},
+        {"closeLabel", "close_label", inlay_desc.close_label},
+    };
+    StrSlot etch_slots[] = {
+        {"cut", "cut", etch_desc.cut},
+        {"paste", "paste", etch_desc.paste},
+        {"selectAll", "select_all", etch_desc.select_all},
+        {"undo", "undo", etch_desc.undo},
+        {"redo", "redo", etch_desc.redo},
+        {"on", "on", etch_desc.on},
+        {"off", "off", etch_desc.off},
+        {"increase", "increase", etch_desc.increase},
+        {"decrease", "decrease", etch_desc.decrease},
+    };
+    const std::span<StrSlot> tables[] = {inlay_slots, etch_slots};
     size_t extra_bytes = 0u;
-    bool had_exc = false;
-    for (auto& sl : slots) {
-        JSValue v = JS_GetPropertyStr(js, argv[0], sl.camel);
-        if (JS_IsException(v)) { had_exc = true; break; }
-        if ((JS_IsUndefined(v) || JS_IsNull(v)) && std::strcmp(sl.camel, sl.snake) != 0) {
-            JS_FreeValue(js, v);
-            v = JS_GetPropertyStr(js, argv[0], sl.snake);
-            if (JS_IsException(v)) { had_exc = true; break; }
+    auto read_slots = [&]() {
+        for (const auto slots : tables) {
+            for (auto& sl : slots) {
+                JSValue v = JS_GetPropertyStr(js, argv[0], sl.camel);
+                if (JS_IsException(v)) return false;
+                if ((JS_IsUndefined(v) || JS_IsNull(v)) && std::strcmp(sl.camel, sl.snake) != 0) {
+                    JS_FreeValue(js, v);
+                    v = JS_GetPropertyStr(js, argv[0], sl.snake);
+                    if (JS_IsException(v)) return false;
+                }
+                sl.target = {};
+                if (JS_IsString(v)) {
+                    size_t len = 0u;
+                    sl.cstr = JS_ToCStringLen(js, &len, v);
+                    JS_FreeValue(js, v);
+                    if (!sl.cstr) return false;
+                    sl.target = {sl.cstr, static_cast<uint32_t>(len), false};
+                    extra_bytes += len + 1u;
+                } else {
+                    JS_FreeValue(js, v);
+                }
+            }
         }
-        if (JS_IsString(v)) {
-            sl.cstr = JS_ToCStringLen(js, &sl.len, v);
-            if (!sl.cstr) { JS_FreeValue(js, v); had_exc = true; break; }
-            extra_bytes += sl.len + 1u;
+        return true;
+    };
+    auto free_slots = [&]() {
+        for (const auto slots : tables) {
+            for (const auto& sl : slots) {
+                if (sl.cstr) JS_FreeCString(js, sl.cstr);
+            }
         }
-        JS_FreeValue(js, v);
-    }
-    if (had_exc) {
-        for (auto& sl : slots) {
-            if (sl.cstr) JS_FreeCString(js, sl.cstr);
-        }
+    };
+    if (!read_slots()) {
+        free_slots();
         return JS_EXCEPTION;
     }
 
-    auto make_str = [](const StrSlot& sl) noexcept -> EtchStr {
-        return sl.cstr ? EtchStr{sl.cstr, static_cast<uint32_t>(sl.len), false} : EtchStr{};
-    };
-    bool has_etch = (slots[0].cstr != nullptr);
-    for (size_t i = 14u; i < SDL_arraysize(slots); ++i) {
-        if (slots[i].cstr) has_etch = true;
+    bool has_etch = inlay_desc.copy.chars != nullptr;
+    for (const auto& sl : etch_slots) {
+        if (sl.cstr) has_etch = true;
     }
-
     if (ext(s)->host_surface) {
-        if (auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s, extra_bytes)) {
-            char* dst = reinterpret_cast<char*>(eff + 1);
-            auto copy_sl = [&](const StrSlot& sl) noexcept -> EtchStr {
-                return sl.cstr ? copy_effect_text(dst, make_str(sl)) : EtchStr{};
-            };
-            eff->inlay_desc = inlay_ui_strings_desc_default();
-            eff->inlay_desc.copy = copy_sl(slots[0]);
-            eff->inlay_desc.copied = copy_sl(slots[1]);
-            eff->inlay_desc.select_placeholder = copy_sl(slots[2]);
-            eff->inlay_desc.menu_label = copy_sl(slots[3]);
-            eff->inlay_desc.back_label = copy_sl(slots[4]);
-            eff->inlay_desc.prev_label = copy_sl(slots[5]);
-            eff->inlay_desc.next_label = copy_sl(slots[6]);
-            eff->inlay_desc.field_required = copy_sl(slots[7]);
-            eff->inlay_desc.field_too_short = copy_sl(slots[8]);
-            eff->inlay_desc.field_too_long = copy_sl(slots[9]);
-            eff->inlay_desc.form_validation_failed = copy_sl(slots[10]);
-            eff->inlay_desc.no_results = copy_sl(slots[11]);
-            eff->inlay_desc.search_placeholder = copy_sl(slots[12]);
-            eff->inlay_desc.close_label = copy_sl(slots[13]);
-
-            eff->etch_desc = etch_ui_strings_desc_default();
-            eff->etch_desc.copy = eff->inlay_desc.copy;
-            eff->etch_desc.cut = copy_sl(slots[14]);
-            eff->etch_desc.paste = copy_sl(slots[15]);
-            eff->etch_desc.select_all = copy_sl(slots[16]);
-            eff->etch_desc.undo = copy_sl(slots[17]);
-            eff->etch_desc.redo = copy_sl(slots[18]);
-            eff->etch_desc.on = copy_sl(slots[19]);
-            eff->etch_desc.off = copy_sl(slots[20]);
-            eff->etch_desc.increase = copy_sl(slots[21]);
-            eff->etch_desc.decrease = copy_sl(slots[22]);
-            eff->has_etch = has_etch;
-        } else {
-            for (auto& sl : slots) {
-                if (sl.cstr) JS_FreeCString(js, sl.cstr);
-            }
+        auto* eff = stage_effect<UiStringsEffect, apply_ui_strings_effect>(s, extra_bytes);
+        if (!eff) {
+            free_slots();
             return JS_EXCEPTION;
         }
+        char* dst = reinterpret_cast<char*>(eff + 1);
+        for (const auto slots : tables) {
+            for (auto& sl : slots) sl.target = copy_effect_text(dst, sl.target);
+        }
+        etch_desc.copy = inlay_desc.copy;
+        *eff = {inlay_desc, etch_desc, has_etch};
     } else {
-        InlayUiStringsDesc id = inlay_ui_strings_desc_default();
-        id.copy = make_str(slots[0]);
-        id.copied = make_str(slots[1]);
-        id.select_placeholder = make_str(slots[2]);
-        id.menu_label = make_str(slots[3]);
-        id.back_label = make_str(slots[4]);
-        id.prev_label = make_str(slots[5]);
-        id.next_label = make_str(slots[6]);
-        id.field_required = make_str(slots[7]);
-        id.field_too_short = make_str(slots[8]);
-        id.field_too_long = make_str(slots[9]);
-        id.form_validation_failed = make_str(slots[10]);
-        id.no_results = make_str(slots[11]);
-        id.search_placeholder = make_str(slots[12]);
-        id.close_label = make_str(slots[13]);
-        inlay_surface_set_ui_strings(s, &id);
+        inlay_surface_set_ui_strings(s, &inlay_desc);
         if (has_etch && s->etch) {
-            EtchUiStringsDesc ed = etch_ui_strings_desc_default();
-            ed.copy = id.copy;
-            ed.cut = make_str(slots[14]);
-            ed.paste = make_str(slots[15]);
-            ed.select_all = make_str(slots[16]);
-            ed.undo = make_str(slots[17]);
-            ed.redo = make_str(slots[18]);
-            ed.on = make_str(slots[19]);
-            ed.off = make_str(slots[20]);
-            ed.increase = make_str(slots[21]);
-            ed.decrease = make_str(slots[22]);
-            etch_set_ui_strings(s->etch, &ed);
+            etch_desc.copy = inlay_desc.copy;
+            etch_set_ui_strings(s->etch, &etch_desc);
         }
     }
-    for (auto& sl : slots) {
-        if (sl.cstr) JS_FreeCString(js, sl.cstr);
-    }
+    free_slots();
     return JS_UNDEFINED;
 }
 

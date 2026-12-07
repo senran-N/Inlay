@@ -51,21 +51,17 @@ inline bool ascii_eq_lit(const char* s, uint32_t len, const char* lit) noexcept 
     return len == n && (n == 0u || (s && std::memcmp(s, lit, n) == 0));
 }
 
-// ============================================================================
-// Table-Driven CLDR Cardinal Plural Rules
-// ============================================================================
-
 enum class PluralRuleKind : uint8_t {
-    None = 0,       // zh, ja, ko, vi, th, id, ms, ...
-    OneI1,          // en, de, nl, sv, da, nb, nn, fi, tr, ...
-    One01,          // hi, bn, fa, gu, pa, ...
-    RomanceOneI1,   // pt-PT, es, it, ca (one: i == 1; many: e == 0 && i != 0 && i % 1e6 == 0 && v == 0)
-    RomanceOne01,   // pt, pt-BR, fr (one: i == 0 || i == 1; many: e == 0 && i != 0 && i % 1e6 == 0 && v == 0)
-    EastSlavic,     // ru, uk, be (one / few / many / other)
-    SouthSlavic,    // sr, hr, bs (one / few / other)
-    Polish,         // pl (one / few / many / other)
-    WestSlavic,     // cs, sk (one / few / many / other)
-    Arabic          // ar (zero / one / two / few / many / other)
+    None = 0,
+    OneI1,
+    One01,
+    RomanceOneI1,
+    RomanceOne01,
+    EastSlavic,
+    SouthSlavic,
+    Polish,
+    WestSlavic,
+    Arabic
 };
 
 struct PluralLangRule {
@@ -74,27 +70,21 @@ struct PluralLangRule {
 };
 
 inline constexpr PluralLangRule kPluralRules[] = {
-    // East Asian / No plural
     {"zh", PluralRuleKind::None}, {"ja", PluralRuleKind::None}, {"ko", PluralRuleKind::None},
     {"vi", PluralRuleKind::None}, {"th", PluralRuleKind::None}, {"id", PluralRuleKind::None},
     {"ms", PluralRuleKind::None}, {"my", PluralRuleKind::None}, {"lo", PluralRuleKind::None},
     {"km", PluralRuleKind::None}, {"bo", PluralRuleKind::None}, {"dz", PluralRuleKind::None},
     {"ka", PluralRuleKind::None}, {"yo", PluralRuleKind::None}, {"ig", PluralRuleKind::None},
-    // 0 or 1 -> one (Romance with million-many vs general One01)
     {"fr", PluralRuleKind::RomanceOne01}, {"pt", PluralRuleKind::RomanceOne01}, {"hi", PluralRuleKind::One01},
     {"bn", PluralRuleKind::One01}, {"fa", PluralRuleKind::One01}, {"gu", PluralRuleKind::One01},
     {"pa", PluralRuleKind::One01}, {"am", PluralRuleKind::One01}, {"zu", PluralRuleKind::One01},
     {"hy", PluralRuleKind::One01}, {"fil", PluralRuleKind::One01}, {"tl", PluralRuleKind::One01},
-    // Slavic
     {"ru", PluralRuleKind::EastSlavic}, {"uk", PluralRuleKind::EastSlavic}, {"be", PluralRuleKind::EastSlavic},
     {"sr", PluralRuleKind::SouthSlavic}, {"hr", PluralRuleKind::SouthSlavic}, {"bs", PluralRuleKind::SouthSlavic},
     {"pl", PluralRuleKind::Polish},
     {"cs", PluralRuleKind::WestSlavic}, {"sk", PluralRuleKind::WestSlavic},
-    // Arabic
     {"ar", PluralRuleKind::Arabic},
-    // Romance i == 1 with million-many
     {"it", PluralRuleKind::RomanceOneI1}, {"es", PluralRuleKind::RomanceOneI1}, {"ca", PluralRuleKind::RomanceOneI1},
-    // Germanic / Default one (i == 1)
     {"en", PluralRuleKind::OneI1}, {"de", PluralRuleKind::OneI1}, {"nl", PluralRuleKind::OneI1},
     {"sv", PluralRuleKind::OneI1}, {"da", PluralRuleKind::OneI1}, {"nb", PluralRuleKind::OneI1},
     {"nn", PluralRuleKind::OneI1}, {"no", PluralRuleKind::OneI1},
@@ -153,10 +143,6 @@ const char* plural_category_suffix(InlayPluralCategory cat) noexcept {
     }
 }
 
-// ============================================================================
-// InlayI18n Catalog Internals
-// ============================================================================
-
 struct I18nEntry {
     uint64_t key_hash;
     const char* key;
@@ -164,6 +150,8 @@ struct I18nEntry {
     uint32_t key_len;
     uint32_t val_len;
 };
+
+constexpr uint32_t kI18nEmptyHashSlot = 0u;
 
 struct I18nLocaleCatalog {
     char tag[32];
@@ -173,41 +161,41 @@ struct I18nLocaleCatalog {
     I18nEntry* entries;
     uint32_t entry_count;
     uint32_t entry_cap;
-    uint32_t* hash_slots; // stores entry_index + 1, 0 = empty
+    uint32_t* hash_slots_plus1;
     uint32_t hash_cap;
 };
 
 void catalog_destroy(I18nLocaleCatalog& cat) noexcept {
     cat.arena.destroy();
     SDL_free(cat.entries);
-    SDL_free(cat.hash_slots);
+    SDL_free(cat.hash_slots_plus1);
     cat = {};
 }
 
 bool catalog_rehash(I18nLocaleCatalog& cat, uint32_t needed_entries) noexcept {
     uint32_t target = 32u;
     while (target < needed_entries * 2u && target < (1u << 20)) target <<= 1u;
-    if (target <= cat.hash_cap && cat.hash_slots) return true;
+    if (target <= cat.hash_cap && cat.hash_slots_plus1) return true;
     auto* slots = static_cast<uint32_t*>(SDL_calloc(target, sizeof(uint32_t)));
     if (!slots) return false;
     const uint32_t mask = target - 1u;
     for (uint32_t i = 0u; i < cat.entry_count; ++i) {
         uint32_t pos = static_cast<uint32_t>(cat.entries[i].key_hash) & mask;
-        while (slots[pos] != 0u) pos = (pos + 1u) & mask;
+        while (slots[pos] != kI18nEmptyHashSlot) pos = (pos + 1u) & mask;
         slots[pos] = i + 1u;
     }
-    SDL_free(cat.hash_slots);
-    cat.hash_slots = slots;
+    SDL_free(cat.hash_slots_plus1);
+    cat.hash_slots_plus1 = slots;
     cat.hash_cap = target;
     return true;
 }
 
 const I18nEntry* catalog_find(const I18nLocaleCatalog& cat, const char* key, uint32_t key_len, uint64_t hash) noexcept {
-    if (!cat.hash_slots || cat.hash_cap == 0u || cat.entry_count == 0u) return nullptr;
+    if (!cat.hash_slots_plus1 || cat.hash_cap == 0u || cat.entry_count == 0u) return nullptr;
     const uint32_t mask = cat.hash_cap - 1u;
     uint32_t pos = static_cast<uint32_t>(hash) & mask;
-    while (cat.hash_slots[pos] != 0u) {
-        const I18nEntry& e = cat.entries[cat.hash_slots[pos] - 1u];
+    while (cat.hash_slots_plus1[pos] != kI18nEmptyHashSlot) {
+        const I18nEntry& e = cat.entries[cat.hash_slots_plus1[pos] - 1u];
         if (e.key_hash == hash && e.key_len == key_len &&
             (key_len == 0u || std::memcmp(e.key, key, key_len) == 0)) {
             return &e;
@@ -220,13 +208,13 @@ const I18nEntry* catalog_find(const I18nLocaleCatalog& cat, const char* key, uin
 bool catalog_upsert(I18nLocaleCatalog& cat, const char* key, uint32_t key_len,
                     const char* val, uint32_t val_len, bool copy_to_arena) noexcept {
     const uint64_t h = inlay_fnv1a_64(key, key_len);
-    if (!cat.hash_slots || (cat.entry_count + 1u) * 10u >= cat.hash_cap * 7u) {
+    if (!cat.hash_slots_plus1 || (cat.entry_count + 1u) * 10u >= cat.hash_cap * 7u) {
         if (!catalog_rehash(cat, cat.entry_count + 1u)) return false;
     }
     const uint32_t mask = cat.hash_cap - 1u;
     uint32_t pos = static_cast<uint32_t>(h) & mask;
-    while (cat.hash_slots[pos] != 0u) {
-        I18nEntry& e = cat.entries[cat.hash_slots[pos] - 1u];
+    while (cat.hash_slots_plus1[pos] != kI18nEmptyHashSlot) {
+        I18nEntry& e = cat.entries[cat.hash_slots_plus1[pos] - 1u];
         if (e.key_hash == h && e.key_len == key_len &&
             (key_len == 0u || std::memcmp(e.key, key, key_len) == 0)) {
             if (copy_to_arena) {
@@ -261,7 +249,7 @@ bool catalog_upsert(I18nLocaleCatalog& cat, const char* key, uint32_t key_len,
     }
     const uint32_t idx = cat.entry_count++;
     cat.entries[idx] = {h, stored_k, stored_v, key_len, val_len};
-    cat.hash_slots[pos] = idx + 1u;
+    cat.hash_slots_plus1[pos] = idx + 1u;
     return true;
 }
 
@@ -380,7 +368,7 @@ bool json_flatten_object(InlayJsonScanner& sc, JsonStage& stage,
     }
 }
 
-} // namespace
+}
 
 struct InlayI18n {
     I18nLocaleCatalog* locales;
@@ -573,10 +561,6 @@ uint32_t interpolate_template(const char* tmpl, uint32_t tmpl_len,
     return tb.finish();
 }
 
-// ============================================================================
-// OS-Native Number & Date Formatting Helpers
-// ============================================================================
-
 struct CurrencySymbolEntry {
     const char* code;
     const char* symbol;
@@ -585,15 +569,15 @@ struct CurrencySymbolEntry {
 
 inline constexpr CurrencySymbolEntry kCurrencyTable[] = {
     {"USD", "$",   2u},
-    {"EUR", "\xE2\x82\xAC", 2u}, // €
-    {"GBP", "\xC2\xA3",     2u}, // £
-    {"JPY", "\xC2\xA5",     0u}, // ¥
-    {"CNY", "\xC2\xA5",     2u}, // ¥
-    {"KRW", "\xE2\x82\xA9", 0u}, // ₩
-    {"INR", "\xE2\x82\xB9", 2u}, // ₹
-    {"RUB", "\xE2\x82\xBD", 2u}, // ₽
-    {"TRY", "\xE2\x82\xBA", 2u}, // ₺
-    {"VND", "\xE2\x82\xAB", 0u}, // ₫
+    {"EUR", "\xE2\x82\xAC", 2u},
+    {"GBP", "\xC2\xA3",     2u},
+    {"JPY", "\xC2\xA5",     0u},
+    {"CNY", "\xC2\xA5",     2u},
+    {"KRW", "\xE2\x82\xA9", 0u},
+    {"INR", "\xE2\x82\xB9", 2u},
+    {"RUB", "\xE2\x82\xBD", 2u},
+    {"TRY", "\xE2\x82\xBA", 2u},
+    {"VND", "\xE2\x82\xAB", 0u},
     {"BRL", "R$",  2u},
     {"CAD", "CA$", 2u},
     {"AUD", "A$",  2u},
@@ -663,7 +647,6 @@ void resolve_fraction_bounds(const InlayNumberFormatDesc& d, uint8_t currency_de
     *out_max = max_f;
 }
 
-// Formats finite double as canonical C decimal string and returns actual fractional digit count in [min_f, max_f].
 uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[384], uint32_t* out_frac) noexcept {
     if (v == 0.0) v = 0.0;
     int n = std::snprintf(out, 384u, "%.*f", max_f, v);
@@ -692,7 +675,6 @@ uint32_t format_canonical_decimal(double v, int min_f, int max_f, char out[384],
         }
         out[len] = '\0';
     }
-    // Avoid "-0" or "-0.00"
     bool all_zero = true;
     for (uint32_t i = (out[0] == '-' ? 1u : 0u); i < len; ++i) {
         if (out[i] >= '1' && out[i] <= '9') {
@@ -748,7 +730,6 @@ uint32_t win_wide_to_utf8_buf(const wchar_t* wstr, InlayTextBuf& tb) noexcept {
 }
 
 void win_build_medium_date_pattern(const wchar_t* long_pat, wchar_t out[128]) noexcept {
-    // Strip weekday token (dddd / ddd) and shorten full month (MMMM -> MMM) while keeping quoted literals intact.
     uint32_t oi = 0u;
     bool in_quote = false;
     uint32_t len = 0u;
@@ -852,11 +833,7 @@ void fallback_write_grouped_number(const char* raw, uint32_t raw_len,
 
 #endif
 
-} // namespace
-
-// ============================================================================
-// Internal Helpers Declared in src/inlay_internal.h
-// ============================================================================
+}
 
 uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
     if (!out) return 0u;
@@ -910,7 +887,7 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
 
         if (seg_idx == 0u) {
             if (seg_len == 1u && ascii_lower(input.chars[seg_start]) == 'x') {
-                if (i >= e) return 0u; // bare "x" without private-use subtag is invalid
+                if (i >= e) return 0u;
                 out[oi++] = 'x';
                 in_extension = true;
                 in_private_use = true;
@@ -934,12 +911,10 @@ uint32_t inlay_i18n_normalize_locale(EtchStr input, char out[32]) noexcept {
 
         ++seg_idx;
         if (i < e) {
-            ++i; // consume '-' or '_'
-            if (i >= e) return 0u; // trailing separator
+            ++i;
+            if (i >= e) return 0u;
         }
     }
-    // Strip any dangling 1-character BCP-47 extension/private-use singleton with no following subtag
-    // (e.g. en-u -> en, en-x -> en), while preserving valid private-use subtags like en-x-a.
     if (dangling_singleton) {
         oi = dangling_pos;
     }
@@ -1010,7 +985,7 @@ bool locale_tag_is_rtl(EtchStr loc) noexcept {
     return false;
 }
 
-} // namespace
+}
 
 uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, size_t len) noexcept {
     if (!name || len == 0u) return uint16_t(ETCH_INVALID_FONT);
@@ -1123,9 +1098,9 @@ EtchStr inlay_ui_effective_locale(const InlaySurface* s, char buf[32]) noexcept 
 bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept {
     if (!s) return false;
     const auto* e = inlay_ui_ext(s);
-    if (e->staged_dir_mode == 1u) return false;
-    if (e->staged_dir_mode == 2u) return true;
-    if (e->staged_dir_mode == 3u) {
+    if (e->staged_dir_mode == InlayDirMode::Ltr) return false;
+    if (e->staged_dir_mode == InlayDirMode::Rtl) return true;
+    if (e->staged_dir_mode == InlayDirMode::Auto) {
         char lbuf[32] = {};
         return locale_tag_is_rtl(inlay_ui_effective_locale(s, lbuf));
     }
@@ -1145,7 +1120,7 @@ void inlay_ui_sync_surface_i18n_locale(InlaySurface* s) noexcept {
         }
     }
 }
-#endif // INLAY_ENABLE_SCRIPT
+#endif
 
 void inlay_ui_strings_free(InlayUiStringsStorage& st) noexcept {
     SDL_free(st.buf);
@@ -1241,10 +1216,6 @@ void inlay_ui_strings_copy(InlayUiStringsStorage& dst, const InlayUiStringsStora
     dst = next;
 }
 
-// ============================================================================
-// Public C99 API Implementation
-// ============================================================================
-
 extern "C" {
 
 INLAY_API InlayI18n* inlay_i18n_create(void) {
@@ -1300,7 +1271,6 @@ INLAY_API bool inlay_i18n_load_json(InlayI18n* i18n, EtchStr locale, EtchStr jso
         std::memcpy(cat->tag, norm, nlen + 1u);
         cat->tag_len = nlen;
         cat->tag_hash = inlay_fnv1a_64(norm, nlen);
-        // Transfer staged arena directly into the new locale catalog (zero double copy).
         cat->arena = stage.arena;
         stage.arena.head = nullptr;
         for (uint32_t i = 0u; i < stage.count; ++i) {
@@ -1313,7 +1283,6 @@ INLAY_API bool inlay_i18n_load_json(InlayI18n* i18n, EtchStr locale, EtchStr jso
         }
         ++i18n->locale_count;
     } else {
-        // Transactional merge: stage combined catalog before replacing live entries.
         I18nLocaleCatalog merged = {};
         std::memcpy(merged.tag, cat->tag, sizeof(merged.tag));
         merged.tag_len = cat->tag_len;
@@ -1738,7 +1707,7 @@ INLAY_API uint32_t inlay_format_date(EtchStr locale, int64_t unix_ms,
 
 #if defined(_WIN32)
     static constexpr int64_t kWinEpochOffsetMs = 11644473600000LL;
-    static constexpr int64_t kWinMaxUnixMs = 253402300799999LL; // 9999-12-31T23:59:59.999Z
+    static constexpr int64_t kWinMaxUnixMs = 253402300799999LL;
     int64_t clamped_ms = unix_ms;
     if (clamped_ms < -kWinEpochOffsetMs) clamped_ms = -kWinEpochOffsetMs;
     if (clamped_ms > kWinMaxUnixMs) clamped_ms = kWinMaxUnixMs;
@@ -1944,7 +1913,6 @@ INLAY_API bool inlay_surface_load_locale_json(InlaySurface* surface, EtchStr loc
         e->host_i18n = inlay_i18n_create();
         if (!e->host_i18n) return false;
     }
-    // Transactional dual-catalog merge: stage BOTH host_i18n and live i18n before committing either.
     if (!json_utf8.chars || json_utf8.length == 0u || !inlay_is_valid_utf8(json_utf8.chars, json_utf8.length)) {
         return false;
     }
@@ -2129,4 +2097,4 @@ INLAY_API uint16_t inlay_surface_load_font_file(InlaySurface* surface, EtchStr f
 #endif
 }
 
-} // extern "C"
+}
