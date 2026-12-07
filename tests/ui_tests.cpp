@@ -10364,7 +10364,7 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
                                 key={key}
                                 id={key}
                                 open={!fired[key]}
-                                durationMs={180}
+                                durationMs={600}
                                 text={'Old ' + i}
                                 onDismiss={() => {
                                     const next = Object.assign({}, (s.fired as Record<string, number>) || {});
@@ -10383,16 +10383,20 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
             )TSX";
             ok &= check(inlay_surface_set_script(s, {kPrependToastScript, uint32_t(sizeof(kPrependToastScript) - 1u), true}),
                         "Prepend 65th Toast script loads");
+            const uint64_t toast_t0 = SDL_GetTicks();
             step(s);
-            SDL_Delay(110u);
+            SDL_Delay(200u);
             step(s);
             const EtchStr sj_mid = inlay_surface_state_json(s);
             ok &= check(sj_mid.chars && std::strstr(sj_mid.chars, "\"oldFired\"") == nullptr,
-                        "64 existing toasts have not expired yet at 110ms");
+                        "64 existing toasts have not expired yet at 200ms");
             ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("prepend"), ETCH_STR_LIT("null")),
                         "Prepend 65th toast before existing 64");
             step(s);
-            SDL_Delay(100u); // 210ms total (>180ms if preserved, only 100ms <180ms if evicted & restarted!)
+            const uint64_t elapsed_ms = SDL_GetTicks() - toast_t0;
+            if (elapsed_ms < 660u) {
+                SDL_Delay(static_cast<Uint32>(660u - elapsed_ms));
+            }
             step(s);
             step(s);
             const EtchStr sj_end = inlay_surface_state_json(s);

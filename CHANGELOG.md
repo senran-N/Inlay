@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Widen the wall-clock timing margin in the 65-toast preservation test in `tests/ui_tests.cpp` (`durationMs={600}` with elapsed-time sleep) to eliminate CI scheduler jitter flakes on macOS runners.
+
 ## [0.1.3] - 2026-12-07
 
 Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).
