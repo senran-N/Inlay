@@ -1101,13 +1101,22 @@ void table_row_range(EtchStr* line, uint32_t* start) noexcept {
  if (*start < line->length && line->chars[*start] == '|') ++*start;
 }
 
+bool table_escape_at(const char* text, uint32_t end, uint32_t pos) noexcept {
+ return text[pos] == '\\' && pos + 1u < end && (text[pos + 1u] == '\\' || text[pos + 1u] == '|');
+}
+
 uint32_t table_cell_end(EtchStr line, uint32_t pos) noexcept {
  while (pos < line.length && line.chars[pos] != '|') {
-  if (line.chars[pos] == '\\' && pos + 1u < line.length &&
-      (line.chars[pos + 1u] == '\\' || line.chars[pos + 1u] == '|')) ++pos;
+  if (table_escape_at(line.chars, line.length, pos)) ++pos;
   ++pos;
  }
  return pos;
+}
+
+EtchStr trimmed_table_cell(EtchStr line, uint32_t start, uint32_t stop) noexcept {
+ while (start < stop && inline_space(line.chars[start])) ++start;
+ while (stop > start && inline_space(line.chars[stop - 1u])) --stop;
+ return {line.chars + start, stop - start, false};
 }
 
 EtchStr table_line(EtchStr source, const InlayRow& row, uint16_t quote_depth = 0) noexcept {
@@ -1303,12 +1312,28 @@ uint32_t finish_inline_row(const InlayMeasure* m, uint32_t pos, uint32_t stop, u
  return stop;
 }
 
-EtchStr table_text(EtchStr text, EtchContext* ctx) {
+uint32_t table_text_copy(const char* src, uint32_t len, char* dst, bool synthetic = false) noexcept {
+ uint32_t count = 0;
+ for (uint32_t i = 0; i < len; ++i) {
+  if (table_escape_at(src, len, i)) {
+   if (!synthetic && src[i + 1u] == '\\') {
+    if (dst) dst[count] = src[i];
+    ++count;
+   }
+   ++i;
+  }
+  if (dst) dst[count] = src[i];
+  ++count;
+ }
+ return count;
+}
+
+EtchStr table_text(EtchStr text, EtchContext* ctx, bool synthetic = false) {
  uint32_t first = 0;
  while (first + 1u < text.length) {
-  if (text.chars[first] == '\\') {
-   if (text.chars[first + 1u] == '|') break;
-   if (text.chars[first + 1u] == '\\') ++first;
+  if (table_escape_at(text.chars, text.length, first)) {
+   if (synthetic || text.chars[first + 1u] == '|') break;
+   ++first;
   }
   ++first;
  }
@@ -1316,28 +1341,8 @@ EtchStr table_text(EtchStr text, EtchContext* ctx) {
  auto* copy = static_cast<char*>(etch_frame_arena_alloc(ctx, text.length, 1));
  if (!copy) return text;
  std::memcpy(copy, text.chars, first);
- uint32_t count = first;
- for (uint32_t i = first; i < text.length; ++i) {
-  if (text.chars[i] == '\\' && i + 1u < text.length) {
-   if (text.chars[i + 1u] == '|') ++i;
-   else if (text.chars[i + 1u] == '\\') copy[count++] = text.chars[i++];
-  }
-  copy[count++] = text.chars[i];
- }
- return {copy, count, false};
-}
-
-uint32_t table_text_copy(const char* src, uint32_t len, char* dst) noexcept {
- uint32_t count = 0;
- for (uint32_t i = 0; i < len; ++i) {
-  if (src[i] == '\\' && i + 1u < len) {
-   if (src[i + 1u] == '|') ++i;
-   else if (src[i + 1u] == '\\') { if (dst) dst[count] = src[i]; ++count; ++i; }
-  }
-  if (dst) dst[count] = src[i];
-  ++count;
- }
- return count;
+ const uint32_t count = table_text_copy(text.chars + first, text.length - first, copy + first, synthetic);
+ return {copy, first + count, false};
 }
 
 // ---------- Unified Document Plain-Text & Selection Helpers ----------
@@ -1626,9 +1631,15 @@ EtchColor alert_accent_color(EtchStr source, const InlayBlock& full, const Inlay
  return alert_accent_from_kind(INLAY_ALERT_NOTE, style, theme);
 }
 
-// Compute trimmed list line bounds (after stripping quote prefix, indent, and list marker)
-void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_ordered, bool* out_task, EtchStr* out_marker, uint32_t* out_trim) noexcept {
- const EtchStr bullets[3] = {ETCH_STR_LIT("•"), ETCH_STR_LIT("◦"), ETCH_STR_LIT("▪")};
+const InlayListItemMeta* list_item_meta(const InlayDoc* doc, const InlayRow& row) noexcept {
+ return row.list_item_index < doc->list_item_count ? &doc->list_items[row.list_item_index] : nullptr;
+}
+
+bool list_item_source_start(const InlayRow& row, const InlayListItemMeta* meta, uint32_t pos) noexcept {
+ return meta ? pos == meta->line_offset : (row.first && pos == row.offset);
+}
+
+uint32_t strip_list_indent(EtchStr* line) noexcept {
  uint32_t indent_bytes = 0, indent_spaces = 0;
  while (indent_bytes < line->length && indent_spaces < 32u &&
         (line->chars[indent_bytes] == ' ' || line->chars[indent_bytes] == '\t')) {
@@ -1637,6 +1648,13 @@ void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_o
  }
  line->chars += indent_bytes;
  line->length -= indent_bytes;
+ return indent_spaces;
+}
+
+// Compute trimmed list line bounds (after stripping quote prefix, indent, and list marker)
+void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_ordered, bool* out_task, EtchStr* out_marker, uint32_t* out_trim) noexcept {
+ const EtchStr bullets[3] = {ETCH_STR_LIT("•"), ETCH_STR_LIT("◦"), ETCH_STR_LIT("▪")};
+ const uint32_t indent_spaces = strip_list_indent(line);
  const uint32_t nest = meta ? (meta->list_depth > 0u ? uint32_t(meta->list_depth - 1u) : 0u)
                             : (indent_spaces / 2u > 6u ? 6u : indent_spaces / 2u);
  EtchStr marker = bullets[nest < 2u ? nest : 2u];
@@ -1670,6 +1688,19 @@ void strip_list_marker(EtchStr* line, const InlayListItemMeta* meta, bool* out_o
  if (out_task) *out_task = task;
  if (out_marker) *out_marker = marker;
  if (out_trim) *out_trim = trim;
+}
+
+EtchStr list_line_content(EtchStr line, const InlayDoc* doc, const InlayRow& row, uint32_t pos) noexcept {
+ const auto* meta = list_item_meta(doc, row);
+ if (list_item_source_start(row, meta, pos)) {
+  uint32_t trim = 0u;
+  strip_list_marker(&line, meta, nullptr, nullptr, nullptr, &trim);
+  line.chars += trim;
+  line.length -= trim;
+ } else {
+  strip_list_indent(&line);
+ }
+ return line;
 }
 
 void build_plain_text_index(InlayMeasure* m, uint32_t first_row, uint32_t plain_len, uint32_t prev_block) noexcept {
@@ -1737,10 +1768,12 @@ void build_plain_text_index(InlayMeasure* m, uint32_t first_row, uint32_t plain_
     const uint32_t stop = table_cell_end(line, start);
     if (col > 0u) append_plain_bytes(m, "\t", 1u);
     if (synth_t) {
-     uint32_t a = start, b = stop;
-     while (a < b && (line.chars[a] == ' ' || line.chars[a] == '\t')) ++a;
-     while (b > a && (line.chars[b - 1u] == ' ' || line.chars[b - 1u] == '\t')) --b;
-     if (b > a) append_plain_bytes(m, line.chars + a, b - a);
+     const EtchStr cell = trimmed_table_cell(line, start, stop);
+     const uint32_t need = table_text_copy(cell.chars, cell.length, nullptr, true);
+     const uint32_t dst_off = m->plain_len;
+     if (append_plain_bytes(m, cell.chars, need) && need < cell.length) {
+      table_text_copy(cell.chars, cell.length, m->plain_text + dst_off, true);
+     }
     } else {
      const uint32_t abs_a = uint32_t((line.chars + start) - source.chars);
      const uint32_t abs_b = uint32_t((line.chars + stop) - source.chars);
@@ -1827,12 +1860,7 @@ void build_plain_text_index(InlayMeasure* m, uint32_t first_row, uint32_t plain_
      continue;
     }
     if ((full_blk.kind == INLAY_LIST || full_blk.kind == INLAY_TASK_LIST) && !continuation) {
-     const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-      ? &doc->list_items[row.list_item_index] : nullptr;
-     uint32_t trim = 0;
-     strip_list_marker(&line, meta, nullptr, nullptr, nullptr, &trim);
-     line.chars += trim;
-     line.length -= trim;
+     line = list_line_content(line, doc, row, pos);
     }
     const uint32_t off = uint32_t(line.chars - source.chars);
     const uint32_t r_start = pos > off ? pos : off;
@@ -2981,10 +3009,8 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
      }
      float cell_height = 0.f;
      if (synth_blk) {
-      uint32_t ca = start, cb = stop;
-      while (ca < cb && (line.chars[ca] == ' ' || line.chars[ca] == '\t')) ++ca;
-      while (cb > ca && (line.chars[cb - 1u] == ' ' || line.chars[cb - 1u] == '\t')) --cb;
-      EtchStr ctxt = table_text({line.chars + ca, cb - ca, false}, etch_current_context());
+      const EtchStr raw = trimmed_table_cell(line, start, stop);
+      const EtchStr ctxt = table_text(raw, etch_current_context(), true);
       auto td = etch_text_desc_default();
       td.id = etch_id_index(line_id, column + 1u);
       td.font_id = info.first ? effective_bold_font(style) : effective_sans_font(style);
@@ -2994,8 +3020,13 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
       if (cell_col.a != 0) td.color = cell_col;
       else if (style.text_color.a != 0) td.color = style.text_color;
       td.wrap = true;
+      td.selectable = true;
+      if (style.selection_color.a != 0) td.selection_color = style.selection_color;
       etch_text(ctxt, &td);
-      doc_cursor += cb - ca;
+      apply_segment_selection(measure, td.id, doc_cursor, ctxt.length);
+      record_vis_seg(measure, {td.id, row_index, info.block, doc_cursor, ctxt.length,
+                               td.font_id, 0, cell_font, td.line_height_px, true});
+      doc_cursor += ctxt.length;
       cell_height = td.line_height_px;
      } else {
       cell_height = rich_line(measure, {line.chars + start, stop - start, false}, etch_id_index(line_id, column + 1u),
@@ -3051,12 +3082,10 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
     if (estimate) height += (height > 0 ? 4.f : 0.f) + ad.line_height_px + 2.f;
    } else if ((b.kind == INLAY_LIST || b.kind == INLAY_TASK_LIST) && !continuation) {
     begin_inline_row(row_box);
-    const InlayListItemMeta* meta = (info.list_item_index != UINT32_MAX && info.list_item_index < measure->doc->list_item_count)
-     ? &measure->doc->list_items[info.list_item_index] : nullptr;
-    uint32_t indent_spaces = 0;
-    for (uint32_t k = 0; k < line.length && indent_spaces < 32u && (line.chars[k] == ' ' || line.chars[k] == '\t'); ++k) {
-     indent_spaces += line.chars[k] == '\t' ? 2u : 1u;
-    }
+    const auto* meta = list_item_meta(measure->doc, info);
+    const bool item_start = synth_blk || list_item_source_start(info, meta, pos);
+    EtchStr unindented = line;
+    const uint32_t indent_spaces = strip_list_indent(&unindented);
     const uint32_t nest_level = meta ? (meta->list_depth > 0u ? uint32_t(meta->list_depth - 1u) : 0u)
                                      : (indent_spaces / 2u > 6u ? 6u : indent_spaces / 2u);
     const float nest_pad = float(nest_level) * std::fmax(16.f, font * 1.1f);
@@ -3068,17 +3097,18 @@ float block_lines(InlayMeasure* measure, const InlayBlock& b, EtchStr source, ui
     if (nest_pad > 0.f) row.padding = {nest_pad, 0, 0, 0};
     etch_begin_box(&row);
 
-    bool ordered = false, task = false;
+    bool ordered = meta && meta->ordered, task = false;
     EtchStr marker = {};
     uint32_t trim = 0;
-    strip_list_marker(&line, meta, &ordered, &task, &marker, &trim);
+    if (item_start) strip_list_marker(&line, meta, &ordered, &task, &marker, &trim);
+    else line = unindented;
     const float marker_w = ordered ? std::fmax(20.f, font * 1.4f) : std::fmax(14.f, font);
     const uint16_t sans_f = effective_sans_font(style);
     const float body_line_h = font * effective_line_scale(style);
     const auto body_fm = etch_font_metrics(sans_f, font);
     const float top_lead = baseline_top_lead(sans_f, font, body_line_h);
 
-    if (pos == logical) {
+    if (item_start) {
      if (task) {
       const uint32_t check_offset = (meta && meta->task_mark_offset != UINT32_MAX)
        ? meta->task_mark_offset
@@ -3778,9 +3808,22 @@ void emit_inline_html_slice(const InlayMeasure* m, EtchStr source, uint32_t line
  }
 }
 
+uint32_t list_hard_break_start(const char* source, uint32_t newline) noexcept {
+ uint32_t end = newline;
+ if (end > 0u && source[end - 1u] == '\r') --end;
+ uint32_t start = end;
+ if (end >= 2u && source[end - 1u] == ' ' && source[end - 2u] == ' ') {
+  while (start > 0u && (source[start - 1u] == ' ' || source[start - 1u] == '\t')) --start;
+  return start;
+ }
+ while (start > 0u && source[start - 1u] == '\\') --start;
+ return (end - start) % 2u != 0u ? end - 1u : UINT32_MAX;
+}
+
 void emit_row_inline_html(const InlayDoc* doc, const InlayMeasure* m, EtchStr source,
                           const InlayRow& row, const InlayBlock& blk,
-                          uint32_t ov_lo, uint32_t ov_hi, MdOut* out) noexcept {
+                          uint32_t ov_lo, uint32_t ov_hi, MdOut* out,
+                          uint32_t end_limit = UINT32_MAX) noexcept {
  if (blk.kind == INLAY_DETAILS) {
   const auto& range = m->details[row.block];
   const uint32_t s = row.offset > range.body ? row.offset : range.body;
@@ -3808,7 +3851,7 @@ void emit_row_inline_html(const InlayDoc* doc, const InlayMeasure* m, EtchStr so
   return;
  }
  uint32_t pos = row.offset;
- const uint32_t end = pos + row.length;
+ const uint32_t end = std::min(pos + row.length, end_limit);
  uint32_t row_pcur = 0u;
  bool first_line = true;
  while (pos < end) {
@@ -3838,12 +3881,7 @@ void emit_row_inline_html(const InlayDoc* doc, const InlayMeasure* m, EtchStr so
    continue;
   }
   if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && !continuation) {
-   const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-    ? &doc->list_items[row.list_item_index] : nullptr;
-   uint32_t trim = 0u;
-   strip_list_marker(&line, meta, nullptr, nullptr, nullptr, &trim);
-   line.chars += trim;
-   line.length -= trim;
+   line = list_line_content(line, doc, row, pos);
   }
   const uint32_t off = uint32_t(line.chars - source.chars);
   const uint32_t r_start = pos > off ? pos : off;
@@ -4309,8 +4347,10 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
  MdOut out = {out_buf, cap, 0u};
  const EtchStr source = doc_source_str(doc);
  uint32_t prev_blk = UINT32_MAX;
+ uint32_t prev_list_item = UINT32_MAX;
  bool in_code_fence = false;
  bool emitted_any = false;
+ bool list_marker_emitted = false;
 
  for (uint32_t r = 0; r < m->count; ++r) {
   const auto& row = m->rows[r];
@@ -4329,6 +4369,11 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
      : (source.chars[row.offset - 1u] == '\n'));
   const bool sep_nl = !new_blk && prev_is_nl;
   const bool src_line_start = row.first || prev_is_nl;
+  const bool list_line_start = src_line_start && (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST);
+  const auto* meta = list_line_start ? list_item_meta(doc, row) : nullptr;
+  const bool list_item_start = list_line_start && list_item_source_start(row, meta, row.offset);
+  if (new_blk || row.list_item_index != prev_list_item) list_marker_emitted = false;
+  prev_list_item = row.list_item_index;
   if (new_blk && in_code_fence) {
    out.write_lit("\n```");
    in_code_fence = false;
@@ -4357,9 +4402,7 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
   if (blk.kind == INLAY_HEADING && ov_lo == 0u && row.first) {
    for (uint32_t h = 0; h < blk.level && h < 6u; ++h) out.write_lit("#");
    out.write_lit(" ");
-  } else if ((blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) && src_line_start && ov_lo == 0u) {
-   const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-    ? &doc->list_items[row.list_item_index] : nullptr;
+  } else if (list_item_start && ov_lo == 0u) {
    const uint32_t ind = meta && meta->list_depth > 1u ? uint32_t(meta->list_depth - 1u) * 2u : 0u;
    for (uint32_t k = 0; k < ind; ++k) out.write_lit(" ");
    if (meta && meta->ordered) {
@@ -4369,6 +4412,7 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    } else {
     out.write_lit("- ");
    }
+   list_marker_emitted = true;
    if (meta && meta->is_task) {
     const bool chk = (meta->task_mark_offset < source.length) ? (source.chars[meta->task_mark_offset] != ' ') : (meta->checked != 0);
     out.write_lit(chk ? "[x] " : "[ ] ");
@@ -4382,12 +4426,17 @@ INLAY_API uint32_t inlay_doc_view_copy_markdown(const InlayDoc* doc, uint32_t vi
    if (src_b > src_a && source.chars[src_b - 1u] == '\n') --src_b;
    if (src_b > src_a && source.chars[src_b - 1u] == '\r') --src_b;
    if (src_line_start && blk.quote_depth) src_a += strip_quote_prefix(source.chars + src_a, src_b - src_a, blk.quote_depth);
-   if (src_line_start && (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST)) {
+   if (list_line_start) {
     EtchStr line = {source.chars + src_a, src_b - src_a, false};
-    const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-     ? &doc->list_items[row.list_item_index] : nullptr;
     uint32_t trim = 0;
-    strip_list_marker(&line, meta, nullptr, nullptr, nullptr, &trim);
+    if (list_item_start) {
+     strip_list_marker(&line, meta, nullptr, nullptr, nullptr, &trim);
+    } else {
+     strip_list_indent(&line);
+     if (list_marker_emitted && ov_lo == 0u) {
+      out.write(source.chars + src_a, uint32_t(line.chars - source.chars) - src_a);
+     }
+    }
     src_a = uint32_t((line.chars + trim) - source.chars);
    }
    emit_inline_markdown_slice(m, source, src_a, src_b, ov_lo, ov_hi, false, &out);
@@ -4427,9 +4476,11 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
  MdOut out = {out_buf, cap, 0u};
  const EtchStr source = doc_source_str(doc);
  uint32_t prev_blk = UINT32_MAX;
+ uint32_t prev_list_item = UINT32_MAX;
  OpenHtmlBlk open_blk = HtmlBlkNone;
  uint32_t open_heading_lvl = 1u;
  bool li_open = false;
+ bool prev_list_hard_break = false;
 
  const auto close_open_block = [&]() noexcept {
   if (li_open) {
@@ -4492,8 +4543,7 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
     out.write_lit("<blockquote><p>");
     open_blk = HtmlBlkQuote;
    } else if (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) {
-    const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-     ? &doc->list_items[row.list_item_index] : nullptr;
+    const auto* meta = list_item_meta(doc, row);
     const bool ordered = meta ? (meta->ordered != 0u) : ((blk.flags & INLAY_BLOCK_FLAG_ORDERED) != 0u);
     out.write_lit(ordered ? "<ol>\n" : "<ul>\n");
     open_blk = ordered ? HtmlBlkOl : HtmlBlkUl;
@@ -4522,18 +4572,17 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
    uint32_t cell_pcur = 0u;
    out.write_lit("<tr>");
    for (uint32_t col = 0u; col < columns && start < line.length; ++col) {
-    const uint32_t stop = table_cell_end(line, start);
     if (col > 0u) ++cell_pcur;
+    if (cell_pcur >= ov_hi) break;
+    const uint32_t stop = table_cell_end(line, start);
+    const uint32_t c_lo = ov_lo > cell_pcur ? ov_lo - cell_pcur : 0u;
     if (synth_t) {
-     uint32_t a = start, b = stop;
-     while (a < b && (line.chars[a] == ' ' || line.chars[a] == '\t')) ++a;
-     while (b > a && (line.chars[b - 1u] == ' ' || line.chars[b - 1u] == '\t')) --b;
-     const uint32_t need = b - a;
-     const uint32_t c_lo = ov_lo > cell_pcur ? (ov_lo - cell_pcur) : 0u;
-     const uint32_t c_hi = ov_hi < cell_pcur + need ? (ov_hi - cell_pcur) : need;
+     const EtchStr cell = trimmed_table_cell(line, start, stop);
+     const uint32_t need = table_text_copy(cell.chars, cell.length, nullptr, true);
+     const uint32_t c_hi = std::min(ov_hi - cell_pcur, need);
      if (c_hi > c_lo) {
       out.write_lit(row.first ? "<th>" : "<td>");
-      md_out_write_html_escaped(&out, line.chars + a + c_lo, c_hi - c_lo);
+      md_out_write_html_escaped(&out, m->plain_text + r_lo + cell_pcur + c_lo, c_hi - c_lo);
       out.write_lit(row.first ? "</th>" : "</td>");
      }
      cell_pcur += need;
@@ -4541,8 +4590,7 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
      const uint32_t abs_a = uint32_t((line.chars + start) - source.chars);
      const uint32_t abs_b = uint32_t((line.chars + stop) - source.chars);
      const uint32_t need = extract_inline_range_plain(m, source, abs_a, abs_b, true, nullptr);
-     const uint32_t c_lo = ov_lo > cell_pcur ? (ov_lo - cell_pcur) : 0u;
-     const uint32_t c_hi = ov_hi < cell_pcur + need ? (ov_hi - cell_pcur) : need;
+     const uint32_t c_hi = std::min(ov_hi - cell_pcur, need);
      if (c_hi > c_lo) {
       out.write_lit(row.first ? "<th>" : "<td>");
       emit_inline_html_slice(m, source, abs_a, abs_b, c_lo, c_hi, true, &out);
@@ -4557,22 +4605,33 @@ INLAY_API uint32_t inlay_doc_view_copy_html(const InlayDoc* doc, uint32_t view_i
   }
 
   if (blk.kind == INLAY_LIST || blk.kind == INLAY_TASK_LIST) {
-   const bool cont_row = !new_blk && !sep_nl;
-   if (!cont_row) {
+   const bool list_item_start = !new_blk && row.list_item_index != UINT32_MAX && row.list_item_index != prev_list_item;
+   if (!li_open || list_item_start) {
     if (li_open) out.write_lit("</li>\n");
     out.write_lit("<li>");
     li_open = true;
-    const InlayListItemMeta* meta = (row.list_item_index != UINT32_MAX && row.list_item_index < doc->list_item_count)
-     ? &doc->list_items[row.list_item_index] : nullptr;
+    const auto* meta = list_item_meta(doc, row);
     if (ov_lo == 0u && meta && meta->is_task) {
      const bool chk = (meta->task_mark_offset < source.length) ? (source.chars[meta->task_mark_offset] != ' ') : (meta->checked != 0u);
      out.write_lit(chk ? "<input type=\"checkbox\" disabled checked> " : "<input type=\"checkbox\" disabled> ");
     }
-   }
+   } else if (sep_nl) out.write_lit(prev_list_hard_break ? "<br>\n" : "\n");
+   prev_list_item = row.list_item_index;
+   prev_list_hard_break = false;
    if (blk.flags & INLAY_BLOCK_FLAG_SYNTHETIC) {
     md_out_write_html_escaped(&out, m->plain_text + r_lo + ov_lo, ov_hi - ov_lo);
    } else {
-    emit_row_inline_html(doc, m, source, row, blk, ov_lo, ov_hi, &out);
+    uint32_t break_start = UINT32_MAX;
+    const uint32_t end = row.offset + row.length;
+    if (r + 1u < m->count && source.chars[end - 1u] == '\n') {
+     const auto& next = m->rows[r + 1u];
+     if (next.block == row.block && next.list_item_index == row.list_item_index &&
+         next.doc_text_length > 0u && next.doc_text_offset < hi) {
+      break_start = list_hard_break_start(source.chars, end - 1u);
+     }
+    }
+    prev_list_hard_break = break_start != UINT32_MAX;
+    emit_row_inline_html(doc, m, source, row, blk, ov_lo, ov_hi, &out, break_start);
    }
    continue;
   }

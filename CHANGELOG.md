@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Bound HTML table copies to the selected cells and preserve literal backslashes and pipes in HTML-derived tables. Preserve list continuation text across copy formats, restore Markdown indentation when its item marker is copied, and retain hard line breaks in HTML copies.
 - Preserve hoisted host VNode immutability during `__inlay_resolve`, defer post-layout `useEffect` flushes during pre-layout `inlay_surface_dispatch`, isolate throwing effects/cleanups and due timers so sibling effects and timers are never stranded or starved, and remove the non-CSPRNG SplitMix64 fallback from `crypto.randomUUID`.
 - Canonicalize project root and candidate paths (`GetFinalPathNameByHandleW` / `realpath`) in `inlay-dev`'s image path-traversal guard to block symlink/junction escapes, make `inlay_surface_load_locale_json` transactional across host and live catalogs, preserve BCP-47 private-use tags like `en-x-a`, and preserve class methods named `abstract()`.
 - Re-lookup `UncontrolledControlSlot` and `SelectStateSlot` safely across custom `<SelectTrigger>`/`<Option>` child draws, prevent exiting `<Select>` option rows and stale focused rows from clobbering clicks or keyboard-highlighted selection, rebuild `<Combobox>` filtered options before evaluating same-frame Enter submission, decode full UTF-8 codepoints in the Form NFA pattern matcher, honor local `dir="ltr"` subtrees on `<NavigationStack>`, and require symmetric horizontal capture threshold on `<Swipeable>`.

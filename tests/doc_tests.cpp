@@ -3559,6 +3559,97 @@ int main(int argc,char** argv) {
   if (!copy_edge_ok) std::fprintf(stderr, "wrapped/synthetic copy_markdown/copy_html test FAILED\n");
   ok &= copy_edge_ok;
  }
+
+ {
+  InlayDoc* doc = inlay_doc_create(ctx, nullptr);
+  const bool ready = doc && inlay_doc_set_utf8(doc, ETCH_STR_LIT(
+   "<table><tr><th>SynthFirst</th><th>SynthSecond</th></tr>"
+   "<tr><td>A|B</td><td>Tail</td></tr>"
+   "<tr><td>A\\|B</td><td>Next</td></tr></table>\n\n"
+   "| MdFirst | MdSecond |\n| --- | --- |\n| One | Two |\n"));
+  ok &= ready;
+  if (ready) {
+   InlayDocViewDesc copy_view = inlay_doc_view_desc_default();
+   copy_view.id = etch_id("doc-table-list-copy");
+   copy_view.width_px = 420.f;
+   EtchFrameDesc frame = etch_frame_desc_default();
+   frame.viewport_w = 480u;
+   frame.viewport_h = 320u;
+   const auto render_copy_view = [&]() {
+    etch_begin_frame(ctx, &frame);
+    inlay_doc_view(doc, &copy_view);
+    etch_end_frame(ctx);
+   };
+   render_copy_view();
+
+   struct CellCopyCase {
+    EtchStr query;
+    const char* html;
+   };
+   const CellCopyCase cells[] = {
+    {ETCH_STR_LIT("SynthFirst"), "<table>\n<tr><th>SynthFirst</th></tr>\n</table>"},
+    {ETCH_STR_LIT("MdFirst"), "<table>\n<tr><th>MdFirst</th></tr>\n</table>"},
+    {ETCH_STR_LIT("A|B"), "<table>\n<tr><td>A|B</td></tr>\n</table>"},
+    {ETCH_STR_LIT("|B"), "<table>\n<tr><td>|B</td></tr>\n</table>"},
+    {ETCH_STR_LIT("Tail"), "<table>\n<tr><td>Tail</td></tr>\n</table>"},
+    {ETCH_STR_LIT("A\\|B"), "<table>\n<tr><td>A\\|B</td></tr>\n</table>"},
+    {ETCH_STR_LIT("A\\|B\tNext"), "<table>\n<tr><td>A\\|B</td><td>Next</td></tr>\n</table>"},
+   };
+   char html[256] = {};
+   for (const auto& tc : cells) {
+    const auto match = inlay_doc_view_find_text(doc, copy_view.id, tc.query, 0u);
+    inlay_doc_view_set_selection(doc, copy_view.id, match.anchor, match.focus);
+    inlay_doc_view_copy_html(doc, copy_view.id, html, uint32_t(sizeof(html)));
+    if (!match.active || std::strcmp(html, tc.html) != 0) {
+     std::fprintf(stderr, "table cell copy_html FAILED for '%s': got '%s'\n", tc.query.chars, html);
+     ok = false;
+    }
+   }
+
+   struct ListCopyCase {
+    EtchStr source;
+    EtchStr first_word;
+    const char* plain;
+    const char* markdown;
+    const char* html;
+   };
+   const ListCopyCase lists[] = {
+    {ETCH_STR_LIT("- alpha\n  beta"), ETCH_STR_LIT("alpha"),
+     "alpha\nbeta", "- alpha\n  beta", "<ul>\n<li>alpha\nbeta</li>\n</ul>"},
+    {ETCH_STR_LIT("- alpha\n  2. beta"), ETCH_STR_LIT("alpha"),
+     "alpha\n2. beta", "- alpha\n  2. beta", "<ul>\n<li>alpha\n2. beta</li>\n</ul>"},
+    {ETCH_STR_LIT("123. alpha\n     beta"), ETCH_STR_LIT("beta"),
+     "beta", "beta", nullptr},
+    {ETCH_STR_LIT("- alpha  \n  beta"), ETCH_STR_LIT("alpha"),
+     nullptr, nullptr, "<ul>\n<li>alpha<br>\nbeta</li>\n</ul>"},
+    {ETCH_STR_LIT("- alpha\\\n  beta"), ETCH_STR_LIT("alpha"),
+     nullptr, nullptr, "<ul>\n<li>alpha<br>\nbeta</li>\n</ul>"},
+   };
+   for (const auto& list : lists) {
+    if (!inlay_doc_set_utf8(doc, list.source)) {
+     ok = false;
+     continue;
+    }
+    render_copy_view();
+    const auto first = inlay_doc_view_find_text(doc, copy_view.id, list.first_word, 0u);
+    const auto last = inlay_doc_view_find_text(doc, copy_view.id, ETCH_STR_LIT("beta"), first.anchor);
+    inlay_doc_view_set_selection(doc, copy_view.id, first.anchor, last.focus);
+    char plain[64] = {}, markdown[64] = {};
+    inlay_doc_view_copy_plain_text(doc, copy_view.id, plain, uint32_t(sizeof(plain)));
+    inlay_doc_view_copy_markdown(doc, copy_view.id, markdown, uint32_t(sizeof(markdown)));
+    inlay_doc_view_copy_html(doc, copy_view.id, html, uint32_t(sizeof(html)));
+    if (!first.active || !last.active ||
+        (list.plain && std::strcmp(plain, list.plain) != 0) ||
+        (list.markdown && std::strcmp(markdown, list.markdown) != 0) ||
+        (list.html && std::strcmp(html, list.html) != 0)) {
+     std::fprintf(stderr, "list copy FAILED for '%s': plain '%s', Markdown '%s', HTML '%s'\n",
+                  list.source.chars, plain, markdown, html);
+     ok = false;
+    }
+   }
+  }
+  inlay_doc_destroy(doc);
+ }
  inlay_doc_destroy(reference);inlay_doc_destroy(streamed);etch_destroy_context(ctx);
  ok &= flow_document(nullptr);
  std::printf("32KB streaming equivalence: %s\n",ok ? "PASS" : "FAIL");return ok ? 0 : 1;

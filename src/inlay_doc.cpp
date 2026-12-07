@@ -1138,7 +1138,7 @@ int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
       } else {
        push_lit(" | ");
       }
-      // Strip inner HTML tags, collapse whitespace, decode common entities, escape '|'
+      // Strip inner HTML tags, collapse whitespace, decode entities, and escape table delimiters.
       bool prev_sp = true;
       for (uint32_t k = cs; k < ce; ) {
        if (src[k] == '<') {
@@ -1158,8 +1158,10 @@ int md_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
         ++k;
         continue;
        }
-       if (src[k] == '|') { push_lit("\\|"); prev_sp = false; ++k; continue; }
-       push_ch(src[k++]);
+       const char ch = src[k++];
+       if (ch == '\\') push_lit("\\\\");
+       else if (ch == '|') push_lit("\\|");
+       else push_ch(ch);
        prev_sp = false;
       }
       while (tlen > row_start_len && tbuf[tlen - 1u] == ' ') --tlen;
