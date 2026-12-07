@@ -30,8 +30,6 @@ UIView *portal_parent(void *opaque) {
         if (window.isKeyWindow) return window.rootViewController.view;
       }
     }
-  } else {
-    return UIApplication.sharedApplication.keyWindow.rootViewController.view;
   }
   return nil;
 }

@@ -1623,7 +1623,7 @@ INLAY_API uint32_t inlay_format_number(EtchStr locale, double value,
 
     CFNumberFormatterRef fmt = CFNumberFormatterCreate(kCFAllocatorDefault, cf_loc, cf_style);
     if (fmt) {
-        CFNumberFormatterSetProperty(fmt, kCFNumberFormatterUsesGroupingSeparator,
+        CFNumberFormatterSetProperty(fmt, kCFNumberFormatterUseGroupingSeparator,
                                      d.use_grouping ? kCFBooleanTrue : kCFBooleanFalse);
         CFNumberRef cf_min = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &min_f);
         CFNumberRef cf_max = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &max_f);

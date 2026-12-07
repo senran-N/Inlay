@@ -38,7 +38,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     decisionHandler(WKNavigationActionPolicyAllow);
     return;
   }
-  NSString *urlStr = action.request.URL.absoluteString ?: @"";
+  NSString *rawUrl = action.request.URL.absoluteString;
+  NSString *urlStr = rawUrl ? rawUrl : @"";
   const EtchStr urlUtf8 = mac_utf8(urlStr);
   const bool isNew = (action.targetFrame == nil);
   const InlayPortalNavDecision d = hooks.on_nav_check(hooks.ctx, urlUtf8, isNew);
@@ -103,9 +104,11 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     decisionHandler(WKPermissionDecisionPrompt);
     return;
   }
+  NSString *proto = origin.protocol ? origin.protocol : @"";
+  NSString *host = origin.host ? origin.host : @"";
   NSString *origStr = origin.port > 0
-      ? [NSString stringWithFormat:@"%@://%@:%ld", origin.protocol ?: @"", origin.host ?: @"", static_cast<long>(origin.port)]
-      : [NSString stringWithFormat:@"%@://%@", origin.protocol ?: @"", origin.host ?: @""];
+      ? [NSString stringWithFormat:@"%@://%@:%ld", proto, host, static_cast<long>(origin.port)]
+      : [NSString stringWithFormat:@"%@://%@", proto, host];
   const char *kind = (type == WKMediaCaptureTypeCamera) ? "camera"
                    : (type == WKMediaCaptureTypeMicrophone) ? "microphone" : "camera+microphone";
   const bool allow = hooks.on_perm_check(hooks.ctx, mac_utf8(origStr),
@@ -146,15 +149,16 @@ void *mac_create(void *ud, uint32_t w, uint32_t h) {
   p->closed = false;
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-  if (opts.user_data_path.chars && opts.user_data_path.length > 0u) {
+  if (opts.user_data_path && opts.user_data_path[0] != '\0') {
+    const size_t path_len = std::strlen(opts.user_data_path);
     if (@available(macOS 14.0, *)) {
       uint8_t digest[16] = {};
       uint64_t h1 = 14695981039346656037ull;
       uint64_t h2 = 0x9E3779B97F4A7C15ull;
-      for (uint32_t i = 0u; i < opts.user_data_path.length; ++i) {
-        const uint8_t b = static_cast<uint8_t>(opts.user_data_path.chars[i]);
+      for (size_t i = 0u; i < path_len; ++i) {
+        const uint8_t b = static_cast<uint8_t>(opts.user_data_path[i]);
         h1 = (h1 ^ b) * 1099511628211ull;
-        h2 = (h2 ^ static_cast<uint64_t>(b + i)) * 0xBF58476D1CE4E5B9ull;
+        h2 = (h2 ^ (static_cast<uint64_t>(b) + static_cast<uint64_t>(i))) * 0xBF58476D1CE4E5B9ull;
       }
       std::memcpy(digest, &h1, 8u);
       std::memcpy(digest + 8u, &h2, 8u);

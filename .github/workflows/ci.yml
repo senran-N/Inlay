@@ -159,7 +159,7 @@ jobs:
       - name: Run CTest (Lavapipe Vulkan)
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
-          SDL_VIDEODRIVER: offscreen
+          SDL_VIDEO_DRIVER: offscreen
           SDL_GPU_DRIVER: vulkan
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
@@ -360,7 +360,8 @@ jobs:
           curl -fsSL "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.12.0/webkit-1.12.0.aar" -o "${DEPS_DIR}/webkit.aar"
           unzip -oq "${DEPS_DIR}/webkit.aar" classes.jar -d "${DEPS_DIR}/webkit"
           curl -fsSL "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation-jvm/1.8.2/annotation-jvm-1.8.2.jar" -o "${DEPS_DIR}/annotation.jar"
+          curl -fsSL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" -o "${DEPS_DIR}/kotlin-stdlib.jar"
           javac -Werror -Xlint:all \
-            -cp "${ANDROID_JAR}:${DEPS_DIR}/webkit/classes.jar:${DEPS_DIR}/annotation.jar" \
+            -cp "${ANDROID_JAR}:${DEPS_DIR}/webkit/classes.jar:${DEPS_DIR}/annotation.jar:${DEPS_DIR}/kotlin-stdlib.jar" \
             -d "${{ runner.temp }}/inlay-java-classes" \
             Inlay/android/src/main/java/org/inlay/InlayPortalHost.java

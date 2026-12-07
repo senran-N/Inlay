@@ -96,22 +96,19 @@ void *gtk_create(void *ud, uint32_t w, uint32_t h) {
   auto *p = static_cast<GtkPortal *>(std::calloc(1u, sizeof(GtkPortal)));
   if (!p) return nullptr;
   p->parent = static_cast<GtkWidget *>(opts.parent_gtk_widget);
-  if (opts.user_data_path.chars && opts.user_data_path.length > 0u) {
-    char *base = static_cast<char *>(std::malloc(size_t(opts.user_data_path.length) + 1u));
-    char *cache = static_cast<char *>(std::malloc(size_t(opts.user_data_path.length) + 8u));
-    if (base && cache) {
-      std::memcpy(base, opts.user_data_path.chars, opts.user_data_path.length);
-      base[opts.user_data_path.length] = '\0';
-      std::memcpy(cache, opts.user_data_path.chars, opts.user_data_path.length);
-      std::memcpy(cache + opts.user_data_path.length, "/cache", 7u);
-      WebKitNetworkSession *sess = webkit_network_session_new(base, cache);
+  if (opts.user_data_path && opts.user_data_path[0] != '\0') {
+    const size_t path_len = std::strlen(opts.user_data_path);
+    char *cache = static_cast<char *>(std::malloc(path_len + 7u));
+    if (cache) {
+      std::memcpy(cache, opts.user_data_path, path_len);
+      std::memcpy(cache + path_len, "/cache", 7u);
+      WebKitNetworkSession *sess = webkit_network_session_new(opts.user_data_path, cache);
       if (sess) {
         p->webview = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session", sess, nullptr));
         g_object_unref(sess);
       }
+      std::free(cache);
     }
-    std::free(base);
-    std::free(cache);
   }
   if (!p->webview) p->webview = WEBKIT_WEB_VIEW(webkit_web_view_new());
   if (!p->webview) { std::free(p); return nullptr; }
