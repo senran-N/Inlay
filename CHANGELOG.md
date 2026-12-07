@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-07
+
+Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.1` C99 ABI).
+
 ### Added
 
 - Add `InlayI18n` localization catalog (`inlay_i18n_*`, `inlay_surface_load_locale_json`, `inlay_surface_set_locale`, `inlay_surface_set_ui_strings`), table-driven CLDR cardinal plurals (including Romance `many` at 1,000,000 and South Slavic fractional rules), OS number/date formatters, first-class `.json` ES module imports with ambient `.inlay/inlay-json.d.ts` declarations, logical CSS utilities (`ps-*`/`pe-*`/`ms-*`/`me-*`/`start-*`/`end-*`), custom `fontFamily` registration (`inlay_surface_register_font`, `inlay_surface_load_font_file`), and `aria-*` / `role` accessibility props.
