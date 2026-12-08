@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Run interactive TSX application tests on a headless GPU with `inlay-dev test`. The `inlay:test` module drives input and queries accessibility nodes. Use `--trace --json` for frame and memory measurements.
+
 ### Fixed
 
 - Widen the wall-clock timing margin in the 65-toast preservation test in `tests/ui_tests.cpp` (`durationMs={600}` with elapsed-time sleep) to eliminate CI scheduler jitter flakes on macOS runners.

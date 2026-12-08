@@ -1666,6 +1666,7 @@ struct ScanCtx {
     bool force_reload;
     bool force_content_check;
     bool any_module_changed;
+    bool complete = true;
 };
 
 void scan_directory_recursive(ScanCtx* ctx, const char* dir_path, const char* rel_prefix, uint32_t depth) noexcept;
@@ -1675,17 +1676,17 @@ SDL_EnumerationResult SDLCALL scan_dir_cb(void* userdata, const char* dirname, c
     if (!ctx || !fname || !fname[0]) return SDL_ENUM_CONTINUE;
 
     char full[kPathCap] = {};
-    if (!join_path(dirname, fname, full, sizeof(full))) return SDL_ENUM_CONTINUE;
+    if (!join_path(dirname, fname, full, sizeof(full))) { ctx->complete = false; return SDL_ENUM_CONTINUE; }
 
     SDL_PathInfo info = {};
-    if (!SDL_GetPathInfo(full, &info)) return SDL_ENUM_CONTINUE;
+    if (!SDL_GetPathInfo(full, &info)) { ctx->complete = false; return SDL_ENUM_CONTINUE; }
 
     char rel[kRelPathCap] = {};
     if (ctx->rel_prefix && ctx->rel_prefix[0]) {
         const int n = std::snprintf(rel, sizeof(rel), "%s/%s", ctx->rel_prefix, fname);
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof(rel)) return SDL_ENUM_CONTINUE;
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(rel)) { ctx->complete = false; return SDL_ENUM_CONTINUE; }
     } else {
-        if (!copy_cstr(rel, sizeof(rel), fname)) return SDL_ENUM_CONTINUE;
+        if (!copy_cstr(rel, sizeof(rel), fname)) { ctx->complete = false; return SDL_ENUM_CONTINUE; }
     }
     normalize_slashes_forward(rel);
 
@@ -1693,7 +1694,7 @@ SDL_EnumerationResult SDLCALL scan_dir_cb(void* userdata, const char* dirname, c
         if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
         if (ctx->depth < kMaxScanDepth) {
             scan_directory_recursive(ctx, full, rel, ctx->depth + 1u);
-        }
+        } else ctx->complete = false;
         return SDL_ENUM_CONTINUE;
     }
 
@@ -1730,30 +1731,32 @@ SDL_EnumerationResult SDLCALL scan_dir_cb(void* userdata, const char* dirname, c
                 m.size = info.size;
                 if (h != m.content_hash || ctx->force_reload) {
                     m.content_hash = h;
-                    (void)watcher_register_module(ctx->surface, w, m.rel_path, fdata, flen);
+                    if (!watcher_register_module(ctx->surface, w, m.rel_path, fdata, flen)) ctx->complete = false;
                     ctx->any_module_changed = true;
                 }
                 SDL_free(fdata);
-            }
+            } else ctx->complete = false;
         }
         return SDL_ENUM_CONTINUE;
     }
 
     // New module discovered on disk.
     if (w->module_count >= kMaxWatchedModules) {
+        ctx->complete = false;
         std::fprintf(stderr, "inlay-dev: watched module cap (%u) reached; skipping '%s'\n",
                      kMaxWatchedModules, rel);
         return SDL_ENUM_CONTINUE;
     }
     size_t flen = 0u;
     auto* fdata = static_cast<char*>(SDL_LoadFile(full, &flen));
-    if (!fdata) return SDL_ENUM_CONTINUE;
+    if (!fdata) { ctx->complete = false; return SDL_ENUM_CONTINUE; }
 
     if (w->module_count == w->module_cap) {
         uint32_t ncap = w->module_cap ? w->module_cap * 2u : 16u;
         if (ncap > kMaxWatchedModules) ncap = kMaxWatchedModules;
         auto* mem = static_cast<WatchedModule*>(SDL_realloc(w->modules, size_t(ncap) * sizeof(WatchedModule)));
         if (!mem) {
+            ctx->complete = false;
             SDL_free(fdata);
             return SDL_ENUM_CONTINUE;
         }
@@ -1770,7 +1773,7 @@ SDL_EnumerationResult SDLCALL scan_dir_cb(void* userdata, const char* dirname, c
     dst.content_hash = fnv1a_64(fdata, flen);
     dst.seen_in_scan = true;
 
-    (void)watcher_register_module(ctx->surface, w, dst.rel_path, fdata, flen);
+    if (!watcher_register_module(ctx->surface, w, dst.rel_path, fdata, flen)) ctx->complete = false;
     ctx->any_module_changed = true;
     SDL_free(fdata);
     return SDL_ENUM_CONTINUE;
@@ -1780,7 +1783,8 @@ void scan_directory_recursive(ScanCtx* ctx, const char* dir_path, const char* re
     ScanCtx sub = *ctx;
     sub.rel_prefix = rel_prefix;
     sub.depth = depth;
-    SDL_EnumerateDirectory(dir_path, scan_dir_cb, &sub);
+    const bool enumerated = SDL_EnumerateDirectory(dir_path, scan_dir_cb, &sub);
+    ctx->complete = enumerated && sub.complete;
     ctx->any_module_changed = sub.any_module_changed;
 }
 
@@ -4304,6 +4308,7 @@ void print_usage() noexcept {
         "  inlay-dev [dir-or-entry.tsx] [options]   Launch live native HMR desktop host\n"
         "  inlay-dev init [dir] [--force]           Scaffold a typed multi-file TSX project\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
+        "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
         "\n"
         "Options:\n"
@@ -4349,6 +4354,36 @@ const char* normalize_renderer_arg(const char* name) noexcept {
 
 } // namespace
 
+int cmd_test(int argc, char** argv) noexcept;
+
+bool dev_register_test_entry(InlaySurface* surface, const char* path) noexcept {
+    ProjectWatcher watcher = {};
+    char label[160] = {};
+    bool disk = false;
+    if (!resolve_project_entry(path, false, &watcher, label, sizeof(label), &disk) || !disk) return false;
+    ScanCtx scan = {&watcher, surface, "", 0u, true, false, false};
+    scan_directory_recursive(&scan, watcher.entry_dir, "", 0u);
+    if (!scan.complete) {
+        watcher_free(&watcher);
+        return SDL_SetError("could not register all sibling modules for '%s'", path);
+    }
+    size_t size = 0;
+    auto* src = static_cast<char*>(SDL_LoadFile(watcher.entry_abs_path, &size));
+    bool ok = src && size <= UINT32_MAX && inlay_surface_register_module(surface,
+        ETCH_STR_LIT("inlay:test-entry"), {src, static_cast<uint32_t>(size), false});
+    SDL_free(src);
+    watcher_free(&watcher);
+    return ok;
+}
+
+char* dev_decode_json_string(EtchStr json, size_t* pos) noexcept {
+    ByteBuf buffer = {};
+    if (json_parse_string(json.chars, json.length, pos, &buffer) && buffer.len == std::strlen(buffer.data ? buffer.data : ""))
+        return buffer.data ? buffer.data : SDL_strdup("");
+    byte_buf_free(&buffer);
+    return nullptr;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         if (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0 ||
@@ -4360,6 +4395,7 @@ int main(int argc, char** argv) {
             std::printf("inlay-dev %s (Etch %s)\n", INLAY_VERSION_STRING, ETCH_VERSION_STRING);
             return 0;
         }
+        if (std::strcmp(argv[1], "test") == 0) return cmd_test(argc, argv);
         if (std::strcmp(argv[1], "bundle") == 0) return cmd_mobile_bundle(argc, argv, false);
         if (std::strcmp(argv[1], "serve") == 0) return cmd_mobile_bundle(argc, argv, true);
         if (std::strcmp(argv[1], "init") == 0) {
