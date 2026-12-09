@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Export an opt-in browser app and its declared notices as `inlay-web.zip` with the `inlay_web_export` build target.
+
 - Add a runnable 10,000-probe Sensor Monitor example using supported state hooks and a virtual list.
 
 - Add an opt-in Emscripten target and a real-browser interaction check for the generated Palette on Etch WebGPU.

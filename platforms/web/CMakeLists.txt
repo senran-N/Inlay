@@ -20,6 +20,7 @@ target_link_options(inlay_web_host PRIVATE -sSTACK_SIZE=1048576 -sJSPI=1 -sALLOW
 configure_file(index.html "${site}/index.html" COPYONLY)
 configure_file(loader.js "${site}/loader.js" COPYONLY)
 configure_file("${INLAY_WEB_FONT_LICENSE}" "${site}/licenses/font.txt" COPYONLY)
+set(web_files index.html loader.js inlay-web.js inlay-web.wasm app.inlaybundle licenses/font.txt)
 foreach(project IN ITEMS Inlay Etch)
  if(project STREQUAL "Etch")
   set(files ${Etch_NOTICE_FILES})
@@ -33,8 +34,14 @@ foreach(project IN ITEMS Inlay Etch)
  endif()
  foreach(rel IN LISTS files)
   configure_file("${root}/${rel}" "${site}/licenses/${project}/${rel}" COPYONLY)
+  list(APPEND web_files "licenses/${project}/${rel}")
  endforeach()
 endforeach()
 # Bundle from the current import graph on each requested app build, including newly added imports.
 add_custom_target(inlay_web_app COMMAND "${INLAY_HOST_CLI}" bundle "${INLAY_WEB_APP}" --transpile -o "${site}/app.inlaybundle"
  DEPENDS inlay_web_host VERBATIM)
+find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+set(archive "${CMAKE_CURRENT_BINARY_DIR}/inlay-web.zip")
+add_custom_target(inlay_web_export
+ COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/export.py" "${archive}" ${web_files}
+ DEPENDS inlay_web_app BYPRODUCTS "${archive}" WORKING_DIRECTORY "${site}" VERBATIM)

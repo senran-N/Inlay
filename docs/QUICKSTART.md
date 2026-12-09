@@ -164,7 +164,7 @@ int main() {
 
 ## Try the generated Palette in a browser
 
-The [opt-in browser sample](../platforms/web/README.md) uses the native release bundler and an Emscripten build of the actual Inlay/Etch runtime. It needs WebGPU and WebAssembly JSPI.
+The [opt-in Web export](../platforms/web/README.md) produces a standalone `inlay-web.zip` from Palette or Sensor Monitor. It uses the native release bundler and an Emscripten build of Inlay/Etch. The browser needs WebGPU and WebAssembly JSPI.
 
 ## Package a desktop app
 
