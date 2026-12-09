@@ -6,16 +6,21 @@ import {spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const [site, chromePath, evidence] = process.argv.slice(2);
-if (!site || !chromePath || !evidence) throw Error('usage: node tests/web_palette.mjs <site> <Chrome> <evidence>');
+if (!site || !chromePath || !evidence) throw Error('usage: node tests/web_palette.mjs <site> <Chrome> <evidence> [--embedded]');
 await fs.mkdir(evidence,{recursive:true});
 const profile = await fs.mkdtemp(path.join(os.tmpdir(),'inlay-web-palette-'));
 const base = '/apps/palette/';
+const embedded = process.argv[5] === '--embedded';
 const mime = {'index.html':'text/html','loader.js':'text/javascript','inlay-web.js':'text/javascript','inlay-web.wasm':'application/wasm','app.inlaybundle':'application/octet-stream'};
 const seen=[], errors=[];
 let markWasmRequest;
 const wasmRequested = new Promise(resolve => { markWasmRequest = resolve; });
 const server=http.createServer(async(req,res)=>{
   const url = new URL(req.url,'http://localhost');
+  if (embedded && url.pathname === '/embed.html')
+    return res.writeHead(200,{'Content-Type':'text/html'}).end(
+      '<style>body{margin:0}iframe{border:0;display:block;width:100vw;height:100vh}input{position:fixed;z-index:1}</style>' +
+      '<input id="draft" aria-label="Host draft"><iframe title="Inlay app"></iframe>');
   const name=url.pathname===base?'index.html':url.pathname.slice(base.length);
   if(!url.pathname.startsWith(base)||!Object.hasOwn(mime,name)) return res.writeHead(404).end();
   if(name==='inlay-web.wasm') markWasmRequest(true);
@@ -53,9 +58,29 @@ try {
     const submit=GPUQueue.prototype.submit;
     GPUQueue.prototype.submit=function(...a){const r=submit.apply(this,a);gpuProof.submits++;return r;};
   `});
-  await rpc('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+base});
-  for(let n=0;n<450&&!await ev('document.querySelector("#status")?.hidden');n++){if(errors.length)throw Error(errors.join('\n'));await delay(100);}
-  if(!await ev('document.querySelector("#status")?.hidden'))throw Error('No presented frame: '+await ev('document.body.innerText'));
+  const origin='http://127.0.0.1:'+server.address().port;
+  await rpc('Page.navigate',{url:origin+(embedded?'/embed.html':base)});
+  const scope=embedded?"document.querySelector('iframe')?.contentWindow":"window";
+  if(embedded){
+    for(let i=0;i<100&&!await ev("!!document.querySelector('#draft')");i++)await delay(20);
+    for(const type of ['mousePressed','mouseReleased'])
+      await rpc('Input.dispatchMouseEvent',{type,x:45,y:10,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+    await rpc('Input.insertText',{text:'before'});
+    if(!await ev("document.activeElement.id==='draft' && document.activeElement.value==='before'"))throw Error('Host draft did not receive input');
+    await ev("document.querySelector('iframe').src="+JSON.stringify(base));
+  }
+  for(let n=0;n<450&&!await ev(scope+'.document.querySelector("#status")?.hidden');n++){if(errors.length)throw Error(errors.join('\n'));await delay(100);}
+  if(!await ev(scope+'.document.querySelector("#status")?.hidden'))throw Error('No presented frame: '+await ev('document.body.innerText'));
+  if(embedded){
+    await rpc('Input.insertText',{text:' after'});
+    report.hostDraft=await ev("document.querySelector('#draft').value");
+    report.focusAfterBoot=await ev('document.activeElement.tagName');
+    if(report.hostDraft!=='before after'||report.focusAfterBoot!=='INPUT')throw Error('App startup stole keyboard focus from the host draft: '+report.hostDraft);
+    await ev("document.querySelector('#draft').hidden=true");
+  }else{
+    report.focusAfterBoot=await ev("document.activeElement?.id");
+    if(report.focusAfterBoot!=='canvas')throw Error('Standalone app did not receive initial keyboard focus');
+  }
   async function capture(label){
     const png=(await rpc('Page.captureScreenshot',{format:'png',fromSurface:true})).data;
     await fs.writeFile(path.join(evidence,label+'.png'),Buffer.from(png,'base64'));
@@ -73,7 +98,7 @@ try {
   report.filtered=await waitState('filtered',s=>s[1]>140&&s[0]===0&&s[2]===0&&s[3]===0);
   await click(311,78);
   report.cleared=await waitState('cleared',s=>s.every(n=>n>140));
-  report.gpu=await ev('gpuProof');
+  report.gpu=await ev(scope+'.gpuProof');
   if(!report.gpu.submits||report.gpu.errors.length||errors.length||seen.filter(x=>x==='inlay-web.wasm').length!==1||seen.filter(x=>x==='app.inlaybundle').length!==1)throw Error('Incomplete or invalid GPU/transfer proof');
   report.status='PASS';
 }catch(e){report.error=String(e);process.exitCode=1;}

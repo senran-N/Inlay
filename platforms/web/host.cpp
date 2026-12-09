@@ -15,7 +15,8 @@ EM_ASYNC_JS(void, next_frame, (), { await new Promise(requestAnimationFrame); })
 EM_JS(bool, prefers_light, (), { return window.matchMedia('(prefers-color-scheme: light)').matches; });
 EM_JS(void, did_present, (), {
     document.querySelector('#status').hidden = true;
-    document.querySelector('canvas').focus();
+    if (window === window.top || (document.hasFocus() && document.activeElement === document.body))
+        document.querySelector('canvas').focus({preventScroll:true});
 });
 
 void apply_theme(App& app) {
