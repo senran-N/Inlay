@@ -12,7 +12,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     env:
-      ETCH_SHA: 01c9653f89e89b8aa3a4f9e38562d7ca5b8664fd
+      ETCH_SHA: f2ebeee31725963961acdb3eec4c293545db99c9
       SDL_SHA: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -64,7 +64,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/sdl-build" --parallel 4
           cmake --install "$RUNNER_TEMP/sdl-build" > /dev/null
           echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/sdl-install" >> "$GITHUB_ENV"
-      - name: Build native CLI, package templates and test host
+      - name: Install an independent Etch SDK, then build the native CLI and templates against it
         shell: bash
         run: |
           set -euo pipefail
@@ -73,25 +73,40 @@ jobs:
             options+=("-DVCPKG_INSTALLED_DIR=$RUNNER_TEMP/vcpkg_installed" -DVCPKG_TARGET_TRIPLET=x64-windows)
             echo "vcpkg=$VCPKG_DIGEST"
           fi
-          cmake -S Inlay -B build -G Ninja -DINLAY_BUILD_TESTS=ON -DINLAY_BUILD_TOOLS=ON -DINLAY_INSTALL=ON -DINLAY_BUILD_EXAMPLES=OFF -DETCH_COMPILE_SHADERS=OFF -DETCH_BUILD_TESTS=OFF -DETCH_BUILD_EXAMPLES=OFF -DETCH_UNITY_BUILD=OFF "${options[@]}"
+          etch_sdk="$RUNNER_TEMP/selected Etch SDK"
+          cmake -S Etch -B etch-build -G Ninja -DETCH_INSTALL=ON -DETCH_BUILD_TESTS=ON -DETCH_BUILD_EXAMPLES=OFF -DETCH_COMPILE_SHADERS=OFF -DETCH_UNITY_BUILD=OFF -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_DOCDIR=share/doc/selected-etch "${options[@]}"
+          cmake --build etch-build --parallel 3 --target etch etch_tests
+          ctest --test-dir etch-build --no-tests=error --output-on-failure -R '^unicode_bidi_grapheme$'
+          cmake --install etch-build --prefix "$etch_sdk"
+          # No sibling source checkout or stale absolute source path can satisfy Inlay's fallback.
+          mv Etch "$RUNNER_TEMP/etch-source-offline"
+          cmake -S Inlay -B build -G Ninja "-DEtch_DIR=$etch_sdk/lib/cmake/Etch" -DINLAY_BUILD_TESTS=ON -DINLAY_BUILD_TOOLS=ON -DINLAY_INSTALL=ON -DINLAY_BUILD_EXAMPLES=OFF "${options[@]}"
+          grep -F '/share/doc/selected-etch' build/inlay-runtime-notices.cmake
           cmake --build build --parallel 3 --target inlay_dev inlay_package_tests
+          cmake --install build --prefix "$RUNNER_TEMP/installed Inlay SDK"
       - name: Test package controls and stage only the stock Palette app
         shell: bash
         run: |
           set -euo pipefail
           run=(ctest)
           case "$RUNNER_OS" in
-            Windows) target=windows; cli=./build/inlay-dev.exe; app=Palette;;
-            macOS) target=macos; cli=./build/inlay-dev; app=Palette.app;;
-            Linux) target=linux; cli=./build/inlay-dev; app=Palette.AppDir
+            Windows) target=windows; cli="$RUNNER_TEMP/installed Inlay SDK/bin/inlay-dev.exe"; app=Palette;;
+            macOS) target=macos; cli="$RUNNER_TEMP/installed Inlay SDK/bin/inlay-dev"; app=Palette.app;;
+            Linux) target=linux; cli="$RUNNER_TEMP/installed Inlay SDK/bin/inlay-dev"; app=Palette.AppDir
               export SDL_GPU_DRIVER=vulkan SDL_VIDEO_DRIVER=x11
               VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit); test -n "$VK_DRIVER_FILES"; export VK_DRIVER_FILES
               run=(xvfb-run -a ctest);;
           esac
-          "${run[@]}" --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package|inlay_windows_package_closure|inlay_macos_bundle_layout)$'
+          "${run[@]}" --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package|inlay_windows_package_closure|inlay_macos_bundle_layout|inlay_package_notice_gate|inlay_dev_generated_starter)$'
           mkdir -p "$RUNNER_TEMP/fixture"
           "$cli" init "$RUNNER_TEMP/fixture/Palette"
           "$cli" package "$RUNNER_TEMP/fixture/Palette" --target "$target" --out "$RUNNER_TEMP/native-dist"
+          case "$target" in
+            windows) resources="$RUNNER_TEMP/native-dist/$app";;
+            macos) resources="$RUNNER_TEMP/native-dist/$app/Contents/Resources";;
+            linux) resources="$RUNNER_TEMP/native-dist/$app/usr/bin";;
+          esac
+          diff -r "$RUNNER_TEMP/selected Etch SDK/share/doc/selected-etch" "$resources/licenses/Etch"
           mkdir -p transport
           tar -czf transport/palette.tgz -C "$RUNNER_TEMP/native-dist" "$app"
           cmake -E sha256sum transport/palette.tgz
@@ -102,6 +117,11 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+      - name: Restore checkout for the checkout action's post-job cleanup
+        if: always()
+        shell: bash
+        run: |
+          if [[ -d "$RUNNER_TEMP/etch-source-offline" && ! -e Etch ]]; then mv "$RUNNER_TEMP/etch-source-offline" Etch; fi
   independent-host:
     needs: build
     runs-on: ${{ inputs.runner }}
@@ -159,6 +179,11 @@ jobs:
           executables = {"win32": "Palette/App.exe", "darwin": "Palette.app/Contents/MacOS/App", "linux": "Palette.AppDir/AppRun"}
           exe = dest / executables[sys.platform]
           assert exe.is_file() and not list(dest.rglob("*.pdb"))
+          notices = next(dest.rglob("licenses/Etch/THIRD_PARTY_NOTICES.md"))
+          links = re.findall(r"\[[^\]]*\]\((third_party/[^)]+)\)", notices.read_text(encoding="utf-8"))
+          assert {"third_party/SDL3/LICENSE.txt", "third_party/harfbuzz/COPYING"} <= set(links)
+          assert all((notices.parent / link).is_file() for link in links)
+          print("Packaged Etch notice links verified:", len(set(links)))
           env = {k:v for k,v in os.environ.items() if k.upper() in {"SYSTEMROOT","WINDIR","USERPROFILE","APPDATA","LOCALAPPDATA","HOME","TMPDIR","TMP","TEMP","LANG","DISPLAY","XDG_RUNTIME_DIR"}}
           env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") if sys.platform == "win32" else "/usr/bin:/bin:/usr/sbin:/sbin"
           cmd = [str(exe), "--headless", str(cwd / "render.png")]
