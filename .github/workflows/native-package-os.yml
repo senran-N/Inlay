@@ -88,7 +88,7 @@ jobs:
               VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit); test -n "$VK_DRIVER_FILES"; export VK_DRIVER_FILES
               run=(xvfb-run -a ctest);;
           esac
-          "${run[@]}" --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package|inlay_windows_package_closure)$'
+          "${run[@]}" --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package|inlay_windows_package_closure|inlay_macos_bundle_layout)$'
           mkdir -p "$RUNNER_TEMP/fixture"
           "$cli" init "$RUNNER_TEMP/fixture/Palette"
           "$cli" package "$RUNNER_TEMP/fixture/Palette" --target "$target" --out "$RUNNER_TEMP/native-dist"
