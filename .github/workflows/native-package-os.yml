@@ -107,11 +107,40 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 8
     steps:
-      # Intentionally no checkout, dependency installs, caches or build artifacts other than the app.
+      # No checkout, app SDK/build dependencies or caches. OS graphics infrastructure, if needed, is reported below.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: palette-${{ inputs.runner }}
           path: transfer
+      - name: Ubuntu pristine image - application loader and graphics inventory
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum transfer/palette.tgz
+          mkdir -p "$RUNNER_TEMP/pristine package"
+          tar -xzf transfer/palette.tgz -C "$RUNNER_TEMP/pristine package"
+          binary="$RUNNER_TEMP/pristine package/Palette.AppDir/usr/bin/App"
+          env -i PATH=/usr/bin:/bin ldd "$binary" | tee "$RUNNER_TEMP/pristine-ldd.txt"
+          if grep -F 'not found' "$RUNNER_TEMP/pristine-ldd.txt"; then exit 1; fi
+          grep -E 'libSDL3\.so' "$RUNNER_TEMP/pristine-ldd.txt" | grep -F "$RUNNER_TEMP/pristine package/"
+          grep -E 'libharfbuzz\.so' "$RUNNER_TEMP/pristine-ldd.txt" | grep -F "$RUNNER_TEMP/pristine package/"
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit 2>/dev/null || true)
+          if [[ -n "$driver" ]] && command -v Xvfb && command -v xvfb-run && command -v xauth; then
+            echo 'Pristine image: application loader PASS; software Vulkan ICD and test display already available.'
+            echo 'INLAY_NEEDS_TEST_DISPLAY=no' >> "$GITHUB_ENV"
+          else
+            echo 'Pristine image: application loader PASS; no complete headless graphics stack; pristine render NOT verified.'
+            echo 'INLAY_NEEDS_TEST_DISPLAY=yes' >> "$GITHUB_ENV"
+          fi
+      - name: Ubuntu only - supply missing virtual display and software graphics driver, NOT an application SDK
+        if: runner.os == 'Linux' && env.INLAY_NEEDS_TEST_DISPLAY == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers xvfb xauth
+          echo 'Cold launch uses an OS graphics test stack; not pristine or physical GPU evidence.'
       - name: Launch extracted app outside the worktree
         shell: bash
         run: |
