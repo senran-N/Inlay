@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Directory test runs include JS, JSX and TS suites alongside TSX, including the generated starter interaction test.
+
 - Package the application entry, its static imports and explicit `inlay.release.json` resources. Unused tests and assets no longer enter release bundles; the development server still watches the project.
 - Fix macOS runtime staging so CMake can locate the .app launcher before relocating its libraries.
 

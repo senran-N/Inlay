@@ -438,17 +438,32 @@ int cmd_test(int argc, char** argv) noexcept {
         SDL_PathInfo path_info = {};
         const bool dir = SDL_GetPathInfo(path, &path_info) && path_info.type == SDL_PATHTYPE_DIRECTORY;
         int num_paths = 0;
-        char** paths = dir ? SDL_GlobDirectory(path, "*.test.tsx", 0, &num_paths) : nullptr;
+        char** paths = dir ? SDL_GlobDirectory(path, "*.test.*", 0, &num_paths) : nullptr;
         if (num_paths > 1) {
             std::qsort(paths, static_cast<size_t>(num_paths), sizeof(char*), [](const void* a, const void* b) {
                 return std::strcmp(*static_cast<const char* const*>(a), *static_cast<const char* const*>(b));
             });
         }
-        if (dir && !num_paths) record(h, path, false, paths ? "no *.test.tsx files in directory" : SDL_GetError());
+        bool found_entry = false;
+        if (dir && !paths) record(h, path, false, SDL_GetError());
         for (int i = 0; i < (dir ? num_paths : 1); ++i) {
             char* full_path = nullptr;
-            if (num_paths && SDL_asprintf(&full_path, "%s/%s", path, paths[i]) < 0) {
-                record(h, path, false, SDL_GetError()); break;
+            if (dir) {
+                const char* name = paths[i];
+                const char* ext = std::strrchr(name, '.');
+                if (!ext || ext - name < 5 || std::memcmp(ext - 5, ".test", 5) ||
+                    (std::strcmp(ext, ".js") && std::strcmp(ext, ".jsx") &&
+                     std::strcmp(ext, ".ts") && std::strcmp(ext, ".tsx"))) continue;
+                if (SDL_asprintf(&full_path, "%s/%s", path, name) < 0) {
+                    record(h, path, false, SDL_GetError()); break;
+                }
+                SDL_PathInfo item{};
+                if (!SDL_GetPathInfo(full_path, &item)) record(h, full_path, false, SDL_GetError());
+                if (item.type != SDL_PATHTYPE_FILE) {
+                    SDL_free(full_path);
+                    continue;
+                }
+                found_entry = true;
             }
             const char* entry = full_path ? full_path : path;
             h.frame = etch_frame_desc_default();
@@ -473,6 +488,8 @@ int cmd_test(int argc, char** argv) noexcept {
             }
             SDL_free(full_path);
         }
+        if (dir && paths && !found_entry && !h.failed)
+            record(h, path, false, "no *.test.js, *.test.jsx, *.test.ts, or *.test.tsx files in directory");
         SDL_free(paths);
     } else if (h.results) record(h, path ? path : "arguments", false, usage_error ? usage_error : SDL_GetError());
 

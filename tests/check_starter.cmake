@@ -15,3 +15,20 @@ string(JSON passed GET "${report}" passed)
 if(NOT passed EQUAL 1)
  message(FATAL_ERROR "Expected the starter interaction test to run: ${report}")
 endif()
+
+# A directory run must not silently skip the generated JS suite when a TSX suite exists.
+foreach(ext IN ITEMS ts tsx jsx)
+ file(WRITE "${APP}/sibling.test.${ext}"
+      "import {test} from 'inlay:test'; export {render} from './app.tsx'; test('sibling ${ext}', () => {});")
+endforeach()
+file(WRITE "${APP}/sibling.test.notes.js"
+     "import {test} from 'inlay:test'; export {render} from './app.tsx'; test('not a suite', () => { throw Error('unexpected suite'); });")
+execute_process(COMMAND "${CLI}" test "${APP}" --json RESULT_VARIABLE status OUTPUT_VARIABLE report)
+file(REMOVE "${APP}/sibling.test.ts" "${APP}/sibling.test.tsx" "${APP}/sibling.test.jsx" "${APP}/sibling.test.notes.js")
+if(NOT status STREQUAL "0")
+ message(FATAL_ERROR "Directory interaction tests failed: ${report}")
+endif()
+string(JSON passed GET "${report}" passed)
+if(NOT passed EQUAL 4)
+ message(FATAL_ERROR "Expected all four JS/JSX/TS/TSX suites in directory: ${report}")
+endif()

@@ -42,8 +42,11 @@ the last good view in place until you fix it.
 Run the interaction test through the same input and button:
 
 ```sh
-inlay-dev test my-app/app.test.js
+inlay-dev test my-app
 ```
+
+A directory run discovers top-level `*.test.js`, `*.test.jsx`, `*.test.ts`, and
+`*.test.tsx` files. Pass a file path to run just that suite.
 
 Only `check` requires Node.js on PATH and TypeScript 5.1+ installed in the
 project (or `INLAY_TYPESCRIPT` set to an installed compiler package).
