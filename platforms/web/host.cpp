@@ -24,8 +24,15 @@ void apply_theme(App& app) {
     etch_request_window_redraw(app.context, app.window);
 }
 
+void toggle_theme(InlaySurface*, EtchStr, void* data) {
+    App& app = *static_cast<App*>(data);
+    app.light = !app.light;
+    apply_theme(app);
+}
+
 bool run(App& app) {
-    if (!inlay_surface_load_bundle_file(app.surface, "/app.inlaybundle")) {
+    if (!inlay_surface_bind_action(app.surface, ETCH_STR_LIT("toggleTheme"), toggle_theme, &app) ||
+        !inlay_surface_load_bundle_file(app.surface, "/app.inlaybundle")) {
         const EtchStr error = inlay_surface_error(app.surface);
         std::fprintf(stderr, "Load bundle: %.*s\n", int(error.length), error.chars ? error.chars : "");
         return false;

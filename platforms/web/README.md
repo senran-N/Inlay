@@ -1,6 +1,6 @@
 # Browser Palette (opt-in)
 
-Build the generated Palette as a static website with the same TSX release bundle used by the native tools. The sample uses the Inlay C API, Etch WebGPU, SDL input and a supplied font. It does not provide DOM widgets or a JavaScript imitation of the app.
+Build the generated Palette as a static website with the same TSX release bundle used by the native tools. The sample uses the Inlay C API, Etch WebGPU, SDL input and a supplied font. The host supports the built-in `toggleTheme` action and reserves a 1 MiB Wasm stack for document rendering. It does not provide DOM widgets or a JavaScript imitation of the app.
 
 **Inputs:** a native `inlay-dev` executable from this checkout, Emscripten, a wasm32 Etch SDK with working WGSL and its installed notice manifest, the matching SDL3 WebGPU and HarfBuzz packages, and a font file with its matching attribution. Use absolute paths. In an Emscripten-enabled shell:
 

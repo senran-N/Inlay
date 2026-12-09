@@ -14,7 +14,7 @@ add_executable(inlay_web_host host.cpp)
 inlay_cpp(inlay_web_host)
 target_link_libraries(inlay_web_host PRIVATE Inlay::inlay)
 set_target_properties(inlay_web_host PROPERTIES OUTPUT_NAME inlay-web RUNTIME_OUTPUT_DIRECTORY "${site}" LINK_DEPENDS "${INLAY_WEB_FONT}")
-target_link_options(inlay_web_host PRIVATE -sJSPI=1 -sALLOW_MEMORY_GROWTH=1 -sMODULARIZE=1 -sEXPORT_NAME=InlayWeb
+target_link_options(inlay_web_host PRIVATE -sSTACK_SIZE=1048576 -sJSPI=1 -sALLOW_MEMORY_GROWTH=1 -sMODULARIZE=1 -sEXPORT_NAME=InlayWeb
  "-sINCOMING_MODULE_JS_API=['canvas','noInitialRun','onAbort']" "-sEXPORTED_RUNTIME_METHODS=['FS','callMain']"
  "--embed-file=${INLAY_WEB_FONT}@/inlay-sans.ttf")
 configure_file(index.html "${site}/index.html" COPYONLY)
