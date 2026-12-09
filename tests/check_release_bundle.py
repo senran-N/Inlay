@@ -39,6 +39,19 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
         assert entry == "app.tsx" and bool(flags) == bool(options)
         assert set(records) == {"app.tsx", "ResultList.tsx"}, records.keys()
 
+    platform, packaged = {
+        "win32": ("windows", "notebook/app.inlaybundle"),
+        "darwin": ("macos", "notebook.app/Contents/Resources/app.inlaybundle"),
+        "linux": ("linux", "notebook.AppDir/usr/bin/app.inlaybundle"),
+    }[sys.platform]
+    publish_dir = Path(tmp) / "dist"
+    def package(status=0):
+        return run("package", root, "--target", platform, "--out", publish_dir, status=status)
+    package()
+    published = publish_dir / packaged
+    # The single stock command must select exactly the same bytes as a transpiled release bundle.
+    assert published.read_bytes() == out.read_bytes()
+
     def write(name, value):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -69,9 +82,12 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
                                 "shared/labels.json", "art/marker.svg", "lazy/panel.ts", "lazy/color.ts"}, records.keys()
         assert records["art/marker.svg"][1] == (root/"art/marker.svg").read_bytes()
 
+    package()
+    assert published.read_bytes() == out.read_bytes()
     valid = out.read_bytes()
     app.write_text('import "./missing";\n' + original)
     assert "missing" in run("bundle", root, "-o", out, status=1) and out.read_bytes() == valid
+    assert "missing" in package(status=1) and published.read_bytes() == valid
     app.write_text(original)
     write("inlay.release.json", '["art/missing.png"]')
     assert "art/missing.png" in run("bundle", root, "-o", out, status=1) and out.read_bytes() == valid

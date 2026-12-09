@@ -32,6 +32,14 @@
 #include <cstdlib>
 #include <cstring>
 
+struct DevBundler;
+int dev_bundler_manifest(const char* config, bool package, const char* release_permissions);
+DevBundler* dev_bundler_open(const char* root, const char* entry, bool test, bool watch);
+void dev_bundler_close(DevBundler*);
+bool dev_bundler_force(DevBundler*);
+int dev_bundler_poll(DevBundler*, InlaySurface*, bool wait);
+int dev_bundler_output(DevBundler*, bool wait, EtchStr& code, EtchStr& map);
+
 namespace {
 
 constexpr size_t kPathCap = 1024u;
@@ -1318,6 +1326,7 @@ struct ProjectWatcher {
     uint64_t entry_size;
     uint64_t entry_hash;
     bool hmr_initialized;
+    DevBundler* bundler;
 
     WatchedModule* modules;
     uint32_t module_count;
@@ -1326,10 +1335,36 @@ struct ProjectWatcher {
 
 void watcher_free(ProjectWatcher* w) noexcept {
     if (!w) return;
+    dev_bundler_close(w->bundler);
+    w->bundler = nullptr;
     SDL_free(w->modules);
     w->modules = nullptr;
     w->module_count = 0u;
     w->module_cap = 0u;
+}
+
+bool select_bundler(ProjectWatcher& w, bool test, bool watch, const char* release_permissions = nullptr) {
+    char dir[kPathCap] = {};
+    copy_cstr(dir, sizeof dir, w.project_root);
+    for (;;) {
+        char manifest[kPathCap], package[kPathCap], git[kPathCap];
+        if (!join_path(dir, "inlay.json", manifest, sizeof manifest) ||
+            !join_path(dir, "package.json", package, sizeof package) ||
+            !join_path(dir, ".git", git, sizeof git))
+            return SDL_SetError("Project path is too long");
+        const bool has_config = path_exists_file(manifest), has_package = path_exists_file(package);
+        if (has_config || has_package) {
+            const int mode = has_config ? dev_bundler_manifest(manifest, has_package, release_permissions) : 1;
+            if (mode <= 0) return mode == 0;
+            w.bundler = dev_bundler_open(dir, w.entry_abs_path, test, watch);
+            return w.bundler != nullptr;
+        }
+        if (path_exists_dir(git) || path_exists_file(git)) return true;
+        char parent[kPathCap];
+        path_parent_dir(dir, parent, sizeof parent);
+        if (!std::strcmp(dir, parent)) return true;
+        copy_cstr(dir, sizeof dir, parent);
+    }
 }
 
 bool watcher_register_module(InlaySurface* s, const ProjectWatcher* w,
@@ -1630,6 +1665,22 @@ bool generate_dts_standalone(const char* project_root, uint32_t* out_bytes,
 bool poll_project_watcher(DevHost* host, bool force_reload, bool force_content_check) noexcept {
     if (!host || !host->watch_disk || !host->surface) return false;
     ProjectWatcher* w = &host->watcher;
+    if (w->bundler) {
+        if (force_reload && w->hmr_initialized && !dev_bundler_force(w->bundler)) return false;
+        const int state = dev_bundler_poll(w->bundler, host->surface, !w->hmr_initialized || force_reload);
+        w->hmr_initialized = true;
+        if (state) {
+            const auto stats = inlay_surface_stats(host->surface);
+            host->last_reload_count = stats.reloads;
+            host->last_reload_ms = stats.last_reload_ms;
+            if (state < 0) {
+                const auto err = inlay_surface_error(host->surface);
+                std::fprintf(stderr, "inlay-dev: %.*s\n", int(err.length), err.chars ? err.chars : "");
+            }
+            etch::request_redraw(host->ctx);
+        }
+        return state != 0;
+    }
 
     for (uint32_t i = 0u; i < w->module_count; ++i) {
         w->modules[i].seen_in_scan = false;
@@ -1902,10 +1953,11 @@ bool resolve_project_entry(const char* arg, bool force_demo, ProjectWatcher* out
 
     const char* root_name = path_basename(project_root);
     const char* entry_name = path_basename(entry_path);
-    if (root_name[0] && std::strcmp(root_name, ".") != 0 && std::strcmp(root_name, "/") != 0) {
-        std::snprintf(out_display, out_display_cap, "%s / %s", root_name, entry_name);
+    if (root_name[0] && std::strcmp(root_name, ".") != 0 && std::strcmp(root_name, "/") != 0 &&
+        std::strlen(root_name) + 3u + std::strlen(entry_name) < out_display_cap) {
+        SDL_snprintf(out_display, out_display_cap, "%s / %s", root_name, entry_name);
     } else {
-        copy_cstr(out_display, out_display_cap, entry_name);
+        SDL_utf8strlcpy(out_display, entry_name, out_display_cap);
     }
 
     *out_watch_disk = true;
@@ -1981,6 +2033,8 @@ uint32_t classify_bundle_file_kind(const char* fname) noexcept {
 
 struct BundleFiles {
     BundleSource* sources;
+    bool assets_only;
+    bool release;
     uint32_t count;
     uint32_t module_count;
     uint32_t cap;
@@ -2012,6 +2066,10 @@ struct BundleProject {
     ProjectWatcher path;
     BundleFiles files;
     ByteBuf packed;
+    ByteBuf compiled_records;
+    bool compiled_dirty;
+    bool compile_failed;
+    bool release;
     char entry[kRelPathCap];
     uint64_t revision;
     bool transpile;
@@ -2068,6 +2126,7 @@ bool add_bundle_file(BundleFiles& files, const char* name, uint32_t kind, const 
 
 SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirname, const char* fname) {
     auto* scan = static_cast<BundleScan*>(userdata);
+    if (scan->files->release && !*scan->prefix && !std::strcmp(fname, "inlay.json")) return SDL_ENUM_CONTINUE;
     if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
     if (!fname || !fname[0] || std::strchr(fname, '/') != nullptr || std::strchr(fname, '\\') != nullptr) {
         scan->ok = false;
@@ -2089,6 +2148,7 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
         const uint32_t kind = classify_bundle_file_kind(fname);
         if (kind == UINT32_MAX) return SDL_ENUM_CONTINUE;
         auto& files = *scan->files;
+        if (kind == inlay_bundle::RecordModule && files.assets_only) return SDL_ENUM_CONTINUE;
         scan->ok = (!scan->prefix[0] ? copy_cstr(name, sizeof(name), fname) :
                     join_path(scan->prefix, fname, name, sizeof(name))) && add_bundle_file(files, name, kind, info);
     }
@@ -2120,6 +2180,13 @@ bool bundle_u32(ByteBuf* out, uint32_t value) noexcept {
     const unsigned char bytes[] = {static_cast<unsigned char>(value), static_cast<unsigned char>(value >> 8u),
                                    static_cast<unsigned char>(value >> 16u), static_cast<unsigned char>(value >> 24u)};
     return byte_buf_append(out, reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+
+bool append_record(ByteBuf* out, uint32_t kind, const char* name, EtchStr data) noexcept {
+    const uint32_t name_len = static_cast<uint32_t>(std::strlen(name));
+    return out->len + inlay_bundle::record_bytes + name_len + data.length <= inlay_bundle::max_bundle_bytes &&
+           bundle_u32(out, name_len) && bundle_u32(out, data.length) && bundle_u32(out, kind) &&
+           byte_buf_append(out, name, name_len) && byte_buf_append(out, data.chars, data.length);
 }
 
 bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& item, bool transpile) noexcept {
@@ -2154,9 +2221,7 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
         if (error[0]) std::fprintf(stderr, "%s: %s\n", item.name, error);
     }
 
-    ok = ok && out->len + inlay_bundle::record_bytes + name_len + size_t(bytes) <= inlay_bundle::max_bundle_bytes &&
-         bundle_u32(out, name_len) && bundle_u32(out, bytes) && bundle_u32(out, item.kind) &&
-         byte_buf_append(out, item.name, name_len) && byte_buf_append(out, js ? js : raw, bytes);
+    ok = ok && append_record(out, item.kind, item.name, {js ? js : raw, bytes, false});
     SDL_free(js);
     SDL_free(raw);
     SDL_PathInfo after = {};
@@ -2164,23 +2229,29 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
 }
 
 bool pack_bundle_files(BundleProject* project, BundleFiles files) noexcept {
-    std::qsort(files.sources, files.count, sizeof(BundleSource), compare_bundle_source);
-    if (project->revision && same_bundle_files(project->files, files)) {
+    if (files.count > 1) std::qsort(files.sources, files.count, sizeof(BundleSource), compare_bundle_source);
+    if (project->revision && !project->compiled_dirty && same_bundle_files(project->files, files)) {
         SDL_free(files.sources);
         return true;
     }
 
     uint32_t entry = 0u;
-    while (entry < files.count && std::strcmp(project->entry, files.sources[entry].name) != 0) ++entry;
+    while (!files.assets_only && entry < files.count &&
+           std::strcmp(project->entry, files.sources[entry].name) != 0)
+        ++entry;
     ByteBuf packed = {};
     const char zero_digest[inlay_bundle::digest_bytes] = {};
-    bool ok = entry < files.count &&
-              files.sources[entry].kind == inlay_bundle::RecordModule &&
-              byte_buf_append(&packed, inlay_bundle::magic, 4u) &&
-              bundle_u32(&packed, inlay_bundle::version) &&
-              bundle_u32(&packed, project->transpile ? inlay_bundle::pretranspiled : 0u) &&
-              bundle_u32(&packed, files.count) && bundle_u32(&packed, entry) &&
-              byte_buf_append(&packed, zero_digest, sizeof(zero_digest));
+    const uint32_t records = files.count + (files.assets_only ? 2u : 0u);
+    bool ok =
+        records <= inlay_bundle::max_records &&
+        (files.assets_only ||
+         (entry < files.count && files.sources[entry].kind == inlay_bundle::RecordModule)) &&
+        byte_buf_append(&packed, inlay_bundle::magic, 4u) && bundle_u32(&packed, inlay_bundle::version) &&
+        bundle_u32(&packed, (project->transpile || files.assets_only) ? inlay_bundle::pretranspiled : 0u) &&
+        bundle_u32(&packed, records) && bundle_u32(&packed, entry) &&
+        byte_buf_append(&packed, zero_digest, sizeof(zero_digest));
+    if (ok && files.assets_only)
+        ok = byte_buf_append(&packed, project->compiled_records.data, project->compiled_records.len);
     for (uint32_t i = 0u; ok && i < files.count; ++i) {
         ok = append_bundle_source(&packed, project->path.project_root, files.sources[i], project->transpile);
     }
@@ -2198,20 +2269,50 @@ bool pack_bundle_files(BundleProject* project, BundleFiles files) noexcept {
     byte_buf_free(&project->packed);
     project->files = files;
     project->packed = packed;
+    project->compiled_dirty = false;
     ++project->revision;
     return true;
 }
 
-bool update_bundle(BundleProject* project) noexcept {
+bool collect_release_files(BundleProject*, BundleFiles&) noexcept;
+
+bool update_bundle(BundleProject* project, bool release_graph = false) noexcept {
     BundleFiles files = {};
-    if (!scan_bundle_dir(&files, project->path.project_root, "", 0u) || files.count == 0u) {
+    files.assets_only = project->path.bundler != nullptr;
+    files.release = project->release;
+    if (files.assets_only) {
+        EtchStr code = {}, map = {};
+        const int status = dev_bundler_output(project->path.bundler, project->revision == 0, code, map);
+        if (status != 0) project->compile_failed = status < 0;
+        if (project->compile_failed) {
+            if (status < 0) std::fprintf(stderr, "inlay-dev bundle: %s\n", SDL_GetError());
+            return false;
+        }
+        if (status == 1) {
+            ByteBuf records = {};
+            if (!append_record(&records, inlay_bundle::RecordModule, project->entry, code) ||
+                !append_record(&records, inlay_bundle::RecordSourceMap, "entry.js.map",
+                               {map.chars, map.length + 1u, false})) {
+                byte_buf_free(&records);
+                project->compile_failed = true;
+                return false;
+            }
+            byte_buf_free(&project->compiled_records);
+            project->compiled_records = records;
+            project->compiled_dirty = true;
+        }
+    }
+    if (!(release_graph ? collect_release_files(project, files) :
+                          scan_bundle_dir(&files, project->path.project_root, "", 0u)) ||
+        (!files.assets_only && files.count == 0u)) {
         SDL_free(files.sources);
         return false;
     }
     return pack_bundle_files(project, files);
 }
 
-bool init_bundle_project(BundleProject* project, const char* arg, bool transpile) noexcept {
+bool init_bundle_project(BundleProject* project, const char* arg, bool transpile, bool watch = false,
+                         const char* release_permissions = nullptr) noexcept {
     char display[kPathCap] = {};
     bool disk = false;
     if (!resolve_project_entry(arg, false, &project->path, display, sizeof(display), &disk) || !disk) return false;
@@ -2226,18 +2327,22 @@ bool init_bundle_project(BundleProject* project, const char* arg, bool transpile
         if (*entry == '/') ++entry;
     }
     project->transpile = transpile;
+    project->release = release_permissions != nullptr;
     return is_script_module_name(entry) && !str_ends_with_ci(entry, ".json") &&
-           copy_cstr(project->entry, sizeof(project->entry), entry);
+           copy_cstr(project->entry, sizeof(project->entry), entry) &&
+           select_bundler(project->path, false, watch, release_permissions);
 }
 
 void free_bundle_project(BundleProject* project) noexcept {
+    watcher_free(&project->path);
+    byte_buf_free(&project->compiled_records);
     SDL_free(project->files.sources);
     byte_buf_free(&project->packed);
 }
 
 struct ReleaseCollection {
     const char* root;
-    BundleFiles files;
+    BundleFiles& files;
 };
 
 bool release_path(const ReleaseCollection& in, const char* name, char (&path)[kPathCap], SDL_PathInfo& info) noexcept {
@@ -2255,8 +2360,8 @@ bool release_path(const ReleaseCollection& in, const char* name, char (&path)[kP
     return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_FILE;
 }
 
-bool collect_and_pack_release(BundleProject* project) noexcept {
-    ReleaseCollection in{project->path.project_root, {}};
+bool collect_release_files(BundleProject* project, BundleFiles& files) noexcept {
+    ReleaseCollection in{project->path.project_root, files};
     const InlayReleaseInputs hooks{
         &in,
         [](void* p, const char* name) {
@@ -2272,20 +2377,28 @@ bool collect_and_pack_release(BundleProject* project) noexcept {
         },
         [](void* p, const char* name) -> uint32_t {
             auto& input = *static_cast<ReleaseCollection*>(p);
+            if (!SDL_strcasecmp(name, "inlay.json") || !SDL_strcasecmp(name, "inlay.release.json")) {
+                std::fprintf(stderr, "inlay-dev: project configuration is not a release resource: %s\n", name);
+                return UINT32_MAX;
+            }
             for (uint32_t i = 0; i < input.files.count; ++i)
                 if (!std::strcmp(input.files.sources[i].name,name)) return input.files.sources[i].kind;
             const uint32_t kind = classify_bundle_file_kind(name);
+            if (input.files.assets_only && kind == inlay_bundle::RecordModule) {
+                std::fprintf(stderr, "inlay-dev: import %s from the Rolldown entry; only runtime assets belong in its release manifest\n", name);
+                return UINT32_MAX;
+            }
             char path[kPathCap]; SDL_PathInfo info{};
             return kind != UINT32_MAX && release_path(input,name,path,info) && add_bundle_file(input.files,name,kind,info) ? kind : UINT32_MAX;
         }
     };
-    if (!inlay_collect_release(project->entry, hooks)) { SDL_free(in.files.sources); return false; }
-    return pack_bundle_files(project, in.files);
+    return inlay_collect_release(files.assets_only ? nullptr : project->entry, hooks);
 }
 
-bool write_bundle(const char* entry, const char* output, bool transpile) noexcept {
+bool write_bundle(const char* entry, const char* output, bool transpile,
+                  const char* release_permissions = nullptr) noexcept {
     BundleProject project = {};
-    const bool ok = init_bundle_project(&project, entry, transpile) && collect_and_pack_release(&project) &&
+    const bool ok = init_bundle_project(&project, entry, transpile, false, release_permissions) && update_bundle(&project, true) &&
                     SDL_SaveFile(output, project.packed.data, project.packed.len);
     free_bundle_project(&project);
     if (!ok) std::fprintf(stderr, "inlay-dev: could not pack '%s' into '%s'\n", entry, output);
@@ -2420,10 +2533,13 @@ HttpSocket listen_http(const char* host, const char* port) noexcept {
 
 int serve_bundle(const char* entry, const char* host, const char* port, bool transpile) noexcept {
     BundleProject project = {};
-    if (!init_bundle_project(&project, entry, transpile)) return 1;
+    if (!init_bundle_project(&project, entry, transpile, true)) return 1;
 #if defined(_WIN32)
     WSADATA sockets = {};
-    if (WSAStartup(MAKEWORD(2, 2), &sockets) != 0) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &sockets) != 0) {
+        free_bundle_project(&project);
+        return 1;
+    }
 #endif
     const HttpSocket listener = listen_http(host, port);
     if (listener != kInvalidSocket) {
@@ -2877,6 +2993,10 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
 
     // Initial script / multi-file module load.
     if (host->watch_disk) {
+        if (!select_bundler(host->watcher, false, !host->headless)) {
+            std::fprintf(stderr, "inlay-dev: %s\n", SDL_GetError());
+            return false;
+        }
         poll_project_watcher(host, true, false);
     } else {
         (void)load_builtin_playground(host);
@@ -3205,7 +3325,8 @@ int run_host(const HostOptions& opts) noexcept {
     const double perf_freq = double(SDL_GetPerformanceFrequency());
 
     while (running) {
-        int32_t wait_ms = host.watch_disk ? static_cast<int32_t>(kWatchIntervalMs) : -1;
+        const uint64_t watch_interval = host.watcher.bundler ? 16u : kWatchIntervalMs;
+        int32_t wait_ms = host.watch_disk ? static_cast<int32_t>(watch_interval) : -1;
         const int32_t next_timer = inlay_surface_next_timer_ms(host.surface);
         if (next_timer >= 0 && (wait_ms < 0 || next_timer < wait_ms)) {
             wait_ms = next_timer;
@@ -3222,7 +3343,7 @@ int run_host(const HostOptions& opts) noexcept {
         if (!running) break;
 
         const uint64_t now_ticks = SDL_GetTicks();
-        if (host.watch_disk && (now_ticks - host.last_watch_ticks) >= kWatchIntervalMs) {
+        if (host.watch_disk && (now_ticks - host.last_watch_ticks) >= watch_interval) {
             host.last_watch_ticks = now_ticks;
             (void)poll_project_watcher(&host, false, false);
         }
@@ -3834,6 +3955,7 @@ void print_usage() noexcept {
         "  inlay-dev [dir-or-entry.tsx] [options]   Launch live native HMR desktop host\n"
         "  inlay-dev init [dir] [--force]           Scaffold a typed multi-file TSX project\n"
         "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
+        "  inlay-dev package <dir> --target windows|macos|linux --out <dist>\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
         "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
@@ -3882,12 +4004,23 @@ const char* normalize_renderer_arg(const char* name) noexcept {
 } // namespace
 
 int cmd_test(int argc, char** argv) noexcept;
+int cmd_package(int argc, char** argv) noexcept;
+
+bool dev_write_release_bundle(const char* entry, const char* output, const char* permissions) noexcept {
+    return write_bundle(entry, output, true, permissions);
+}
 
 bool dev_register_test_entry(InlaySurface* surface, const char* path) noexcept {
     ProjectWatcher watcher = {};
     char label[160] = {};
     bool disk = false;
     if (!resolve_project_entry(path, false, &watcher, label, sizeof(label), &disk) || !disk) return false;
+    if (!select_bundler(watcher, true, false)) return false;
+    if (watcher.bundler) {
+        const bool ok = dev_bundler_poll(watcher.bundler, surface, true) > 0;
+        watcher_free(&watcher);
+        return ok;
+    }
     ScanCtx scan = {&watcher, surface, "", 0u, true, false, false};
     scan_directory_recursive(&scan, watcher.entry_dir, "", 0u);
     if (!scan.complete) {
@@ -3923,6 +4056,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::strcmp(argv[1], "test") == 0) return cmd_test(argc, argv);
+        if (std::strcmp(argv[1], "package") == 0) return cmd_package(argc, argv);
         if (std::strcmp(argv[1], "bundle") == 0) return cmd_mobile_bundle(argc, argv, false);
         if (std::strcmp(argv[1], "serve") == 0) return cmd_mobile_bundle(argc, argv, true);
         if (std::strcmp(argv[1], "init") == 0) {

@@ -88,7 +88,14 @@ export async function run() {
     if (mounted) { mounted = undefined; await driver.frame(); }
     let ok = true, message = '';
     try { await fn(driver); }
-    catch (e) { ok = false; message = e?.message ?? String(e); }
+    catch (e) {
+      ok = false;
+      message = e?.message ?? String(e);
+      if (typeof Error.prepareStackTrace === 'function' && typeof e?.stack === 'string') {
+        const frame = / \(((?!inlay:|<)[^\n]+:\d+:\d+)\)\n/.exec(e.stack);
+        if (frame) message += ' (' + frame[1] + ')';
+      }
+    }
     await call('result', name, ok ? 'pass' : 'fail', message);
   }
   await call('done');

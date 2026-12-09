@@ -2150,6 +2150,7 @@ struct SurfaceStorage {
     uint32_t next_async_action;
     bool async_actions_closed;
     bool reload_error;
+    bool has_dev_source_map;
     bool runtime_error;
     ActionPolicyEntry* action_policies;
     uint32_t action_policy_count;
@@ -2676,6 +2677,7 @@ char* inlay_ui_module_normalize_cb(JSContext* ctx, const char* base_name, const 
 JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, void* opaque);
 bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err);
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr = false);
+bool inlay_ui_install_source_map(JSContext*, const char* json, size_t size);
 JSValue inlay_ui_resolve_vnode(InlaySurface* s, JSValue tree);
 inline bool inlay_ui_effects_ready_to_flush(const InlaySurface* s) noexcept {
     const auto* e = inlay_ui_ext(s);

@@ -143,7 +143,7 @@ bool inlay_collect_release(const char* entry, const Inputs& inputs) noexcept {
     bool ok = false;
     if (ctx) {
         JS_SetModuleLoaderFunc(rt, resolve, load, &in);
-        ok = load(ctx, entry, &in) && extra_roots(ctx, in);
+        ok = (!entry || load(ctx, entry, &in)) && extra_roots(ctx, in);
         if (!ok && JS_HasException(ctx)) {
             JSValue error = JS_GetException(ctx);
             const char* detail = JS_ToCString(ctx, error);

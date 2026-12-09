@@ -1609,9 +1609,8 @@ static bool seed_hmr_hooks(InlaySurface* live, InlaySurface* staged) {
 }
 
 static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename, bool is_hmr,
-                        RegisteredModuleSet* bundle,
-                        const RegisteredFontFamily* staged_bundle_fonts = nullptr,
-                        uint32_t staged_bundle_font_count = 0u) {
+                        RegisteredModuleSet* bundle, const RegisteredFontFamily* staged_bundle_fonts = nullptr,
+                        uint32_t staged_bundle_font_count = 0u, EtchStr dev_map = {}) {
     static constexpr char prefix[] = "(function(){";
     static constexpr char suffix[] =
         "\n;return {render:typeof render==='function'?render:undefined,onEvent:typeof "
@@ -1864,6 +1863,12 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     const JSValue global = JS_GetGlobalObject(st->js);
     ok = ok && !JS_HasException(st->js) && inlay_ui_install_state(st, global);
     JS_FreeValue(st->js, global);
+    if (live_ext->has_dev_source_map && !bundle && !dev_map.length) {
+        const auto* map =
+            find_registered_module(staged, "inlay:dev-map.json", sizeof("inlay:dev-map.json") - 1u);
+        if (map) dev_map = {map->source, map->length, false};
+    }
+    if (ok && dev_map.length) ok = inlay_ui_install_source_map(st->js, dev_map.chars, dev_map.length);
     if (ok) {
         if (is_module) {
             ok = eval_entry_module(st, st->source, length, filename);
@@ -2050,10 +2055,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     return true;
 }
 
-static bool load_script(InlaySurface* s, EtchStr script, const char* filename, bool is_hmr,
-                        bool pretranspiled, RegisteredModuleSet* bundle,
-                        const RegisteredFontFamily* staged_bundle_fonts = nullptr,
-                        uint32_t staged_bundle_font_count = 0u) {
+static bool load_script(InlaySurface* s, EtchStr script, const char* filename, bool is_hmr, bool pretranspiled,
+                        RegisteredModuleSet* bundle, const RegisteredFontFamily* staged_bundle_fonts = nullptr,
+                        uint32_t staged_bundle_font_count = 0u, EtchStr dev_map = {}) {
     EtchStr effective = script;
 
     if (s->state_dirty && s->js && s->loaded && !s->stats.has_error && !s->pending_state) {
@@ -2077,13 +2081,33 @@ static bool load_script(InlaySurface* s, EtchStr script, const char* filename, b
         }
     }
 
-    return load_staged(s, effective, filename, is_hmr, bundle, staged_bundle_fonts, staged_bundle_font_count);
+    return load_staged(s, effective, filename, is_hmr, bundle, staged_bundle_fonts, staged_bundle_font_count,
+                       dev_map);
 }
 
 bool inlay_ui_load_script(InlaySurface* s, EtchStr script, bool is_hmr) {
     return load_script(s, script, s->path[0] ? s->path : "<surface>", is_hmr, false, nullptr);
 }
 
+bool inlay_ui_apply_dev_bundle(InlaySurface* s, EtchStr code, EtchStr map, bool test) {
+    if (test) {
+        if (!inlay_surface_register_module(s, ETCH_STR_LIT("inlay:dev-map.json"), map)) return false;
+        auto* storage = ext(s);
+        storage->has_dev_source_map = true;
+        RegisteredModuleSet mods = {storage->modules, storage->module_count, storage->module_cap};
+        if (!inlay_ui_register_module(mods, ETCH_STR_LIT("inlay:test-entry"), code, true)) return false;
+        storage->modules = mods.modules;
+        storage->module_count = mods.count;
+        storage->module_cap = mods.cap;
+        return true;
+    }
+    const uint64_t start = SDL_GetPerformanceCounter();
+    const bool ok = load_script(s, code, "inlay:app", true, true, nullptr, nullptr, 0u, map);
+    ++s->stats.reloads;
+    s->stats.last_reload_ms = double(SDL_GetPerformanceCounter() - start) * 1000.0 / s->frequency;
+    s->stats.last_reload_total_ms = s->stats.last_reload_ms;
+    return ok;
+}
 
 static uint32_t bundle_u32(const unsigned char* bytes) noexcept {
     return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8u) |
@@ -2217,7 +2241,8 @@ static bool bundle_add_asset(BundleAssetSet& set, EtchStr name, uint32_t kind,
 }
 
 static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModuleSet& modules,
-                         BundleAssetSet& assets, EtchStr& entry, char* entry_name, bool& pretranspiled) {
+                         BundleAssetSet& assets, EtchStr& entry, char* entry_name, bool& pretranspiled,
+                         EtchStr& source_map) {
     using namespace inlay_bundle;
     if (size < header_bytes || size > max_bundle_bytes ||
         std::memcmp(bytes, magic, 4u) != 0 || bundle_u32(bytes + 4u) != version) {
@@ -2243,7 +2268,7 @@ static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModu
         const uint32_t payload_len = bundle_u32(bytes + offset + 4u);
         const uint32_t kind = bundle_u32(bytes + offset + 8u);
         offset += record_bytes;
-        if (kind > RecordFont || name_len > size - offset || payload_len > size - offset - name_len) {
+        if (kind > RecordSourceMap || name_len > size - offset || payload_len > size - offset - name_len) {
             return false;
         }
         const EtchStr name = {reinterpret_cast<const char*>(bytes + offset), name_len, false};
@@ -2270,6 +2295,12 @@ static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModu
                     return false;
                 }
             }
+        } else if (kind == RecordSourceMap) {
+            if (i == entry_index || source_map.length || !pretranspiled || payload_len < 2 ||
+                payload_len > max_source_bytes + 1u || payload[payload_len - 1u] != 0)
+                return false;
+            source_map = {reinterpret_cast<const char*>(payload), payload_len - 1u, false};
+            if (!bundle_utf8(source_map)) return false;
         } else {
             if (i == entry_index || payload_len == 0u || payload_len > max_asset_bytes) return false;
             if (!bundle_add_asset(assets, name, kind, payload, payload_len)) return false;
@@ -3039,7 +3070,9 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
     EtchStr entry = {};
     char name[inlay_bundle::max_name_bytes + 1u] = {};
     bool pretranspiled = false;
-    if (!parse_bundle(static_cast<const unsigned char*>(bytes), size_bytes, modules, assets, entry, name, pretranspiled)) {
+    EtchStr source_map = {};
+    if (!parse_bundle(static_cast<const unsigned char*>(bytes), size_bytes, modules, assets, entry, name,
+                      pretranspiled, source_map)) {
         inlay_ui_free_modules(modules);
         inlay_ui_free_bundle_assets(s->etch, assets);
         inlay_ui_record_reload_error(s, "Invalid Inlay bundle");
@@ -3084,8 +3117,8 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
 
     const uint64_t start = SDL_GetPerformanceCounter();
     const bool reloading = s->loaded;
-    const bool ok = load_script(s, entry, name, reloading, pretranspiled, &modules,
-                                staged_fonts, staged_font_count);
+    const bool ok = load_script(s, entry, source_map.length ? "inlay:app" : name, reloading, pretranspiled,
+                                &modules, staged_fonts, staged_font_count, source_map);
     inlay_ui_free_modules(modules);
     if (ok) {
         inlay_ui_free_bundle_assets(s->etch, e->bundle_assets);

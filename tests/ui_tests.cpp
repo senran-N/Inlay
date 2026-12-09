@@ -10753,6 +10753,38 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
     return ok;
 }
 
+bool inlay_ui_apply_dev_bundle(InlaySurface*, EtchStr, EtchStr, bool);
+static bool mapped_reload(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    auto* s = inlay_surface_create(ctx, &desc);
+    if (!s) return false;
+    constexpr auto good = ETCH_STR_LIT("export function render(){return h('text',{text:'live'});}");
+    constexpr auto bad = ETCH_STR_LIT("export {};\nthrow new Error('failed candidate');");
+    constexpr auto map = ETCH_STR_LIT(
+        R"({"version":3,"file":"inlay:app","sourceRoot":"src","sources":["demo.tsx"],"names":[],"mappings":"AAyCO;AADN"})");
+    bool ok = check(inlay_ui_apply_dev_bundle(s, good, map, false), "mapped app mounts");
+    ok &= check(!inlay_ui_apply_dev_bundle(s, bad, map, false) &&
+                    std::strstr(inlay_surface_error(s).chars, "src/demo.tsx:41:2") != nullptr,
+                "QuickJS stack uses signed VLQ source line and column");
+    uint32_t count = 0;
+    const auto* nodes = inlay_surface_nodes(s, &count);
+    ok &=
+        check(nodes && count == 1 && nodes[0].text.length == 4 && !std::memcmp(nodes[0].text.chars, "live", 4),
+              "failed mapped candidate preserves the active tree");
+    constexpr auto truncated =
+        ETCH_STR_LIT(R"({"version":3,"file":"inlay:app","sources":["demo"],"mappings":"g"})");
+    constexpr auto wrong_source =
+        ETCH_STR_LIT(R"({"version":3,"file":"inlay:app","sources":["demo"],"mappings":"ACAA"})");
+    const EtchStr invalid_maps[] = {truncated, wrong_source};
+    for (auto invalid : invalid_maps) {
+        ok &= check(!inlay_ui_apply_dev_bundle(s, good, invalid, false) &&
+                        std::strstr(inlay_surface_error(s).chars, "Invalid Source Map v3") != nullptr,
+                    "malformed map rejected");
+    }
+    ok &= check(inlay_ui_apply_dev_bundle(s, good, map, false), "mapped app recovers after bad map");
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -10768,6 +10800,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     bool ok = reactive_controls(context, functional_desc);
+    ok &= mapped_reload(context, functional_desc);
     ok &= test_mobile_bundle(context, functional_desc);
     ok &= test_mobile_declarative_ui(context, functional_desc);
     ok &= test_image_loader_trim(context);

@@ -22,7 +22,8 @@ inline constexpr size_t record_bytes = 12u;
 enum RecordKind : uint32_t {
     RecordModule = 0u,
     RecordImage = 1u,
-    RecordFont = 2u
+    RecordFont = 2u,
+    RecordSourceMap = 3u
 };
 
 struct Sha256Ctx {

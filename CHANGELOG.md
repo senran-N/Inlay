@@ -18,6 +18,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Package a desktop TSX project and its assets as a standalone Windows application, macOS app bundle, or Linux AppDir with `inlay-dev package` on the target platform.
+
+- Build TSX applications with project-local Rolldown and npm packages. Runtime errors and console stacks identify the original source file, line, and column.
 - Run interactive TSX application tests on a headless GPU with `inlay-dev test`. The `inlay:test` module drives input and queries accessibility nodes. Use `--trace --json` for frame and memory measurements.
 
 

@@ -156,6 +156,18 @@ int main() {
 - **Full Native Workbench Example**: [examples/cromma_workbench_demo.cpp](../examples/cromma_workbench_demo.cpp)
 - **Public C99 ABI Reference**: [include/inlay/inlay_c.h](../include/inlay/inlay_c.h)
 
+## Package a desktop app
+
+Run the native SDK on the target platform. For a generated Palette on Windows:
+
+```sh
+inlay-dev package ./Palette --target windows --out ./dist
+```
+
+Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This command uses the same release payload as `bundle --transpile` and stages a standalone runner, its libraries and notices. It never requires a second call to replace the payload. If packaging fails, the last complete managed package remains intact. This produces a portable directory, not a system installer or signed distribution.
+
+The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. For that mode, list only host-loaded images and fonts in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
+
 ## Mobile portals and app bundles
 
 Build Inlay with a target SDL3 and Etch package or sibling Etch source. CMake enables the native portal for the target mobile platform and defaults the tests, examples, and tools to off when cross-compiling. Use a desktop build of `inlay-dev` to package and serve the app.
