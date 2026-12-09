@@ -7,48 +7,21 @@
 
 ---
 
-## 60-Second TSX App (`inlay-dev`)
-
-Scaffold and run a native desktop app with **zero Node.js, zero bundler, and zero Electron**:
+## Your first TSX app
 
 ```sh
 inlay-dev init my-app
 inlay-dev my-app
 ```
 
-```tsx
-export function render() {
-  const [tab, setTab] = useState<string>('overview');
-  const [count, setCount] = useState<number>(0);
+The starter is a searchable color notebook: [app.tsx](examples/palette/app.tsx)
+owns the search and [ResultList.tsx](examples/palette/ResultList.tsx) draws
+the matches. Run `inlay-dev test my-app/app.test.js` to exercise its input
+and Clear button. None of these commands needs Node.js.
 
-  return (
-    <Col cls="w-full h-full bg-canvas p-6 gap-4">
-      <Row cls="w-full items-center justify-between">
-        <Tabs value={tab} onChange={setTab} variant="pill">
-          <Tab value="overview"><Icon name="layout-grid" size={14} /><Text>Overview</Text></Tab>
-          <Tab value="docs"><Icon name="file-text" size={14} /><Text>Docs</Text></Tab>
-        </Tabs>
-        <Button variant="primary" icon="zap" onClick={() => setCount(c => c + 1)}>
-          Clicked {count}
-        </Button>
-      </Row>
-
-      {tab === 'overview' ? (
-        <Card cls="w-full p-5 gap-3">
-          <Text cls="text-base font-semibold">Zero Idle JS Ticks</Text>
-          <Text cls="text-sm text-secondary">
-            Hover, springs, <Kbd>⌘K</Kbd> focus rings, and GPU <code>&lt;Canvas&gt;</code> vectors run natively in C++ between state updates.
-          </Text>
-        </Card>
-      ) : (
-        <Doc cls="w-full flex-1" markdown={'# Native Markdown & Math\n\nInline Euler identity: $e^{i\\pi} + 1 = 0$.'} />
-      )}
-    </Col>
-  );
-}
-```
-
-See [**docs/QUICKSTART.md**](docs/QUICKSTART.md) for embedding `InlaySurface` and streaming `InlayDoc` directly inside a C99 or C++20 host.
+The [quickstart](docs/QUICKSTART.md) walks through a deliberate TypeScript
+error and a live edit without restarting the app. For a larger interface see
+the [workbench example](examples/workbench/README.md).
 
 ---
 

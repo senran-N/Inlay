@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- `inlay-dev init` now creates a filterable color notebook with two application files and a runnable interaction test. The former multi-panel starter lives in `examples/workbench`.
+
 - Add read-only `inlay-dev check` for real TypeScript diagnostics on the source TSX. Static host declarations power `types`, preview and checking without booting a graphics context for tooling; JSON types come from the imported file.
 
 - Consolidate builtin tag aliases, JSX globals and plain factories in a private compile-time catalogue. Choice controls now use its direct native parse/draw registrations; their public names, behavior and ABI are unchanged.

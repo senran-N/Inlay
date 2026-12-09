@@ -52,6 +52,19 @@ try {
         assert.ok(!fs.existsSync(path.join(root, "src/.inlay")));
         fs.writeFileSync(dts, "not valid TypeScript: stale generated file.");
         check(root, 0, /OK \(TypeScript/);
+        const generated = path.join(root, "new palette");
+        assert.equal(run(["init", generated]).status, 0);
+        check(generated, 0, /OK \(TypeScript/);
+        const file = path.join(generated, "app.tsx");
+        const source = fs.readFileSync(file, "utf8");
+        const i = source.indexOf('variant="ghost"');
+        assert.ok(i >= 0);
+        const lines = source.slice(0, i).split("\n");
+        const location = "app.tsx:" + lines.length + ":" + (lines.at(-1).length + 1);
+        fs.writeFileSync(file, source.replace('variant="ghost"', 'variant="ghostly"'));
+        check(generated, 1, new RegExp(location.replace(".", "\\.") + ": error TS(?:2322|2820):.*ghostly"));
+        fs.writeFileSync(file, source.replace('variant="ghost"', 'variant="primary"'));
+        check(generated, 0, /OK \(TypeScript/);
         console.log("Valid → wrong Button variant → wrong/missing JSON → fixed; check left all app files untouched.");
     }
 } finally {

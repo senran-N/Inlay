@@ -8,111 +8,50 @@ You can use **Inlay** in two ways:
 
 ## Path A: Build a Multi-File TSX Desktop App (`inlay-dev`)
 
-### 1. Scaffold & Launch
+### 1. Make a color notebook
 
 ```sh
-./build/inlay-dev init my-app
-./build/inlay-dev my-app
+inlay-dev init my-app
+inlay-dev my-app
 ```
 
-`inlay-dev init` creates `app.tsx`, `components/MetricCard.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts` so VS Code / Cursor / Zed give full TypeScript autocomplete out of the box — with **no `npm install` or `node_modules`**.
+Type `mOsS` in the search box: only Moss remains. Try its hex code instead,
+or type something that doesn't match. Clear restores all four colors.
 
-### Check an edit without opening the app
+Open `my-app/app.tsx` for the controlled input and its query state.
+`ResultList.tsx` contains the palette and draws the matches; those are the
+only two application source files. `app.test.js` is a separate interaction test,
+not an import of the running app.
 
-Run `inlay-dev check my-app` from a terminal. It checks the files selected by the app's
-`tsconfig.json`, including imported components, without opening a window, running TSX,
-or writing generated files. A typo such as `<Button variant="ghostly" />` reports the
-component's own `file:line:column`. Change it to `"ghost"`, check again, and save in a
-running preview to exercise HMR. A type check and a reload verify different things:
-the checker checks types, not the resulting layout or state preservation.
+### 2. Change a prop, see the error, then keep editing
 
-Only `check` requires Node.js on PATH and a TypeScript compiler (5.1 or newer).
-Use the project's installed `typescript` package, or set `INLAY_TYPESCRIPT` to the
-absolute path of an installed TypeScript package. The CLI never downloads a compiler.
-`inlay-dev types my-app` refreshes the same host declarations on disk for editors.
-For existing configs, use `"lib": ["ES2022"]` instead of DOM types for this native host
-and `"resolveJsonModule": true` for JSON imports. New projects get these settings at init.
+Leave the preview filtered to Moss. In `app.tsx`, change the Clear button's
+`variant="ghost"` to `variant="ghostly"`. In a second terminal run:
 
-### 2. Edit `my-app/app.tsx` Live
-
-Save changes in your editor while `inlay-dev` is running; the staged HMR VM reloads in place while preserving your `useState` values:
-
-```tsx
-interface Task {
-  id: string;
-  title: string;
-  done: boolean;
-}
-
-export function render() {
-  const [query, setQuery] = useState<string>('');
-  const [tasks, setTasks] = useState<Task[]>([
-    { id: '1', title: 'Try pressing F12 for the Node Inspector', done: false },
-    { id: '2', title: 'Press Ctrl+Shift+L to switch Light / Dark', done: true },
-  ]);
-
-  const trend: [number, number][] = [[0, 42], [40, 28], [80, 34], [120, 16], [160, 10]];
-
-  return (
-    <Col cls="w-full h-full bg-canvas p-6 gap-4">
-      {/* Focus-within command bar */}
-      <InputGroup cls="w-full h-9 px-3 gap-2 items-center rounded-md bg-surface border border-subtle focus-within:border-accent">
-        <Icon name="search" size={14} cls="text-muted" />
-        <Input
-          variant="bare"
-          cls="flex-1"
-          value={query}
-          onChange={setQuery}
-          placeholder="Add a task and press Enter..."
-          onSubmit={() => {
-            if (!query.trim()) return;
-            setTasks(prev => [{ id: String(Date.now()), title: query.trim(), done: false }, ...prev]);
-            setQuery('');
-          }}
-        />
-        <Kbd>↵</Kbd>
-      </InputGroup>
-
-      {/* GPU 2D Vector Sparkline (0 idle JS ticks) */}
-      <Card cls="w-full p-4 flex-row items-center justify-between">
-        <Col cls="gap-1">
-          <Text cls="text-xs text-muted">GPU Frame Time</Text>
-          <Text cls="text-lg font-semibold">0.21 ms</Text>
-        </Col>
-        <Canvas width={160} height={48} viewBox="0 0 160 48">
-          <CanvasArea points={trend} baselineY={46} topColor="#6366f155" bottomColor="#6366f100" />
-          <CanvasPolyline points={trend} color="var(--etch-accent)" thickness={2} />
-        </Canvas>
-      </Card>
-
-      {/* Animated FLIP task list with zero-JS group-hover actions */}
-      <Col cls="w-full gap-2 animate-children">
-        {tasks.map(t => (
-          <Row
-            key={t.id}
-            group
-            cls="w-full px-3.5 py-2.5 rounded-md bg-surface border border-line items-center justify-between"
-          >
-            <Checkbox
-              checked={t.done}
-              label={t.title}
-              onChange={(checked: boolean) =>
-                setTasks(prev => prev.map(x => (x.id === t.id ? { ...x, done: checked } : x)))
-              }
-            />
-            <Button
-              variant="ghost"
-              icon="trash"
-              cls="w-7 h-7 p-0 opacity-0 group-hover:opacity-100 text-muted hover:text-primary"
-              onClick={() => setTasks(prev => prev.filter(x => x.id !== t.id))}
-            />
-          </Row>
-        ))}
-      </Col>
-    </Col>
-  );
-}
+```sh
+inlay-dev check my-app
 ```
+
+The checker points to the prop in `app.tsx`. Replace `"ghostly"` with
+`"primary"` and save. Check again: it should pass. The preview shows the
+changed button while the query still reads `mOsS`; Clear should still
+restore Apricot. The checker doesn't control the preview: a semantically
+invalid prop can still reload. A malformed TSX tree, by contrast, leaves
+the last good view in place until you fix it.
+
+Run the interaction test through the same input and button:
+
+```sh
+inlay-dev test my-app/app.test.js
+```
+
+Only `check` requires Node.js on PATH and TypeScript 5.1+ installed in the
+project (or `INLAY_TYPESCRIPT` set to an installed compiler package).
+It doesn't write files or run your app. Init, preview, and the interaction test
+don't need Node. `inlay-dev types my-app` refreshes the editor declarations.
+
+Want a larger project? Open the [workbench](../examples/workbench/README.md)
+for tabs, a table, a document and an editor without adding them to your app.
 
 ### Handy `inlay-dev` Shortcuts & Flags
 - **`F12`**: Toggle the live Declarative Node Inspector (`Ctrl+Shift+C` to pick an element on screen).

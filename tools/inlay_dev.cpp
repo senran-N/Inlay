@@ -20,6 +20,7 @@
 #include "../src/inlay_bundle_format.h"
 #include "../src/inlay_dts.h"
 #include "inlay_check_program.h"
+#include "inlay_starter.h"
 #include <inlay/inlay.h>
 #include <SDL3/SDL.h>
 
@@ -177,8 +178,8 @@ const char* path_basename(const char* path) noexcept {
 
 // Formats path for inlay_surface_enable_hmr():
 // On Windows, backslash paths keep QuickJS base_name free of '/' so relative
-// imports from the entry script ('./components/MetricCard') resolve directly
-// to project-relative registered module names ('components/MetricCard.tsx').
+// imports from the entry script ('./ResultList') resolve directly
+// to project-relative registered module names ('ResultList.tsx').
 bool format_hmr_path(const char* src, char* out, size_t cap) noexcept {
     if (!copy_cstr(out, cap, src)) return false;
 #if defined(_WIN32)
@@ -682,298 +683,6 @@ R"JSON({
   "include": ["**/*.ts", "**/*.tsx", ".inlay/inlay-env.d.ts"]
 }
 )JSON";
-
-static constexpr char kMetricCardTsx[] =
-R"TSX(export interface MetricCardProps {
-  label: string;
-  value: string;
-  hint?: string;
-  accent?: boolean;
-}
-
-export const MetricCard = memo((props: MetricCardProps) => (
-  <Col cls="flex-1 min-w-0 bg-elevated border border-subtle rounded-md p-3 gap-1">
-    <Text cls="text-2xs font-mono text-muted tracking-wide">{props.label}</Text>
-    <Text cls={props.accent ? 'text-xl font-semibold tabular-nums text-accent' : 'text-xl font-semibold tabular-nums text-primary'}>
-      {props.value}
-    </Text>
-    {props.hint ? <Text cls="text-xs text-muted truncate">{props.hint}</Text> : null}
-  </Col>
-));
-)TSX";
-
-static constexpr char kStarterAppTsx[] =
-R"TSX(import { MetricCard } from './components/MetricCard';
-
-interface TaskItem {
-  id: string;
-  title: string;
-  owner: string;
-  latency: string;
-  status: string;
-}
-
-const INITIAL_TASKS: TaskItem[] = [
-  { id: 'INL-104', title: 'Transactional HMR staging for multi-file TSX', owner: 'core-ui',   latency: '0.42 ms', status: 'Ready' },
-  { id: 'INL-108', title: 'Single-pass stem-darkened R8 glyph atlas',    owner: 'etch-gpu',  latency: '0.68 ms', status: 'Ready' },
-  { id: 'INL-112', title: 'Zero-Node TypeScript erasure + ESM loader',   owner: 'runtime',   latency: '0.31 ms', status: 'Ready' },
-  { id: 'INL-119', title: 'Declarative F12 node inspector overlay',      owner: 'devtools',  latency: '0.19 ms', status: 'In Review' },
-  { id: 'INL-124', title: 'Disk-backed localStorage JSON persistence',   owner: 'host-cli',  latency: '0.12 ms', status: 'Ready' },
-  { id: 'INL-129', title: 'Native GFM Markdown & code editor bridges',   owner: 'documents', latency: '0.54 ms', status: 'Queued' },
-  { id: 'INL-133', title: 'Keyed memo() native POD subtree splicing',    owner: 'reconcile', latency: '0.16 ms', status: 'Ready' },
-  { id: 'INL-137', title: 'Unfocused editor file-watcher wakeups',       owner: 'host-cli',  latency: '0.09 ms', status: 'Ready' },
-  { id: 'INL-141', title: 'Auto-synced .inlay/inlay-env.d.ts export',    owner: 'tooling',   latency: '0.22 ms', status: 'Ready' },
-  { id: 'INL-146', title: 'Dual-backend D3D12 & Vulkan visual parity',   owner: 'etch-gpu',  latency: '0.74 ms', status: 'In Review' }
-];
-
-const COLUMNS = [
-  { key: 'id',      title: 'ID',      width: 82 },
-  { key: 'title',   title: 'Work Item', minWidth: 200 },
-  { key: 'owner',   title: 'Area',    width: 96 },
-  { key: 'latency', title: 'Budget',  width: 84, numeric: true },
-  { key: 'status',  title: 'Status',  width: 88, align: 'right' as const }
-];
-
-const OVERVIEW_DOC = [
-  '## Quick Workflow',
-  '',
-  'Edit `app.tsx` or `components/MetricCard.tsx` and save. **`inlay-dev`** reloads changed modules transactionally while preserving live state.',
-  '',
-  '> [!NOTE]',
-  '> Press **F12** to toggle the Declarative Node Inspector, **Ctrl+Shift+C** to pick nodes, and **Ctrl+Shift+L** to switch themes.',
-  '',
-  '| Shortcut | Action |',
-  '| --- | --- |',
-  '| `F12` | Toggle Inspector overlay |',
-  '| `Ctrl+Shift+C` | Pick hovered node |',
-  '| `Ctrl+Shift+L` | Switch Dark / Light |',
-  '| `Ctrl+R` / `F5` | Force reload project |',
-  '| `F11` | Toggle 32 px dev bar |'
-].join('\n');
-
-const STATUS_ORDER = ['Queued', 'In Review', 'Ready'];
-
-function readStoredTab(): number {
-  const raw = localStorage.getItem('inlay.starter.tab');
-  const n = raw ? Number(raw) : 0;
-  return n >= 0 && n <= 2 ? n : 0;
-}
-
-export function render() {
-  const [tab, setTab] = useState<number>(readStoredTab);
-  const [query, setQuery] = useState<string>(() => localStorage.getItem('inlay.starter.filter') || '');
-  const [tasks, setTasks] = useState<TaskItem[]>(INITIAL_TASKS);
-  const [selectedRow, setSelectedRow] = useState<number>(0);
-  const [note, setNote] = useState<string>(() => localStorage.getItem('inlay.starter.note') || 'Verify Light & Dark parity before release.');
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return tasks;
-    return tasks.filter(
-      (t: TaskItem) =>
-        t.id.toLowerCase().includes(q) ||
-        t.title.toLowerCase().includes(q) ||
-        t.owner.toLowerCase().includes(q) ||
-        t.status.toLowerCase().includes(q)
-    );
-  }, [tasks, query]);
-
-  const readyCount = useMemo(
-    () => tasks.filter((t: TaskItem) => t.status === 'Ready').length,
-    [tasks]
-  );
-
-  const onTabChange = (next: number) => {
-    setTab(next);
-    localStorage.setItem('inlay.starter.tab', String(next));
-  };
-
-  const onFilterChange = (val: string) => {
-    setQuery(val);
-    setSelectedRow(0);
-    localStorage.setItem('inlay.starter.filter', val);
-  };
-
-  const onNoteChange = (val: string) => {
-    setNote(val);
-    localStorage.setItem('inlay.starter.note', val);
-  };
-
-  const addTask = () => {
-    const nextNum = 130 + tasks.length;
-    const item: TaskItem = {
-      id: 'INL-' + String(nextNum),
-      title: 'Prototype view #' + String(tasks.length + 1),
-      owner: 'app',
-      latency: '0.25 ms',
-      status: 'Queued'
-    };
-    setTasks((prev: TaskItem[]) => [item, ...prev]);
-    setSelectedRow(0);
-  };
-
-  const cycleStatus = () => {
-    const target = filtered[selectedRow];
-    if (!target) return;
-    const idx = STATUS_ORDER.indexOf(target.status);
-    const nextStatus = STATUS_ORDER[(idx + 1) % STATUS_ORDER.length];
-    setTasks((prev: TaskItem[]) =>
-      prev.map((t: TaskItem) => (t.id === target.id ? { ...t, status: nextStatus } : t))
-    );
-  };
-
-  const selected = filtered[selectedRow] || null;
-
-  return (
-    <Col cls="w-full h-full bg-canvas">
-      <Row cls="w-full h-12 px-5 items-center justify-between bg-surface border-b border-line">
-        <Row cls="items-center gap-3">
-          <Text cls="text-sm font-semibold text-primary">Inlay Workspace</Text>
-          <Text cls="text-xs font-mono text-muted">app.tsx · native tsx</Text>
-        </Row>
-        <Tabs
-          id="workspace-tabs"
-          items={['Overview', 'Host Doc', 'Editor']}
-          active={tab}
-          fontSize={12}
-          onChange={onTabChange}
-        />
-      </Row>
-
-      {tab === 0 ? (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-4 overflow-hidden">
-          <Row cls="w-full gap-3">
-            <MetricCard label="RENDER ENGINE" value="Etch GPU" hint="Single-pass SDF + R8 atlas" />
-            <MetricCard label="HMR LATENCY" value="< 2 ms" hint="Transactional QuickJS-NG" accent />
-            <MetricCard label="IDLE JS TICKS" value="0 / s" hint="Cached native POD node tree" />
-            <MetricCard
-              label="WORK ITEMS"
-              value={String(filtered.length) + ' / ' + String(tasks.length)}
-              hint={String(readyCount) + ' verified ready'}
-            />
-          </Row>
-
-          <Row cls="w-full flex-1 min-h-0 gap-4">
-            <Col cls="flex-1 min-w-0 h-full bg-surface border border-subtle rounded-lg overflow-hidden">
-              <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-                <Row cls="items-center gap-2">
-                  <Text cls="text-xs font-semibold text-primary">Work Queue</Text>
-                  <Text cls="text-2xs font-mono tabular-nums text-muted">
-                    {String(filtered.length) + ' rows'}
-                  </Text>
-                </Row>
-                <Row cls="items-center gap-2">
-                  <Input
-                    id="task-filter"
-                    value={query}
-                    placeholder="Filter tasks..."
-                    width={210}
-                    height={28}
-                    fontSize={12}
-                    onChange={onFilterChange}
-                  />
-                  <Button
-                    id="add-task-btn"
-                    variant="primary"
-                    cls="h-7 px-3 rounded-md text-xs"
-                    onClick={addTask}
-                  >
-                    + New Item
-                  </Button>
-                </Row>
-              </Row>
-
-              <Col cls="w-full flex-1 min-h-0 p-3">
-                <Table
-                  id="tasks-table"
-                  cls="w-full h-full"
-                  columns={COLUMNS}
-                  rows={filtered}
-                  headerHeight={32}
-                  rowHeight={32}
-                  cellPaddingX={12}
-                  fontSize={12.5}
-                  selectedRow={selectedRow}
-                  onRowClick={(e: { row: number }) => setSelectedRow(e.row)}
-                />
-              </Col>
-
-              <Row cls="w-full px-4 py-2 items-center justify-between border-t border-line bg-elevated">
-                <Text cls="text-xs font-mono text-muted truncate">
-                  {selected
-                    ? selected.id + ' · ' + selected.title + ' [' + selected.status + ']'
-                    : 'No matching items'}
-                </Text>
-                <Button
-                  id="cycle-status-btn"
-                  variant="default"
-                  cls="h-6 px-2.5 rounded-sm text-xs"
-                  onClick={cycleStatus}
-                >
-                  Advance Status
-                </Button>
-              </Row>
-            </Col>
-
-            <Col cls="w-[388px] shrink-0 h-full bg-surface border border-subtle rounded-lg overflow-hidden">
-              <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-                <Text cls="text-xs font-semibold text-primary">Developer Guide</Text>
-                <Text cls="text-2xs font-mono text-muted">inlay_doc · GFM</Text>
-              </Row>
-              <Col cls="w-full flex-1 min-h-0 px-4 py-3 scroll-y">
-                <Doc id="starter-doc" autoHeight fontSize={13} markdown={OVERVIEW_DOC} />
-              </Col>
-              <Row cls="w-full px-4 py-2.5 gap-2 items-center border-t border-line bg-elevated">
-                <Text cls="text-2xs font-mono text-muted shrink-0">NOTE</Text>
-                <Input
-                  id="persisted-note"
-                  value={note}
-                  placeholder="Saved in .inlay/storage.json"
-                  cls="flex-1"
-                  height={26}
-                  fontSize={12}
-                  onChange={onNoteChange}
-                />
-              </Row>
-            </Col>
-          </Row>
-        </Col>
-      ) : tab === 1 ? (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-3">
-          <Col cls="w-full flex-1 min-h-0 bg-surface border border-subtle rounded-lg overflow-hidden">
-            <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-              <Text cls="text-xs font-semibold text-primary">Host-Bound Document</Text>
-              <Text cls="text-2xs font-mono text-muted">{'<Doc document="doc" />'}</Text>
-            </Row>
-            <Col cls="w-full flex-1 min-h-0 p-4">
-              <Doc id="host-doc-view" document="doc" cls="w-full h-full" fontSize={14} />
-            </Col>
-          </Col>
-        </Col>
-      ) : (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-3">
-          <Col cls="w-full flex-1 min-h-0 bg-surface border border-subtle rounded-lg overflow-hidden">
-            <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-              <Text cls="text-xs font-semibold text-primary">Native Code Editor</Text>
-              <Text cls="text-2xs font-mono text-muted">{'<CodeEditor buffer="editor" />'}</Text>
-            </Row>
-            <Col cls="w-full flex-1 min-h-0 p-3">
-              <CodeEditor
-                id="host-code-editor"
-                buffer="editor"
-                language="typescript"
-                cls="w-full h-full"
-                fontSize={13}
-                lineNumbers
-              />
-            </Col>
-          </Col>
-        </Col>
-      )}
-    </Col>
-  );
-}
-)TSX";
 
 static constexpr char kBuiltinPlaygroundTsx[] =
 R"TSX(interface IssueRow {
@@ -2016,40 +1725,32 @@ int cmd_init(const char* dir_arg, bool force) noexcept {
         return 1;
     }
 
-    char comp_dir[kPathCap] = {};
-    char inlay_dir[kPathCap] = {};
-    char app_path[kPathCap] = {};
-    char card_path[kPathCap] = {};
-    char tsconfig_path[kPathCap] = {};
-    if (!join_path(root, "components", comp_dir, sizeof(comp_dir)) ||
-        !join_path(root, ".inlay", inlay_dir, sizeof(inlay_dir)) ||
-        !join_path(root, "app.tsx", app_path, sizeof(app_path)) ||
-        !join_path(comp_dir, "MetricCard.tsx", card_path, sizeof(card_path)) ||
-        !join_path(root, "tsconfig.json", tsconfig_path, sizeof(tsconfig_path))) {
-        std::fprintf(stderr, "inlay-dev init: path exceeds buffer limit\n");
+    char app_path[kPathCap], tsconfig_path[kPathCap], test_path[kPathCap];
+    if (!join_path(root, "app.tsx", app_path, sizeof(app_path)) ||
+        !join_path(root, "tsconfig.json", tsconfig_path, sizeof(tsconfig_path)) ||
+        !join_path(root, "app.test.js", test_path, sizeof(test_path)) || !SDL_CreateDirectory(root)) {
+        std::fprintf(stderr, "inlay-dev init: cannot create project in '%s'\n", root);
         return 1;
     }
 
-    if (!SDL_CreateDirectory(root) || !SDL_CreateDirectory(comp_dir) || !SDL_CreateDirectory(inlay_dir)) {
-        std::fprintf(stderr, "inlay-dev init: failed to create project directories under '%s': %s\n",
-                     root, SDL_GetError());
-        return 1;
-    }
-
-    const bool app_exists = path_exists_file(app_path);
-    bool skipped_app = false;
-    if (app_exists && !force) {
-        skipped_app = true;
-        std::printf("inlay-dev init: '%s' already exists; refusing to overwrite without --force (refreshing .inlay/inlay-env.d.ts)\n",
-                    app_path);
-    } else {
-        if (!SDL_SaveFile(card_path, kMetricCardTsx, sizeof(kMetricCardTsx) - 1u)) {
-            std::fprintf(stderr, "inlay-dev init: failed to write '%s': %s\n", card_path, SDL_GetError());
-            return 1;
+    const bool skipped_app = path_exists_file(app_path) && !force;
+    if (!skipped_app) {
+        // Check all destinations before writing any source in an existing directory.
+        for (const auto& asset : starter_sources) {
+            char path[kPathCap];
+            if (!join_path(root, asset.file, path, sizeof(path))) return 1;
+            if (!force && path_exists_file(path)) {
+                std::fprintf(stderr, "inlay-dev init: '%s' exists. Use a new directory or --force.\n", path);
+                return 1;
+            }
         }
-        if (!SDL_SaveFile(app_path, kStarterAppTsx, sizeof(kStarterAppTsx) - 1u)) {
-            std::fprintf(stderr, "inlay-dev init: failed to write '%s': %s\n", app_path, SDL_GetError());
-            return 1;
+        for (const auto& asset : starter_sources) {
+            char path[kPathCap];
+            if (!join_path(root, asset.file, path, sizeof(path)) ||
+                !save_file_if_changed(path, asset.source, std::strlen(asset.source))) {
+                std::fprintf(stderr, "inlay-dev init: could not write '%s' in '%s'\n", asset.file, root);
+                return 1;
+            }
         }
     }
 
@@ -2071,11 +1772,9 @@ int cmd_init(const char* dir_arg, bool force) noexcept {
         std::printf("  refreshed %s (%u bytes)\n", dts_path, dts_bytes);
     } else {
         std::printf("Initialized Inlay TSX project in %s\n", root);
-        std::printf("  created %s\n", card_path);
-        std::printf("  created %s\n", app_path);
-        std::printf("  created %s\n", tsconfig_path);
-        std::printf("  created %s (%u bytes)\n", dts_path, dts_bytes);
-        std::printf("\nNext:\n  inlay-dev %s\n", root);
+        std::printf("  app.tsx owns the search. ResultList.tsx draws the matching colors.\n");
+        std::printf("  Preview: inlay-dev \"%s\"\n  Test:    inlay-dev test \"%s\"\n", root, test_path);
+        std::printf("  Check:   inlay-dev check \"%s\" (requires Node.js and TypeScript)\n", root);
     }
     return 0;
 }
@@ -3571,20 +3270,20 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     ok &= test_check(cmd_init(dir, true) == 0, "init --force succeeds");
 
     char app_path[kPathCap] = {};
-    char card_path[kPathCap] = {};
+    char list_path[kPathCap] = {};
     char dts_path[kPathCap] = {};
     char tsconfig_path[kPathCap] = {};
     char out_png[kPathCap] = {};
     ok &= join_path(dir, "app.tsx", app_path, sizeof(app_path));
-    ok &= join_path(dir, "components/MetricCard.tsx", card_path, sizeof(card_path));
+    ok &= join_path(dir, "ResultList.tsx", list_path, sizeof(list_path));
     ok &= join_path(dir, ".inlay/inlay-env.d.ts", dts_path, sizeof(dts_path));
     ok &= join_path(dir, "tsconfig.json", tsconfig_path, sizeof(tsconfig_path));
     ok &= join_path(dir, "headless_initial.png", out_png, sizeof(out_png));
 
-    ok &= test_check(path_exists_file(app_path) && file_contains(app_path, "MetricCard"),
-                     "app.tsx exists and imports MetricCard");
-    ok &= test_check(path_exists_file(card_path) && file_contains(card_path, "MetricCardProps"),
-                     "components/MetricCard.tsx exists with MetricCardProps");
+    ok &= test_check(path_exists_file(app_path) && file_contains(app_path, "ResultList"),
+                     "app.tsx exists and imports ResultList");
+    ok &= test_check(path_exists_file(list_path) && file_contains(list_path, "ResultList"),
+                     "ResultList.tsx exists with ResultList");
     ok &= test_check(path_exists_file(dts_path) &&
                      file_contains(dts_path, "declare namespace JSX") &&
                      file_contains(dts_path, "'doc'") &&
@@ -3631,26 +3330,23 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     ok &= test_check(!init_st.has_error && init_st.node_count > 0u,
                      "multi-file ESM app compiles with > 0 nodes");
     ok &= test_check(host.watcher.module_count >= 1u,
-                     "local ESM watcher discovered components/MetricCard.tsx");
-    ok &= test_check(surface_nodes_contain_text(host.surface, "Etch GPU"),
-                     "imported MetricCard component rendered inside app.tsx");
+                     "local ESM watcher discovered ResultList.tsx");
+    ok &= test_check(surface_nodes_contain_text(host.surface, "Apricot"),
+                     "imported ResultList component rendered inside app.tsx");
 
     char bundle_path[kPathCap] = {};
     auto* bundled = inlay_surface_create(inlay::to_c_context(host.ctx), nullptr);
     ok &= test_check(join_path(dir, "app.inlaybundle", bundle_path, sizeof(bundle_path)) &&
                      write_bundle(dir, bundle_path, true) &&
                      inlay_surface_load_bundle_file(bundled, bundle_path) &&
-                     surface_nodes_contain_text(bundled, "Etch GPU"),
+                     surface_nodes_contain_text(bundled, "Apricot"),
                      "pack transpiled project and load it from disk");
     inlay_surface_destroy(bundled);
 
+    etch::FrameDesc frame{.viewport_w = host.viewport_w, .viewport_h = host.viewport_h, .dt_seconds = 1.0f / 60.0f};
     auto step_frames = [&](uint32_t n) noexcept {
         for (uint32_t i = 0u; i < n; ++i) {
-            etch::begin_frame(host.ctx, {
-                .viewport_w = host.viewport_w,
-                .viewport_h = host.viewport_h,
-                .dt_seconds = 1.0f / 60.0f,
-            });
+            etch::begin_frame(host.ctx, frame);
             build_dev_frame(&host);
             etch::end_frame(host.ctx);
         }
@@ -3666,51 +3362,56 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                      SDL_GetPathInfo(out_png, &png_info) && png_info.size > 0u,
                      "exported headless_initial.png with non-zero draw calls");
 
-    // 3. Mutate state, rewrite components/MetricCard.tsx on disk, trigger multi-file HMR reload.
-    ok &= test_check(inlay_surface_set_state_json(host.surface, ETCH_STR_LIT("{\"probe\":77}")),
-                     "set persisted surface state JSON before HMR");
-
-    static constexpr char kUpdatedMetricCard[] =
-        "export interface MetricCardProps {\n"
-        "  label: string;\n"
-        "  value: string;\n"
-        "  hint?: string;\n"
-        "  accent?: boolean;\n"
-        "}\n"
-        "export const MetricCard = memo((props: MetricCardProps) => (\n"
-        "  <Col cls=\"flex-1 min-w-0 bg-elevated border border-subtle rounded-md p-3 gap-1\">\n"
-        "    <Text cls=\"text-2xs font-mono text-muted tracking-wide\">{props.label}</Text>\n"
-        "    <Text cls=\"text-xl font-semibold tabular-nums text-primary\">{props.value}</Text>\n"
-        "    <Text cls=\"text-xs text-accent\">HOT_RELOADED_OK</Text>\n"
-        "  </Col>\n"
-        "));\n";
-
-    ok &= test_check(SDL_SaveFile(card_path, kUpdatedMetricCard, sizeof(kUpdatedMetricCard) - 1u),
-                     "rewrite components/MetricCard.tsx on disk");
+    // Exercise a real controlled input and change only its imported view on disk.
+    auto click_control = [&](EtchA11yRole role, const char* label) noexcept {
+        EtchContext* ctx = inlay::to_c_context(host.ctx);
+        for (uint32_t i = 0; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+            EtchA11yNode node{};
+            if (!etch_get_a11y_node(i, &node, ctx, nullptr) || node.role != role ||
+                node.label.length != std::strlen(label) || std::memcmp(node.label.chars, label, node.label.length)) continue;
+            frame.pointer_pos = {node.bounds.x + node.bounds.w * 0.5f, node.bounds.y + node.bounds.h * 0.5f};
+            step_frames(1u);
+            frame.pointer_down = true;
+            step_frames(1u);
+            frame.pointer_down = false;
+            step_frames(2u);
+            return true;
+        }
+        return false;
+    };
+    ok &= test_check(click_control(ETCH_A11Y_TEXT_INPUT, "Filter colors"), "focus the generated filter input");
+    SDL_Event typed{};
+    typed.type = SDL_EVENT_TEXT_INPUT;
+    typed.text.text = "mOsS";
+    etch_process_event(inlay::to_c_context(host.ctx), &typed);
+    step_frames(2u);
+    ok &= test_check(surface_nodes_contain_text(host.surface, "Moss") && !surface_nodes_contain_text(host.surface, "Apricot"),
+                     "typed query filters the live project before the edit");
+    size_t list_len = 0;
+    char* list = static_cast<char*>(SDL_LoadFile(list_path, &list_len));
+    char* swatch = list ? std::strstr(list, "#779477") : nullptr;
+    if (swatch) std::memcpy(swatch, "#738B71", 7);
+    ok &= test_check(swatch && SDL_SaveFile(list_path, list, list_len), "edit Moss in the imported list");
+    SDL_free(list);
     const bool reloaded_mod = poll_project_watcher(&host, false, true);
-    const InlaySurfaceStats mod_st = inlay_surface_stats(host.surface);
-    const EtchStr state_after_mod = inlay_surface_state_json(host.surface);
-    ok &= test_check(reloaded_mod && !mod_st.has_error && mod_st.node_count > 0u,
-                     "dependency module edit triggered clean transactional HMR");
-    ok &= test_check(surface_nodes_contain_text(host.surface, "HOT_RELOADED_OK"),
-                     "updated MetricCard marker HOT_RELOADED_OK rendered after HMR");
-    ok &= test_check(state_after_mod.chars && std::strstr(state_after_mod.chars, "\"probe\":77") != nullptr,
-                     "surface state JSON preserved across dependency HMR");
+    const auto st = inlay_surface_stats(host.surface);
+    ok &= test_check(reloaded_mod && !st.has_error && surface_nodes_contain_text(host.surface, "#738B71") &&
+                     !surface_nodes_contain_text(host.surface, "Apricot"), "dependency HMR updates Moss, preserving the filter");
 
     size_t saved_app_len = 0u;
     auto* saved_app = static_cast<char*>(SDL_LoadFile(app_path, &saved_app_len));
     ok &= test_check(saved_app != nullptr && saved_app_len > 0u, "backup valid app.tsx");
     if (saved_app) {
         static constexpr char kBrokenApp[] =
-            "import { MetricCard } from './components/MetricCard';\n"
-            "export function render() { return <Col><MetricCard label=\"X\" value=\"1\"></Broken>; }\n";
+            "import { ResultList } from './ResultList';\n"
+            "export function render() { return <Col><ResultList query=\"moss\"></Broken>; }\n";
         ok &= test_check(SDL_SaveFile(app_path, kBrokenApp, sizeof(kBrokenApp) - 1u),
                          "write broken JSX to app.tsx");
         (void)poll_project_watcher(&host, false, true);
         const InlaySurfaceStats err_st = inlay_surface_stats(host.surface);
         ok &= test_check(err_st.has_error,
                          "broken JSX surfaces reload error flag");
-        ok &= test_check(err_st.node_count > 0u && surface_nodes_contain_text(host.surface, "HOT_RELOADED_OK"),
+        ok &= test_check(err_st.node_count > 0u && surface_nodes_contain_text(host.surface, "#738B71"),
                          "live UI tree stays intact during broken JSX reload error");
         step_frames(2u); // Verify rendering with error banner does not crash.
 
@@ -3722,9 +3423,12 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         (void)poll_project_watcher(&host, false, true);
         const InlaySurfaceStats rec_st = inlay_surface_stats(host.surface);
         ok &= test_check(!rec_st.has_error && rec_st.node_count > 0u &&
-                         surface_nodes_contain_text(host.surface, "HOT_RELOADED_OK"),
-                         "restored valid app.tsx recovers cleanly with HOT_RELOADED_OK intact");
+                         surface_nodes_contain_text(host.surface, "#738B71"),
+                         "restored valid app.tsx recovers cleanly with #738B71 intact");
         step_frames(2u);
+        ok &= test_check(!surface_nodes_contain_text(host.surface, "Apricot") &&
+                         click_control(ETCH_A11Y_BUTTON, "Clear") && surface_nodes_contain_text(host.surface, "Apricot"),
+                         "recovered view keeps the typed filter and still accepts Clear");
     }
 
     {
