@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Embed the Inlay version in the iOS host Info.plist and reject explicitly missing app bundles at configure time.
+
 - Export an opt-in browser app and its declared notices as `inlay-web.zip` with the `inlay_web_export` build target.
 
 - Add a runnable 10,000-probe Sensor Monitor example using supported state hooks and a virtual list.
