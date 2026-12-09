@@ -45,3 +45,18 @@ python platforms/android/tests/recreate_smoke.py --adb /path/to/adb \
 ```
 
 The test taps the real counter, changes the guest font scale, verifies that the Activity returns in the same process and responds again, then restores the guest setting. It does not relaunch the app after changing the scale.
+
+## Android Back
+
+The host first lets Etch and the Inlay surface handle Back. A nested `NavigationStack`, an open overlay or an app's `useBackHandler` can consume it. A handler returning `false` declines. If nobody consumes Back, the Android host requests the system's default action instead of forcing the app to quit. On Android 12 or newer, pressing Back at the root of a task started by the launcher normally backgrounds the task; reopening its icon can resume the same live state. This is not persistent state after process death. A shell-launched Activity need not have launcher-task behavior.
+
+Portal web history is an app choice: use its reported `canGoBack` and request its `navAction` from the app's Back handler when appropriate. The host doesn't navigate an unrelated WebView.
+
+To check on a disposable API 36 emulator with a conventional launcher, package `examples/sensor-monitor` and install the APK, then run:
+
+```sh
+python platforms/android/tests/back_smoke.py --adb /path/to/adb --port 15079 \
+  --serial emulator-5586 --bundle sensor --output /tmp/back-sensor
+```
+
+Repeat with `platforms/android/tests/fixtures/back-routing` as the packaged project and `--bundle routing`. The test opens the installed icon, sends Android Back to the live app and checks its UI after reopening the same task. The routing fixture requires exactly one owner for each Back: the child screen, the app hook, then Android.

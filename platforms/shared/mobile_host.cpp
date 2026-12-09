@@ -1090,6 +1090,10 @@ extern "C" SDL_AppResult SDL_AppIterate(void* appstate) {
         inlay_surface_view(app->surface, &vdesc);
     }
 
+#if defined(__ANDROID__)
+    // The IME, overlays, NavigationStack and app hooks get first refusal.
+    if (etch_consume_back_button(app->ctx)) SDL_SendAndroidBackButton();
+#endif
     etch_end_window_frame(app->ctx);
     const EtchTheme active_theme = etch_get_theme(app->ctx);
     etch_render_window(app->ctx, active_theme.bg_canvas, app->window);
