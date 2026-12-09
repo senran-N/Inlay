@@ -17,6 +17,31 @@ import org.libsdl.app.SDLActivity;
  */
 public class InlayMobileActivity extends SDLActivity {
     private static boolean memoryCallbacksRegistered = false;
+    private volatile Thread retiringSdlThread;
+
+    @Override
+    public void loadLibraries() {
+        super.loadLibraries();
+        // Android can recreate the Activity before the first SDL surface or native app callback.
+        SDLActivity.nativeSetenv("SDL_ANDROID_ALLOW_RECREATE_ACTIVITY", "1");
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isChangingConfigurations()) {
+            retiringSdlThread = mSDLThread;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void finish() {
+        // SDLMain finishes on its own thread after quit. During a configuration handoff
+        // that late finish would close Android's replacement Activity as well.
+        if (Thread.currentThread() != retiringSdlThread) {
+            super.finish();
+        }
+    }
 
     @Override
     protected String[] getLibraries() {
