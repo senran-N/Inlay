@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Explicit `--renderer` selections in the preview, test host and packaged runner no longer silently use a different backend from `SDL_GPU_DRIVER`.
+
 - Portable desktop apps retain the linked Etch notice files and the vendored MD4C and QuickJS-NG licenses. A missing SDK notice blocks packaging, not development.
 
 - Directory test runs include JS, JSX and TS suites alongside TSX, including the generated starter interaction test.

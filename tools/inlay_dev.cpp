@@ -23,6 +23,7 @@
 #include "inlay_starter.h"
 #include "inlay_release_graph.h"
 #include <inlay/inlay.h>
+#include "inlay_cli_renderer.h"
 #include <SDL3/SDL.h>
 
 #include <cmath>
@@ -2914,6 +2915,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
         return false;
     }
 
+    if (!inlay_select_cli_renderer(opts.gpu_driver)) return false;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "inlay-dev: SDL_Init failed: %s\n", SDL_GetError());
         return false;
@@ -3969,7 +3971,7 @@ void print_usage() noexcept {
         "  --headless <out.png>      Render 12 frames headlessly and export PNG\n"
         "  --width <px>              Initial window / headless width (default: 1280)\n"
         "  --height <px>             Initial window / headless height (default: 800)\n"
-        "  --renderer <d3d12|vulkan> Select SDL GPU backend\n"
+        "  --renderer <d3d12|vulkan> Select backend for this run, overriding driver environment variables\n"
         "  -v, --version             Print version information\n"
         "  -h, --help                Show this help\n"
         "\n"

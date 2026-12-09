@@ -57,6 +57,7 @@ Want a larger project? Open the [workbench](../examples/workbench/README.md)
 for tabs, a table, a document and an editor without adding them to your app.
 
 ### Handy `inlay-dev` Shortcuts & Flags
+- **`--renderer`** selects the GPU backend for this invocation, even when `SDL_GPU_DRIVER` or `ETCH_GPU_DRIVER` is set. Without the flag, inherited driver selection stays in effect. In `inlay-dev test --json`, `renderer` reports the actual device backend.
 - **`F12`**: Toggle the live Declarative Node Inspector (`Ctrl+Shift+C` to pick an element on screen).
 - **`Ctrl+Shift+L`**: Toggle Dark and Light themes.
 - **`F11`**: Show/hide the compact dev toolbar (`--chromeless` starts hidden).

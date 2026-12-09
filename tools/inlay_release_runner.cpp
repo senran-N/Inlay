@@ -2,6 +2,7 @@
 #if defined(INLAY_ENABLE_NET)
 #include <inlay/inlay_net_c.h>
 #endif
+#include "inlay_cli_renderer.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <cstdio>
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (!inlay_select_cli_renderer(driver)) return 1;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "Cannot initialize SDL: %s\n", SDL_GetError());
         return 1;

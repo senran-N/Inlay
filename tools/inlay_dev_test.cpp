@@ -1,4 +1,5 @@
 #include <inlay/inlay_c.h>
+#include "inlay_cli_renderer.h"
 #include <SDL3/SDL.h>
 
 #include <cmath>
@@ -416,6 +417,7 @@ int cmd_test(int argc, char** argv) noexcept {
     }
     if (!path && !usage_error) usage_error = "usage: inlay-dev test <entry-or-dir> [--trace] [--json]";
 
+    if (!usage_error && !inlay_select_cli_renderer(renderer)) usage_error = "could not select requested renderer";
     EtchContextDesc desc = etch_context_desc_default();
     desc.headless = true; desc.enable_os_a11y = false; desc.gpu_driver = renderer;
     if (!usage_error && SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) h.ctx = etch_create_context(&desc);
