@@ -34,8 +34,11 @@ char* resolve(JSContext* ctx, const char* base, const char* spec, void* opaque) 
             while (n && path[n - 1] != '/') --n;
             if (n) --n;
         } else if (!relative || (k && !(k == 1 && *p == '.'))) {
-            if (!k || n + (n != 0) + k >= cap) break;
-            if (n) path[n++] = '/';
+            if (n) {
+                if (n >= cap - 1) break;
+                path[n++] = '/';
+            }
+            if (!k || k >= cap - n) break;
             std::memcpy(path + n, p, k);
             n += k;
         }
@@ -43,7 +46,7 @@ char* resolve(JSContext* ctx, const char* base, const char* spec, void* opaque) 
         if (n) {
             for (const char* ext : {"", ".tsx", ".ts", ".jsx", ".js", ".json"}) {
                 const size_t extra = std::strlen(ext);
-                if (n + extra >= cap) continue;
+                if (n >= cap || extra >= cap - n) continue;
                 std::memcpy(path + n, ext, extra + 1);
                 if (in.exists(in.owner, path)) return js_strdup(ctx, path);
             }

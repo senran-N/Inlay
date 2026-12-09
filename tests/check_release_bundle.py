@@ -84,6 +84,13 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
 
     package()
     assert published.read_bytes() == out.read_bytes()
+    # The longest legal module name can still be resolved with an inferred suffix.
+    stem = "m" * 124
+    write(stem + ".ts", "export const edge = 'edge';")
+    app.write_text(f'import "./{stem}";\n' + original)
+    run("bundle", root, "-o", out, "--transpile")
+    assert stem + ".ts" in read_bundle(out)[2]
+
     valid = out.read_bytes()
     app.write_text('import "./missing";\n' + original)
     assert "missing" in run("bundle", root, "-o", out, status=1) and out.read_bytes() == valid
