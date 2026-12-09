@@ -1,7 +1,7 @@
 # Stage the PE import closure, not the whole SDK bin directory. DLLs such as
 # FreeType and Brotli can be runtime imports of HarfBuzz without being CMake
 # link-interface targets. The loader walks those dependencies at startup.
-function(inlay_stage_windows_dlls runner dest direct search_dirs)
+function(inlay_resolve_windows_dlls output runner direct search_dirs)
   set(dirs ${search_dirs})
   foreach(dll IN LISTS direct)
     get_filename_component(dir "${dll}" DIRECTORY)
@@ -42,7 +42,14 @@ function(inlay_stage_windows_dlls runner dest direct search_dirs)
     POST_EXCLUDE_REGEXES "${system_regex}${slash}")
   # The MSVC redistributables are supplied explicitly by
   # InstallRequiredSystemLibraries, even when the OS also has copies.
-  foreach(dll IN LISTS closure direct)
+  list(APPEND closure ${direct})
+  list(REMOVE_DUPLICATES closure)
+  set(${output} "${closure}" PARENT_SCOPE)
+endfunction()
+
+function(inlay_stage_windows_dlls runner dest direct search_dirs)
+  inlay_resolve_windows_dlls(dlls "${runner}" "${direct}" "${search_dirs}")
+  foreach(dll IN LISTS dlls)
     file(COPY "${dll}" DESTINATION "${dest}")
   endforeach()
 endfunction()

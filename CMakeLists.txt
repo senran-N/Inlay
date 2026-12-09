@@ -519,7 +519,16 @@ if(INLAY_INSTALL)
  if(TARGET inlay_dev)
   install(TARGETS inlay_dev RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   if(WIN32)
-   install(FILES $<TARGET_RUNTIME_DLLS:inlay_dev> ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION ${CMAKE_INSTALL_BINDIR})
+   # The developer CLI and packaged app have separate PE import roots.
+   install(CODE "
+    include([==[${CMAKE_CURRENT_SOURCE_DIR}/cmake/InlayWindowsRuntime.cmake]==])
+    inlay_resolve_windows_dlls(dlls [==[$<TARGET_FILE:inlay_dev>]==]
+     [==[$<TARGET_RUNTIME_DLLS:inlay_dev>;${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}]==] [==[${_release_dirs}]==])
+    set(bindir [==[${CMAKE_INSTALL_BINDIR}]==])
+    cmake_path(ABSOLUTE_PATH bindir BASE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}\")
+    if(dlls)
+     file(INSTALL DESTINATION \"\${bindir}\" TYPE FILE FILES \${dlls})
+    endif()")
   endif()
   install(DIRECTORY "$<TARGET_FILE_DIR:inlay_release>/inlay-runtime" DESTINATION ${CMAKE_INSTALL_BINDIR} USE_SOURCE_PERMISSIONS)
  endif()
