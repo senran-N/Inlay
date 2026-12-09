@@ -320,6 +320,7 @@ if(INLAY_BUILD_TOOLS AND INLAY_ENABLE_SCRIPT)
   set(_release_platform macos)
  else()
   set(_release_platform linux)
+  set_property(TARGET inlay_dev PROPERTY INSTALL_RPATH "$ORIGIN/inlay-runtime/linux/usr/lib")
   set_target_properties(inlay_release PROPERTIES INSTALL_RPATH "$ORIGIN/../lib" BUILD_WITH_INSTALL_RPATH TRUE)
  endif()
 
@@ -436,6 +437,12 @@ endif()
   target_link_libraries(inlay_package_tests PRIVATE Inlay::inlay)
   add_test(NAME inlay_desktop_package COMMAND inlay_package_tests "$<TARGET_FILE:inlay_dev>" "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(inlay_desktop_package PROPERTIES TIMEOUT 90)
+  if(INLAY_INSTALL AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
+   add_test(NAME inlay_installed_linux_package COMMAND ${CMAKE_COMMAND}
+            "-DBUILD=${CMAKE_BINARY_DIR}" "-DBINDIR=${CMAKE_INSTALL_BINDIR}" "-DCONFIG=$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_installed_linux_package.cmake")
+   set_tests_properties(inlay_installed_linux_package PROPERTIES TIMEOUT 90)
+  endif()
   set_tests_properties(inlay_dev_cli_smoke PROPERTIES TIMEOUT 60)
   add_test(NAME inlay_dev_test_runner COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bench_app.tsx" --trace --json)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/check_failing_assertion.cmake" [=[
