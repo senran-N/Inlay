@@ -165,7 +165,17 @@ inlay-dev bundle ./my-app -o app.inlaybundle --transpile
 inlay-dev serve ./my-app --port 8787 --transpile
 ```
 
-A bundle includes the project's script files, with paths relative to the project root. Add the file to the Android APK assets or iOS app bundle and load it using `inlay_surface_load_bundle_file`. On Android pass the asset-relative name. On iOS pass the path resolved from the app bundle.
+The release packer starts at the application entry and follows static imports and re-exports, including JSON modules. It does not copy unrelated project files. This keeps the starter's `app.test.js` and its test-only dependencies out of the bundle; a module imported by the app is included regardless of its filename.
+
+For paths that are not static imports (images, fonts, or modules loaded at runtime), add an `inlay.release.json` array at the project root. For example:
+
+```json
+["assets/logo.svg", "fonts/body.ttf", "panels/settings.tsx"]
+```
+
+Use project-relative paths to supported files, not globs. Listed modules bring their own static dependencies. When migrating a project that relied on folder scanning, list its runtime-only resources before shipping. The development server still scans the project for hot reload.
+
+Add the resulting bundle to the Android APK assets or iOS app bundle and load it using `inlay_surface_load_bundle_file`. On Android pass the asset-relative name. On iOS pass the path resolved from the app bundle.
 
 The included mobile template (`platforms/shared/mobile_host.cpp`) supports startup bundle pulls in Debug builds when `INLAY_DEV_SERVER_URL` is set (defaulting the request path to `/app.inlaybundle` and falling back to the packaged `app.inlaybundle` asset). Custom development hosts that want continuous wireless reload can poll `/manifest.json`, fetch `/bundle.inlaybundle` (or `/app.inlaybundle`) when the revision changes, and call `inlay_surface_load_bundle` on the surface thread between frames. The server checks source timestamps and sizes when either endpoint is requested. Apply the new revision after a successful load. The loader retains the current UI and hook state if staging fails. A successful reload migrates serializable values held by `useState`. Values tied to the previous VM, such as functions, initialize in the new VM. The development server serves source over plain HTTP, so run it on a trusted LAN.
 

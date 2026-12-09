@@ -21,6 +21,7 @@
 #include "../src/inlay_dts.h"
 #include "inlay_check_program.h"
 #include "inlay_starter.h"
+#include "inlay_release_graph.h"
 #include <inlay/inlay.h>
 #include <SDL3/SDL.h>
 
@@ -2037,6 +2038,34 @@ struct BundleScan {
 
 bool scan_bundle_dir(BundleFiles* files, const char* dir, const char* prefix, uint32_t depth) noexcept;
 
+bool add_bundle_file(BundleFiles& files, const char* name, uint32_t kind, const SDL_PathInfo& info) noexcept {
+    const bool is_mod = (kind == inlay_bundle::RecordModule);
+    const uint32_t max_sz = is_mod
+        ? inlay_bundle::max_source_bytes : inlay_bundle::max_asset_bytes;
+    const bool size_ok = is_mod ? (info.size <= max_sz) : (info.size > 0 && info.size <= max_sz);
+    const bool count_ok = files.count < inlay_bundle::max_records &&
+                  (!is_mod || files.module_count < inlay_bundle::max_modules);
+    bool ok = valid_bundle_record_name(name) && size_ok && count_ok;
+    if (ok && files.count == files.cap) {
+        const uint32_t next = files.cap ? files.cap * 2u : 8u;
+        auto* grown = static_cast<BundleSource*>(SDL_realloc(files.sources, size_t(next) * sizeof(BundleSource)));
+        ok = grown != nullptr;
+        if (grown) {
+            files.sources = grown;
+            files.cap = next;
+        }
+    }
+    if (ok) {
+        auto& record = files.sources[files.count++];
+        if (is_mod) ++files.module_count;
+        copy_cstr(record.name, sizeof(record.name), name);
+        record.size = info.size;
+        record.modified = info.modify_time;
+        record.kind = kind;
+    }
+    return ok;
+}
+
 SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirname, const char* fname) {
     auto* scan = static_cast<BundleScan*>(userdata);
     if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
@@ -2060,32 +2089,8 @@ SDL_EnumerationResult SDLCALL scan_bundle_file(void* userdata, const char* dirna
         const uint32_t kind = classify_bundle_file_kind(fname);
         if (kind == UINT32_MAX) return SDL_ENUM_CONTINUE;
         auto& files = *scan->files;
-        const bool is_mod = (kind == inlay_bundle::RecordModule);
-        const uint32_t max_sz = is_mod
-            ? inlay_bundle::max_source_bytes : inlay_bundle::max_asset_bytes;
-        const bool size_ok = is_mod ? (info.size <= max_sz) : (info.size > 0 && info.size <= max_sz);
-        const bool count_ok = files.count < inlay_bundle::max_records &&
-                              (!is_mod || files.module_count < inlay_bundle::max_modules);
         scan->ok = (!scan->prefix[0] ? copy_cstr(name, sizeof(name), fname) :
-                    join_path(scan->prefix, fname, name, sizeof(name))) &&
-                   valid_bundle_record_name(name) && size_ok && count_ok;
-        if (scan->ok && files.count == files.cap) {
-            const uint32_t next = files.cap ? files.cap * 2u : 8u;
-            auto* grown = static_cast<BundleSource*>(SDL_realloc(files.sources, size_t(next) * sizeof(BundleSource)));
-            scan->ok = grown != nullptr;
-            if (grown) {
-                files.sources = grown;
-                files.cap = next;
-            }
-        }
-        if (scan->ok) {
-            auto& record = files.sources[files.count++];
-            if (is_mod) ++files.module_count;
-            copy_cstr(record.name, sizeof(record.name), name);
-            record.size = info.size;
-            record.modified = info.modify_time;
-            record.kind = kind;
-        }
+                    join_path(scan->prefix, fname, name, sizeof(name))) && add_bundle_file(files, name, kind, info);
     }
     return scan->ok ? SDL_ENUM_CONTINUE : SDL_ENUM_FAILURE;
 }
@@ -2158,12 +2163,7 @@ bool append_bundle_source(ByteBuf* out, const char* root, const BundleSource& it
     return ok && SDL_GetPathInfo(path, &after) && after.modify_time == item.modified && after.size == item.size;
 }
 
-bool update_bundle(BundleProject* project) noexcept {
-    BundleFiles files = {};
-    if (!scan_bundle_dir(&files, project->path.project_root, "", 0u) || files.count == 0u) {
-        SDL_free(files.sources);
-        return false;
-    }
+bool pack_bundle_files(BundleProject* project, BundleFiles files) noexcept {
     std::qsort(files.sources, files.count, sizeof(BundleSource), compare_bundle_source);
     if (project->revision && same_bundle_files(project->files, files)) {
         SDL_free(files.sources);
@@ -2202,6 +2202,15 @@ bool update_bundle(BundleProject* project) noexcept {
     return true;
 }
 
+bool update_bundle(BundleProject* project) noexcept {
+    BundleFiles files = {};
+    if (!scan_bundle_dir(&files, project->path.project_root, "", 0u) || files.count == 0u) {
+        SDL_free(files.sources);
+        return false;
+    }
+    return pack_bundle_files(project, files);
+}
+
 bool init_bundle_project(BundleProject* project, const char* arg, bool transpile) noexcept {
     char display[kPathCap] = {};
     bool disk = false;
@@ -2226,9 +2235,57 @@ void free_bundle_project(BundleProject* project) noexcept {
     byte_buf_free(&project->packed);
 }
 
+struct ReleaseCollection {
+    const char* root;
+    BundleFiles files;
+};
+
+bool release_path(const ReleaseCollection& in, const char* name, char (&path)[kPathCap], SDL_PathInfo& info) noexcept {
+    if (!valid_bundle_record_name(name) || !join_path(in.root, name, path, sizeof(path))) return false;
+    // Never resolve a project-relative record through a symlink/junction.
+    for (char* end = path + std::strlen(path) - std::strlen(name);; ++end) {
+        if (*end && *end != '/') continue;
+        const char ch = *end;
+        *end = '\0';
+        const bool link = is_link(path);
+        *end = ch;
+        if (link) return false;
+        if (!ch) break;
+    }
+    return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_FILE;
+}
+
+bool collect_and_pack_release(BundleProject* project) noexcept {
+    ReleaseCollection in{project->path.project_root, {}};
+    const InlayReleaseInputs hooks{
+        &in,
+        [](void* p, const char* name) {
+            char path[kPathCap]; SDL_PathInfo info{};
+            return release_path(*static_cast<ReleaseCollection*>(p), name, path, info);
+        },
+        [](void* p, const char* name, char** data, size_t* size) {
+            char path[kPathCap]; SDL_PathInfo info{};
+            if (!release_path(*static_cast<ReleaseCollection*>(p), name, path, info) || info.size > inlay_bundle::max_source_bytes) return false;
+            *data = static_cast<char*>(SDL_LoadFile(path, size));
+            if (!*data || *size != info.size) { SDL_free(*data); *data = nullptr; return false; }
+            return true;
+        },
+        [](void* p, const char* name) -> uint32_t {
+            auto& input = *static_cast<ReleaseCollection*>(p);
+            for (uint32_t i = 0; i < input.files.count; ++i)
+                if (!std::strcmp(input.files.sources[i].name,name)) return input.files.sources[i].kind;
+            const uint32_t kind = classify_bundle_file_kind(name);
+            char path[kPathCap]; SDL_PathInfo info{};
+            return kind != UINT32_MAX && release_path(input,name,path,info) && add_bundle_file(input.files,name,kind,info) ? kind : UINT32_MAX;
+        }
+    };
+    if (!inlay_collect_release(project->entry, hooks)) { SDL_free(in.files.sources); return false; }
+    return pack_bundle_files(project, in.files);
+}
+
 bool write_bundle(const char* entry, const char* output, bool transpile) noexcept {
     BundleProject project = {};
-    const bool ok = init_bundle_project(&project, entry, transpile) && update_bundle(&project) &&
+    const bool ok = init_bundle_project(&project, entry, transpile) && collect_and_pack_release(&project) &&
                     SDL_SaveFile(output, project.packed.data, project.packed.len);
     free_bundle_project(&project);
     if (!ok) std::fprintf(stderr, "inlay-dev: could not pack '%s' into '%s'\n", entry, output);
@@ -3576,11 +3633,18 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         }
 
         {
+            char manifest[kPathCap]{};
+            if (!join_path(dir, "inlay.release.json", manifest, sizeof(manifest))) return 1;
+            auto declare_asset = [&](const char* name) {
+                char json[256]{};
+                const int len = SDL_snprintf(json, sizeof(json), "[\"assets/%s\"]", name);
+                return len > 0 && size_t(len) < sizeof(json) && SDL_SaveFile(manifest, json, size_t(len));
+            };
             char empty_png[kPathCap] = {};
             char bad_bundle[kPathCap] = {};
             if (join_path(assets_dir, "empty.png", empty_png, sizeof(empty_png)) &&
                 join_path(dir, "bad_empty.inlaybundle", bad_bundle, sizeof(bad_bundle))) {
-                ok &= test_check(SDL_SaveFile(empty_png, "", 0u), "write 0-byte test PNG");
+                ok &= test_check(declare_asset("empty.png") && SDL_SaveFile(empty_png, "", 0u), "write 0-byte test PNG");
                 ok &= test_check(!write_bundle(dir, bad_bundle, true),
                                  "write_bundle rejects 0-byte image payload for loader parity");
                 (void)SDL_RemovePath(empty_png);
@@ -3593,13 +3657,14 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
             if (join_path(assets_dir, long_name, long_png, sizeof(long_png)) &&
                 join_path(dir, "bad_long.inlaybundle", bad_bundle, sizeof(bad_bundle))) {
                 const uint8_t tiny[4] = {1u, 2u, 3u, 4u};
-                if (SDL_SaveFile(long_png, tiny, sizeof(tiny))) {
+                if (declare_asset(long_name) && SDL_SaveFile(long_png, tiny, sizeof(tiny))) {
                     ok &= test_check(!write_bundle(dir, bad_bundle, true),
                                      "write_bundle rejects asset path exceeding inlay_bundle::max_name_bytes");
                     (void)SDL_RemovePath(long_png);
                 }
                 (void)SDL_RemovePath(bad_bundle);
             }
+            (void)SDL_RemovePath(manifest);
         }
 
         InlayImageResult img_res = {};
