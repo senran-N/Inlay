@@ -34,6 +34,8 @@ For a Palette build, replay its interaction without opening a foreground window 
 node tests/web_palette.mjs /work/browser-build/platforms/web/site /path/to/chrome /work/proof
 ```
 
+Add `--embedded` to check that the first frame leaves a host-page draft focused and that clicking into the embedded app still works.
+
 The verifier runs a loopback server at a nested URL, uses a new headless profile and checks the compositor screenshots before typing, after filtering, and after clicking Clear. The report records the actual GPU adapter and WebGPU errors. Evidence for this slice used Emscripten 7.0.3 and Chrome 158 on Windows with NVIDIA hardware.
 
 This is an opt-in build of a hosted app. It does not add a `package --target web` command, a CPU fallback, browser accessibility/IME support, desktop host permissions or offline caching. For other projects, use only capabilities implemented by this browser host.

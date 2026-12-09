@@ -8,6 +8,16 @@ This directory builds a native iOS/iPadOS `.app` bundle powered by **Etch** (Met
 - CMake 3.24+ and Ninja (or Xcode generator)
 - SDL3 (3.4.20+) and HarfBuzz source trees or iOS static frameworks
 
+## Unsigned Sensor Monitor build check
+
+The `Unsigned iOS Simulator preview` workflow builds the macOS authoring CLI first, bundles Sensor Monitor, and inspects the arm64 iOS 15.0 simulator app. Its ZIP is an unsigned build artifact for inspection, not a device IPA or proof of a simulator launch. The workflow pins its Etch, SDL and HarfBuzz checkouts. On a Mac with Xcode, CMake, Ninja and Python 3, run this from the directory containing the four sibling checkouts named `Inlay`, `Etch`, `SDL`, and `HarfBuzz`:
+
+```sh
+bash Inlay/platforms/ios/build-simulator-preview.sh "$PWD/ios-preview"
+```
+
+Use a new output directory. The command checks the executable platform and minimum OS, app metadata, compiled launch screen, and exact embedded bundle before writing the ZIP.
+
 ## Build for iOS Simulator (arm64)
 
 ```sh

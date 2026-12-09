@@ -58,13 +58,18 @@ endif ()
 get_filename_component(INLAY_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 add_subdirectory("${INLAY_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/inlay")
 
+get_directory_property(_inlay_app_version DIRECTORY "${INLAY_ROOT}" DEFINITION inlay_VERSION)
+
 set(INLAY_IOS_BUNDLE_ID "org.inlay.mobile" CACHE STRING "Apple bundle identifier")
 set(INLAY_IOS_APP_BUNDLE_FILE "" CACHE FILEPATH "Optional prebuilt .inlaybundle packaged into app Resources/app.inlaybundle")
 
 set(_app_resources
     "${CMAKE_CURRENT_LIST_DIR}/LaunchScreen.storyboard"
 )
-if (INLAY_IOS_APP_BUNDLE_FILE AND EXISTS "${INLAY_IOS_APP_BUNDLE_FILE}")
+if (INLAY_IOS_APP_BUNDLE_FILE)
+    if (NOT EXISTS "${INLAY_IOS_APP_BUNDLE_FILE}" OR IS_DIRECTORY "${INLAY_IOS_APP_BUNDLE_FILE}")
+        message(FATAL_ERROR "INLAY_IOS_APP_BUNDLE_FILE must name an existing bundle: ${INLAY_IOS_APP_BUNDLE_FILE}")
+    endif ()
     get_filename_component(_ios_bundle_src "${INLAY_IOS_APP_BUNDLE_FILE}" REALPATH)
     set(_staged_ios_bundle "${CMAKE_CURRENT_BINARY_DIR}/staged_resources/app.inlaybundle")
     get_filename_component(_ios_bundle_dst "${_staged_ios_bundle}" ABSOLUTE)
@@ -115,7 +120,7 @@ set_target_properties(InlayMobile PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_LIST_DIR}/Info.plist.in"
     MACOSX_BUNDLE_GUI_IDENTIFIER "${INLAY_IOS_BUNDLE_ID}"
     MACOSX_BUNDLE_BUNDLE_NAME "InlayMobile"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${inlay_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${_inlay_app_version}"
     MACOSX_BUNDLE_BUNDLE_VERSION "1"
     RESOURCE "${_app_resources}"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"

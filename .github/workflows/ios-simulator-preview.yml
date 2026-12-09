@@ -1,0 +1,43 @@
+name: Unsigned iOS Simulator preview
+on:
+  workflow_dispatch:
+  push:
+    branches: ['verify/ios-simulator-preview-*']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: Inlay
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ${{ github.repository_owner }}/Etch
+          ref: d172fde79762b82aec45340afa75f97f3bb5ea98
+          path: Etch
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: libsdl-org/SDL
+          ref: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+          path: SDL
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: harfbuzz/harfbuzz
+          ref: 3ef8709829a5884517ad91a97b32b9435b2f20d1
+          path: HarfBuzz
+          persist-credentials: false
+      - name: Bundle Sensor Monitor, build the simulator app, and inspect the shipped files
+        shell: bash
+        run: bash Inlay/platforms/ios/build-simulator-preview.sh "$RUNNER_TEMP/ios-preview"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: SensorMonitor-arm64-ios-simulator-unsigned
+          path: ${{ runner.temp }}/ios-preview/InlayMobile-iphonesimulator.zip
+          if-no-files-found: error
+          retention-days: 1
