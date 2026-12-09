@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 - Package the application entry, its static imports and explicit `inlay.release.json` resources. Unused tests and assets no longer enter release bundles; the development server still watches the project.
+- Fix macOS runtime staging so CMake can locate the .app launcher before relocating its libraries.
 
 - `inlay-dev init` now creates a filterable color notebook with two application files and a runnable interaction test. The former multi-panel starter lives in `examples/workbench`.
 

@@ -318,6 +318,7 @@ if(INLAY_BUILD_TOOLS AND INLAY_ENABLE_SCRIPT)
   set_target_properties(inlay_release PROPERTIES WIN32_EXECUTABLE TRUE)
  elseif(APPLE)
   set(_release_platform macos)
+  set(_release_plist "${CMAKE_CURRENT_SOURCE_DIR}/platforms/macos/Info.plist")
  else()
   set(_release_platform linux)
   set_property(TARGET inlay_dev PROPERTY INSTALL_RPATH "$ORIGIN/inlay-runtime/linux/usr/lib")
@@ -358,7 +359,7 @@ elseif(platform STREQUAL "macos")
  set(resources "${app}/Contents/Resources")
  file(MAKE_DIRECTORY "${app}/Contents/MacOS" "${resources}")
  file(COPY_FILE "${runner}" "${app}/Contents/MacOS/App")
- file(WRITE "${app}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>App</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleIdentifier</key><string>org.inlay.packaged-app</string><key>NSHighResolutionCapable</key><true/></dict></plist>")
+ file(COPY_FILE "${source}/platforms/macos/Info.plist" "${app}/Contents/Info.plist")
  include(BundleUtilities)
  fixup_bundle("${app}" "" "${dirs}")
 else()
@@ -402,7 +403,7 @@ endif()
    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}" "-Detch_docs=${_etch_docs}"
    "-Dmanifest=${CMAKE_CURRENT_BINARY_DIR}/inlay-runtime-deps-$<CONFIG>.cmake" -P "${_stage_script}"
   COMMAND ${CMAKE_COMMAND} -E touch "${_release_stamp}"
-  DEPENDS inlay_release "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/InlayWindowsRuntime.cmake"
+  DEPENDS inlay_release "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/InlayWindowsRuntime.cmake" ${_release_plist}
   VERBATIM)
  add_custom_target(inlay_runtime DEPENDS "${_release_stamp}")
  add_dependencies(inlay_dev inlay_runtime)
@@ -434,6 +435,10 @@ endif()
    target_compile_definitions(inlay_package_tests PRIVATE INLAY_ENABLE_NET=1)
   endif()
   target_link_libraries(inlay_package_tests PRIVATE Inlay::inlay)
+  add_test(NAME inlay_macos_bundle_layout COMMAND ${CMAKE_COMMAND}
+           "-DPLIST=${CMAKE_CURRENT_SOURCE_DIR}/platforms/macos/Info.plist"
+           "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/_mac_bundle_layout"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_macos_bundle_layout.cmake")
   add_test(NAME inlay_desktop_package COMMAND inlay_package_tests "$<TARGET_FILE:inlay_dev>" "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(inlay_desktop_package PROPERTIES TIMEOUT 90)
   if(WIN32)
