@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Portable desktop apps retain the linked Etch notice files and the vendored MD4C and QuickJS-NG licenses. A missing SDK notice blocks packaging, not development.
+
 - Directory test runs include JS, JSX and TS suites alongside TSX, including the generated starter interaction test.
 
 - Package the application entry, its static imports and explicit `inlay.release.json` resources. Unused tests and assets no longer enter release bundles; the development server still watches the project.

@@ -173,6 +173,18 @@ int cmd_package(int argc, char** argv) noexcept {
         return 1;
     }
 
+    const char* base = SDL_GetBasePath();
+    char* unavailable = nullptr;
+    if (!base || SDL_asprintf(&unavailable, "%sinlay-runtime/%s/package-unavailable.txt", base, target) < 0)
+        return 1;
+    if (regular(unavailable)) {
+        char* reason = static_cast<char*>(SDL_LoadFile(unavailable, nullptr));
+        std::fprintf(stderr, "inlay-dev package: %s", reason ? reason : "Could not read the runtime notice diagnostic.\n");
+        SDL_free(reason);
+        SDL_free(unavailable);
+        return 1;
+    }
+    SDL_free(unavailable);
     const char* end = entry + std::strlen(entry);
     while (end > entry && (end[-1] == '/' || end[-1] == '\\')) --end;
     const char* leaf = end;
@@ -181,8 +193,7 @@ int cmd_package(int argc, char** argv) noexcept {
     char *dest = nullptr, *stage = nullptr, *shell = nullptr, *bundle = nullptr, *label = nullptr, *marker = nullptr,
          *permissions = nullptr, *payload_dir = nullptr;
     const char* app = name && *name && std::strcmp(name, ".") && std::strcmp(name, "..") ? name : "App";
-    const char* base = SDL_GetBasePath();
-    bool ok = base && SDL_CreateDirectory(out) && SDL_asprintf(&dest, "%s/%s%s", out, app, suffix) >= 0 &&
+    bool ok = SDL_CreateDirectory(out) && SDL_asprintf(&dest, "%s/%s%s", out, app, suffix) >= 0 &&
               SDL_asprintf(&stage, "%s/.inlay-%s-%llu-%u%s", out, app,
                            static_cast<unsigned long long>(SDL_GetPerformanceCounter()),
 #ifdef _WIN32

@@ -98,7 +98,6 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
 
     package()
     assert published.read_bytes() == out.read_bytes()
-
     # The longest legal module name can still be resolved with an inferred suffix.
     stem = "m" * 124
     write(stem + ".ts", "export const edge = 'edge';")

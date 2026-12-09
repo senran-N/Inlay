@@ -1,9 +1,10 @@
 # Third-party notices
 Inlay links Etch (MIT) exclusively through its public API. Etch owns its SDL3,
-HarfBuzz, and other dependency notices; see ../Etch/THIRD_PARTY_NOTICES.md.
+HarfBuzz, and other dependency notices. In a portable desktop package, see the adjacent `../Etch/THIRD_PARTY_NOTICES.md`.
 ## third_party/quickjs-ng
 QuickJS-NG v0.18.0, commit d7215b0ad3fc2c562e8317fd9bca058fd4863804.
 Source: https://github.com/quickjs-ng/quickjs/tree/v0.18.0
+Upstream notice: [third_party/quickjs-ng/LICENSE](third_party/quickjs-ng/LICENSE).
 
 The MIT License (MIT)
 
@@ -33,6 +34,7 @@ THE SOFTWARE.
 ## third_party/md4c
 MD4C v0.6.0, commit f9e5eb232b95b737373ae706648cb75bd259ed1a.
 Source: https://github.com/mity/md4c
+Upstream notice: [third_party/md4c/LICENSE.md](third_party/md4c/LICENSE.md).
 Local modifications: optional MD_FLAG_BLOCKONLY mode and word-parallel UTF-8 scanning.
 
 The MIT License (MIT)

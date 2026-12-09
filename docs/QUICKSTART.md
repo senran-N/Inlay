@@ -169,6 +169,8 @@ inlay-dev package ./Palette --target windows --out ./dist
 
 Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This command uses the same release payload as `bundle --transpile` and stages a standalone runner, its libraries and notices. It never requires a second call to replace the payload. If packaging fails, the last complete managed package remains intact. This produces a portable directory, not a system installer or signed distribution.
 
+The package keeps its notice files under `licenses/Inlay` and `licenses/Etch` next to the payload. When building the tools against an installed Etch SDK, use one that exports its notice manifest. Older SDKs still support development; the package command explains the missing dependency without writing an output.
+
 The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. For that mode, list only host-loaded images and fonts in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
 
 ## Mobile portals and app bundles
