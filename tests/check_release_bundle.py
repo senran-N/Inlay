@@ -9,7 +9,7 @@ import tempfile
 cli = Path(sys.argv[1]).resolve()
 
 def run(*args, status=0):
-    result = subprocess.run([str(cli), *map(str, args)], capture_output=True, text=True, timeout=45)
+    result = subprocess.run([str(cli), *map(str, args)], capture_output=True, encoding="utf-8", errors="replace", timeout=45)
     assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
     return result.stdout + result.stderr
 
