@@ -68,27 +68,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          options=()
+          options=(-DCMAKE_BUILD_TYPE=Release)
           if [[ "$RUNNER_OS" == Windows ]]; then
             options+=("-DVCPKG_INSTALLED_DIR=$RUNNER_TEMP/vcpkg_installed" -DVCPKG_TARGET_TRIPLET=x64-windows)
             echo "vcpkg=$VCPKG_DIGEST"
           fi
-          cmake -S Inlay -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DINLAY_BUILD_TESTS=ON -DINLAY_BUILD_TOOLS=ON -DINLAY_INSTALL=ON -DINLAY_BUILD_EXAMPLES=OFF -DETCH_COMPILE_SHADERS=OFF -DETCH_BUILD_TESTS=OFF -DETCH_BUILD_EXAMPLES=OFF -DETCH_UNITY_BUILD=OFF "${options[@]}"
+          cmake -S Inlay -B build -G Ninja -DINLAY_BUILD_TESTS=ON -DINLAY_BUILD_TOOLS=ON -DINLAY_INSTALL=ON -DINLAY_BUILD_EXAMPLES=OFF -DETCH_COMPILE_SHADERS=OFF -DETCH_BUILD_TESTS=OFF -DETCH_BUILD_EXAMPLES=OFF -DETCH_UNITY_BUILD=OFF "${options[@]}"
           cmake --build build --parallel 3 --target inlay_dev inlay_package_tests
       - name: Test package controls and stage only the stock Palette app
         shell: bash
         run: |
           set -euo pipefail
-          run=()
+          run=(ctest)
           case "$RUNNER_OS" in
             Windows) target=windows; cli=./build/inlay-dev.exe; app=Palette;;
             macOS) target=macos; cli=./build/inlay-dev; app=Palette.app;;
             Linux) target=linux; cli=./build/inlay-dev; app=Palette.AppDir
               export SDL_GPU_DRIVER=vulkan SDL_VIDEO_DRIVER=x11
               VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit); test -n "$VK_DRIVER_FILES"; export VK_DRIVER_FILES
-              run=(xvfb-run -a);;
+              run=(xvfb-run -a ctest);;
           esac
-          "${run[@]}" ctest --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package)$'
+          "${run[@]}" --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package)$'
           mkdir -p "$RUNNER_TEMP/fixture"
           "$cli" init "$RUNNER_TEMP/fixture/Palette"
           "$cli" package "$RUNNER_TEMP/fixture/Palette" --target "$target" --out "$RUNNER_TEMP/native-dist"
