@@ -3,6 +3,7 @@
 #include <SDL3/SDL_keycode.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #if defined(_WIN32)
@@ -3729,6 +3730,971 @@ INLAY_API bool inlay_surface_set_image_resolver(InlaySurface* s, InlayImageResol
 }
 
 
+} // extern "C"
+
+static bool ensure_json_scratch(InlaySurface* s, uint32_t need) noexcept {
+    if (need <= s->json_scratch_cap) return true;
+    uint32_t new_cap = s->json_scratch_cap ? s->json_scratch_cap : 4096u;
+    const uint32_t hard = static_cast<uint32_t>(kAsyncPayloadLimit) + 1u;
+    if (need > hard) return false;
+    while (new_cap < need) {
+        if (new_cap >= hard / 2u) {
+            new_cap = hard;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap < need) new_cap = need;
+    auto* nb = static_cast<char*>(SDL_realloc(s->json_scratch, new_cap));
+    if (!nb) return false;
+    s->json_scratch = nb;
+    s->json_scratch_cap = new_cap;
+    return true;
+}
+
+JSValue inlay_ui_parse_json(InlaySurface* s, EtchStr json, uint32_t max_bytes) {
+    const uint32_t limit = max_bytes > 0u
+        ? max_bytes
+        : (s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes);
+    if (json.length > limit) {
+        return JS_ThrowRangeError(s->js, "JSON payload exceeds limit");
+    }
+    if (!ensure_json_scratch(s, json.length + 1u)) {
+        return JS_ThrowOutOfMemory(s->js);
+    }
+    if (json.length > 0u) {
+        std::memcpy(s->json_scratch, json.chars, json.length);
+    }
+    s->json_scratch[json.length] = '\0';
+    return JS_ParseJSON(s->js, s->json_scratch, json.length, "<json>");
+}
+
+void inlay_ui_record_error(InlaySurface* s, const char* message) {
+    if (s->stats.has_error && !std::strcmp(s->error, message)) return;
+    inlay_ui_retire_async_actions(s);
+    std::snprintf(s->error, sizeof(s->error), "%s", message);
+    s->stats.has_error = true;
+    if (!ext(s)->host_surface) etch_request_redraw(s->etch);
+}
+
+void inlay_ui_record_reload_error(InlaySurface* s, const char* message) {
+    if (!s->loaded || s->stats.has_error) {
+        inlay_ui_record_error(s, message);
+        return;
+    }
+    auto* storage = ext(s);
+    if (storage->reload_error && std::strcmp(s->error, message) == 0) return;
+    std::snprintf(s->error, sizeof(s->error), "%s", message);
+    storage->reload_error = true;
+    etch_request_redraw(s->etch);
+}
+
+int inlay_ui_interrupt(JSContext*, void* opaque) {
+    auto* s = static_cast<InlaySurface*>(opaque);
+    if (s->deadline && SDL_GetPerformanceCounter() >= s->deadline) {
+        s->timed_out = true;
+        return 1;
+    }
+    return 0;
+}
+
+void inlay_ui_begin_tick(InlaySurface* s, double budget_scale) {
+    s->running = true;
+    s->timed_out = false;
+    double ms = double(s->desc.max_tick_ms);
+    if (budget_scale > 1.0) {
+        const double scaled = ms * budget_scale;
+        const double load_cap = (ms > 100.0) ? ms : 100.0;
+        ms = (scaled < load_cap) ? scaled : load_cap;
+    } else if (budget_scale > 0.0 && budget_scale < 1.0) {
+        ms *= budget_scale;
+    }
+    if (ms > double(kMaxTickMsHardCap)) ms = double(kMaxTickMsHardCap);
+    s->deadline =
+        SDL_GetPerformanceCounter() + uint64_t(ms * s->frequency / 1000.0);
+    ++s->stats.js_ticks;
+}
+
+void inlay_ui_clear_handlers(InlaySurface* s) noexcept {
+    if (s->js) {
+        for (uint32_t i = 0u; i < s->tree.handler_count; ++i) {
+            JS_FreeValue(s->js, s->tree.handlers[i]);
+        }
+    }
+    s->tree.handler_count = 0u;
+}
+
+bool inlay_ui_save_state(InlaySurface* s, const char* bytes, size_t length) {
+    const uint32_t limit = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    if (length > limit) {
+        inlay_ui_record_error(s, "State JSON exceeds max_state_bytes");
+        return false;
+    }
+    if (length + 1u > s->state_capacity) {
+        uint32_t cap = s->state_capacity ? s->state_capacity : 128u;
+        while (cap < length + 1u) cap *= 2u;
+        auto* data = static_cast<char*>(SDL_realloc(s->state, cap));
+        if (!data) {
+            inlay_ui_record_error(s, "State storage allocation failed");
+            return false;
+        }
+        s->state = data;
+        s->state_capacity = cap;
+    }
+    std::memmove(s->state, bytes, length);
+    s->state[length] = '\0';
+    s->state_size = static_cast<uint32_t>(length);
+    return true;
+}
+
+bool inlay_ui_drain_jobs(InlaySurface* s) {
+    while (JS_IsJobPending(s->runtime)) {
+        if (inlay_ui_interrupt(s->js, s)) {
+            JS_ThrowInternalError(s->js, "Script job deadline exceeded");
+            return false;
+        }
+        JSContext* job_context = nullptr;
+        if (JS_ExecutePendingJob(s->runtime, &job_context) < 0) return false;
+    }
+    return true;
+}
+
+static TextSlice find_event_eb_key(const InlaySurface* s, const WidgetEvent* ev) noexcept {
+    const auto* e = ext(s);
+    for (uint32_t i = 0u; i < e->event_eb_tag_count; ++i) {
+        if (e->event_eb_tags[i].ev == ev) return e->event_eb_tags[i].eb_key;
+    }
+    return {};
+}
+
+static bool try_trip_error_boundary(InlaySurface* s, JSValueConst global, TextSlice eb_key) {
+    if (s->timed_out || eb_key.len == 0u || !s->tree.text ||
+        eb_key.off > s->tree.text_used || eb_key.len > s->tree.text_used - eb_key.off) {
+        return false;
+    }
+    const JSValue exc = JS_GetException(s->js);
+    if (JS_IsUncatchableError(exc)) {
+        JS_Throw(s->js, exc);
+        return false;
+    }
+    const JSValue trip_fn = JS_GetPropertyStr(s->js, global, "__inlay_trip_eb");
+    bool tripped = false;
+    if (JS_IsFunction(s->js, trip_fn)) {
+        JSValue args[2] = {
+            JS_NewStringLen(s->js, s->tree.text + eb_key.off, eb_key.len),
+            JS_DupValue(s->js, exc)
+        };
+        const JSValue res = JS_Call(s->js, trip_fn, global, 2, args);
+        if (!JS_IsException(res)) {
+            tripped = JS_ToBool(s->js, res) > 0;
+        }
+        JS_FreeValue(s->js, res);
+        JS_FreeValue(s->js, args[0]);
+        JS_FreeValue(s->js, args[1]);
+    }
+    JS_FreeValue(s->js, trip_fn);
+    if (tripped && !JS_HasException(s->js)) {
+        JS_FreeValue(s->js, exc);
+        return true;
+    }
+    if (!JS_HasException(s->js)) {
+        JS_Throw(s->js, exc);
+    } else {
+        JS_FreeValue(s->js, exc);
+    }
+    return false;
+}
+
+static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const WidgetEvent& ev) {
+    if (ev.handler != INLAY_UI_NONE) {
+        if (ev.handler >= s->tree.handler_count) return true;
+        const JSValue fn = JS_DupValue(s->js, s->tree.handlers[ev.handler]);
+        const JSValue state = JS_GetPropertyStr(s->js, global, "state");
+        JSValue result = JS_UNDEFINED;
+        const bool bare_click =
+            ev.is_click && (!ev.payload.length || inlay_ui_equal(ev.payload, "null"));
+        if (bare_click) {
+            JSValue args[] = {state};
+            result = JS_Call(s->js, fn, global, 1, args);
+        } else {
+            const uint32_t st_lim = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+            const uint32_t ev_lim = st_lim > kInputBufHardCap * 2u ? st_lim : kInputBufHardCap * 2u;
+            const JSValue parsed = inlay_ui_parse_json(s, ev.payload, ev_lim);
+            if (!JS_IsException(parsed)) {
+                JSValue args[] = {parsed, state};
+                result = JS_Call(s->js, fn, global, 2, args);
+            }
+            JS_FreeValue(s->js, parsed);
+        }
+        JS_FreeValue(s->js, result);
+        JS_FreeValue(s->js, state);
+        JS_FreeValue(s->js, fn);
+        if (JS_HasException(s->js)) {
+            TextSlice eb_key = s->tree.handler_eb_keys ? s->tree.handler_eb_keys[ev.handler] : TextSlice{};
+            if (eb_key.len == 0u) eb_key = find_event_eb_key(s, &ev);
+            if (eb_key.len > 0u && try_trip_error_boundary(s, global, eb_key)) {
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+    if (!ev.name.length) return true;
+    const uint32_t st_lim = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    const uint32_t ev_lim = st_lim > kInputBufHardCap * 2u ? st_lim : kInputBufHardCap * 2u;
+    const JSValue parsed = inlay_ui_parse_json(s, ev.payload, ev_lim);
+    if (!JS_IsException(parsed)) {
+        const JSValue handler = JS_GetPropertyStr(s->js, global, "onEvent");
+        if (JS_IsFunction(s->js, handler)) {
+            JSValue args[] = {
+                JS_NewStringLen(s->js, ev.name.chars, ev.name.length),
+                JS_DupValue(s->js, parsed),
+                JS_GetPropertyStr(s->js, global, "state")
+            };
+            if (!JS_IsException(args[1])) {
+                const JSValue result = JS_Call(s->js, handler, global, 3, args);
+                JS_FreeValue(s->js, result);
+            }
+            for (auto arg : args) JS_FreeValue(s->js, arg);
+        } else {
+            for (uint32_t i = 0u; i < s->action_count; ++i) {
+                if (inlay_ui_equal(ev.name, s->actions[i].name)) {
+                    if (inlay_ui_check_action_authorized(s, ev.name, ev.payload)) {
+                        s->actions[i].callback(s, ev.payload, s->actions[i].user);
+                    }
+                    break;
+                }
+            }
+        }
+        JS_FreeValue(s->js, handler);
+    }
+    JS_FreeValue(s->js, parsed);
+    if (JS_HasException(s->js)) {
+        const TextSlice eb_key = find_event_eb_key(s, &ev);
+        if (eb_key.len > 0u && try_trip_error_boundary(s, global, eb_key)) {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = false) {
+    const uint64_t start = SDL_GetPerformanceCounter();
+    inlay_ui_begin_tick(s);
+    s->stats.has_error = false;
+    ext(s)->runtime_error = false;
+    if (!ext(s)->reload_error) s->error[0] = '\0';
+    const JSValue global = JS_GetGlobalObject(s->js);
+    bool ok = true;
+    if (inlay_ui_effects_ready_to_flush(s) && !JS_HasException(s->js)) {
+        inlay_ui_flush_pending_effects(s, global);
+        if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) inlay_ui_drain_jobs(s);
+    }
+    if (s->pending_state) {
+        s->pending_state = false;
+        s->state_dirty = false;
+        ok = inlay_ui_install_state(s, global);
+    }
+    for (const auto* ev = first; ok && ev && !JS_HasException(s->js); ev = ev->next) {
+        ok = dispatch_one_event(s, global, *ev) && ok;
+    }
+    if (dispatch_back && !JS_HasException(s->js) && etch_back_button_pressed(s->etch)) {
+        for (uint32_t i = s->back_handler_count; i > 0u; --i) {
+            const JSValue handler = JS_GetPropertyUint32(s->js, s->back_handlers, i - 1u);
+            const JSValue result = JS_Call(s->js, handler, JS_UNDEFINED, 0, nullptr);
+            JS_FreeValue(s->js, handler);
+            const bool pass = JS_IsBool(result) && !JS_ToBool(s->js, result);
+            JS_FreeValue(s->js, result);
+            if (JS_HasException(s->js)) break;
+            if (!pass) {
+                (void)etch_consume_back_button(s->etch);
+                break;
+            }
+        }
+    }
+    if (!JS_HasException(s->js)) ok = inlay_ui_rebuild(s, false) && ok;
+    JS_FreeValue(s->js, global);
+    const bool result = inlay_ui_finish_tick_ex(s, start, true) && ok;
+    etch_request_redraw(s->etch);
+    return result;
+}
+
+static bool run_update(InlaySurface* s, EtchStr name, EtchStr payload) {
+    WidgetEvent ev = {nullptr, name, payload, INLAY_UI_NONE, false};
+    return run_batch(s, name.length ? &ev : nullptr);
+}
+
+void inlay_ui_clear_context(InlaySurface* s) {
+    inlay_ui_clear_memo_cache(s);
+    if (s->js) {
+        inlay_ui_retire_async_actions(s);
+        if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
+        s->back_handler_count = 0u;
+        s->reads_mobile_insets = 0u;
+        ext(s)->reads_system_prefs = 0u;
+        ext(s)->pending_effects = false;
+        ext(s)->pending_effects_tree_rev = 0u;
+        ext(s)->drawn_tree_rev = 0u;
+        ext(s)->drawn_frame = 0u;
+        ext(s)->effect_layout_marker_id = 0u;
+        ext(s)->runtime_error = false;
+        inlay_ui_clear_handlers(s);
+        inlay_ui_clear_rejections(s);
+        inlay_ui_clear_timers(s);
+        auto* storage = ext(s);
+        for (auto& pd : storage->pending_dialogs) {
+            if (pd.active) {
+                JS_FreeValue(s->js, pd.settle[0]);
+                JS_FreeValue(s->js, pd.settle[1]);
+                pd = {};
+            }
+        }
+        if (storage->atom_memo_key != JS_ATOM_NULL) {
+            JS_FreeAtom(s->js, storage->atom_memo_key);
+            storage->atom_memo_key = JS_ATOM_NULL;
+        }
+        if (storage->atom_memo_rev != JS_ATOM_NULL) {
+            JS_FreeAtom(s->js, storage->atom_memo_rev);
+            storage->atom_memo_rev = JS_ATOM_NULL;
+        }
+        if (storage->atom_eb_key != JS_ATOM_NULL) {
+            JS_FreeAtom(s->js, storage->atom_eb_key);
+            storage->atom_eb_key = JS_ATOM_NULL;
+        }
+        auto free_atom = [&](JSAtom& atom) noexcept {
+            if (atom != JS_ATOM_NULL) {
+                JS_FreeAtom(s->js, atom);
+                atom = JS_ATOM_NULL;
+            }
+        };
+        free_atom(storage->atoms.tag);
+        free_atom(storage->atoms.props);
+        free_atom(storage->atoms.children);
+        free_atom(storage->atoms.length);
+        free_atom(storage->atoms.id);
+        free_atom(storage->atoms.key);
+        free_atom(storage->atoms.text);
+        free_atom(storage->atoms.cls);
+        free_atom(storage->atoms.className);
+        free_atom(storage->atoms.width);
+        free_atom(storage->atoms.height);
+        free_atom(storage->atoms.color);
+        free_atom(storage->atoms.bg);
+        free_atom(storage->atoms.background);
+        free_atom(storage->atoms.fontSize);
+        free_atom(storage->atoms.gap);
+        free_atom(storage->atoms.padding);
+        free_atom(storage->atoms.axis);
+        free_atom(storage->atoms.onClick);
+        free_atom(storage->atoms.opacity);
+        free_atom(storage->atoms.radius);
+        free_atom(storage->atoms.disabled);
+        free_atom(storage->atoms.wrap);
+        free_atom(storage->atoms.actions);
+        if (storage->has_hot_js_vals) {
+            JS_FreeValue(s->js, storage->vnode_proto);
+            JS_FreeValue(s->js, storage->val_switch);
+            JS_FreeValue(s->js, storage->val_toggle);
+            JS_FreeValue(s->js, storage->val_text);
+            JS_FreeValue(s->js, storage->val_box);
+            JS_FreeValue(s->js, storage->val_row);
+            JS_FreeValue(s->js, storage->val_col);
+            JS_FreeValue(s->js, storage->val_scroll);
+            JS_FreeValue(s->js, storage->val_button);
+            JS_FreeValue(s->js, storage->val_span);
+            JS_FreeValue(s->js, storage->val_card);
+            JS_FreeValue(s->js, storage->val_h_slow);
+            storage->has_hot_js_vals = false;
+            storage->globals_installed = false;
+            storage->memo_used = false;
+            storage->eb_used = false;
+            storage->active_eb_depth = 0u;
+            storage->vnode_class_id = 0u;
+        }
+        JS_FreeContext(s->js);
+        s->js = nullptr;
+    }
+}
+
+
+bool inlay_ui_ensure_timers_cap(InlaySurface* s, uint32_t needed) noexcept {
+    if (!s || needed == 0u) return true;
+    if (needed <= s->timer_cap) return true;
+    const uint32_t old_cap = s->timer_cap;
+    if (!inlay_grow_pod(s->timers, s->timer_cap, needed, kTimerInitCap, kTimerHardCap)) {
+        return false;
+    }
+    for (uint32_t i = old_cap; i < s->timer_cap; ++i) {
+        s->timers[i] = {JS_UNDEFINED, JS_UNDEFINED, 0.0, 0.0, 0u, false};
+    }
+    return true;
+}
+
+bool inlay_ui_ensure_async_actions_cap(InlaySurface* s, uint32_t needed) noexcept {
+    if (!s || needed == 0u) return true;
+    auto* storage = ext(s);
+    if (needed <= storage->async_action_cap) return true;
+    const uint32_t old_cap = storage->async_action_cap;
+    if (!inlay_grow_pod(storage->async_actions, storage->async_action_cap, needed,
+                        kAsyncActionInitCap, kAsyncActionHardCap)) {
+        return false;
+    }
+    std::memset(storage->async_actions + old_cap, 0,
+                size_t(storage->async_action_cap - old_cap) * sizeof(AsyncActionSlot));
+    return true;
+}
+
+bool inlay_ui_ensure_edit_buffer(InlaySurface* s, uint32_t needed) noexcept {
+    if (!s) return false;
+    if (needed < kInputBufInitCap) needed = kInputBufInitCap;
+    if (needed > kInputBufHardCap) needed = kInputBufHardCap;
+    if (s->edit_buffer && needed <= s->edit_buffer_cap) return true;
+    return inlay_grow_pod(s->edit_buffer, s->edit_buffer_cap, needed, kInputBufInitCap, kInputBufHardCap);
+}
+
+void inlay_ui_queue_event(InlaySurface* s, WidgetEvents* events, EtchStr name, uint32_t handler,
+                          EtchStr payload, bool is_click) {
+    const bool has_name = name.length > 0u && name.length < 64u;
+    const bool has_handler = handler != INLAY_UI_NONE;
+    const uint32_t st_lim = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    const uint32_t max_payload = st_lim > kInputBufHardCap * 2u ? st_lim : kInputBufHardCap * 2u;
+    if ((!has_name && !has_handler) || (!is_click && !payload.length) || payload.length > max_payload) return;
+    auto* event = static_cast<WidgetEvent*>(
+        etch_frame_arena_alloc(s->etch, sizeof(WidgetEvent), alignof(WidgetEvent)));
+    if (!event) return;
+    EtchStr copy = {};
+    if (has_name) {
+        copy = inlay_ui_frame_text(s, name);
+        if (!copy.chars) return;
+    }
+    *event = {nullptr, copy, payload, handler, is_click};
+    if (ext(s)->draw_eb_key.len > 0u && ext(s)->event_eb_tag_count < kMaxEventBoundaryTags) {
+        ext(s)->event_eb_tags[ext(s)->event_eb_tag_count++] = {event, ext(s)->draw_eb_key};
+    }
+    if (events->last) events->last->next = event;
+    else events->first = event;
+    events->last = event;
+}
+
+
+
+void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
+    if (!s) return;
+    auto* storage = ext(s);
+    inlay_ui_free_svg_icon_cache(s);
+    inlay_ui_free_presence_snapshots(s);
+    inlay_ui_free_widget_caches(s);
+    inlay_ui_destroy_rebuild_pools(s->tree);
+    SDL_free(s->timers);
+    s->timers = nullptr;
+    s->timer_cap = 0u;
+    SDL_free(storage->memo_cache);
+    storage->memo_cache = nullptr;
+    storage->memo_cache_cap = 0u;
+    SDL_free(storage->form_states);
+    storage->form_states = nullptr;
+    storage->form_state_count = 0u;
+    storage->form_state_cap = 0u;
+    SDL_free(storage->form_field_pool);
+    storage->form_field_pool = nullptr;
+    storage->form_field_pool_used = 0u;
+    storage->form_field_pool_cap = 0u;
+    inlay_ui_free_uncontrolled_slots(s);
+    SDL_free(storage->container_widths);
+    storage->container_widths = nullptr;
+    storage->container_width_count = 0u;
+    storage->container_width_cap = 0u;
+    SDL_free(storage->select_states);
+    storage->select_states = nullptr;
+    storage->select_state_count = 0u;
+    storage->select_state_cap = 0u;
+    SDL_free(storage->node_drawn_ids);
+    storage->node_drawn_ids = nullptr;
+    storage->node_drawn_cap = 0u;
+    SDL_free(s->color_tweens);
+    s->color_tweens = nullptr;
+    s->color_tween_count = 0u;
+    s->color_tween_cap = 0u;
+    SDL_free(s->source);
+    s->source = nullptr;
+    s->source_capacity = 0u;
+    SDL_free(s->state);
+    s->state = nullptr;
+    s->state_size = 0u;
+    s->state_capacity = 0u;
+}
+
+// ============================================================================
+// Public C ABI Surface Lifecycle & Rendering
+// ============================================================================
+
+extern "C" {
+INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySurfaceDesc* desc) {
+    InlaySurfaceDesc d = inlay_surface_desc_default();
+    if (desc && !inlay_read_abi_struct(desc, &d)) return nullptr;
+    if (d.max_text_bytes == 0u) d.max_text_bytes = kDefaultMaxTextBytes;
+    if (d.max_state_bytes == 0u) d.max_state_bytes = kDefaultMaxStateBytes;
+    if (!context || d.memory_limit_bytes < 512u * 1024u ||
+        d.memory_limit_bytes > 256u * 1024u * 1024u || d.max_stack_bytes < 16384u ||
+        d.max_stack_bytes > 512u * 1024u || !std::isfinite(d.max_tick_ms) || d.max_tick_ms <= 0.f ||
+        d.max_tick_ms > kMaxTickMsHardCap || !d.max_nodes || d.max_nodes > kHardMaxNodes ||
+        d.max_text_bytes > kHardMaxTextBytes ||
+        d.max_state_bytes < 1024u || d.max_state_bytes > kHardMaxStateBytes) {
+        return nullptr;
+    }
+
+    auto* storage = static_cast<SurfaceStorage*>(SDL_calloc(1u, sizeof(SurfaceStorage)));
+    if (!storage) return nullptr;
+    InlaySurface* s = &storage->pub;
+    s->etch = context;
+    s->desc = d;
+    s->frequency = double(SDL_GetPerformanceFrequency());
+    storage->last_hmr_check_ms = -1000.0;
+    storage->inspector_selected_node = INLAY_UI_NONE;
+    storage->inspector_hovered_node = INLAY_UI_NONE;
+    storage->inspector_pick_down_node = INLAY_UI_NONE;
+    storage->i18n = inlay_i18n_create();
+    inlay_ui_sync_surface_i18n_locale(s);
+
+    const uint32_t init_nodes = d.max_nodes < 256u ? d.max_nodes : 256u;
+    const uint32_t init_text = d.max_text_bytes < kInitTextBytes ? d.max_text_bytes : kInitTextBytes;
+    s->tree.nodes = static_cast<InlayUiNode*>(SDL_calloc(init_nodes, sizeof(InlayUiNode)));
+    s->tree.styles = static_cast<NodeStyle*>(SDL_calloc(init_nodes, sizeof(NodeStyle)));
+    s->tree.node_extra_idx = static_cast<uint32_t*>(SDL_malloc(size_t(init_nodes) * sizeof(uint32_t)));
+    if (s->tree.node_extra_idx) {
+        for (uint32_t i = 0u; i < init_nodes; ++i) s->tree.node_extra_idx[i] = INLAY_UI_NONE;
+    }
+    storage->node_drawn_ids = static_cast<uint32_t*>(SDL_calloc(init_nodes, sizeof(uint32_t)));
+    storage->node_drawn_cap = storage->node_drawn_ids ? init_nodes : 0u;
+    s->tree.node_capacity = init_nodes;
+
+    const bool text_ok = inlay_grow_pod(s->tree.text, s->tree.text_capacity, init_text, init_text, d.max_text_bytes);
+    const bool scratch_ok = ensure_json_scratch(s, 4096u);
+    s->runtime = JS_NewRuntime();
+    if (!s->tree.nodes || !s->tree.styles || !s->tree.node_extra_idx || !storage->node_drawn_ids || !text_ok || !s->tree.text ||
+        !scratch_ok || !s->json_scratch || !s->runtime || !inlay_ui_save_state(s, "{}", 2u)) {
+        inlay_surface_destroy(s);
+        return nullptr;
+    }
+    JS_SetMemoryLimit(s->runtime, d.memory_limit_bytes);
+    JS_SetMaxStackSize(s->runtime, d.max_stack_bytes);
+    JS_SetInterruptHandler(s->runtime, inlay_ui_interrupt, s);
+    JS_SetHostPromiseRejectionTracker(s->runtime, inlay_ui_rejection_tracker, s);
+    s->js = JS_NewContext(s->runtime);
+    if (!s->js) {
+        inlay_surface_destroy(s);
+        return nullptr;
+    }
+    JS_SetContextOpaque(s->js, s);
+    storage->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
+    storage->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
+    storage->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
+    return s;
+}
+
+INLAY_API void inlay_surface_destroy(InlaySurface* s) {
+    if (!s) return;
+    auto* storage = ext(s);
+    SDL_free(s->actions);
+    SDL_free(s->slots);
+    SDL_free(s->content);
+    SDL_free(s->terminals);
+    SDL_free(storage->command_names);
+    for (uint32_t i = 0u; i < storage->ls_count; ++i) {
+        SDL_free(storage->ls_entries[i].key);
+        SDL_free(storage->ls_entries[i].value);
+    }
+    SDL_free(storage->ls_entries);
+    for (uint32_t i = 0u; i < storage->module_count; ++i) {
+        SDL_free(storage->modules[i].source);
+    }
+    SDL_free(storage->modules);
+    inlay_ui_clear_context(s);
+    SDL_free(storage->action_policies);
+    SDL_free(storage->async_actions);
+    SDL_free(storage->async_action_names);
+    SDL_free(storage->bootstrap_bc);
+    SDL_free(storage->bootstrap_globals_bc);
+    if (s->runtime) JS_FreeRuntime(s->runtime);
+    inlay_ui_destroy_transient_state(s);
+    SDL_free(s->cls_cache);
+    SDL_free(s->cls_cache_strs);
+    SDL_free(s->jsx_buf);
+    SDL_free(s->json_scratch);
+    SDL_free(s->edit_buffer);
+    inlay_ui_inspector_clear_console(s);
+    inlay_ui_strings_free(storage->ui_strings);
+    inlay_i18n_destroy(storage->i18n);
+    inlay_i18n_destroy(storage->host_i18n);
+    SDL_free(storage->registered_fonts);
+    SDL_free(storage->bundle_fonts);
+    SDL_free(storage->active_bundle_font_slots);
+    SDL_free(storage->free_bundle_font_slots);
+    inlay_ui_free_bundle_assets(s->etch, storage->bundle_assets);
+    SDL_free(storage);
+}
+
+INLAY_API bool inlay_surface_set_script(InlaySurface* s, EtchStr script) {
+    if (!s || s->running || s->drawing || (!script.chars && script.length) ||
+        script.length > kMaxScriptBytes) {
+        return false;
+    }
+    return inlay_ui_load_script(s, script, false);
+}
+
+INLAY_API void inlay_surface_trim_memory(InlaySurface* s, bool aggressive) {
+    if (!s || s->running || s->drawing) return;
+    if (aggressive) {
+        inlay_ui_clear_memo_cache(s);
+        auto* storage = ext(s);
+        SDL_free(storage->memo_cache);
+        storage->memo_cache = nullptr;
+        storage->memo_cache_cap = 0u;
+        inlay_ui_free_content_widget_caches(s);
+        inlay_ui_free_svg_icon_cache(s);
+        inlay_ui_trim_bundle_textures(s);
+        SDL_free(s->jsx_buf);
+        s->jsx_buf = nullptr;
+        s->jsx_cap = 0u;
+        etch_request_redraw(s->etch);
+    } else {
+        inlay_ui_trim_document_cache(s);
+    }
+    if (s->runtime) JS_RunGC(s->runtime);
+}
+
+INLAY_API bool inlay_surface_set_state_json(InlaySurface* s, EtchStr json) {
+    if (!s || !json.chars || !json.length) return false;
+    const uint32_t limit = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    if (json.length > limit) return false;
+    if (!s->js) return false;
+    const JSValue parsed = inlay_ui_parse_json(s, json);
+    if (JS_IsException(parsed)) {
+        const JSValue exception = JS_GetException(s->js);
+        JS_FreeValue(s->js, exception);
+        inlay_ui_record_error(s, "Invalid state JSON");
+        return false;
+    }
+    JS_FreeValue(s->js, parsed);
+    if (!inlay_ui_save_state(s, json.chars, json.length)) return false;
+    s->pending_state = true;
+    s->state_dirty = false;
+    etch_request_redraw(s->etch);
+    return s->running || s->drawing || !s->loaded ? true : run_update(s, {}, {});
+}
+
+INLAY_API EtchStr inlay_surface_state_json(const InlaySurface* s) {
+    if (!s) return {};
+    if (s->state_dirty) inlay_ui_sync_state_json(const_cast<InlaySurface*>(s));
+    return EtchStr{s->state, s->state_size, false};
+}
+
+
+INLAY_API uint64_t inlay_surface_memo_reused_nodes(const InlaySurface* s) {
+    return s ? s->memo_reused_nodes : 0u;
+}
+
+
+INLAY_API bool inlay_surface_dispatch(InlaySurface* s, EtchStr name, EtchStr payload) {
+    if (!s || !s->js || !s->loaded || s->running || s->drawing || !name.chars || !name.length ||
+        name.length >= 64u || !payload.chars || !payload.length) {
+        return false;
+    }
+    const uint32_t limit = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
+    if (payload.length > limit) return false;
+    return run_update(s, name, payload);
+}
+
+
+INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* input_in) {
+    InlaySurfaceViewDesc input = inlay_surface_view_desc_default();
+    if (!s || !inlay_read_abi_struct(input_in, &input) || !input.id ||
+        !std::isfinite(input.width_px) || !std::isfinite(input.height_px) ||
+        etch_current_context() != s->etch || !etch_frame_in_progress(s->etch) ||
+        s->running || s->drawing) {
+        return;
+    }
+    ++s->frame_counter;
+    ext(s)->last_view_id = input.id;
+
+    const double current = inlay_ui_now_ms(s);
+    if (s->path[0] && (current - ext(s)->last_hmr_check_ms) >= kHmrViewPollIntervalMs) {
+        inlay_surface_poll_hmr(s);
+    }
+    if (s->pending_state && s->loaded && !s->stats.has_error) run_update(s, {}, {});
+    if (ext(s)->pending_effects) inlay_ui_run_post_layout_effects(s);
+
+    // Async native file/folder/save dialog completion bridge.
+    if (s->loaded && !s->stats.has_error) {
+        bool any_dialog_pending = false;
+        uint32_t failed_tag = 0u;
+        for (const auto& pd : ext(s)->pending_dialogs) {
+            if (!pd.active) continue;
+            any_dialog_pending = true;
+            if (pd.start_failed) {
+                failed_tag = pd.tag;
+                break;
+            }
+        }
+        if (any_dialog_pending) {
+            char dscratch[8192];
+            EtchArena darena = etch_arena_from_buffer(dscratch, sizeof(dscratch));
+            EtchFileDialogResult dres{};
+            if (failed_tag) {
+                dres.ready = dres.cancelled = dres.error = true;
+                dres.request_tag = failed_tag;
+            } else {
+                dres = etch_poll_file_dialog(s->etch, &darena);
+            }
+            if (dres.ready) {
+                for (auto& pd : ext(s)->pending_dialogs) {
+                    if (!pd.active || pd.tag != dres.request_tag) continue;
+                    const JSValue resolve_fn = pd.settle[0];
+                    const JSValue reject_fn = pd.settle[1];
+                    pd = {};
+                    const uint64_t start = SDL_GetPerformanceCounter();
+                    inlay_ui_begin_tick(s);
+                    JSValue obj = JS_NewObject(s->js);
+                    JS_SetPropertyStr(s->js, obj, "cancelled", JS_NewBool(s->js, dres.cancelled));
+                    JS_SetPropertyStr(s->js, obj, "error", JS_NewBool(s->js, dres.error));
+                    if (!failed_tag) {
+                        JS_SetPropertyStr(s->js, obj, "selectedFilter", JS_NewInt32(s->js, dres.selected_filter));
+                    }
+                    const JSValue parr = JS_NewArray(s->js);
+                    for (uint32_t pi = 0u; pi < dres.path_count; ++pi) {
+                        JS_SetPropertyUint32(s->js, parr, pi,
+                            JS_NewStringLen(s->js, dres.paths[pi].chars ? dres.paths[pi].chars : "", dres.paths[pi].length));
+                    }
+                    JS_SetPropertyStr(s->js, obj, "paths", parr);
+                    const JSValue call_r = JS_Call(s->js, resolve_fn, JS_UNDEFINED, 1, &obj);
+                    JS_FreeValue(s->js, call_r);
+                    JS_FreeValue(s->js, obj);
+                    JS_FreeValue(s->js, resolve_fn);
+                    JS_FreeValue(s->js, reject_fn);
+                    if (!JS_HasException(s->js)) inlay_ui_rebuild(s, false);
+                    inlay_ui_finish_tick_ex(s, start, true);
+                    etch_request_redraw(s->etch);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Command registry triggered-command dispatch -> global onCommand(id, state).
+    if (s->loaded && !s->stats.has_error) {
+        auto* stg = ext(s);
+        uint32_t trig[8] = {};
+        uint32_t trig_n = 0u;
+        for (uint32_t pi = 0u; pi < stg->pending_cmd_count && trig_n < 8u; ++pi) {
+            trig[trig_n++] = stg->pending_cmds[pi];
+        }
+        stg->pending_cmd_count = 0u;
+        while (trig_n < 8u) {
+            const uint32_t cid = etch_poll_triggered_command(s->etch);
+            if (!cid) break;
+            trig[trig_n++] = cid;
+        }
+        if (trig_n > 0u) {
+            const uint64_t start = SDL_GetPerformanceCounter();
+            inlay_ui_begin_tick(s);
+            const JSValue global = JS_GetGlobalObject(s->js);
+            const JSValue cmd_fn = JS_GetPropertyStr(s->js, global, "onCommand");
+            if (JS_IsFunction(s->js, cmd_fn)) {
+                for (uint32_t ti = 0u; ti < trig_n && !JS_HasException(s->js); ++ti) {
+                    JSValue id_arg = JS_NewUint32(s->js, trig[ti]);
+                    for (uint32_t ni = 0u; ni < stg->command_name_count; ++ni) {
+                        if (stg->command_names[ni].id == trig[ti]) {
+                            JS_FreeValue(s->js, id_arg);
+                            id_arg = JS_NewString(s->js, stg->command_names[ni].name);
+                            break;
+                        }
+                    }
+                    JSValue args[2] = {id_arg, JS_GetPropertyStr(s->js, global, "state")};
+                    const JSValue res = JS_Call(s->js, cmd_fn, global, 2, args);
+                    JS_FreeValue(s->js, res);
+                    JS_FreeValue(s->js, args[0]);
+                    JS_FreeValue(s->js, args[1]);
+                }
+            }
+            JS_FreeValue(s->js, cmd_fn);
+            JS_FreeValue(s->js, global);
+            if (!JS_HasException(s->js)) inlay_ui_rebuild(s, false);
+            inlay_ui_finish_tick_ex(s, start, true);
+            etch_request_redraw(s->etch);
+        }
+    }
+
+    inlay_ui_dispatch_due_timers(s, current);
+
+    {
+        float eff_view_w = input.width_px;
+        if (eff_view_w <= 0.f) {
+            const EtchRect prev_b = etch_element_bounds(input.id);
+            if (prev_b.w > 0.f) eff_view_w = prev_b.w;
+        }
+        if (eff_view_w > 0.f) {
+            const bool had_width = ext(s)->has_view_width;
+            const float prev_view_w = s->last_view_width_px;
+            const uint8_t prev_bp = inlay_ui_responsive_width_bucket(prev_view_w);
+            const uint8_t next_bp = inlay_ui_responsive_width_bucket(eff_view_w);
+            s->last_view_width_px = eff_view_w;
+            s->current_container_width_px = eff_view_w;
+            ext(s)->has_view_width = true;
+            if (s->tree.uses_responsive_cls && (!had_width || prev_bp != next_bp) &&
+                s->js && s->loaded && !s->stats.has_error) {
+                run_update(s, {}, {});
+            } else if (ext(s)->container_width_count > 0u &&
+                       (!had_width || std::fabs(eff_view_w - prev_view_w) > 0.5f)) {
+                etch_request_redraw(s->etch);
+            }
+        } else if (s->tree.uses_responsive_cls && !ext(s)->has_view_width) {
+            etch_request_redraw(s->etch);
+        }
+    }
+
+    const auto changed = [](EtchSafeAreaInsets a, EtchSafeAreaInsets b) noexcept {
+        return a.top != b.top || a.right != b.right || a.bottom != b.bottom || a.left != b.left;
+    };
+    if (s->loaded && !s->stats.has_error &&
+        (((s->reads_mobile_insets & kReadsSafeArea) &&
+          changed(s->last_safe_area, etch_window_safe_area_insets(s->etch, nullptr))) ||
+         ((s->reads_mobile_insets & kReadsKeyboardInset) &&
+          changed(s->last_keyboard_inset, etch_window_keyboard_insets(s->etch, nullptr))) ||
+         inlay_ui_check_system_prefs_changed(s))) {
+        run_update(s, {}, {});
+    }
+
+    const EtchTheme theme = etch_get_theme(s->etch);
+    auto box = etch_box_desc_default();
+    box.id = input.id;
+    box.axis = ETCH_AXIS_COL;
+    box.width = input.width_px > 0.f ? etch_sizing_fixed(input.width_px) : etch_sizing_grow(0.f, 0.f);
+    box.height = input.height_px > 0.f ? etch_sizing_fixed(input.height_px) : etch_sizing_grow(0.f, 0.f);
+    box.clip_children = true;
+    etch_begin_box(&box);
+
+    WidgetEvents events = {};
+    {
+        auto* stg = ext(s);
+        const uint32_t need = s->tree.node_capacity > s->tree.node_count ? s->tree.node_capacity : s->tree.node_count;
+        if (need > stg->node_drawn_cap) {
+            if (inlay_grow_pod(stg->node_drawn_ids, stg->node_drawn_cap, need, 256u, s->desc.max_nodes)) {
+                std::memset(stg->node_drawn_ids, 0, size_t(stg->node_drawn_cap) * sizeof(uint32_t));
+            }
+        }
+        if (stg->node_drawn_ids && s->tree.node_count > 0u) {
+            const uint32_t clear_n = s->tree.node_count <= stg->node_drawn_cap ? s->tree.node_count : stg->node_drawn_cap;
+            std::memset(stg->node_drawn_ids, 0, size_t(clear_n) * sizeof(uint32_t));
+        }
+    }
+    if (s->stats.has_error) {
+        inlay_ui_draw_error_card(s, theme, s->error, false);
+    } else {
+        if (ext(s)->reload_error || ext(s)->runtime_error) inlay_ui_draw_error_card(s, theme, s->error, true);
+        if (s->tree.node_count > 0u) {
+            inlay_ui_prepare_vlist_cache(s);
+            s->drawing = true;
+            s->draw_parent_col = true;
+            ext(s)->child_consumed_mask = 0u;
+            ext(s)->child_bubbled_mask = 0u;
+            ext(s)->draw_path_id = 0u;
+            ext(s)->draw_eb_key = {};
+            ext(s)->event_eb_tag_count = 0u;
+            ext(s)->needs_container_rebuild = false;
+            ext(s)->form_field_pool_used = 0u;
+            ext(s)->safe_area_top_depth = 0u;
+            ext(s)->draw_is_rtl = inlay_ui_effective_is_rtl(s);
+            inlay_ui_draw_node(s, 0u, input.id, theme, &events);
+            s->drawing = false;
+            ext(s)->drawn_tree_rev = s->tree_revision;
+            ext(s)->drawn_frame = s->frame_counter;
+        }
+    }
+    etch_end_box();
+    if (ext(s)->pending_effects) {
+        if (ext(s)->drawn_tree_rev >= ext(s)->pending_effects_tree_rev) {
+            if (ext(s)->effect_layout_marker_id == 0u) {
+                uint32_t mid = etch_id_index(etch_id("__inlay_fx_layout"), ++ext(s)->effect_layout_epoch);
+                if (mid == 0u) mid = 1u;
+                ext(s)->effect_layout_marker_id = mid;
+            }
+            auto mbox = etch_box_desc_default();
+            mbox.id = ext(s)->effect_layout_marker_id;
+            mbox.attach_to = ETCH_ATTACH_ROOT;
+            mbox.width = etch_sizing_fixed(1.f);
+            mbox.height = etch_sizing_fixed(1.f);
+            mbox.pointer_passthrough = true;
+            mbox.hitbox_behavior = ETCH_HITBOX_PASSTHROUGH;
+            etch_box(&mbox);
+        }
+        etch_request_redraw(s->etch);
+    }
+
+    if (!ext(s)->inspector_pick_mode && etch_back_button_pressed(s->etch)) {
+        if (events.has_overlay_back && etch_consume_back_button(s->etch)) {
+            if (events.overlay_select_id) {
+                auto* select = inlay_ui_find_or_add_select_state(s, events.overlay_select_id);
+                if (select) select->open = false;
+                etch_request_redraw(s->etch);
+            }
+            const auto& back = events.overlay_back;
+            inlay_ui_queue_event(s, &events, back.name, back.handler, back.payload);
+        } else if (events.has_navigation_back && etch_consume_back_button(s->etch)) {
+            const auto& back = events.navigation_back;
+            inlay_ui_queue_event(s, &events, back.name, back.handler, back.payload);
+        }
+    }
+    const bool dispatch_back = !ext(s)->inspector_pick_mode && s->back_handler_count &&
+        !s->stats.has_error && etch_back_button_pressed(s->etch);
+    inlay_ui_trim_document_cache(s);
+    const WidgetEvent* dispatch_first = ext(s)->inspector_pick_mode ? nullptr : events.first;
+    if ((dispatch_first || dispatch_back || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
+        s->js && s->loaded && !s->running) {
+        ext(s)->needs_container_rebuild = false;
+        run_batch(s, dispatch_first, dispatch_back);
+    }
+}
+
+INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface* s) {
+    if (!s || !s->loaded || s->stats.has_error) return -1;
+    if (ext(s)->pending_effects) return 0;
+    bool has = false;
+    double soonest = 0.0;
+    for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
+        const auto& timer = s->timers[ti];
+        if (JS_IsUndefined(timer.function)) continue;
+        if (timer.is_raf) return 0;
+        if (!has || timer.due < soonest) {
+            soonest = timer.due;
+            has = true;
+        }
+    }
+    if (!has) return -1;
+    const double rem = soonest - inlay_ui_now_ms(s);
+    if (rem <= 0.0) return 0;
+    const double ceiled = std::ceil(rem);
+    return ceiled >= double(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(ceiled);
+}
+
+INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface* s) {
+    if (!s) return {};
+    InlaySurfaceStats result = s->stats;
+    result.cached_documents = s->doc_cache_count;
+    result.has_error |= (ext(s)->reload_error || ext(s)->runtime_error);
+    return result;
+}
+
+INLAY_API EtchStr inlay_surface_error(const InlaySurface* s) {
+    if (!s) return {};
+    return (s->stats.has_error || ext(s)->reload_error || ext(s)->runtime_error)
+        ? EtchStr{s->error, static_cast<uint32_t>(std::strlen(s->error)), true} : EtchStr{};
+}
+
+INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface* s, uint32_t* count) {
+    if (count) *count = s ? s->tree.node_count : 0u;
+    return s ? s->tree.nodes : nullptr;
+}
 } // extern "C"
 
 #endif // INLAY_ENABLE_SCRIPT

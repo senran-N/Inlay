@@ -8,9 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Consolidate builtin tag aliases, JSX globals and plain factories in a private compile-time catalogue. Choice controls now use its direct native parse/draw registrations; their public names, behavior and ABI are unchanged.
+
 ### Added
 
 - Run interactive TSX application tests on a headless GPU with `inlay-dev test`. The `inlay:test` module drives input and queries accessibility nodes. Use `--trace --json` for frame and memory measurements.
+
+
+### Changed
+
+- Split form widgets and the surface lifecycle into dedicated compilation units within the UI runtime.
 
 ### Fixed
 

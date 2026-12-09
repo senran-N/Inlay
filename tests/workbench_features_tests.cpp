@@ -20,6 +20,43 @@ bool str_eq(EtchStr s, const char* lit) {
     return s.length == n && (n == 0u || (s.chars != nullptr && std::memcmp(s.chars, lit, n) == 0));
 }
 
+bool test_builtin_choice_contract(EtchContext* ctx) {
+    InlaySurfaceDesc desc = inlay_surface_desc_default();
+    InlaySurface* surface = inlay_surface_create(ctx, &desc);
+    if (!check(surface != nullptr, "builtin catalogue surface")) return false;
+    const char* source = R"JS(
+        function render() {
+            if (Dialog !== 'modal' || DropdownMenu !== 'menu' || Switch !== 'switch' ||
+                typeof Canvas !== 'function' || Canvas.Line !== 'canvas-line') throw Error('JSX global contract');
+            const p = {items:['One','Two']};
+            const changed = h('radioGroup', p); changed.tag = 'toggle-group';
+            return <Col><RadioGroup {...p}/>{ui.radioGroup(p)}{h('radio-group',p)}
+                {{tag:'radiogroup',props:p,children:[]}}
+                <ToggleGroup {...p}/>{ui.toggleGroup(p)}{changed}
+                <ColorPicker/>{ui.colorPicker({})}{h('color-picker',{})}
+                {{tag:'colorpicker',props:{},children:[]}}</Col>;
+        }
+    )JS";
+    bool ok = check(inlay_surface_set_script(surface, {source, uint32_t(std::strlen(source)), false}),
+                    "JSX globals, ordinary factories and raw choice aliases load");
+    uint32_t count = 0;
+    const InlayUiNode* nodes = inlay_surface_nodes(surface, &count);
+    constexpr InlayUiKind expected[] = {INLAY_UI_BOX,
+        INLAY_UI_RADIO_GROUP, INLAY_UI_RADIO_GROUP, INLAY_UI_RADIO_GROUP, INLAY_UI_RADIO_GROUP,
+        INLAY_UI_TOGGLE_GROUP, INLAY_UI_TOGGLE_GROUP, INLAY_UI_TOGGLE_GROUP,
+        INLAY_UI_COLOR_PICKER, INLAY_UI_COLOR_PICKER, INLAY_UI_COLOR_PICKER, INLAY_UI_COLOR_PICKER};
+    ok &= check(count == sizeof(expected)/sizeof(expected[0]) && nodes != nullptr, "choice fixture emitted expected node count");
+    if (nodes && count == sizeof(expected)/sizeof(expected[0])) {
+        for (uint32_t i = 0; i < count; ++i)
+            ok &= check(nodes[i].kind == expected[i], "JSX, factory, raw and retagged vnodes preserve native kinds");
+    }
+    const bool accepts_prefix = inlay_surface_set_script(surface,
+        ETCH_STR_LIT("function render(){return h('radio-group-typo',{});}"));
+    ok &= check(!accepts_prefix, "unknown near-match is rejected at the script boundary");
+    inlay_surface_destroy(surface);
+    return ok;
+}
+
 // ============================================================================
 // 4. Inbox -> Surface Bridge Tests (#12)
 // ============================================================================
@@ -1620,6 +1657,7 @@ int main() {
     }
 
     bool ok = true;
+    ok &= test_builtin_choice_contract(ctx);
     ok &= test_inbox_drain_to_surface(ctx);
     ok &= test_ade_surface_upgrades(ctx);
     ok &= test_orca_round2_bridge(ctx);

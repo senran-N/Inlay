@@ -1,6 +1,7 @@
 #include "inlay_ui_internal.h"
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include "inlay_ui_builtins.h"
 #include <SDL3/SDL_keycode.h>
 #include <cmath>
 #include <cstdio>
@@ -64,9 +65,9 @@ const char* node_tag_name(InlayUiKind kind, const NodeStyle& st) noexcept {
         case INLAY_UI_DOCK_PANE:    return "DockPane";
         case INLAY_UI_SHEET:        return "Sheet";
         case INLAY_UI_HOVER_CARD:   return "HoverCard";
-        case INLAY_UI_RADIO_GROUP:  return "RadioGroup";
-        case INLAY_UI_TOGGLE_GROUP: return "ToggleGroup";
-        case INLAY_UI_COLOR_PICKER: return "ColorPicker";
+#define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind: return #name;
+        INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
+#undef INLAY_CHOICE
         case INLAY_UI_VIEW_ZONE:       return "ViewZone";
         case INLAY_UI_DIFF_VIEW:       return "DiffView";
         case INLAY_UI_ICON:            return "Icon";
@@ -151,9 +152,9 @@ const char* node_kind_enum_name(InlayUiKind kind) noexcept {
         case INLAY_UI_DOCK_PANE:    return "DOCK_PANE";
         case INLAY_UI_SHEET:        return "SHEET";
         case INLAY_UI_HOVER_CARD:   return "HOVER_CARD";
-        case INLAY_UI_RADIO_GROUP:  return "RADIO_GROUP";
-        case INLAY_UI_TOGGLE_GROUP: return "TOGGLE_GROUP";
-        case INLAY_UI_COLOR_PICKER: return "COLOR_PICKER";
+#define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind: return #kind;
+        INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
+#undef INLAY_CHOICE
         case INLAY_UI_VIEW_ZONE:       return "VIEW_ZONE";
         case INLAY_UI_DIFF_VIEW:       return "DIFF_VIEW";
         case INLAY_UI_ICON:            return "ICON";

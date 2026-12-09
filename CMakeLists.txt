@@ -153,9 +153,9 @@ endif()
 target_compile_definitions(inlay PRIVATE INLAY_ENABLE_PORTAL_WEBVIEW2=$<BOOL:${INLAY_ENABLE_PORTAL_WEBVIEW2}>)
 target_compile_definitions(inlay PRIVATE INLAY_ENABLE_SCRIPT=$<BOOL:${INLAY_ENABLE_SCRIPT}>)
 if(INLAY_ENABLE_SCRIPT)
- target_sources(inlay PRIVATE src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_canvas.cpp)
+ target_sources(inlay PRIVATE src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_canvas.cpp)
  set_source_files_properties(
-  src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_canvas.cpp
+  src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_canvas.cpp
   PROPERTIES OBJECT_DEPENDS "${_inlay_ui_header_deps}")
  add_library(inlay_quickjs OBJECT third_party/quickjs-ng/quickjs.c third_party/quickjs-ng/libregexp.c third_party/quickjs-ng/libunicode.c third_party/quickjs-ng/dtoa.c)
  set_target_properties(inlay_quickjs PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)

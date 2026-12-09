@@ -2569,6 +2569,7 @@ bool inlay_ui_save_state(InlaySurface* s, const char* bytes, size_t length);
 bool inlay_ui_install_state(InlaySurface* s, JSValueConst global);
 void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueConst, bool handled, void* opaque);
 void inlay_ui_sync_state_json(InlaySurface* s);
+bool inlay_ui_drain_jobs(InlaySurface* s);
 bool inlay_ui_rebuild(InlaySurface* s, bool eager_state);
 void inlay_ui_clear_context(InlaySurface* s);
 void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
@@ -2693,6 +2694,7 @@ inline bool inlay_ui_effects_ready_to_flush(const InlaySurface* s) noexcept {
 void inlay_ui_flush_pending_effects(InlaySurface* s, JSValueConst global);
 void inlay_ui_rethrow_pending_effect_error(InlaySurface* s, JSValueConst global);
 bool inlay_ui_run_post_layout_effects(InlaySurface* s);
+void inlay_ui_dispatch_due_timers(InlaySurface* s, double current);
 bool inlay_ui_isolate_timer_exception(InlaySurface* s);
 void inlay_ui_free_bundle_assets(EtchContext* ctx, BundleAssetSet& set) noexcept;
 void inlay_ui_trim_bundle_textures(InlaySurface* s) noexcept;

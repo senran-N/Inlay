@@ -1,6 +1,7 @@
 #include "inlay_ui_widgets_internal.h"
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include "inlay_ui_builtins.h"
 
 namespace {
 
@@ -1934,9 +1935,9 @@ bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
         case INLAY_UI_DOCK_PANE:
         case INLAY_UI_SHEET:
         case INLAY_UI_HOVER_CARD:
-        case INLAY_UI_RADIO_GROUP:
-        case INLAY_UI_TOGGLE_GROUP:
-        case INLAY_UI_COLOR_PICKER:
+#define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind:
+        INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
+#undef INLAY_CHOICE
         case INLAY_UI_VIEW_ZONE:
         case INLAY_UI_DIFF_VIEW:
         case INLAY_UI_CANVAS:
@@ -2007,9 +2008,10 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
         case INLAY_UI_DOCK_PANE:    return inlay_ui_parse_dock_pane_widget(s, props, has_props, node, st);
         case INLAY_UI_SHEET:        return inlay_ui_parse_sheet_widget(s, props, has_props, st);
         case INLAY_UI_HOVER_CARD:   return inlay_ui_parse_hover_card_widget(s, props, has_props, st);
-        case INLAY_UI_RADIO_GROUP:  return inlay_ui_parse_radio_group_widget(s, props, has_props, st);
-        case INLAY_UI_TOGGLE_GROUP: return inlay_ui_parse_toggle_group_widget(s, props, has_props, st);
-        case INLAY_UI_COLOR_PICKER: return inlay_ui_parse_color_picker_widget(s, props, has_props, st);
+#define INLAY_CHOICE(name, wire, kind, handler) \
+        case INLAY_UI_##kind: return inlay_ui_parse_##handler##_widget(s, props, has_props, st);
+        INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
+#undef INLAY_CHOICE
         case INLAY_UI_VIEW_ZONE:    return inlay_ui_parse_view_zone_widget(s, props, has_props, st);
         case INLAY_UI_DIFF_VIEW:    return inlay_ui_parse_diff_view_widget(s, props, has_props, st);
         case INLAY_UI_CANVAS:       return inlay_ui_parse_canvas_widget(s, props, has_props, st);
@@ -2098,18 +2100,13 @@ void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint
             inlay_ui_stamp_drawn(s, index, etch_id_index(id, 0x4C01u));
             inlay_ui_draw_hover_card_widget(s, node, st, id, theme, events);
             break;
-        case INLAY_UI_RADIO_GROUP:
-            inlay_ui_stamp_drawn(s, index, id);
-            inlay_ui_draw_radio_group_widget(s, st, id, theme, use_layer, events);
+#define INLAY_CHOICE(name, wire, kind, handler) \
+        case INLAY_UI_##kind: \
+            inlay_ui_stamp_drawn(s, index, id); \
+            inlay_ui_draw_##handler##_widget(s, st, id, theme, use_layer, events); \
             break;
-        case INLAY_UI_TOGGLE_GROUP:
-            inlay_ui_stamp_drawn(s, index, id);
-            inlay_ui_draw_toggle_group_widget(s, st, id, theme, use_layer, events);
-            break;
-        case INLAY_UI_COLOR_PICKER:
-            inlay_ui_stamp_drawn(s, index, id);
-            inlay_ui_draw_color_picker_widget(s, st, id, theme, use_layer, events);
-            break;
+        INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
+#undef INLAY_CHOICE
         case INLAY_UI_VIEW_ZONE:
             break;
         case INLAY_UI_DIFF_VIEW:

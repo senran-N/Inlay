@@ -1,5 +1,6 @@
 #include "inlay_ui_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include "inlay_ui_builtins.h"
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_iostream.h>
 #include <cstdio>
@@ -563,45 +564,29 @@ static JSValue make_native_vnode(JSContext* ctx, InlaySurface* s, SurfaceStorage
     vn.pad = 0u;
     vn.next_free = INLAY_UI_NONE;
     uint8_t flags = has_key ? uint8_t(NvnHasKey) : uint8_t(0u);
-    InlayUiKind kind = INLAY_UI_TEXT;
-    JSValue tag_v = JS_UNDEFINED;
-    if (JS_IsStrictEqual(ctx, tag_arg, stg->val_text)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_TEXT;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_box) || JS_IsStrictEqual(ctx, tag_arg, stg->val_row)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_BOX;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_col)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_BOX;
-        flags |= (NvnValidKind | NvnDefaultCol);
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_scroll)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_SCROLL;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_button)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_BUTTON;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_span)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_SPAN;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_card)) {
-        tag_v = JS_DupValue(ctx, tag_arg);
-        kind = INLAY_UI_CARD;
-        flags |= NvnValidKind;
-    } else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_switch)) {
-        tag_v = JS_DupValue(ctx, stg->val_toggle);
-        kind = INLAY_UI_TOGGLE;
-        flags |= NvnValidKind;
-    } else {
-        tag_v = JS_DupValue(ctx, tag_arg);
+    // These pre-interned strings are a QuickJS fast path, not an independent mapping of
+    // tag names to behavior. Ordinary names get the same catalogue semantics at tree build.
+    const inlay_builtin::Spec* spec = nullptr;
+    JSValueConst normal = tag_arg;
+    if (JS_IsStrictEqual(ctx, tag_arg, stg->val_text)) spec = &inlay_builtin::Text;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_box)) spec = &inlay_builtin::Box;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_row)) spec = &inlay_builtin::Row;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_col)) spec = &inlay_builtin::Col;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_scroll)) spec = &inlay_builtin::Scroll;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_button)) spec = &inlay_builtin::Button;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_span)) spec = &inlay_builtin::Span;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_card)) spec = &inlay_builtin::Card;
+    else if (JS_IsStrictEqual(ctx, tag_arg, stg->val_switch)) {
+        normal = stg->val_toggle;
+        spec = &inlay_builtin::Switch;
     }
-    vn.tag = tag_v;
-    vn.kind = kind;
+    vn.tag = JS_DupValue(ctx, normal);
+    vn.kind = spec ? spec->kind : INLAY_UI_TEXT;
+    if (spec) {
+        flags |= NvnValidKind;
+        if (spec->defaults.column) flags |= NvnDefaultCol;
+        vn.inline_cf2 = spec->defaults.inline_flags;
+    }
     vn.flags = flags;
     if (has_key) {
         vn.props = JS_UNDEFINED;
@@ -1218,12 +1203,21 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "canvasPolyline:'canvas-polyline',canvasArea:'canvas-area',canvasBezier:'canvas-bezier',"
         "canvasPath:'canvas-path',canvasPolygon:'canvas-polygon',canvasRing:'canvas-ring',"
         "canvasRect:'canvas-rect',canvasCircle:'canvas-circle',canvasText:'canvas-text',canvasIcon:'canvas-icon'};"
-        "const md={box:1,row:1,col:1,card:1,form:1,spacer:1,input:1,toggle:1,checkbox:1,tabs:1,combobox:1,scroll:1,"
-        "progress:1,slider:1,divider:1,image:1,modal:1,popover:1,tooltip:1,split:1,virtualList:1,table:1,tree:1,"
-        "menu:1,contextMenu:1,skeleton:1,dockSpace:1,dockPane:1,sheet:1,hoverCard:1,radioGroup:1,toggleGroup:1,"
-        "colorPicker:1,viewZone:1,diffView:1,presence:1,tab:1,select:1,selectTrigger:1,option:1,menuItem:1,"
-        "menuSeparator:1,tableHeader:1,tableRow:1,tableCell:1,inputGroup:1,swipeable:1,selectionGroup:1,"
-        "safeArea:1,pullToRefresh:1,bottomTabBar:1,navigationStack:1};"
+        "const md={"
+#define INLAY_FACTORY_Factory(wire) "'" wire "':1,"
+#define INLAY_FACTORY_Other(wire)
+#define INLAY_TAG(name, wire, kind, defaults, factory) INLAY_FACTORY_##factory(wire)
+#define INLAY_CHOICE(name, wire, kind, handler) INLAY_FACTORY_Factory(#wire)
+#define INLAY_RAW(wire, target)
+#define INLAY_EXTRA(name, target)
+        INLAY_BUILTIN_TAGS(INLAY_TAG, INLAY_CHOICE, INLAY_RAW, INLAY_EXTRA)
+#undef INLAY_FACTORY_Factory
+#undef INLAY_FACTORY_Other
+#undef INLAY_TAG
+#undef INLAY_CHOICE
+#undef INLAY_RAW
+#undef INLAY_EXTRA
+        "};"
         "const G=globalThis;"
         "let cvCache=null;"
         "const getCv=()=>{if(cvCache)return cvCache;const cv=m('canvas');"
@@ -1245,30 +1239,15 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "if(k in md){const f=m(k);t[k]=f;return f;}"
         "return undefined;}});"
         "Object.defineProperty(G,'Canvas',{configurable:true,enumerable:true,get:getCv,set(v){Object.defineProperty(G,'Canvas',{value:v,writable:true,configurable:true,enumerable:true});}});"
-        "G.Swipeable='swipeable';G.SelectionGroup='selectionGroup';"
-        "G.SafeArea='safeArea';G.PullToRefresh='pullToRefresh';"
-        "G.BottomTabBar='bottomTabBar';G.NavigationStack='navigationStack';"
-        "G.CanvasLine='canvas-line';G.CanvasPolyline='canvas-polyline';G.CanvasArea='canvas-area';"
-        "G.CanvasBezier='canvas-bezier';G.CanvasPath='canvas-path';G.CanvasPolygon='canvas-polygon';"
-        "G.CanvasRing='canvas-ring';G.CanvasRect='canvas-rect';G.CanvasCircle='canvas-circle';"
-        "G.CanvasText='canvas-text';G.CanvasIcon='canvas-icon';"
-        "G.Box='box';G.Row='row';G.Col='col';G.Card='card';G.Form='form';G.Text='text';"
-        "G.Button='button';G.Input='input';G.Toggle='toggle';G.Switch='switch';"
-        "G.Checkbox='checkbox';G.Tabs='tabs';G.Combobox='combobox';G.Scroll='scroll';"
-        "G.Progress='progress';G.Slider='slider';G.Badge='badge';G.Divider='divider';"
-        "G.Image='image';G.Modal='modal';G.Dialog='modal';G.Popover='popover';G.Tooltip='tooltip';"
-        "G.Split='split';G.Spacer='spacer';G.Diagram='diagram';G.Slot='slot';G.Portal='portal';"
-        "G.Doc='doc';G.CodeEditor='codeEditor';G.Terminal='terminal';G.VirtualList='virtualList';G.Table='table';"
-        "G.Tree='tree';G.TreeItem='treeItem';G.Menu='menu';G.DropdownMenu='menu';G.ContextMenu='contextMenu';"
-        "G.Avatar='avatar';G.Toast='toast';G.Accordion='accordion';G.Skeleton='skeleton';"
-        "G.DockSpace='dockSpace';G.DockPane='dockPane';G.Sheet='sheet';G.HoverCard='hoverCard';"
-        "G.RadioGroup='radioGroup';G.ToggleGroup='toggleGroup';G.ColorPicker='colorPicker';"
-        "G.ViewZone='viewZone';G.DiffView='diffView';"
-        "G.Icon='icon';G.Svg='svg';G.Kbd='kbd';G.Presence='presence';"
-        "G.Tab='tab';G.Select='select';G.SelectTrigger='selectTrigger';G.Option='option';"
-        "G.MenuItem='menuItem';G.MenuSeparator='menuSeparator';"
-        "G.TableHeader='tableHeader';G.TableRow='tableRow';G.TableCell='tableCell';"
-        "G.InputGroup='inputGroup';G.Span='span';G.Link='link';"
+#define INLAY_TAG(name, wire, kind, defaults, factory) "G." #name "='" wire "';"
+#define INLAY_CHOICE(name, wire, kind, handler) "G." #name "='" #wire "';"
+#define INLAY_EXTRA(name, target) "G." #name "=G." #target ";"
+#define INLAY_RAW(wire, target)
+        INLAY_BUILTIN_TAGS(INLAY_TAG, INLAY_CHOICE, INLAY_RAW, INLAY_EXTRA)
+#undef INLAY_TAG
+#undef INLAY_CHOICE
+#undef INLAY_EXTRA
+#undef INLAY_RAW
         "G.Fragment=G.__frag;"
         "const slot=()=>{const stk=G.__inlay_stk,f=stk.length?stk[stk.length-1]:{k:'__root',i:0,c:0,eb:'',ctx:null};"
         "if(f.i===0&&G.__inlay_collect)G.__inlay_collect.push(f.k);"

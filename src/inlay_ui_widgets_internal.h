@@ -20,6 +20,35 @@ constexpr uint32_t kTableColHardCap = 16384u;
 constexpr uint32_t kMenuItemHardCap = 16384u;
 constexpr uint32_t kMaxEventJsonBytes = 65536u;
 
+inline bool allows_hover(const InlaySurface* s) noexcept {
+    return etch_pointer_state(s->etch).kind != ETCH_POINTER_TOUCH;
+}
+
+inline EtchSizing min_touch_size(EtchSizing size, float minimum) noexcept {
+    if (size.kind == ETCH_SIZING_FIXED) return etch_sizing_fixed(std::fmax(size.value, minimum));
+    size.min = std::fmax(size.min, minimum);
+    if (size.max > 0.f) size.max = std::fmax(size.max, size.min);
+    return size;
+}
+
+inline bool use_default_touch_height(const InlaySurface* s, const NodeStyle& st) noexcept {
+    return etch_is_touch_density(s->etch) &&
+        ((st.flags2 & Nf2HExplicit) == 0u || st.h_kind != uint8_t(ETCH_SIZING_FIXED));
+}
+
+inline uint64_t hash_u64_mix(uint64_t h, uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+inline EtchStr find_subtree_label(const InlaySurface* s, uint32_t first_child) noexcept {
+    for (uint32_t at = first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        if (s->tree.nodes[at].text.length > 0u) return s->tree.nodes[at].text;
+    }
+    return {};
+}
+
 inline bool has_event(TextSlice action, uint32_t handler) noexcept {
     return action.len > 0u || handler != INLAY_UI_NONE;
 }
@@ -247,6 +276,31 @@ inline EtchStr frame_json_finish(const FrameJsonBuf& b) noexcept {
     return (b.data && !b.overflow) ? EtchStr{b.data, b.len, false} : EtchStr{};
 }
 
+EtchStr inlay_ui_input_json(EtchContext* ctx, const char* text, uint32_t length);
+void inlay_ui_dispatch_dnd_and_keys(InlaySurface* s, const ColdVisualStyle* cold, uint32_t id, WidgetEvents* events);
+EtchColor inlay_ui_resolve_live_text_color(InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
+                                  uint32_t id, const EtchTheme& theme, EtchColor fallback) noexcept;
+
+// Form widgets (src/inlay_ui_widgets_forms.cpp)
+void inlay_ui_draw_code_editor_widget(InlaySurface* s, uint32_t index, uint32_t id,
+                                      const EtchTheme& theme, WidgetEvents* events);
+void inlay_ui_draw_input_widget(InlaySurface* s, uint32_t index, uint32_t id,
+                                const EtchTheme& theme, WidgetEvents* events);
+void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
+                               const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
+                                 const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+bool inlay_ui_parse_radio_group_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
+void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
+                                      const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+bool inlay_ui_parse_toggle_group_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
+void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
+                                       const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+bool inlay_ui_parse_color_picker_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
+void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
+                                       const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+bool inlay_ui_parse_view_zone_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
+
 // Overlay widgets (src/inlay_ui_widgets_overlays.cpp)
 bool inlay_ui_parse_menu_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
@@ -294,16 +348,6 @@ void inlay_ui_draw_accordion_widget(InlaySurface* s, const InlayUiNode& node, co
 bool inlay_ui_parse_skeleton_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 void inlay_ui_draw_skeleton_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
                                    const EtchTheme& theme, bool use_layer);
-bool inlay_ui_parse_radio_group_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
-void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
-                                      const EtchTheme& theme, bool use_layer, WidgetEvents* events);
-bool inlay_ui_parse_toggle_group_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
-void inlay_ui_draw_toggle_group_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
-                                       const EtchTheme& theme, bool use_layer, WidgetEvents* events);
-bool inlay_ui_parse_color_picker_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
-void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
-                                       const EtchTheme& theme, bool use_layer, WidgetEvents* events);
-bool inlay_ui_parse_view_zone_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 bool inlay_ui_parse_diff_view_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32_t id,
                                     const EtchTheme& theme, bool use_layer, WidgetEvents* events);
