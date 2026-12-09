@@ -511,6 +511,7 @@ endif()
             "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/examples/palette/app.test.js"
             "-DREQUEST=${_renderer_arg}" "-DEXPECTED=${_renderer_name}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_renderer_precedence.cmake")
   endif()
+  add_test(NAME inlay_dev_sensor_monitor COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/examples/sensor-monitor" --json)
   add_test(NAME inlay_dev_test_runner COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bench_app.tsx" --trace --json)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/check_failing_assertion.cmake" [=[
 execute_process(COMMAND "${RUNNER}" test "${FIXTURE}" --json RESULT_VARIABLE status OUTPUT_VARIABLE report)

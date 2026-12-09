@@ -56,6 +56,8 @@ don't need Node. `inlay-dev types my-app` refreshes the editor declarations.
 Want a larger project? Open the [workbench](../examples/workbench/README.md)
 for tabs, a table, a document and an editor without adding them to your app.
 
+To try a larger data set, run `inlay-dev examples/sensor-monitor`. Click **Receive sample** to increment the sequence, then filter for `09998` to isolate one of 10,000 generated probes. The sample uses `useState`, `useMemo`, and a `VirtualList`; no external signals library or device is needed. Run `inlay-dev test examples/sensor-monitor` for its interaction test.
+
 ### Handy `inlay-dev` Shortcuts & Flags
 - **`--renderer`** selects the GPU backend for this invocation, even when `SDL_GPU_DRIVER` or `ETCH_GPU_DRIVER` is set. Without the flag, inherited driver selection stays in effect. In `inlay-dev test --json`, `renderer` reports the actual device backend.
 - **`F12`**: Toggle the live Declarative Node Inspector (`Ctrl+Shift+C` to pick an element on screen).

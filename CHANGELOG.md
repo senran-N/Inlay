@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add a runnable 10,000-probe Sensor Monitor example using supported state hooks and a virtual list.
+
 - Add an opt-in Emscripten target and a real-browser interaction check for the generated Palette on Etch WebGPU.
 
 - Explicit `--renderer` selections in the preview, test host and packaged runner no longer silently use a different backend from `SDL_GPU_DRIVER`.
