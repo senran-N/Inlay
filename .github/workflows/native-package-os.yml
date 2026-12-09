@@ -1,0 +1,159 @@
+name: Native build and fresh-host launch
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    env:
+      ETCH_SHA: 01c9653f89e89b8aa3a4f9e38562d7ca5b8664fd
+      SDL_SHA: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: Inlay
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: Etch
+          repository: ${{ github.repository_owner }}/Etch
+          ref: ${{ env.ETCH_SHA }}
+          persist-credentials: false
+      - name: Verify native source pair
+        shell: bash
+        run: |
+          set -eu
+          test "$(git -C Inlay rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C Etch rev-parse HEAD)" = "$ETCH_SHA"
+          printf 'Inlay=%s Etch=%s\n' "$GITHUB_SHA" "$ETCH_SHA"
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Windows dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install sdl3 harfbuzz --triplet x64-windows "--x-install-root=$env:RUNNER_TEMP/vcpkg_installed"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" >> $env:GITHUB_ENV
+          "VCPKG_DIGEST=$(git -C $env:VCPKG_INSTALLATION_ROOT rev-parse HEAD)" >> $env:GITHUB_ENV
+      - name: macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja sdl3 harfbuzz
+          brew list --versions sdl3 harfbuzz
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config libharfbuzz-dev libfreetype-dev libfontconfig1-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev
+          git init -q "$RUNNER_TEMP/sdl"
+          git -C "$RUNNER_TEMP/sdl" fetch --quiet --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_SHA"
+          git -C "$RUNNER_TEMP/sdl" checkout --quiet --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/sdl" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-install" -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
+          cmake --build "$RUNNER_TEMP/sdl-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/sdl-build" > /dev/null
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/sdl-install" >> "$GITHUB_ENV"
+      - name: Build native CLI, package templates and test host
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            options+=("-DVCPKG_INSTALLED_DIR=$RUNNER_TEMP/vcpkg_installed" -DVCPKG_TARGET_TRIPLET=x64-windows)
+            echo "vcpkg=$VCPKG_DIGEST"
+          fi
+          cmake -S Inlay -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DINLAY_BUILD_TESTS=ON -DINLAY_BUILD_TOOLS=ON -DINLAY_INSTALL=ON -DINLAY_BUILD_EXAMPLES=OFF -DETCH_COMPILE_SHADERS=OFF -DETCH_BUILD_TESTS=OFF -DETCH_BUILD_EXAMPLES=OFF -DETCH_UNITY_BUILD=OFF "${options[@]}"
+          cmake --build build --parallel 3 --target inlay_dev inlay_package_tests
+      - name: Test package controls and stage only the stock Palette app
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=()
+          case "$RUNNER_OS" in
+            Windows) target=windows; cli=./build/inlay-dev.exe; app=Palette;;
+            macOS) target=macos; cli=./build/inlay-dev; app=Palette.app;;
+            Linux) target=linux; cli=./build/inlay-dev; app=Palette.AppDir
+              export SDL_GPU_DRIVER=vulkan SDL_VIDEO_DRIVER=x11
+              VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit); test -n "$VK_DRIVER_FILES"; export VK_DRIVER_FILES
+              run=(xvfb-run -a);;
+          esac
+          "${run[@]}" ctest --test-dir build --no-tests=error --output-on-failure -R '^(inlay_release_graph|inlay_desktop_package|inlay_installed_linux_package)$'
+          mkdir -p "$RUNNER_TEMP/fixture"
+          "$cli" init "$RUNNER_TEMP/fixture/Palette"
+          "$cli" package "$RUNNER_TEMP/fixture/Palette" --target "$target" --out "$RUNNER_TEMP/native-dist"
+          mkdir -p transport
+          tar -czf transport/palette.tgz -C "$RUNNER_TEMP/native-dist" "$app"
+          cmake -E sha256sum transport/palette.tgz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: palette-${{ inputs.runner }}
+          path: transport/palette.tgz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+  independent-host:
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 8
+    steps:
+      # Intentionally no checkout, dependency installs, caches or build artifacts other than the app.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: palette-${{ inputs.runner }}
+          path: transfer
+      - name: Launch extracted app outside the worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          interpreter=python3; if [[ "$RUNNER_OS" == Windows ]]; then interpreter=python; fi
+          "$interpreter" - <<'PY'
+          import json, os, pathlib, re, shutil, struct, subprocess, sys, tarfile, tempfile
+          from hashlib import sha256
+          pkg = pathlib.Path("transfer/palette.tgz").resolve()
+          print("Received", pkg.stat().st_size, "bytes SHA256", sha256(pkg.read_bytes()).hexdigest(), flush=True)
+          root = pathlib.Path(tempfile.mkdtemp(prefix="Inlay clean host "))
+          dest, cwd = root / "relocated app", root / "unrelated cwd"
+          dest.mkdir(); cwd.mkdir()
+          with tarfile.open(pkg, "r:gz") as archive:
+              archive.extractall(dest, filter="data")
+          executables = {"win32": "Palette/App.exe", "darwin": "Palette.app/Contents/MacOS/App", "linux": "Palette.AppDir/AppRun"}
+          exe = dest / executables[sys.platform]
+          assert exe.is_file() and not list(dest.rglob("*.pdb"))
+          env = {k:v for k,v in os.environ.items() if k.upper() in {"SYSTEMROOT","WINDIR","USERPROFILE","APPDATA","LOCALAPPDATA","HOME","TMPDIR","TMP","TEMP","LANG","DISPLAY","XDG_RUNTIME_DIR"}}
+          env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") if sys.platform == "win32" else "/usr/bin:/bin:/usr/sbin:/sbin"
+          cmd = [str(exe), "--headless", str(cwd / "render.png")]
+          if sys.platform == "linux":
+              icds = sorted(pathlib.Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+              assert icds and shutil.which("xvfb-run"), "This runner lacks a system Vulkan ICD or Xvfb"
+              env.update(SDL_GPU_DRIVER="vulkan", SDL_VIDEO_DRIVER="x11", VK_DRIVER_FILES=str(icds[0]))
+              cmd = ["/usr/bin/xvfb-run", "-a", *cmd]
+              links = subprocess.check_output(["/usr/bin/ldd", str(exe.parent/"usr/bin/App")], env=env, text=True)
+              assert "not found" not in links
+              for lib in ("libSDL3.so", "libharfbuzz.so"):
+                  line = next(s for s in links.splitlines() if s.lstrip().startswith(lib))
+                  assert str(dest) in line, line
+          if sys.platform == "darwin":
+              env["DYLD_PRINT_LIBRARIES"] = "1"
+          p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, errors="replace", timeout=90)
+          if sys.platform == "darwin":
+              assert not re.search(r"/opt/homebrew/|/usr/local/(Cellar|opt|lib)/", p.stderr), "Runtime loaded non-system, non-bundled Homebrew library"
+          print(p.stdout, p.stderr if p.returncode else "", flush=True)
+          p.check_returncode()
+          stats = next(json.loads(s) for s in p.stdout.splitlines() if s.startswith('{"cold_start_ms"'))
+          assert stats["node_count"] == 23 and stats["renderer"], stats
+          png = (cwd / "render.png").read_bytes()
+          assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR"
+          w,h = struct.unpack(">II", png[16:24]); assert w > 0 and h > 0 and len(png) > 4096
+          print("Independent host:", w, h, len(png), "bytes;", stats["renderer"], stats["node_count"], "nodes")
+          PY

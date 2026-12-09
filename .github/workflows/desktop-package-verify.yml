@@ -1,0 +1,19 @@
+name: Desktop release package (native)
+on:
+  push:
+    branches: [verify/desktop-package-20261209]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: desktop-package-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, macos-15, ubuntu-24.04]
+    uses: ./.github/workflows/native-package-os.yml
+    with:
+      runner: ${{ matrix.runner }}
