@@ -17,6 +17,22 @@ You can use **Inlay** in two ways:
 
 `inlay-dev init` creates `app.tsx`, `components/MetricCard.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts` so VS Code / Cursor / Zed give full TypeScript autocomplete out of the box — with **no `npm install` or `node_modules`**.
 
+### Check an edit without opening the app
+
+Run `inlay-dev check my-app` from a terminal. It checks the files selected by the app's
+`tsconfig.json`, including imported components, without opening a window, running TSX,
+or writing generated files. A typo such as `<Button variant="ghostly" />` reports the
+component's own `file:line:column`. Change it to `"ghost"`, check again, and save in a
+running preview to exercise HMR. A type check and a reload verify different things:
+the checker checks types, not the resulting layout or state preservation.
+
+Only `check` requires Node.js on PATH and a TypeScript compiler (5.1 or newer).
+Use the project's installed `typescript` package, or set `INLAY_TYPESCRIPT` to the
+absolute path of an installed TypeScript package. The CLI never downloads a compiler.
+`inlay-dev types my-app` refreshes the same host declarations on disk for editors.
+For existing configs, use `"lib": ["ES2022"]` instead of DOM types for this native host
+and `"resolveJsonModule": true` for JSON imports. New projects get these settings at init.
+
 ### 2. Edit `my-app/app.tsx` Live
 
 Save changes in your editor while `inlay-dev` is running; the staged HMR VM reloads in place while preserving your `useState` values:

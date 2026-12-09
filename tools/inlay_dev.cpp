@@ -18,6 +18,8 @@
 #endif
 
 #include "../src/inlay_bundle_format.h"
+#include "../src/inlay_dts.h"
+#include "inlay_check_program.h"
 #include <inlay/inlay.h>
 #include <SDL3/SDL.h>
 
@@ -665,6 +667,9 @@ static constexpr char kTsConfigJson[] =
 R"JSON({
   "compilerOptions": {
     "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": [],
+    "allowImportingTsExtensions": true,
     "module": "ESNext",
     "moduleResolution": "bundler",
     "resolveJsonModule": true,
@@ -672,10 +677,9 @@ R"JSON({
     "jsxFactory": "__jsx",
     "jsxFragmentFactory": "__frag",
     "strict": true,
-    "noEmit": true,
-    "skipLibCheck": true
+    "noEmit": true
   },
-  "include": ["**/*.ts", "**/*.tsx", ".inlay/inlay-env.d.ts", ".inlay/inlay-json.d.ts"]
+  "include": ["**/*.ts", "**/*.tsx", ".inlay/inlay-env.d.ts"]
 }
 )JSON";
 
@@ -727,7 +731,7 @@ const COLUMNS = [
   { key: 'title',   title: 'Work Item', minWidth: 200 },
   { key: 'owner',   title: 'Area',    width: 96 },
   { key: 'latency', title: 'Budget',  width: 84, numeric: true },
-  { key: 'status',  title: 'Status',  width: 88, align: 'right' }
+  { key: 'status',  title: 'Status',  width: 88, align: 'right' as const }
 ];
 
 const OVERVIEW_DOC = [
@@ -1869,316 +1873,46 @@ void on_surface_console(InlaySurface*, InlayConsoleLevel level, EtchStr message,
     std::fflush(stream);
 }
 
+struct HostAction { EtchStr name; InlayActionFn invoke; };
+constexpr HostAction default_actions[] = {
+    {ETCH_STR_LIT("toggleTheme"), action_toggle_theme},
+    {ETCH_STR_LIT("toggleInspector"), action_toggle_inspector},
+    {ETCH_STR_LIT("pickElement"), action_pick_element},
+    {ETCH_STR_LIT("reload"), action_reload}
+};
+constexpr EtchStr default_document = ETCH_STR_LIT("doc");
+constexpr EtchStr default_buffer = ETCH_STR_LIT("editor");
+
 void bind_default_host_surface_api(InlaySurface* surface, InlayDoc* doc,
                                    EtchTextBuffer* editor_buf, DevHost* host) noexcept {
-    if (!surface) return;
-    if (doc) (void)inlay_surface_bind_document(surface, ETCH_STR_LIT("doc"), doc);
-    if (editor_buf) (void)inlay_surface_bind_text_buffer(surface, ETCH_STR_LIT("editor"), editor_buf);
-    (void)inlay_surface_bind_action(surface, ETCH_STR_LIT("toggleTheme"), action_toggle_theme, host);
-    (void)inlay_surface_bind_action(surface, ETCH_STR_LIT("toggleInspector"), action_toggle_inspector, host);
-    (void)inlay_surface_bind_action(surface, ETCH_STR_LIT("pickElement"), action_pick_element, host);
-    (void)inlay_surface_bind_action(surface, ETCH_STR_LIT("reload"), action_reload, host);
+    (void)inlay_surface_bind_document(surface, default_document, doc);
+    (void)inlay_surface_bind_text_buffer(surface, default_buffer, editor_buf);
+    for (auto& action : default_actions)
+        (void)inlay_surface_bind_action(surface, action.name, action.invoke, host);
 }
 
-bool byte_buf_append_lit(ByteBuf* b, const char* s) noexcept {
-    return s ? byte_buf_append(b, s, std::strlen(s)) : true;
-}
-
-struct JsonDtsCursor {
-    const char* src;
-    size_t len;
-    size_t pos;
-    void skip_ws() noexcept {
-        while (pos < len && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
-    }
-    bool parse_raw_string(size_t* out_start, size_t* out_end) noexcept {
-        skip_ws();
-        if (pos >= len || src[pos] != '"') return false;
-        const size_t st = pos++;
-        while (pos < len) {
-            const unsigned char ch = static_cast<unsigned char>(src[pos]);
-            if (ch < 0x20u) return false;
-            if (ch == '\\') {
-                if (pos + 1u >= len) return false;
-                pos += 2u;
-                continue;
-            }
-            if (ch == '"') {
-                ++pos;
-                if (out_start) *out_start = st;
-                if (out_end) *out_end = pos;
-                return true;
-            }
-            ++pos;
-        }
-        return false;
-    }
-};
-
-bool emit_json_ts_type(JsonDtsCursor& c, ByteBuf* out, uint32_t depth) noexcept {
-    if (depth > 16u) return byte_buf_append_lit(out, "unknown");
-    c.skip_ws();
-    if (c.pos >= c.len) return false;
-    const char ch = c.src[c.pos];
-    if (ch == '"') {
-        if (!c.parse_raw_string(nullptr, nullptr)) return false;
-        return byte_buf_append_lit(out, "string");
-    }
-    if (ch == '{') {
-        ++c.pos;
-        c.skip_ws();
-        if (c.pos < c.len && c.src[c.pos] == '}') {
-            ++c.pos;
-            return byte_buf_append_lit(out, "Record<string, never>");
-        }
-        if (!byte_buf_append_lit(out, "{\n")) return false;
-        for (;;) {
-            size_t ks = 0u, ke = 0u;
-            if (!c.parse_raw_string(&ks, &ke)) return false;
-            c.skip_ws();
-            if (c.pos >= c.len || c.src[c.pos] != ':') return false;
-            ++c.pos;
-            for (uint32_t ind = 0u; ind <= depth + 1u; ++ind) {
-                if (!byte_buf_append_lit(out, "  ")) return false;
-            }
-            if (!byte_buf_append(out, c.src + ks, ke - ks) || !byte_buf_append_lit(out, ": ")) return false;
-            if (!emit_json_ts_type(c, out, depth + 1u)) return false;
-            if (!byte_buf_append_lit(out, ";\n")) return false;
-            c.skip_ws();
-            if (c.pos >= c.len) return false;
-            if (c.src[c.pos] == ',') { ++c.pos; continue; }
-            if (c.src[c.pos] == '}') {
-                ++c.pos;
-                for (uint32_t ind = 0u; ind <= depth; ++ind) {
-                    if (!byte_buf_append_lit(out, "  ")) return false;
-                }
-                return byte_buf_append_lit(out, "}");
-            }
-            return false;
-        }
-    }
-    if (ch == '[') {
-        ++c.pos;
-        c.skip_ws();
-        if (c.pos < c.len && c.src[c.pos] == ']') {
-            ++c.pos;
-            return byte_buf_append_lit(out, "unknown[]");
-        }
-        ByteBuf elem = {};
-        const bool first_ok = emit_json_ts_type(c, &elem, depth + 1u);
-        if (!first_ok) { byte_buf_free(&elem); return false; }
-        for (;;) {
-            c.skip_ws();
-            if (c.pos >= c.len) { byte_buf_free(&elem); return false; }
-            if (c.src[c.pos] == ',') {
-                ++c.pos;
-                ByteBuf discard = {};
-                const bool ok_e = emit_json_ts_type(c, &discard, depth + 1u);
-                byte_buf_free(&discard);
-                if (!ok_e) { byte_buf_free(&elem); return false; }
-                continue;
-            }
-            if (c.src[c.pos] == ']') {
-                ++c.pos;
-                const bool ok_a = byte_buf_append_lit(out, "Array<") &&
-                                  byte_buf_append(out, elem.data, elem.len) &&
-                                  byte_buf_append_lit(out, ">");
-                byte_buf_free(&elem);
-                return ok_a;
-            }
-            byte_buf_free(&elem);
-            return false;
-        }
-    }
-    if (c.pos + 4u <= c.len && std::memcmp(c.src + c.pos, "true", 4u) == 0) {
-        c.pos += 4u;
-        return byte_buf_append_lit(out, "boolean");
-    }
-    if (c.pos + 5u <= c.len && std::memcmp(c.src + c.pos, "false", 5u) == 0) {
-        c.pos += 5u;
-        return byte_buf_append_lit(out, "boolean");
-    }
-    if (c.pos + 4u <= c.len && std::memcmp(c.src + c.pos, "null", 4u) == 0) {
-        c.pos += 4u;
-        return byte_buf_append_lit(out, "null");
-    }
-    if (ch == '-' || (ch >= '0' && ch <= '9')) {
-        if (c.src[c.pos] == '-') ++c.pos;
-        if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
-        while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
-        if (c.pos < c.len && c.src[c.pos] == '.') {
-            ++c.pos;
-            if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
-            while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
-        }
-        if (c.pos < c.len && (c.src[c.pos] == 'e' || c.src[c.pos] == 'E')) {
-            ++c.pos;
-            if (c.pos < c.len && (c.src[c.pos] == '+' || c.src[c.pos] == '-')) ++c.pos;
-            if (c.pos >= c.len || c.src[c.pos] < '0' || c.src[c.pos] > '9') return false;
-            while (c.pos < c.len && c.src[c.pos] >= '0' && c.src[c.pos] <= '9') ++c.pos;
-        }
-        return byte_buf_append_lit(out, "number");
-    }
-    return false;
-}
-
-struct JsonDtsList {
-    char (*rel_paths)[kRelPathCap];
-    uint32_t count;
-    uint32_t cap;
-};
-
-struct JsonDtsScanCtx {
-    JsonDtsList* list;
-    const char* rel_prefix;
-    uint32_t depth;
-};
-
-void scan_json_dts_dir(JsonDtsScanCtx* ctx, const char* dir_path, const char* rel_prefix, uint32_t depth) noexcept;
-
-SDL_EnumerationResult SDLCALL scan_json_dts_cb(void* userdata, const char* dirname, const char* fname) {
-    auto* ctx = static_cast<JsonDtsScanCtx*>(userdata);
-    if (!ctx || !fname || !fname[0]) return SDL_ENUM_CONTINUE;
-    char full[kPathCap] = {};
-    if (!join_path(dirname, fname, full, sizeof(full))) return SDL_ENUM_CONTINUE;
-    SDL_PathInfo info = {};
-    if (!SDL_GetPathInfo(full, &info)) return SDL_ENUM_CONTINUE;
-    char rel[kRelPathCap] = {};
-    if (ctx->rel_prefix && ctx->rel_prefix[0]) {
-        const int n = std::snprintf(rel, sizeof(rel), "%s/%s", ctx->rel_prefix, fname);
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof(rel)) return SDL_ENUM_CONTINUE;
-    } else {
-        if (!copy_cstr(rel, sizeof(rel), fname)) return SDL_ENUM_CONTINUE;
-    }
-    normalize_slashes_forward(rel);
-    if (info.type == SDL_PATHTYPE_DIRECTORY) {
-        if (is_ignored_dir_name(fname)) return SDL_ENUM_CONTINUE;
-        if (ctx->depth < kMaxScanDepth) scan_json_dts_dir(ctx, full, rel, ctx->depth + 1u);
-        return SDL_ENUM_CONTINUE;
-    }
-    if (info.type == SDL_PATHTYPE_FILE && is_json_module_name(rel)) {
-        auto* list = ctx->list;
-        if (list->count < 256u) {
-            if (list->count == list->cap) {
-                const uint32_t next = list->cap ? list->cap * 2u : 8u;
-                auto* mem = static_cast<char (*)[kRelPathCap]>(SDL_realloc(list->rel_paths, size_t(next) * kRelPathCap));
-                if (!mem) return SDL_ENUM_CONTINUE;
-                list->rel_paths = mem;
-                list->cap = next;
-            }
-            copy_cstr(list->rel_paths[list->count++], kRelPathCap, rel);
-        }
-    }
-    return SDL_ENUM_CONTINUE;
-}
-
-void scan_json_dts_dir(JsonDtsScanCtx* ctx, const char* dir_path, const char* rel_prefix, uint32_t depth) noexcept {
-    JsonDtsScanCtx sub = {ctx->list, rel_prefix, depth};
-    SDL_EnumerateDirectory(dir_path, scan_json_dts_cb, &sub);
-}
-
-int compare_rel_path(const void* a, const void* b) noexcept {
-    return std::strcmp(static_cast<const char*>(a), static_cast<const char*>(b));
-}
-
-bool append_discovered_json_dts(ByteBuf* out, const char* project_root) noexcept {
-    JsonDtsList list = {};
-    JsonDtsScanCtx ctx = {&list, "", 0u};
-    scan_json_dts_dir(&ctx, project_root, "", 0u);
-    if (list.count > 1u) {
-        std::qsort(list.rel_paths, list.count, kRelPathCap, compare_rel_path);
-    }
-    bool ok = true;
-    for (uint32_t i = 0u; ok && i < list.count; ++i) {
-        char full[kPathCap] = {};
-        if (!join_path(project_root, list.rel_paths[i], full, sizeof(full))) continue;
-        size_t flen = 0u;
-        auto* fdata = static_cast<char*>(SDL_LoadFile(full, &flen));
-        if (!fdata) continue;
-        ByteBuf ty = {};
-        JsonDtsCursor cur = {fdata, flen, 0u};
-        bool typed = emit_json_ts_type(cur, &ty, 0u);
-        if (typed) {
-            cur.skip_ws();
-            if (cur.pos != cur.len) typed = false;
-        }
-        SDL_free(fdata);
-        ok = byte_buf_append_lit(out, "\ndeclare module \"./") &&
-             byte_buf_append(out, list.rel_paths[i], std::strlen(list.rel_paths[i])) &&
-             byte_buf_append_lit(out, "\" {\n  const value: ") &&
-             (typed ? byte_buf_append(out, ty.data, ty.len) : byte_buf_append_lit(out, "Record<string, unknown>")) &&
-             byte_buf_append_lit(out, ";\n  export default value;\n}\n");
-        byte_buf_free(&ty);
-    }
-    SDL_free(list.rel_paths);
-    return ok;
-}
-
-bool export_dts_from_surface(const InlaySurface* surface, const char* project_root,
-                             uint32_t* out_bytes, char* out_path, size_t out_path_cap,
-                             bool* out_written = nullptr) noexcept {
-    if (!surface || !project_root) return false;
-    char inlay_dir[kPathCap] = {};
-    char dts_path[kPathCap] = {};
-    char json_dts_path[kPathCap] = {};
-    if (!join_path(project_root, ".inlay", inlay_dir, sizeof(inlay_dir)) ||
-        !join_path(inlay_dir, "inlay-env.d.ts", dts_path, sizeof(dts_path)) ||
-        !join_path(inlay_dir, "inlay-json.d.ts", json_dts_path, sizeof(json_dts_path))) {
-        return false;
-    }
-    SDL_CreateDirectory(inlay_dir);
-
-    const uint32_t req = inlay_surface_export_dts(surface, nullptr, 0u);
-    if (req == 0u) return false;
-    auto* buf = static_cast<char*>(SDL_malloc(size_t(req) + 1u));
-    if (!buf) return false;
-    const uint32_t len = inlay_surface_export_dts(surface, buf, req + 1u);
-    bool env_written = false;
-    bool ok = (len == req) && save_file_if_changed(dts_path, buf, len, &env_written);
-    SDL_free(buf);
-
-    // Emit ambient JSON module declarations in a separate script-mode .d.ts (zero top-level import/export).
-    ByteBuf json_dts = {};
-    bool json_written = false;
-    ok = ok &&
-         byte_buf_append_lit(&json_dts,
-             "// Auto-generated Inlay ambient JSON module declarations\n"
-             "declare module \"*.json\" {\n"
-             "  const value: Record<string, unknown>;\n"
-             "  export default value;\n"
-             "}\n") &&
-         append_discovered_json_dts(&json_dts, project_root) &&
-         save_file_if_changed(json_dts_path, json_dts.data, json_dts.len, &json_written);
-    if (out_written) *out_written = env_written || json_written;
-    if (ok) {
-        if (out_bytes) *out_bytes = static_cast<uint32_t>(len + json_dts.len);
-        if (out_path && out_path_cap > 0u) copy_cstr(out_path, out_path_cap, dts_path);
-    }
-    byte_buf_free(&json_dts);
-    return ok;
+bool default_declarations(ByteBuf* out) noexcept {
+    const auto visit = [](const void*, inlay_dts::Kind kind, inlay_dts::Name put, void* to) {
+        if (kind == inlay_dts::Action) for (auto& a : default_actions) put(to, a.name.chars);
+        if (kind == inlay_dts::Document) put(to, default_document.chars);
+        if (kind == inlay_dts::Buffer) put(to, default_buffer.chars);
+    };
+    const uint32_t size = inlay_dts::write(visit, nullptr, nullptr, 0);
+    if (!byte_buf_reserve(out, size)) return false;
+    out->len = inlay_dts::write(visit, nullptr, out->data, size + 1u);
+    return true;
 }
 
 bool generate_dts_standalone(const char* project_root, uint32_t* out_bytes,
                              char* out_path, size_t out_path_cap) noexcept {
-    auto cfg = etch_context_desc_default();
-    cfg.headless = true;
-    EtchContext* ctx = etch_create_context(&cfg);
-    if (!ctx) return false;
-
-    InlaySurface* surface = inlay_surface_create(ctx, nullptr);
-    InlayDoc* doc = inlay_doc_create(ctx, nullptr);
-    EtchTextBuffer* editor_buf = etch_create_text_buffer({}, 64u);
-    bool ok = false;
-    if (surface && doc && editor_buf) {
-        bind_default_host_surface_api(surface, doc, editor_buf, nullptr);
-        ok = export_dts_from_surface(surface, project_root, out_bytes, out_path, out_path_cap);
-        inlay_surface_bind_text_buffer(surface, ETCH_STR_LIT("editor"), nullptr);
-        inlay_surface_bind_document(surface, ETCH_STR_LIT("doc"), nullptr);
-    }
-    inlay_surface_destroy(surface);
-    inlay_doc_destroy(doc);
-    etch_destroy_context(ctx);
-    etch_destroy_text_buffer(editor_buf);
+    char dir[kPathCap], path[kPathCap];
+    if (!join_path(project_root, ".inlay", dir, sizeof(dir)) || !SDL_CreateDirectory(dir) ||
+        !join_path(dir, "inlay-env.d.ts", path, sizeof(path))) return false;
+    ByteBuf types{};
+    const bool ok = default_declarations(&types) && save_file_if_changed(path, types.data, types.len);
+    if (ok && out_bytes) *out_bytes = static_cast<uint32_t>(types.len);
+    if (ok && out_path) copy_cstr(out_path, out_path_cap, path);
+    byte_buf_free(&types);
     return ok;
 }
 
@@ -2346,19 +2080,14 @@ int cmd_init(const char* dir_arg, bool force) noexcept {
     return 0;
 }
 
-int cmd_types(const char* target_arg) noexcept {
-    char root[kPathCap] = {};
-    if (!target_arg || !target_arg[0]) {
-        copy_cstr(root, sizeof(root), ".");
-    } else {
-        SDL_PathInfo info = {};
-        if (SDL_GetPathInfo(target_arg, &info) && info.type == SDL_PATHTYPE_FILE) {
-            path_parent_dir(target_arg, root, sizeof(root));
-        } else {
-            normalize_dir_path(target_arg, root, sizeof(root));
-        }
-    }
+bool resolve_project_entry(const char*, bool, ProjectWatcher*, char*, size_t, bool*) noexcept;
 
+int cmd_types(const char* target_arg) noexcept {
+    ProjectWatcher project{};
+    bool disk = false;
+    char display[kPathCap];
+    if (!resolve_project_entry(target_arg, false, &project, display, sizeof(display), &disk) || !disk) return 1;
+    const char* root = project.project_root;
     if (!SDL_CreateDirectory(root)) {
         std::fprintf(stderr, "inlay-dev types: unable to access directory '%s'\n", root);
         return 1;
@@ -2374,7 +2103,7 @@ int cmd_types(const char* target_arg) noexcept {
     char tsconfig_path[kPathCap] = {};
     if (join_path(root, "tsconfig.json", tsconfig_path, sizeof(tsconfig_path)) &&
         !path_exists_file(tsconfig_path)) {
-        (void)SDL_SaveFile(tsconfig_path, kTsConfigJson, sizeof(kTsConfigJson) - 1u);
+        if (!SDL_SaveFile(tsconfig_path, kTsConfigJson, sizeof(kTsConfigJson) - 1u)) return 1;
     }
 
     std::printf("Generated %s (%u bytes)\n", dts_path, dts_bytes);
@@ -2481,6 +2210,44 @@ bool resolve_project_entry(const char* arg, bool force_demo, ProjectWatcher* out
 
     *out_watch_disk = true;
     return true;
+}
+
+int cmd_check(const char* target) noexcept {
+    ProjectWatcher project{};
+    bool disk = false;
+    char display[kPathCap];
+    if (!resolve_project_entry(target, false, &project, display, sizeof(display), &disk) || !disk) return 2;
+
+    ByteBuf types{};
+    if (!default_declarations(&types)) return 2;
+    const char* args[] = {"node", "-e", inlay_check_program, "--", project.project_root,
+                          project.entry_abs_path, kTsConfigJson, nullptr};
+    const auto props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, const_cast<char**>(args));
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_APP);
+    SDL_Process* proc = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (!proc) {
+        std::fprintf(stderr, "inlay-dev check: Node.js must be on PATH: %s\n", SDL_GetError());
+        byte_buf_free(&types);
+        return 2;
+    }
+    SDL_IOStream* input = SDL_GetProcessInput(proc);
+    size_t written = 0;
+    while (input && written < types.len) {
+        const size_t n = SDL_WriteIO(input, types.data + written, types.len - written);
+        written += n;
+        if (n) continue;
+        if (SDL_GetIOStatus(input) != SDL_IO_STATUS_NOT_READY) break;
+        SDL_Delay(1);
+    }
+    if (input) SDL_CloseIO(input);
+    const bool supplied = written == types.len;
+    byte_buf_free(&types);
+    int status = 2;
+    const bool waited = SDL_WaitProcess(proc, true, &status);
+    SDL_DestroyProcess(proc);
+    return waited && (supplied || status != 0) ? status : 2;
 }
 
 // ============================================================================
@@ -3345,7 +3112,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     // Automatic .d.ts sync on disk project launch (unless --no-types).
     if (host->watch_disk && host->sync_types) {
         uint32_t dts_bytes = 0u;
-        (void)export_dts_from_surface(host->surface, host->watcher.project_root, &dts_bytes, nullptr, 0u);
+        (void)generate_dts_standalone(host->watcher.project_root, &dts_bytes, nullptr, 0u);
     }
 
     if (host->start_inspect) {
@@ -3976,19 +3743,9 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
                          SDL_SaveFile(zh_json_path, kZhJson, sizeof(kZhJson) - 1u),
                          "write locales/en.json and locales/zh.json");
 
-        char json_dts_path[kPathCap] = {};
-        ok &= join_path(dir, ".inlay/inlay-json.d.ts", json_dts_path, sizeof(json_dts_path));
-        uint32_t json_dts_bytes = 0u;
-        ok &= test_check(export_dts_from_surface(host.surface, dir, &json_dts_bytes, nullptr, 0u) &&
-                         file_contains(tsconfig_path, "\"resolveJsonModule\": true") &&
-                         file_contains(tsconfig_path, ".inlay/inlay-json.d.ts") &&
-                         !file_contains(dts_path, "declare module \"*.json\"") &&
-                         file_contains(json_dts_path, "declare module \"*.json\"") &&
-                         file_contains(json_dts_path, "declare module \"./locales/en.json\"") &&
-                         file_contains(json_dts_path, "\"home\": string;") &&
-                         !file_contains(json_dts_path, "\nexport ") &&
-                         !file_contains(json_dts_path, "\nimport "),
-                         ".inlay/inlay-json.d.ts emits script-mode ambient .json declarations and tsconfig enables resolveJsonModule");
+        ok &= test_check(file_contains(tsconfig_path, "\"resolveJsonModule\": true") &&
+                         !file_contains(dts_path, "declare module \"*.json\""),
+                         "TypeScript resolves JSON from disk without hiding missing imports");
 
         static constexpr char kJsonApp[] =
             "import en from './locales/en.json';\n"
@@ -4307,6 +4064,7 @@ void print_usage() noexcept {
         "Usage:\n"
         "  inlay-dev [dir-or-entry.tsx] [options]   Launch live native HMR desktop host\n"
         "  inlay-dev init [dir] [--force]           Scaffold a typed multi-file TSX project\n"
+        "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
         "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
@@ -4416,20 +4174,21 @@ int main(int argc, char** argv) {
             }
             return cmd_init(dir, force);
         }
-        if (std::strcmp(argv[1], "types") == 0) {
-            const char* target = ".";
+        if (std::strcmp(argv[1], "types") == 0 || std::strcmp(argv[1], "check") == 0) {
+            const char* target = nullptr;
             for (int i = 2; i < argc; ++i) {
                 if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
                     print_usage();
                     return 0;
-                } else if (argv[i][0] != '-') {
+                } else if (argv[i][0] != '-' && !target) {
                     target = argv[i];
                 } else {
-                    std::fprintf(stderr, "inlay-dev types: unknown option '%s'\n", argv[i]);
+                    std::fprintf(stderr, "inlay-dev %s: unexpected argument '%s'\n", argv[1], argv[i]);
                     return 1;
                 }
             }
-            return cmd_types(target);
+            if (!target) target = ".";
+            return std::strcmp(argv[1], "check") == 0 ? cmd_check(target) : cmd_types(target);
         }
     }
 
