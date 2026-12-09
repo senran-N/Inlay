@@ -350,9 +350,8 @@ file(REMOVE_RECURSE "${dest}")
 file(MAKE_DIRECTORY "${dest}")
 if(platform STREQUAL "windows")
  file(COPY_FILE "${runner}" "${dest}/App.exe")
- foreach(lib IN LISTS libraries)
-  file(COPY "${lib}" DESTINATION "${dest}")
- endforeach()
+ include("${source}/cmake/InlayWindowsRuntime.cmake")
+ inlay_stage_windows_dlls("${runner}" "${dest}" "${libraries}" "${dirs}")
  set(resources "${dest}")
 elseif(platform STREQUAL "macos")
  set(app "${dest}/App.app")
@@ -403,7 +402,7 @@ endif()
    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}" "-Detch_docs=${_etch_docs}"
    "-Dmanifest=${CMAKE_CURRENT_BINARY_DIR}/inlay-runtime-deps-$<CONFIG>.cmake" -P "${_stage_script}"
   COMMAND ${CMAKE_COMMAND} -E touch "${_release_stamp}"
-  DEPENDS inlay_release "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+  DEPENDS inlay_release "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/InlayWindowsRuntime.cmake"
   VERBATIM)
  add_custom_target(inlay_runtime DEPENDS "${_release_stamp}")
  add_dependencies(inlay_dev inlay_runtime)
@@ -437,6 +436,12 @@ endif()
   target_link_libraries(inlay_package_tests PRIVATE Inlay::inlay)
   add_test(NAME inlay_desktop_package COMMAND inlay_package_tests "$<TARGET_FILE:inlay_dev>" "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(inlay_desktop_package PROPERTIES TIMEOUT 90)
+  if(WIN32)
+   add_test(NAME inlay_windows_package_closure COMMAND ${CMAKE_COMMAND}
+    "-DBUILD=${CMAKE_CURRENT_BINARY_DIR}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}" "-DSTAGE=${_stage_script}"
+    "-DGEN=${CMAKE_GENERATOR}" "-DGEN_PLATFORM=${CMAKE_GENERATOR_PLATFORM}" "-DGEN_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+    "-DCC=${CMAKE_C_COMPILER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_windows_package_closure.cmake")
+  endif()
   if(INLAY_INSTALL AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
    add_test(NAME inlay_installed_linux_package COMMAND ${CMAKE_COMMAND}
             "-DBUILD=${CMAKE_BINARY_DIR}" "-DBINDIR=${CMAKE_INSTALL_BINDIR}" "-DCONFIG=$<CONFIG>"
