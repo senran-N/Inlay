@@ -160,6 +160,10 @@ int main() {
 - **Full Native Workbench Example**: [examples/cromma_workbench_demo.cpp](../examples/cromma_workbench_demo.cpp)
 - **Public C99 ABI Reference**: [include/inlay/inlay_c.h](../include/inlay/inlay_c.h)
 
+## Try the generated Palette in a browser
+
+The [opt-in browser sample](../platforms/web/README.md) uses the native release bundler and an Emscripten build of the actual Inlay/Etch runtime. It needs WebGPU and WebAssembly JSPI.
+
 ## Package a desktop app
 
 Run the native SDK on the target platform. For a generated Palette on Windows:

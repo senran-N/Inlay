@@ -18,6 +18,8 @@
 #  include <bcrypt.h>
 #elif defined(__APPLE__)
 #  include <stdlib.h>
+#elif defined(__EMSCRIPTEN__)
+#  include <wasi/api.h>
 #else
 #  include <cerrno>
 #  include <fcntl.h>
@@ -1501,6 +1503,8 @@ static bool inlay_os_random_bytes(uint8_t* out, size_t len) noexcept {
 #elif defined(__APPLE__)
     arc4random_buf(out, len);
     return true;
+#elif defined(__EMSCRIPTEN__)
+    return __wasi_random_get(out, len) == __WASI_ERRNO_SUCCESS;
 #else
     size_t off = 0u;
 #  if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)

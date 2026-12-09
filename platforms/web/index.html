@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:,">
+    <title>Inlay</title>
+    <style>
+        html, body, canvas { width: 100%; height: 100%; margin: 0; }
+        body { overflow: hidden; color-scheme: light dark; font: 1rem system-ui; }
+        canvas { display: block; outline: none; touch-action: none; }
+        output { position: fixed; inset: 1rem auto auto 1rem; }
+    </style>
+</head>
+<body>
+    <canvas id="canvas" tabindex="0" aria-label="Application"></canvas>
+    <output id="status" role="status">Loading application…</output>
+    <script src="./inlay-web.js"></script>
+    <script src="./loader.js"></script>
+</body>
+</html>
