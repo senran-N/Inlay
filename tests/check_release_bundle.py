@@ -90,6 +90,8 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     app.write_text(f'import "./{stem}";\n' + original)
     run("bundle", root, "-o", out, "--transpile")
     assert stem + ".ts" in read_bundle(out)[2]
+    package()
+    assert published.read_bytes() == out.read_bytes()
 
     valid = out.read_bytes()
     app.write_text('import "./missing";\n' + original)
