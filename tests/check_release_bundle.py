@@ -1,4 +1,5 @@
 """Black-box release graph tests. Only the CLI under test writes a bundle."""
+from hashlib import sha256
 import json
 import re
 from pathlib import Path
@@ -108,12 +109,18 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     assert published.read_bytes() == out.read_bytes()
 
 
+    def package_files():
+        return {f.relative_to(publish_dir): sha256(f.read_bytes()).digest()
+                for f in publish_dir.rglob("*") if f.is_file()}
+
     valid = out.read_bytes()
+    published_before = package_files()
     app.write_text('import "./missing";\n' + original)
     assert "missing" in run("bundle", root, "-o", out, status=1) and out.read_bytes() == valid
-    assert "missing" in package(status=1) and published.read_bytes() == valid
+    assert "missing" in package(status=1) and package_files() == published_before
     app.write_text(original)
     write("inlay.release.json", '["art/missing.png"]')
     assert "art/missing.png" in run("bundle", root, "-o", out, status=1) and out.read_bytes() == valid
+    assert "art/missing.png" in package(status=1) and package_files() == published_before
 
 print("Release graph: generated entry, both modes, real re-exports, native JSON, explicit resources/lazy roots, exclusions, and negative controls passed.")
