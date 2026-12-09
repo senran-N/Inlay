@@ -12,10 +12,16 @@ const profile = await fs.mkdtemp(path.join(os.tmpdir(),'inlay-web-palette-'));
 const base = '/apps/palette/';
 const mime = {'index.html':'text/html','loader.js':'text/javascript','inlay-web.js':'text/javascript','inlay-web.wasm':'application/wasm','app.inlaybundle':'application/octet-stream'};
 const seen=[], errors=[];
+let markWasmRequest;
+const wasmRequested = new Promise(resolve => { markWasmRequest = resolve; });
 const server=http.createServer(async(req,res)=>{
   const url = new URL(req.url,'http://localhost');
   const name=url.pathname===base?'index.html':url.pathname.slice(base.length);
   if(!url.pathname.startsWith(base)||!Object.hasOwn(mime,name)) return res.writeHead(404).end();
+  if(name==='inlay-web.wasm') markWasmRequest(true);
+  // Hold bundle headers until the runtime request starts. A serialized loader cannot proceed.
+  if(name==='app.inlaybundle' && !await Promise.race([wasmRequested,delay(3000,false,{ref:false})]))
+    return res.writeHead(504).end();
   try {const bytes=await fs.readFile(path.join(site,name));seen.push(name);res.writeHead(200,{'Content-Type':mime[name]}).end(bytes);}
   catch {res.writeHead(404).end();}
 });
