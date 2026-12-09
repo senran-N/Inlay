@@ -1,5 +1,6 @@
 """Black-box release graph tests. Only the CLI under test writes a bundle."""
 import json
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -52,6 +53,19 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     # The single stock command must select exactly the same bytes as a transpiled release bundle.
     assert published.read_bytes() == out.read_bytes()
 
+    # The same portable directory must carry the license texts its notices reference.
+    licenses = published.parent / "licenses"
+    required = {"Inlay": ["LICENSE", "third_party/md4c/LICENSE.md", "third_party/quickjs-ng/LICENSE"],
+                "Etch": ["LICENSE", "third_party/slug/NOTICE", "third_party/stb_image.h"]}
+    missing = []
+    for project, declared in required.items():
+        index = licenses / project / "THIRD_PARTY_NOTICES.md"
+        links = re.findall(r"\]\((third_party/[^)]+)\)", index.read_text(encoding="utf-8"))
+        for rel in sorted(set(declared + links)):
+            if not (index.parent / rel).is_file():
+                missing.append(f"{project}/{rel}")
+    assert not missing, f"packaged notices missing: {missing}"
+
     def write(name, value):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
 
     package()
     assert published.read_bytes() == out.read_bytes()
+
     # The longest legal module name can still be resolved with an inferred suffix.
     stem = "m" * 124
     write(stem + ".ts", "export const edge = 'edge';")
@@ -92,6 +107,7 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     assert stem + ".ts" in read_bundle(out)[2]
     package()
     assert published.read_bytes() == out.read_bytes()
+
 
     valid = out.read_bytes()
     app.write_text('import "./missing";\n' + original)
