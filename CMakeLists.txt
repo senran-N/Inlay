@@ -495,6 +495,18 @@ endif()
    set_tests_properties(inlay_installed_linux_package PROPERTIES TIMEOUT 90)
   endif()
   set_tests_properties(inlay_dev_cli_smoke PROPERTIES TIMEOUT 60)
+  if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+   if(WIN32)
+    set(_renderer_arg "d3d12")
+    set(_renderer_name "direct3d12")
+   else()
+    set(_renderer_arg "vulkan")
+    set(_renderer_name "vulkan")
+   endif()
+   add_test(NAME inlay_dev_renderer_precedence COMMAND ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:inlay_dev>"
+            "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/examples/palette/app.test.js"
+            "-DREQUEST=${_renderer_arg}" "-DEXPECTED=${_renderer_name}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_renderer_precedence.cmake")
+  endif()
   add_test(NAME inlay_dev_test_runner COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bench_app.tsx" --trace --json)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/check_failing_assertion.cmake" [=[
 execute_process(COMMAND "${RUNNER}" test "${FIXTURE}" --json RESULT_VARIABLE status OUTPUT_VARIABLE report)
