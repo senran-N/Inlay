@@ -164,7 +164,7 @@ struct BenchHost {
     }
 
     bool load_script(const char* name, const char* script, size_t len) noexcept {
-        if (!inlay_surface_set_script(surface, {script, static_cast<uint32_t>(len)})) {
+        if (!inlay_surface_set_script(surface, EtchStr{script, static_cast<uint32_t>(len), false})) {
             const EtchStr err = inlay_surface_error(surface);
             std::fprintf(stderr, "[%s] inlay_surface_set_script failed: %.*s\n",
                          name, static_cast<int>(err.length), err.chars ? err.chars : "");
@@ -411,9 +411,9 @@ bool read_log_row(uint32_t idx, InlayModelRow* out, void* ud) {
     const int n3 = std::snprintf(st->badge_buf, sizeof(st->badge_buf), "%s", kLvls[idx & 3u]);
     *out = {};
     out->row_id = static_cast<uint64_t>(idx) + 1u;
-    out->label = {st->label_buf, static_cast<size_t>(n1 > 0 ? n1 : 0)};
-    out->detail = {st->detail_buf, static_cast<size_t>(n2 > 0 ? n2 : 0)};
-    out->badge = {st->badge_buf, static_cast<size_t>(n3 > 0 ? n3 : 0)};
+    out->label = EtchStr{st->label_buf, static_cast<uint32_t>(n1 > 0 ? n1 : 0), false};
+    out->detail = EtchStr{st->detail_buf, static_cast<uint32_t>(n2 > 0 ? n2 : 0), false};
+    out->badge = EtchStr{st->badge_buf, static_cast<uint32_t>(n3 > 0 ? n3 : 0), false};
     return true;
 }
 
@@ -633,7 +633,7 @@ function render(state) {
         char json_buf[48];
         const int jn = std::snprintf(json_buf, sizeof(json_buf), "{\"tick\":%u}", f + 1u);
         const double t0 = now_ms();
-        inlay_surface_set_state_json(host.surface, {json_buf, static_cast<size_t>(jn)});
+        inlay_surface_set_state_json(host.surface, EtchStr{json_buf, static_cast<uint32_t>(jn > 0 ? jn : 0), false});
         host.begin(1280u, 800u);
         host.view();
         host.end();
@@ -710,7 +710,7 @@ function render() {
         const int pn = std::snprintf(payload, sizeof(payload), "%u", f + 1u);
         const double t0 = now_ms();
         inlay_surface_dispatch(host.surface, ETCH_STR_LIT("tick"),
-                               {payload, static_cast<uint32_t>(pn)});
+                               EtchStr{payload, static_cast<uint32_t>(pn > 0 ? pn : 0), false});
         host.begin(1280u, 800u);
         host.view();
         host.end();
@@ -787,7 +787,7 @@ function render() {
         const int pn = std::snprintf(pbuf, sizeof(pbuf), "%u", f + 1u);
         const double t0 = now_ms();
         inlay_surface_dispatch(host.surface, ETCH_STR_LIT("tick"),
-                               {pbuf, static_cast<uint32_t>(pn)});
+                               EtchStr{pbuf, static_cast<uint32_t>(pn > 0 ? pn : 0), false});
         host.begin(1280u, 800u);
         host.view();
         host.end();
@@ -916,9 +916,9 @@ bool read_order_row(uint32_t idx, InlayModelRow* out, void* ud) {
     const int n3 = std::snprintf(c->bbuf, sizeof(c->bbuf), "%s", kSt[it.status & 3u]);
     *out = {};
     out->row_id = static_cast<uint64_t>(it.id);
-    out->label = {c->lbuf, static_cast<size_t>(n1 > 0 ? n1 : 0)};
-    out->detail = {c->dbuf, static_cast<size_t>(n2 > 0 ? n2 : 0)};
-    out->badge = {c->bbuf, static_cast<size_t>(n3 > 0 ? n3 : 0)};
+    out->label = EtchStr{c->lbuf, static_cast<uint32_t>(n1 > 0 ? n1 : 0), false};
+    out->detail = EtchStr{c->dbuf, static_cast<uint32_t>(n2 > 0 ? n2 : 0), false};
+    out->badge = EtchStr{c->bbuf, static_cast<uint32_t>(n3 > 0 ? n3 : 0), false};
     return true;
 }
 
@@ -1134,7 +1134,7 @@ function render() {
         InlaySurfaceDesc sd = inlay_surface_desc_default();
         InlaySurface* s = inlay_surface_create(ctx, &sd);
         log_step("inlay_surface_create", proc_t0, &prev_t);
-        (void)inlay_surface_set_script(s, {kProfileTsx, static_cast<uint32_t>(sizeof(kProfileTsx) - 1u)});
+        (void)inlay_surface_set_script(s, EtchStr{kProfileTsx, static_cast<uint32_t>(sizeof(kProfileTsx) - 1u), true});
         log_step("inlay_set_script(TSX)", proc_t0, &prev_t);
         EtchFrameDesc fd = etch_frame_desc_default();
         fd.viewport_w = 800u; fd.viewport_h = 600u; fd.dt_seconds = 1.0f / 60.0f;
