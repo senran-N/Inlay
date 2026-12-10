@@ -11,6 +11,8 @@
 #include <SDL3/SDL_properties.h>
 #endif
 #include <inlay/inlay_c.h>
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_init.h>
 #include "../src/inlay_bundle_format.h"
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_events.h>
@@ -11298,18 +11300,154 @@ bool silent_media_types(EtchContext *ctx, const InlaySurfaceDesc &desc) {
     auto *s = inlay_surface_create(ctx, &desc);
     if (!s)
         return false;
-    bool ok = check(
-        inlay_surface_set_script(s, ETCH_STR_LIT("function render(){return <Col><Image src='motion.gif' "
-                                                 "paused/><Video src='movie.mp4' controls/></Col>}")),
-        "TSX accepts Image.paused and native Video intrinsic");
+    bool ok = check(inlay_surface_set_script(
+                        s, ETCH_STR_LIT("function render(){return <Col><Image src='motion.gif' "
+                                        "paused/><Video src='movie.mp4' controls muted volume={0.5}/></Col>}")),
+                    "TSX accepts Image.paused and native Video intrinsic");
     uint32_t count = 0;
     const auto *nodes = inlay_surface_nodes(s, &count);
     ok &= check(count == 3 && nodes && nodes[1].kind == INLAY_UI_IMAGE && nodes[2].kind == INLAY_UI_VIDEO,
                 "Image and Video have distinct native node kinds");
     ok &= check(!inlay_surface_set_script(
-                    s, ETCH_STR_LIT("function render(){return <Video src='movie.mp4' volume={0.5}/>}")),
-                "unsupported audio props are rejected rather than ignored");
+                    s, ETCH_STR_LIT("function render(){return <Video src='movie.mp4' volume={1.5}/>}")),
+                "out-of-range volume is rejected rather than silently clamped");
     inlay_surface_destroy(s);
+    return ok;
+}
+
+struct MixWindow {
+    // One writer on SDL's mixer thread. Stop the callback before reading; never lock or allocate in it.
+    uint64_t frames = 0, crossings = 0;
+    double squares = 0.;
+    float previous = 0.f;
+    int sample_rate = 0;
+};
+void SDLCALL inspect_dummy_mix(void* user, const SDL_AudioSpec* spec, float* pcm, int bytes) {
+    auto& b = *static_cast<MixWindow*>(user);
+    const int count = bytes / int(sizeof(float)) / spec->channels;
+    b.sample_rate = spec->freq;
+    for (int i = 0; i < count; ++i) {
+        const float v = pcm[i * spec->channels];
+        b.squares += double(v) * v;
+        if (b.previous <= 0.f && v > 0.f)
+            ++b.crossings;
+        b.previous = v;
+    }
+    b.frames += count;
+}
+bool native_sound_probe(EtchContext* ctx, const char* movie) {
+    // Verify the selected driver before opening any device. Never fall through to desktop speakers.
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+        return false;
+    if (!SDL_GetCurrentAudioDriver() || std::strcmp(SDL_GetCurrentAudioDriver(), "dummy")) {
+        std::fprintf(stderr, "Refusing audio probe: SDL_AUDIO_DRIVER must be dummy\n");
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return false;
+    }
+    const SDL_AudioSpec fmt{SDL_AUDIO_F32, 2, 48000};
+    const auto device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &fmt);
+    auto desc = inlay_surface_desc_default();
+    desc.max_tick_ms = 1000;
+    auto* s = inlay_surface_create(ctx, &desc);
+    MediaFixture fixture{movie, nullptr, 0, 0};
+    InlayVideoPolicy policy{};
+    policy.struct_size = sizeof(policy);
+    policy.read = fixture_media_read;
+    policy.release = fixture_media_release;
+    policy.user = &fixture;
+#if defined(_WIN32)
+    SDL_GPUDevice* sound_gpu = etch_gpu_device(ctx);
+    policy.transfer =
+        sound_gpu && SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(sound_gpu), "Etch.video.d3d12.device", nullptr)
+            ? ETCH_VIDEO_GPU_IMPORT
+            : ETCH_VIDEO_CPU_UPLOAD;
+#else
+    policy.transfer = ETCH_VIDEO_CPU_UPLOAD;
+#endif
+    policy.audio_device = device;
+    bool ok = s && device && inlay_surface_set_video_policy(s, &policy);
+    if (ok)
+        ok =
+            inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(function render(s){return <Col width={320} height={200}>
+          {!s.hidden && <Video src="movie.mp4" playing={!!s.play} loop={!!s.loop} muted={!!s.muted} volume={s.vol ?? 1}
+           playbackRate={s.speed || 1} currentTime={s.t || 0} width={320}/>}</Col>;})JS"));
+    if (!ok) {
+        if (s)
+            inlay_surface_destroy(s);
+        if (device)
+            SDL_CloseAudioDevice(device);
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return false;
+    }
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 320;
+    frame.viewport_h = 200;
+    auto view = inlay_surface_view_desc_default();
+    view.width_px = 320;
+    view.height_px = 200;
+    view.id = etch_id("sound-probe");
+    auto pump = [&](uint32_t ms) {
+        const auto start = SDL_GetTicks();
+        do {
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(s, &view);
+            etch_end_frame(ctx);
+            SDL_Delay(8);
+        } while (SDL_GetTicks() - start < ms);
+        return !inlay_surface_stats(s).has_error;
+    };
+    auto test = [&](const char* label, const char* json, float expected_hz, double low, double high) {
+        bool valid = inlay_surface_set_state_json(s, {json, uint32_t(std::strlen(json)), false}) &&
+                     pump(0) && pump(150);
+        const auto js = inlay_surface_stats(s).js_ticks;
+        MixWindow snap{};
+        valid &= SDL_SetAudioPostmixCallback(device, inspect_dummy_mix, &snap);
+        valid &= pump(180);
+        valid &= SDL_SetAudioPostmixCallback(device, nullptr, nullptr);
+        const auto rms = snap.frames ? std::sqrt(snap.squares / double(snap.frames)) : 0.;
+        const auto hz = snap.frames ? double(snap.crossings) * snap.sample_rate / double(snap.frames) : 0.;
+        std::printf("audio %-10s frames=%llu rms=%.6f hz=%.1f js_idle=%llu\n", label,
+                    (unsigned long long)snap.frames, rms, hz,
+                    (unsigned long long)(inlay_surface_stats(s).js_ticks - js));
+        valid &= snap.frames > 0 && rms >= low && rms <= high &&
+                 (!expected_hz || std::abs(hz - expected_hz) < expected_hz * .15);
+        valid &= inlay_surface_stats(s).js_ticks == js;
+        return check(valid, label);
+    };
+    // Measure cold first-sample latency separately. Counting startup silence as low pitch would
+    // conflate decoder preparation with the frequency and gain of the samples that actually played.
+    SDL_AtomicInt signaled{};
+    const auto start = SDL_GetTicks();
+    ok &= SDL_SetAudioPostmixCallback(
+        device,
+        [](void* user, const SDL_AudioSpec*, float* samples, int bytes) {
+            for (int i = 0; i < bytes / int(sizeof(float)); ++i)
+                if (std::abs(samples[i]) > 0.02f) {
+                    SDL_SetAtomicInt(static_cast<SDL_AtomicInt*>(user), 1);
+                    break;
+                }
+        },
+        &signaled);
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"play\":true,\"t\":0}"));
+    while (!SDL_GetAtomicInt(&signaled) && SDL_GetTicks() - start < 2000)
+        ok &= pump(8);
+    ok &= SDL_SetAudioPostmixCallback(device, nullptr, nullptr);
+    std::printf("cold first non-silent dummy output: %llu ms\n", (unsigned long long)(SDL_GetTicks() - start));
+    ok &= check(SDL_GetAtomicInt(&signaled) != 0, "cold playback must produce a real sample within two seconds");
+    ok &= test("tone440", R"({"play":true,"t":0.05})", 440, .035, .15);
+    ok &= test("gain25%", R"({"play":true,"vol":0.25,"t":0.05})", 440, .009, .032);
+    ok &= test("mute", R"({"play":true,"muted":true,"t":0.05})", 0, 0, .0001);
+    ok &= test("seek880", R"({"play":true,"t":1.05})", 880, .035, .15);
+    ok &= test("paused", R"({"play":false,"t":1.05})", 0, 0, .0001);
+    ok &= test("2x rate", R"({"play":true,"t":1.01,"speed":2})", 1760, .030, .15);
+    ok &= test("loop wrap", R"({"play":true,"loop":true,"t":1.96})", 440, .03, .15);
+    ok &= test("zero gain", R"({"play":true,"vol":0,"t":0.21})", 0, 0, .0001);
+    ok &= test("ended", R"({"play":true,"t":1.97})", 0, 0, .0001);
+    ok &= test("unmount", R"({"hidden":true})", 0, 0, .0001);
+    ok &= check(fixture.allocations == fixture.releases, "sound source host bytes released");
+    inlay_surface_destroy(s);
+    SDL_CloseAudioDevice(device);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
     return ok;
 }
 
@@ -11320,7 +11458,15 @@ bool native_media_probe(EtchContext *ctx, const char *mp4, const char *gif, cons
     policy.read = fixture_media_read;
     policy.release = fixture_media_release;
     policy.user = &fixture;
-    policy.transfer = ETCH_VIDEO_GPU_IMPORT;
+#if defined(_WIN32)
+    SDL_GPUDevice* media_gpu = etch_gpu_device(ctx);
+    policy.transfer =
+        media_gpu && SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(media_gpu), "Etch.video.d3d12.device", nullptr)
+            ? ETCH_VIDEO_GPU_IMPORT
+            : ETCH_VIDEO_CPU_UPLOAD;
+#else
+    policy.transfer = ETCH_VIDEO_CPU_UPLOAD;
+#endif
     auto desc = inlay_surface_desc_default();
     desc.max_tick_ms = 1000;
     auto *s = inlay_surface_create(ctx, &desc);
@@ -11612,6 +11758,11 @@ int main(int argc, char **argv) {
     auto *context = etch_create_context(&config);
     if (!context)
         return 1;
+    if (argc == 3 && std::strcmp(argv[1], "--native-sound") == 0) {
+        const bool ok = native_sound_probe(context, argv[2]);
+        etch_destroy_context(context);
+        return ok ? 0 : 1;
+    }
     if (argc == 5 && std::strcmp(argv[1],"--native-media")==0) {
         const bool passed=native_media_probe(context,argv[2],argv[3],argv[4]);
         etch_destroy_context(context);return passed?0:1;

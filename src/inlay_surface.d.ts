@@ -30,7 +30,7 @@ export interface ProgressProps extends CommonProps { value?:_N0;min?:_N0;max?:_N
 export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
 export interface TextProps extends CommonProps { bindText?:ReadSignal<SignalText>|(()=>SignalText); }
 export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
-export interface VideoProps extends CommonProps { src:_S;playing?:boolean;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>; }
+export interface VideoProps extends CommonProps { src:_S;playing?:boolean;muted?:boolean;volume?:number;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>; }
 export interface ImageProps extends CommonProps { paused?:boolean;src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }
 export interface PopoverProps extends CommonProps { open?:_B;onClose?:Ev<_B>; }
 export interface TooltipProps extends CommonProps { tip?:_S; }

@@ -411,8 +411,8 @@ enum class InlayDirOverride : uint8_t { Inherit = 0u, Ltr = 1u, Rtl = 2u };
 struct InlayVideoSpec {
     TextSlice src, media_time_action, media_end_action;
     uint32_t media_time_handler, media_end_handler;
-    float media_rate, media_seek;
-    bool media_play, media_loop, media_controls, media_has_seek, media_time_event, media_end_event;
+    float media_rate, media_seek, media_volume;
+    bool media_play, media_loop, media_controls, media_has_seek, media_time_event, media_end_event, media_muted;
 };
 
 struct ColdVisualStyle {

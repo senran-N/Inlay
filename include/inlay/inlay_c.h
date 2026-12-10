@@ -122,7 +122,7 @@ typedef struct InlayImageResult {
  struct SDL_GPUTexture* texture;
  float width_px,height_px,radius_px;
 } InlayImageResult;
-/* Silent media playback. A host supplies only authorized asset bytes (never a script-supplied filesystem path).
+/* Native media playback. A host supplies only authorized asset bytes (never a script-supplied filesystem path).
    read must return an immutable span until release; release is called once per successful read. */
 typedef struct InlayVideoPolicy {
  uint32_t struct_size;
@@ -132,6 +132,7 @@ typedef struct InlayVideoPolicy {
  void* user;
  EtchNativeVideoTransfer transfer;
  size_t max_animated_vram_bytes; /* 0: 64 MiB. A visible frame is never evicted while borrowed. */
+ uint32_t audio_device; /* Optional borrowed logical SDL playback device; 0 uses the default. */
 } InlayVideoPolicy;
 typedef bool (*InlayImageResolverFn)(EtchStr alt,EtchStr src,InlayImageResult* out_image,void* user_data);
 typedef void (*InlayTaskToggleFn)(uint32_t block_index,uint32_t item_index,bool checked,void* user_data);

@@ -155,7 +155,7 @@ InlayMediaSlot *mount(InlaySurface *s, uint32_t id, EtchStr src, bool video, dou
 }
 
 void advance(InlayMediaSlot &m, double now, bool desired, float rate) noexcept {
-    if (m.playing)
+    if (m.playing && !m.audio_buffering)
         m.position += SDL_max(0., now - m.anchor) * double(m.rate);
     m.anchor = now;
     m.rate = rate;
@@ -181,18 +181,33 @@ void frame_wake(InlaySurface *s, const InlayMediaSlot &m, EtchMediaFrame f, doub
 } // namespace
 
 bool inlay_ui_parse_video(InlaySurface *s, JSValueConst props, NodeStyle &style) {
-    const char *const audio_keys[] = {"muted", "volume"};
-    for (const char *key : audio_keys) {
-        const JSValue v = JS_GetPropertyStr(s->js, props, key);
-        const bool absent = JS_IsUndefined(v);
-        const bool failed = JS_IsException(v);
-        JS_FreeValue(s->js, v);
-        if (failed)
-            return false;
-        if (!absent) {
-            JS_ThrowTypeError(s->js, "Video.%s is not supported: this backend is silent", key);
-            return false;
-        }
+    bool muted = false;
+    float volume = 1.f;
+    const auto mute_prop = JS_GetPropertyStr(s->js, props, "muted");
+    if (JS_IsException(mute_prop))
+        return false;
+    bool valid = JS_IsUndefined(mute_prop) || JS_IsBool(mute_prop);
+    if (valid && !JS_IsUndefined(mute_prop))
+        muted = JS_ToBool(s->js, mute_prop) > 0;
+    JS_FreeValue(s->js, mute_prop);
+    if (!valid) {
+        JS_ThrowTypeError(s->js, "Video.muted must be boolean");
+        return false;
+    }
+    const auto volume_prop = JS_GetPropertyStr(s->js, props, "volume");
+    if (JS_IsException(volume_prop))
+        return false;
+    if (!JS_IsUndefined(volume_prop)) {
+        double number = 0.;
+        valid = JS_IsNumber(volume_prop) && JS_ToFloat64(s->js, &number, volume_prop) == 0 && number >= 0. &&
+                number <= 1.;
+        if (valid)
+            volume = float(number);
+    }
+    JS_FreeValue(s->js, volume_prop);
+    if (!valid) {
+        JS_ThrowTypeError(s->js, "Video.volume must be a finite number between 0 and 1");
+        return false;
     }
     const uint32_t at = inlay_ui_alloc_pool(s, s->tree.video_specs, s->tree.video_spec_count,
                                             s->tree.video_spec_cap, 1u, s->desc.max_nodes);
@@ -206,6 +221,8 @@ bool inlay_ui_parse_video(InlaySurface *s, JSValueConst props, NodeStyle &style)
     c->media_loop = inlay_ui_bool_prop(s, props, "loop");
     c->media_controls = inlay_ui_bool_prop(s, props, "controls");
     c->media_rate = 1.f;
+    c->media_volume = volume;
+    c->media_muted = muted;
     (void)inlay_ui_opt_number_prop(s, props, "playbackRate", &c->media_rate, false, 0.0625, 16.);
     c->media_has_seek = inlay_ui_opt_number_prop(s, props, "currentTime", &c->media_seek, false, 0., 864000.);
     c->media_time_handler = INLAY_UI_NONE;
@@ -282,21 +299,26 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
     etch_begin_box(&box);
     etch_emit_a11y_node(id, ETCH_A11Y_GROUP, ETCH_STR_LIT("Video"), {}, 0u, 0u, 0.f, etch_element_bounds(id));
     if (m && m->movie) {
+        const bool was_playing = m->playing;
         advance(*m, now, c->media_play, c->media_rate);
         if (c->media_has_seek && (!m->had_seek || m->last_seek != c->media_seek)) {
             m->position = double(c->media_seek) * 1000.;
             m->last_seek = c->media_seek;
+            m->audio_seek = true;
             m->ended = false;
         }
         m->had_seek = c->media_has_seek;
-        if (m->duration != UINT64_MAX && m->duration && m->position >= double(m->duration) && c->media_loop)
+        if (m->duration != UINT64_MAX && m->duration && m->position >= double(m->duration) && c->media_loop) {
             m->position = std::fmod(m->position, double(m->duration));
+            m->audio_seek = true;
+        }
         const auto f = etch_video_surface_frame(m->movie, position_ms(m->position), true);
         const auto status = etch_video_surface_status(m->movie);
         m->duration = status.duration_ms;
         if (status.state == ETCH_VIDEO_FRAME_ENDED && !m->ended) {
             if (c->media_loop) {
                 m->position = 0.;
+                m->audio_seek = true;
                 schedule(s, now + 1.);
             } else {
                 m->ended = true;
@@ -307,6 +329,30 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
                     queue_slice_event(s, events, c->media_end_action, c->media_end_handler,
                                       ETCH_STR_LIT("null"));
             }
+        }
+        EtchVideoAudioControl sound{sizeof(EtchVideoAudioControl),
+                                    position_ms(m->position),
+                                    m->rate,
+                                    c->media_volume,
+                                    m->playing,
+                                    c->media_muted,
+                                    m->audio_seek,
+                                    s->media_policy.audio_device};
+        const bool starting = m->playing && (!was_playing || m->audio_seek || !m->clock_primed);
+        m->audio_seek = false;
+        const auto audio = etch_video_surface_audio(m->movie, &sound);
+        // Expensive decoder/device initialization and discontinuity seeks precede presentation.
+        // Anchor after the first presentable frame, not before opening the file/driver.
+        if (starting || m->audio_buffering) {
+            m->anchor = inlay_ui_now_ms(s);
+            m->clock_primed = f.texture != nullptr;
+        }
+        m->audio_buffering = audio == ETCH_VIDEO_AUDIO_BUFFERING;
+        if (audio == ETCH_VIDEO_AUDIO_ACTIVE || m->audio_buffering)
+            schedule(s, now + 20.);
+        if (audio == ETCH_VIDEO_AUDIO_ERROR || audio == ETCH_VIDEO_AUDIO_UNSUPPORTED) {
+            auto label = etch_text_desc_default();
+            etch_text(ETCH_STR_LIT("Audio unavailable"), &label);
         }
         if (f.texture) {
             auto image = etch_image_desc_default();
@@ -353,6 +399,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
                 slider.max_value = float(double(m->duration) / 1000.);
                 if (etch_slider(&slider)) {
                     m->position = double(value) * 1000.;
+                    m->audio_seek = true;
                     m->ended = false;
                     m->anchor = now;
                     etch_request_redraw(s->etch);

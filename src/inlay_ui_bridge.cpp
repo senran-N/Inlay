@@ -4387,7 +4387,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
 
 INLAY_API bool inlay_surface_set_video_policy(InlaySurface* s, const InlayVideoPolicy* policy) {
     if (!s || s->drawing || s->running) return false;
-    if (policy && (policy->struct_size < sizeof(*policy) || !policy->read || !policy->release ||
+    if (policy && (policy->struct_size < offsetof(InlayVideoPolicy, audio_device) || !policy->read || !policy->release ||
                    (policy->transfer != ETCH_VIDEO_GPU_IMPORT && policy->transfer != ETCH_VIDEO_CPU_UPLOAD))) return false;
     char* const root = policy && policy->asset_root ? SDL_strdup(policy->asset_root) : nullptr;
     if (policy && policy->asset_root && !root) return false;
@@ -4396,7 +4396,7 @@ INLAY_API bool inlay_surface_set_video_policy(InlaySurface* s, const InlayVideoP
     s->media_asset_root = root;
     s->media_policy = {};
     if (policy) {
-        s->media_policy = *policy;
+        std::memcpy(&s->media_policy, policy, std::min<size_t>(policy->struct_size, sizeof(*policy)));
         s->media_policy.asset_root = root;
     }
     etch_request_redraw(s->etch);

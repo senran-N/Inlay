@@ -12,7 +12,7 @@
 
 struct InlayMediaSlot {
     uint32_t id;
-    bool video, playing, desired, ended, had_seek;
+    bool video, playing, desired, ended, had_seek, audio_seek, clock_primed, audio_buffering;
     float rate, last_seek;
     double position, anchor, last_event;
     uint64_t seen, duration;

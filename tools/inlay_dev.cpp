@@ -2901,7 +2901,7 @@ bool handle_host_sdl_event(DevHost* host, const SDL_Event& ev, bool* out_running
 
 bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept;
 bool dev_image_resolver(EtchStr alt, EtchStr src, InlayImageResult* out, void* user_data);
-void dev_set_local_media(InlaySurface* surface, const char* root);
+void dev_set_local_media(InlaySurface* surface, const char* root, SDL_GPUDevice* gpu = nullptr);
 
 struct HostOptions {
     const char* target_arg;
@@ -2992,7 +2992,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     bind_default_host_surface_api(host->surface, host->doc, host->editor_buf, host);
     inlay_surface_set_console_callback(host->surface, on_surface_console, host);
     inlay_surface_set_image_resolver(host->surface, dev_image_resolver, host);
-    dev_set_local_media(host->surface, host->watcher.project_root);
+    dev_set_local_media(host->surface, host->watcher.project_root, host->ctx ? etch::gpu_device(host->ctx) : nullptr);
 
     // Wire localStorage: disk-backed for interactive local projects, in-memory for --demo / --headless.
     if (host->watch_disk && !host->headless) {
@@ -3249,7 +3249,7 @@ bool dev_read_safe_image_bytes(const char* root, EtchStr src, uint8_t** out_byte
 #endif
 }
 
-void dev_set_local_media(InlaySurface* surface, const char* root) {
+void dev_set_local_media(InlaySurface* surface, const char* root, SDL_GPUDevice* gpu) {
     InlayVideoPolicy policy = {};
     policy.struct_size = sizeof(policy);
     policy.asset_root = root;
@@ -3260,7 +3260,15 @@ void dev_set_local_media(InlaySurface* surface, const char* root) {
         return ok;
     };
     policy.release = [](const void* bytes, void*) { SDL_free(const_cast<void*>(bytes)); };
-    policy.transfer = ETCH_VIDEO_GPU_IMPORT;
+#if defined(_WIN32)
+    const bool has_d3d12_import =
+        gpu && SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(gpu), "Etch.video.d3d12.device", nullptr) != nullptr;
+    policy.transfer = has_d3d12_import ? ETCH_VIDEO_GPU_IMPORT : ETCH_VIDEO_CPU_UPLOAD;
+#else
+    (void)gpu;
+    // The standalone CLI supplies no platform texture importer. Request the explicit CPU bridge.
+    policy.transfer = ETCH_VIDEO_CPU_UPLOAD;
+#endif
     inlay_surface_set_video_policy(surface, &policy);
 }
 
