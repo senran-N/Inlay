@@ -130,7 +130,7 @@ struct Host {
     EtchFrameDesc frame;
     uint32_t frames, steps, passed, failed;
     uint64_t idle_ticks, ticks, slow_ticks;
-    uint32_t nodes;
+    uint32_t nodes, last_draw_calls;
     SDL_IOStream* results;
     bool done, json;
 };
@@ -162,7 +162,9 @@ bool step(Host& h) {
     inlay_surface_view(h.surface, &h.view);
     etch_end_frame(h.ctx);
     ++h.frames;
-    return etch_render_to_texture(h.ctx, &h.target) && !inlay_surface_stats(h.surface).has_error;
+    if (!etch_render_to_texture(h.ctx, &h.target)) return false;
+    h.last_draw_calls = etch_frame_stats(h.ctx).draw_call_count;
+    return !inlay_surface_stats(h.surface).has_error;
 }
 
 bool number(const char* s, double& out) {
@@ -202,7 +204,7 @@ bool find(Host& h, char** args, SDL_IOStream* io, bool all) {
     EtchAutomationQuery query = {};
     query.label_contains = str(args[2]);
     if (*args[1]) {
-        for (int i = 1; i <= ETCH_A11Y_STATUS; ++i) {
+        for (int i = 1; i <= ETCH_A11Y_GRID_CELL; ++i) {
             auto role = static_cast<EtchA11yRole>(i);
             if (!SDL_strcasecmp(etch_a11y_role_name(role), args[1])) { query.role = role; break; }
         }
@@ -397,6 +399,7 @@ int cmd_test(int argc, char** argv) noexcept {
     const char* path = nullptr;
     const char* renderer = nullptr;
     const char* output = nullptr;
+    const char* png = nullptr;
     uint32_t width = 1024, height = 768;
     bool trace = false, light = false;
     Host h = {};
@@ -411,6 +414,7 @@ int cmd_test(int argc, char** argv) noexcept {
         else if (!std::strcmp(a, "--out-trace") && i + 1 < argc && argv[i + 1][0] != '-') {
             output = argv[++i]; trace = true;
         }
+        else if (!std::strcmp(a, "--out-png") && i + 1 < argc && argv[i + 1][0] != '-') png = argv[++i];
         else if ((!std::strcmp(a, "--renderer") && i + 1 < argc) || !std::strncmp(a, "--renderer=", 11)) {
             renderer = a[10] ? a + 11 : argv[++i];
             if (!std::strcmp(renderer, "d3d12")) renderer = "direct3d12";
@@ -492,6 +496,9 @@ int cmd_test(int argc, char** argv) noexcept {
                 record(h, entry, false, script_error ? script_error : (*msg ? msg : "could not load or run test entry"));
                 SDL_free(script_error);
             }
+            if (png && h.surface && i + 1 == (dir ? num_paths : 1) &&
+                !etch_render_headless_png(h.ctx, width, height, png, theme.bg_canvas))
+                record(h, png, false, SDL_GetError());
             if (h.surface) {
                 const auto stats = inlay_surface_stats(h.surface);
                 h.ticks += stats.js_ticks; h.slow_ticks += stats.slow_ticks; h.nodes = stats.node_count;
@@ -516,13 +523,13 @@ int cmd_test(int argc, char** argv) noexcept {
         const auto len = h.results ? static_cast<size_t>(SDL_GetIOSize(h.results)) : 0;
         const bool wrote = report && SDL_IOprintf(report,
             "{\"ok\":%s,\"renderer\":\"%s\",\"passed\":%u,\"failed\":%u,\"total_frames\":%u,"
-            "\"js_ticks\":%llu,\"idle_js_ticks\":%llu,\"slow_ticks\":%llu,\"node_count\":%u,"
+            "\"js_ticks\":%llu,\"idle_js_ticks\":%llu,\"slow_ticks\":%llu,\"node_count\":%u,\"draw_call_count\":%u,"
             "\"layout_p50_us\":%.3f,\"layout_p95_us\":%.3f,\"layout_p99_us\":%.3f,"
             "\"gpu_p50_us\":%.3f,\"gpu_p95_us\":%.3f,\"gpu_p99_us\":%.3f,"
             "\"peak_working_set_bytes\":%llu,\"peak_vram_bytes\":%llu,\"tests\":[",
             ok ? "true" : "false", driver, h.passed, h.failed, h.frames,
             static_cast<unsigned long long>(h.ticks), static_cast<unsigned long long>(h.idle_ticks),
-            static_cast<unsigned long long>(h.slow_ticks), h.nodes, pct.layout_p50_us, pct.layout_p95_us, pct.layout_p99_us,
+            static_cast<unsigned long long>(h.slow_ticks), h.nodes, h.last_draw_calls, pct.layout_p50_us, pct.layout_p95_us, pct.layout_p99_us,
             pct.gpu_p50_us, pct.gpu_p95_us, pct.gpu_p99_us, static_cast<unsigned long long>(pct.peak_working_set_bytes),
             static_cast<unsigned long long>(pct.peak_vram_bytes)) &&
             (!len || SDL_WriteIO(report, stream_data(h.results), len) == len) && SDL_IOprintf(report, "]}\n");

@@ -1072,6 +1072,7 @@ bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) n
         {"math", ETCH_A11Y_MATH},
         {"figure", ETCH_A11Y_FIGURE}, {"img", ETCH_A11Y_FIGURE}, {"image", ETCH_A11Y_FIGURE},
         {"alert", ETCH_A11Y_ALERT},
+        {"grid", ETCH_A11Y_GRID}, {"gridcell", ETCH_A11Y_GRID_CELL},
         {"status", ETCH_A11Y_STATUS}, {"log", ETCH_A11Y_STATUS}
     };
     for (const auto& r : kRoles) {
@@ -1111,6 +1112,62 @@ EtchStr inlay_ui_effective_locale(const InlaySurface* s, char buf[32]) noexcept 
     }
     std::memcpy(buf, "en", 3u);
     return EtchStr{buf, 2u, false};
+}
+
+CalendarLabels inlay_ui_calendar_labels(const InlaySurface* s, int month) noexcept {
+    struct Names {
+        const char* language;
+        const char* months[12];
+        const char* weekdays[7];
+        int first;
+    };
+    static constexpr Names names[] = {
+        {"en", {"January","February","March","April","May","June","July","August","September","October","November","December"},
+               {"Su","Mo","Tu","We","Th","Fr","Sa"}, 0},
+        {"fr", {"janvier","février","mars","avril","mai","juin","juillet","août","septembre","octobre","novembre","décembre"},
+               {"di","lu","ma","me","je","ve","sa"}, 1},
+        {"de", {"Januar","Februar","März","April","Mai","Juni","Juli","August","September","Oktober","November","Dezember"},
+               {"So","Mo","Di","Mi","Do","Fr","Sa"}, 1},
+        {"es", {"enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"},
+               {"do","lu","ma","mi","ju","vi","sá"}, 1},
+        {"zh", {"一月","二月","三月","四月","五月","六月","七月","八月","九月","十月","十一月","十二月"},
+               {"日","一","二","三","四","五","六"}, 1},
+        {"ja", {"1月","2月","3月","4月","5月","6月","7月","8月","9月","10月","11月","12月"},
+               {"日","月","火","水","木","金","土"}, 0},
+    };
+    char tag[32];
+    inlay_ui_effective_locale(s, tag);
+    const Names* local = names;
+    for (const auto& n : names) {
+        if (!std::strncmp(tag, n.language, 2) && (tag[2] == '-' || !tag[2])) { local = &n; break; }
+    }
+    auto translated = [&](const char* key, const char* fallback) {
+        const auto* i18n = inlay_ui_ext(s)->i18n;
+        if (i18n) {
+            if (const auto* entry = resolve_entry_chain(i18n, etch_str_cstr(key), false, 0)) {
+                return EtchStr{entry->value, entry->val_len, false};
+            }
+        }
+        return etch_str_cstr(fallback);
+    };
+    CalendarLabels result{};
+    char key[32];
+    std::snprintf(key, sizeof(key), "calendar.month.%d", month);
+    result.month = translated(key, local->months[month - 1]);
+    for (int i = 0; i < 7; ++i) {
+        std::snprintf(key, sizeof(key), "calendar.weekday.%d", i);
+        result.weekday[i] = translated(key, local->weekdays[i]);
+    }
+    result.year_first = !std::strcmp(local->language, "zh") || !std::strcmp(local->language, "ja");
+    result.first_weekday = local->first;
+    const char* region = std::strrchr(tag, '-');
+    if (region) {
+        if (!std::strcmp(region, "-US") || !std::strcmp(region, "-CA") || !std::strcmp(region, "-JP")) result.first_weekday = 0;
+        else if (!std::strcmp(region, "-GB") || !std::strcmp(region, "-AU") || !std::strcmp(region, "-NZ")) result.first_weekday = 1;
+    }
+    const auto first = translated("calendar.firstDayOfWeek", "");
+    if (first.length == 1 && first.chars[0] >= '0' && first.chars[0] <= '6') result.first_weekday = first.chars[0] - '0';
+    return result;
 }
 
 bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept {

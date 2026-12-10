@@ -5302,6 +5302,12 @@ function render() {
         <Box id="gc1" height={24} bg="#475569" />
         <Box id="gc2" height={24} bg="#64748b" />
       </Box>
+      <Box id="place_grid" cls="grid-cols-3 grid-flow-dense" width={300} gap={0}>
+        <Button id="ga0" cls="-col-start-1 row-start-2" width={100} height={20}>Pinned</Button>
+        <Box id="ga1" cls="col-span-2" height={20}/>
+        <Box id="ga2" cls="col-span-2" height={20}/>
+        <Box id="ga3" height={20}/>
+      </Box>
       <Row id="base_row" cls="items-baseline" width={300} gap={8}>
         <Text id="base_big" fontSize={34}>42</Text>
         <Text id="base_sm" fontSize={12}>ms</Text>
@@ -5344,6 +5350,13 @@ function render() {
                         std::fabs(gc2.w - 60.f) <= 1.5f,
                     "cls='grid-cols-[100px_1fr_60px]' resolves exact track widths");
 
+        const auto grid_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "place_grid"));
+        const auto pinned = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "ga0"));
+        const auto packed = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "ga3"));
+        ok &= check(std::fabs(pinned.x - grid_b.x - 200.f) < 1.5f &&
+                    std::fabs(pinned.y - grid_b.y - 20.f) < 1.5f &&
+                    std::fabs(packed.x - pinned.x) < 1.5f && std::fabs(packed.y - grid_b.y) < 1.5f,
+                    "TSX explicit grid placement reserves row 2 column 3; dense backfills row 1");
         const auto big_b = text_bounds(find_surface_eid(nodes, cnt, view.id, "base_big"));
         const auto sm_b = text_bounds(find_surface_eid(nodes, cnt, view.id, "base_sm"));
         ok &= check(big_b.h > sm_b.h + 10.f && sm_b.y > big_b.y + 8.f &&
@@ -10916,6 +10929,109 @@ static bool test_signal_lifetime_and_capacity(EtchContext* ctx, InlaySurfaceDesc
     return ok;
 }
 
+static bool test_picker_semantics(EtchContext* ctx) {
+    auto* s = inlay_surface_create(ctx, nullptr);
+    if (!s) return false;
+    bool ok = true;
+    EtchFrameDesc frame = etch_frame_desc_default();
+    frame.viewport_w = 800;
+    frame.viewport_h = 640;
+    frame.dt_seconds = 1.f / 60.f;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("picker-semantics");
+    view.width_px = 800;
+    view.height_px = 640;
+    auto step = [&] {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    auto find = [&](EtchA11yRole role, const char* label) {
+        EtchA11yNode n{};
+        for (uint32_t i = 0; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+            if (etch_get_a11y_node(i, &n, ctx, nullptr) && n.role == role && str_eq(n.label, label)) return n;
+        }
+        return EtchA11yNode{};
+    };
+    constexpr const char* bad[] = {
+        "function render(){return <Calendar value='1900-02-29'/>}",
+        "function render(){return <Calendar value='2023-02-29'/>}",
+        "function render(){return <Calendar value='2024-02-29T00:00:00+14:00'/>}",
+        "function render(){return <Calendar value='2024-02-29' disabledDates={['2024-02-29']}/>}",
+        "function render(){return <TimeField value='24:00'/>}",
+        "function render(){return <TimeField value='23:60'/>}"
+    };
+    for (const char* source : bad)
+        ok &= check(!inlay_surface_set_script(s, etch_str_cstr(source)), "invalid picker input rejected at TSX boundary");
+    ok &= check(inlay_surface_set_locale(s, ETCH_STR_LIT("fr-FR")), "set calendar locale");
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"TSX(
+function render(st) {
+  return <Col><Calendar id="leap" defaultValue="2000-02-29" disabledDates={['2000-02-01']}
+    onChange={date => { state.picked = date; }}><Text>Calendar footer</Text></Calendar>
+    <TimeField defaultValue="00:00" onChange={time => { state.clock = time; }}/>
+    <DatePicker ariaLabel="Check date" defaultMonth="2024-02" />
+    <Text>{st.picked || 'No change'}</Text><Text>{st.clock || 'No time change'}</Text></Col>;
+})TSX")), "pickers mount with Gregorian leap century");
+    step();
+    step();
+    auto grid = find(ETCH_A11Y_GRID, "février 2000");
+    auto day = find(ETCH_A11Y_GRID_CELL, "2000-02-29");
+    auto blocked = find(ETCH_A11Y_GRID_CELL, "2000-02-01");
+    EtchA11yNode row{};
+    ok &= check(grid.id && day.id && etch_find_a11y_node(day.parent_id, &row, ctx, nullptr) &&
+                row.role == ETCH_A11Y_GROUP && row.parent_id == grid.id, "grid, week and day accessibility hierarchy");
+    ok &= check((day.state_flags & ETCH_A11Y_STATE_SELECTED) && (blocked.state_flags & ETCH_A11Y_STATE_DISABLED) &&
+                !(blocked.actions_mask & etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS)), "selected and unavailable day semantics");
+    ok &= check(find(ETCH_A11Y_STATIC_TEXT, "Calendar footer").id != 0, "Calendar renders composable TSX content");
+    auto monday = find(ETCH_A11Y_STATIC_TEXT, "lu"), sunday = find(ETCH_A11Y_STATIC_TEXT, "di");
+    ok &= check(monday.id && sunday.id && monday.bounds.x < sunday.bounds.x, "French weekday labels start on Monday");
+    const auto choose = find(ETCH_A11Y_GRID_CELL, "2000-02-28");
+    ok &= check(etch_perform_a11y_action(choose.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "press day through accessibility");
+    const auto hour = find(ETCH_A11Y_SPIN_BUTTON, "Hour");
+    auto minute = find(ETCH_A11Y_SPIN_BUTTON, "Minute");
+    ok &= check(hour.min_value == 0 && hour.max_value == 23 && minute.min_value == 0 && minute.max_value == 59,
+                "screen reader receives the actual hour and minute limits");
+    ok &= check(etch_perform_a11y_action(minute.id, ETCH_A11Y_ACT_DECREMENT, 0, {}, ctx, nullptr), "decrement minute via accessibility");
+    step();
+    step();
+    ok &= check(find(ETCH_A11Y_STATIC_TEXT, "2000-02-28").id && find(ETCH_A11Y_STATIC_TEXT, "00:59").id,
+                "accessibility actions deliver typed change events");
+    ok &= check(etch_perform_a11y_action(hour.id, ETCH_A11Y_ACT_SET_VALUE, 16, {}, ctx, nullptr), "set hour via accessibility");
+    step();
+    step();
+    ok &= check(find(ETCH_A11Y_STATIC_TEXT, "16:59").id, "numeric accessibility action sets hour independently");
+    ok &= check(inlay_surface_load_locale_json(s, ETCH_STR_LIT("fr-FR"), ETCH_STR_LIT(
+                    "{\"calendar\":{\"month\":{\"2\":\"Custom February\"},\"weekday\":{\"0\":\"SU0\"},\"firstDayOfWeek\":\"0\"}}")),
+                "host calendar localization catalog");
+    step();
+    step();
+    auto sun = find(ETCH_A11Y_STATIC_TEXT, "SU0");
+    monday = find(ETCH_A11Y_STATIC_TEXT, "lu");
+    ok &= check(find(ETCH_A11Y_GRID, "Custom February 2000").id && sun.id && sun.bounds.x < monday.bounds.x,
+                "catalog controls month, weekday names and first day without a JS date formatter");
+
+    const auto trigger = find(ETCH_A11Y_BUTTON, "Check date");
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_TOUCH);
+    ok &= check(etch_perform_a11y_action(trigger.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "open native DatePicker through accessibility");
+    for (int i = 0; i < 90; ++i) step();
+    const auto mobile = find(ETCH_A11Y_GRID, "Custom February 2024");
+    if (!mobile.id || mobile.bounds.w < 600 || mobile.bounds.y < 200 || mobile.bounds.y + mobile.bounds.h > 640)
+        std::printf("mobile grid id=%u bounds=(%.1f, %.1f, %.1f, %.1f)\n", mobile.id,
+                    mobile.bounds.x, mobile.bounds.y, mobile.bounds.w, mobile.bounds.h);
+    ok &= check(mobile.id && mobile.bounds.w > 600 && mobile.bounds.y > 200 &&
+                mobile.bounds.y + mobile.bounds.h <= 640.f, "touch DatePicker opens a full-width bottom sheet");
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_DESKTOP);
+    step();
+    step();
+    const auto desktop = find(ETCH_A11Y_GRID, "Custom February 2024");
+    ok &= check(desktop.id && desktop.bounds.w < 320 &&
+                desktop.bounds.y + desktop.bounds.h <= 640.f, "desktop DatePicker uses a viewport-clamped popover");
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_AUTO);
+    etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -10930,7 +11046,8 @@ int main(int argc, char **argv) {
         etch_destroy_context(context);
         return 1;
     }
-    bool ok = reactive_controls(context, functional_desc);
+    bool ok = test_picker_semantics(context);
+    ok &= reactive_controls(context, functional_desc);
     ok &= mapped_reload(context, functional_desc);
     ok &= test_mobile_bundle(context, functional_desc);
     ok &= test_mobile_declarative_ui(context, functional_desc);

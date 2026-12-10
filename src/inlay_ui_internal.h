@@ -434,6 +434,8 @@ struct ColdVisualStyle {
     uint16_t grid_rows;
     uint16_t col_span;
     uint16_t row_span;
+    int16_t grid_col_start, grid_row_start;
+    bool grid_auto_dense;
     int16_t z_index;
     EtchVec2 floating_offset;
     EtchAttachTo attach_to;
@@ -1135,6 +1137,29 @@ struct ToggleGroupSpec {
     uint32_t on_change_handler;
 };
 
+// Civil days are packed Gregorian YYYYMMDD. Zero denotes an absent range endpoint.
+struct DateSelection { int start, end; };
+struct PickerSpec {
+    DateSelection value;
+    int initial_month, min_day, max_day, minutes, first_weekday;
+    uint32_t disabled_offset, disabled_count;
+    bool range, controlled, headless;
+    TextSlice change_action, submit_action, label;
+    uint32_t change_handler, submit_handler;
+};
+struct PickerState {
+    uint32_t element_id;
+    uint64_t last_used_frame;
+    DateSelection selected;
+    int cursor, minutes;
+    bool open, sheet_visible;
+};
+struct CalendarLabels {
+    EtchStr month, weekday[7];
+    int first_weekday;
+    bool year_first;
+};
+
 struct ColorPickerSpec {
     EtchColor value;
     EtchColor default_value;
@@ -1699,6 +1724,8 @@ struct SignalBinding {
     X(ChoiceItemSpec,       choice_items,        choice_item_count,        choice_item_cap) \
     X(RadioGroupSpec,       radio_group_specs,   radio_group_spec_count,   radio_group_spec_cap) \
     X(ToggleGroupSpec,      toggle_group_specs,  toggle_group_spec_count,  toggle_group_spec_cap) \
+    X(PickerSpec,           picker_specs,        picker_count,             picker_cap) \
+    X(int,                  disabled_days,       disabled_day_count,       disabled_day_cap) \
     X(ColorPickerSpec,      color_picker_specs,  color_picker_spec_count,  color_picker_spec_cap) \
     X(PortalWidgetSpec,     portal_specs,        portal_spec_count,        portal_spec_cap) \
     X(DiffViewSpec,         diff_specs,          diff_spec_count,          diff_spec_cap) \
@@ -1765,6 +1792,8 @@ struct InlaySurface {
     uint32_t hover_card_state_count, hover_card_state_cap;
     ToastTimerSlot* toast_timers;
     uint32_t toast_timer_count, toast_timer_cap;
+    PickerState* picker_states;
+    uint32_t picker_state_count, picker_state_cap;
     ColorPickerSlot* color_picker_states;
     uint32_t color_picker_state_count, color_picker_state_cap;
     EditorScrollSlot* editor_scroll_states;
@@ -2612,6 +2641,7 @@ inline constexpr uint8_t kReadsPrefsTheme  = 1u << 3;
 inline constexpr uint8_t kReadsPrefsAll    = 0x0Fu;
 
 uint16_t inlay_ui_resolve_font_family(const InlaySurface* s, const char* name, size_t len) noexcept;
+CalendarLabels inlay_ui_calendar_labels(const InlaySurface* s, int month) noexcept;
 bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) noexcept;
 bool inlay_ui_effective_is_rtl(const InlaySurface* s) noexcept;
 EtchStr inlay_ui_effective_locale(const InlaySurface* s, char buf[32]) noexcept;

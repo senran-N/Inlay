@@ -68,6 +68,9 @@ const char* node_tag_name(InlayUiKind kind, const NodeStyle& st) noexcept {
 #define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind: return #name;
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:        return "Calendar";
+        case INLAY_UI_DATE_PICKER:     return "DatePicker";
+        case INLAY_UI_TIME_FIELD:      return "TimeField";
         case INLAY_UI_VIEW_ZONE:       return "ViewZone";
         case INLAY_UI_DIFF_VIEW:       return "DiffView";
         case INLAY_UI_ICON:            return "Icon";
@@ -155,6 +158,9 @@ const char* node_kind_enum_name(InlayUiKind kind) noexcept {
 #define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind: return #kind;
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:        return "CALENDAR";
+        case INLAY_UI_DATE_PICKER:     return "DATE_PICKER";
+        case INLAY_UI_TIME_FIELD:      return "TIME_FIELD";
         case INLAY_UI_VIEW_ZONE:       return "VIEW_ZONE";
         case INLAY_UI_DIFF_VIEW:       return "DIFF_VIEW";
         case INLAY_UI_ICON:            return "ICON";

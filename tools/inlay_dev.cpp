@@ -3978,7 +3978,7 @@ void print_usage() noexcept {
         "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
         "  inlay-dev package <dir> --target windows|macos|linux --out <dist>\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
-        "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--renderer name]\n"
+        "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
         "\n"
         "Options:\n"

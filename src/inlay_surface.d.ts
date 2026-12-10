@@ -41,6 +41,10 @@ export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;o
 export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }
 export interface RadioGroupProps extends CommonProps { items?:_Ch[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }
 export interface ToggleGroupProps extends CommonProps { items?:_Ch[];value?:_SN|_S[];multiple?:_B;onChange?:Ev<any>; }
+export interface DateRange { start:string;end:string|null; }
+export type DatePickerProps = CommonProps & { defaultMonth?:string;min?:string;max?:string;disabledDates?:string[];firstDayOfWeek?:number; } & ({ mode?:'single';value?:string|null;defaultValue?:string;onChange?:Ev<string>; } | { mode:'range';value?:DateRange|null;defaultValue?:DateRange;onChange?:Ev<DateRange>; });
+export type CalendarProps = DatePickerProps & { headless?:boolean; };
+export interface TimeFieldProps extends CommonProps { value?:string;defaultValue?:string;onChange?:Ev<string>;onSubmit?:Ev<string>; }
 export interface ColorPickerProps extends CommonProps { value?:_S;defaultValue?:_S;presets?:_S[];swatches?:_S[];onChange?:Ev<_S>; }
 export interface HoverCardProps extends CommonProps { openDelayMs?:_N0;closeDelayMs?:_N0; }
 export interface DockSpaceProps extends CommonProps { tabBarHeight?:_N0;dividerSize?:_N0;layoutJson?:_S;onActiveChange?:Ev<_S>;onLayoutChange?:Ev<_S>;onTearOff?:Ev<_S>; }
@@ -145,7 +149,7 @@ declare namespace ui {
   function codeEditor(p?:BufferName|CodeEditorProps,...c:_N[]):_N;function terminal(p?:_S|TerminalProps):_N;
   function dockSpace(p?:DockSpaceProps|_N,...c:_N[]):_N;function dockPane(p?:DockPaneProps|_N,...c:_N[]):_N;function sheet(p?:SheetProps|_N,...c:_N[]):_N;
   function hoverCard(p?:HoverCardProps|_N,...c:_N[]):_N;function radioGroup(p?:RadioGroupProps):_N;function toggleGroup(p?:ToggleGroupProps):_N;
-  function colorPicker(p?:ColorPickerProps):_N;function viewZone(p?:{zoneId:_N0},...c:_N[]):_N;
+  function calendar(p?:CalendarProps,...c:_N[]):_N;function datePicker(p?:DatePickerProps,...c:_N[]):_N;function timeField(p?:TimeFieldProps):_N;function colorPicker(p?:ColorPickerProps):_N;function viewZone(p?:{zoneId:_N0},...c:_N[]):_N;
   function diffView(p?:DiffViewProps):_N;function virtualList(p?:VirtualListProps,...c:_N[]):_N;function table(p?:TableProps,...c:_N[]):_N;
   function tree(p?:TreeProps,...c:_N[]):_N;function treeItem(p?:_S|TreeItemProps,...c:_N[]):_N;function menu(p?:MenuProps,...c:_N[]):_N;
   function contextMenu(p?:MenuProps,...c:_N[]):_N;function avatar(p?:_S|AvatarProps):_N;function toast(p?:_S|ToastProps,...c:_N[]):_N;
@@ -200,7 +204,7 @@ declare namespace JSX {
     Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: TreeItemProps;
     Menu: MenuProps; DropdownMenu: MenuProps; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: MenuProps; Avatar: AvatarProps; Toast: ToastProps; Accordion: AccordionProps; Skeleton: SkeletonProps;
     SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps;
-    DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;
+    DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; Calendar: CalendarProps; DatePicker: DatePickerProps; TimeField: TimeFieldProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;
     Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;
     CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;
     b: SpanProps; strong: SpanProps; i: SpanProps; em: SpanProps; u: SpanProps; s: SpanProps; del: SpanProps; code: SpanProps; span: SpanProps; a: LinkProps; kbd: KbdProps;

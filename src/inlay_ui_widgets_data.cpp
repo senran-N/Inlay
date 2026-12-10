@@ -1938,6 +1938,9 @@ bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
 #define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind:
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:
+        case INLAY_UI_DATE_PICKER:
+        case INLAY_UI_TIME_FIELD:
         case INLAY_UI_VIEW_ZONE:
         case INLAY_UI_DIFF_VIEW:
         case INLAY_UI_CANVAS:
@@ -1961,6 +1964,9 @@ bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
 
 void inlay_ui_free_widget_caches(InlaySurface* s) noexcept {
     if (!s) return;
+    SDL_free(s->picker_states);
+    s->picker_states = nullptr;
+    s->picker_state_count = s->picker_state_cap = 0u;
     free_data_widget_caches(s);
     inlay_ui_free_overlay_widget_caches(s);
     inlay_ui_free_content_widget_caches(s);
@@ -2012,6 +2018,9 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
         case INLAY_UI_##kind: return inlay_ui_parse_##handler##_widget(s, props, has_props, st);
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:
+        case INLAY_UI_DATE_PICKER:
+        case INLAY_UI_TIME_FIELD:   return inlay_ui_parse_picker(s, props, kind, st);
         case INLAY_UI_VIEW_ZONE:    return inlay_ui_parse_view_zone_widget(s, props, has_props, st);
         case INLAY_UI_DIFF_VIEW:    return inlay_ui_parse_diff_view_widget(s, props, has_props, st);
         case INLAY_UI_CANVAS:       return inlay_ui_parse_canvas_widget(s, props, has_props, st);
@@ -2107,6 +2116,12 @@ void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint
             break;
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:
+        case INLAY_UI_DATE_PICKER:
+        case INLAY_UI_TIME_FIELD:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_picker(s, index, id, theme, use_layer, events);
+            break;
         case INLAY_UI_VIEW_ZONE:
             break;
         case INLAY_UI_DIFF_VIEW:

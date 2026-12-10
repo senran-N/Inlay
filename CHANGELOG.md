@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add native `<Calendar>`, `<DatePicker>`, and `<TimeField>` widgets with Gregorian leap-century validation, localized month/weekday catalogs, desktop popover / touch bottom-sheet adaptation, and explicit TSX CSS Grid placement utilities (`col-start-*`, `-col-start-*`, `row-start-*`, `-row-start-*`, `grid-flow-dense`).
+
 - Add opt-in fine-grained reactive primitives (`createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, `batchSignals`) with native leaf `bindText` / `bindValue` patching that skips full tree rebuilds and preserves zero-JS idle frames.
 
 - Snapshot `useState` and `useReducer` hooks as a single shared data graph across HMR reloads, preserving cross-hook aliases, cycles, Map/Set keys, and shared typed-array backing stores without invoking live accessors.

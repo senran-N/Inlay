@@ -1911,6 +1911,9 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
             box.grid_row_tracks = tr_ptr;
             box.grid_row_track_count = cold->grid_row_track_cnt;
         }
+        box.grid_auto_dense = cold->grid_auto_dense;
+        box.grid_col_start = cold->grid_col_start;
+        box.grid_row_start = cold->grid_row_start;
         if (cold->col_span > 1u) box.grid_col_span = cold->col_span;
         if (cold->row_span > 1u) box.grid_row_span = cold->row_span;
         if ((cold->cflags3 & Cf3HasPositionMode) != 0u) {
@@ -2461,6 +2464,22 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
     }
 
+    // Native leaf descriptors (text, image, input, etc.) have no grid placement fields.
+    // Give placed leaves a layout box; containers already pass their own EtchBoxDesc.
+    const bool placed_leaf = cold && (cold->grid_col_start || cold->grid_row_start) &&
+        n.kind != INLAY_UI_BOX && n.kind != INLAY_UI_CARD && n.kind != INLAY_UI_FORM &&
+        n.kind != INLAY_UI_SCROLL && n.kind != INLAY_UI_INPUT_GROUP && n.kind != INLAY_UI_SELECTION_GROUP;
+    if (placed_leaf) {
+        auto placement = etch_box_desc_default();
+        placement.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_fit(0, 0));
+        placement.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fit(0, 0));
+        placement.grid_col_start = cold->grid_col_start;
+        placement.grid_row_start = cold->grid_row_start;
+        if (cold->col_span) placement.grid_col_span = cold->col_span;
+        if (cold->row_span) placement.grid_row_span = cold->row_span;
+        placement.hitbox_behavior = ETCH_HITBOX_PASSIVE;
+        etch_begin_box(&placement);
+    }
     if (inlay_ui_is_ext_widget(n.kind)) {
         inlay_ui_draw_ext_widget(s, index, id, parent, theme, use_layer, events);
     } else {
@@ -4245,6 +4264,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
     }
     } // !inlay_ui_is_ext_widget
+    if (placed_leaf) etch_end_box();
 
     if (pushed_text_inherit && ext(s)->text_inherit_depth > 0u) {
         --ext(s)->text_inherit_depth;

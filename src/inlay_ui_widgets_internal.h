@@ -353,6 +353,11 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
                                     const EtchTheme& theme, bool use_layer, WidgetEvents* events);
 void inlay_ui_free_content_widget_caches(InlaySurface* s) noexcept;
 
+// Picker widgets (src/inlay_ui_widgets_pickers.cpp)
+bool inlay_ui_parse_picker(InlaySurface* s, JSValueConst props, InlayUiKind kind, NodeStyle& st);
+void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,
+                          bool use_layer, WidgetEvents* events);
+
 // Canvas & gesture widgets (src/inlay_ui_canvas.cpp)
 bool inlay_ui_parse_canvas_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 bool inlay_ui_parse_canvas_child_widget(InlaySurface* s, InlayUiKind kind, JSValueConst props,

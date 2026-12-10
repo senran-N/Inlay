@@ -2393,6 +2393,25 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             }
             continue;
         }
+        if (inlay_ui_str_eq(tok, len, "grid-flow-dense")) {
+            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->grid_auto_dense = true;
+            continue;
+        }
+        const size_t sign = tok[0] == '-' ? 1u : 0u;
+        if (starts_with(tok + sign, len - sign, "col-start-") || starts_with(tok + sign, len - sign, "row-start-")) {
+            uint32_t line = 0;
+            const char* value = tok + sign + 10u;
+            const size_t size = len - sign - 10u;
+            if ((!sign && inlay_ui_str_eq(value, size, "auto")) ||
+                (parse_uint_slice(value, size, 32767u + uint32_t(sign), &line) && line)) {
+                auto* cold = inlay_ui_ensure_cold(s, st);
+                if (!cold) return;
+                const auto track_start = static_cast<int16_t>(sign ? -int(line) : int(line));
+                if (tok[sign] == 'c') cold->grid_col_start = track_start;
+                else cold->grid_row_start = track_start;
+            }
+            continue;
+        }
         if (starts_with(tok, len, "col-span-")) {
             uint32_t span = 0u;
             if (parse_uint_slice(tok + 9u, len - 9u, 128u, &span) && span >= 1u) {

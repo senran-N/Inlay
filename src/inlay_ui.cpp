@@ -80,6 +80,9 @@ bool is_container_kind(InlayUiKind kind) noexcept {
 #define INLAY_CHOICE(name, wire, kind, handler) case INLAY_UI_##kind:
         INLAY_CHOICE_COMPONENTS(INLAY_CHOICE)
 #undef INLAY_CHOICE
+        case INLAY_UI_CALENDAR:
+        case INLAY_UI_DATE_PICKER:
+        case INLAY_UI_TIME_FIELD:
         case INLAY_UI_VIEW_ZONE:
         case INLAY_UI_DIFF_VIEW:
         case INLAY_UI_PRESENCE:
