@@ -3451,7 +3451,7 @@ void coalesce_inline_text_children(InlaySurface* s, uint32_t parent_index) {
         const auto is_plain_text = [&](uint32_t idx) noexcept {
             const auto& nd = s->tree.nodes[idx];
             const auto& st = s->tree.styles[idx];
-            return nd.kind == INLAY_UI_TEXT && nd.first_child == INLAY_UI_NONE &&
+            return nd.kind == INLAY_UI_TEXT && !(st.flags3 & Nf3BoundText) && nd.first_child == INLAY_UI_NONE &&
                    st.cold_idx == INLAY_UI_NONE && !st.color.set &&
                    (st.flags & (NfHasSize | NfHasFontId | NfHasOpacity)) == 0u &&
                    get_core_extra(s, idx) == nullptr;
@@ -3658,6 +3658,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
 
     const uint32_t memo_cold_start = s->tree.cold_visual_count;
+    const uint32_t binding_start = s->tree.binding_count;
     const uint32_t memo_extra_start = s->tree.core_extra_count;
     const uint32_t memo_text_start = s->tree.text_used;
     const uint32_t memo_handler_start = s->tree.handler_count;
@@ -4038,6 +4039,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         }
         JS_FreeValue(s->js, actions);
     }
+    if (!props_empty && !JS_HasException(s->js) &&
+        (kind == INLAY_UI_TEXT || kind == INLAY_UI_BADGE || kind == INLAY_UI_INPUT)) {
+        inlay_ui_bind_signal(s, props, index);
+    }
     if (props_owned) JS_FreeValue(s->js, props);
     if (JS_HasException(s->js)) {
         s->current_container_width_px = prev_container_w;
@@ -4138,7 +4143,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             text = {};
         }
     }
-    if (has_memo && !JS_HasException(s->js)) {
+    if (has_memo && binding_start == s->tree.binding_count && !JS_HasException(s->js)) {
         inlay_ui_store_memo_native(s, memo_key, memo_rev, index, memo_cold_start, memo_extra_start,
                                    memo_text_start, memo_handler_start, memo_shadow_start,
                                    memo_grad_start, memo_item_start, memo_grid_track_start,
@@ -4311,6 +4316,7 @@ bool rebuild(InlaySurface* s, bool eager_state) {
         ext(s)->reads_system_prefs = 0u;
         ext(s)->build_is_rtl = inlay_ui_effective_is_rtl(s);
         s->rendering_script = true;
+        if (s->tree.uses_signals) inlay_ui_signal_phase(s, global, "__inlay_signals_begin");
         JSValue tree =
             JS_HasException(s->js) ? JS_EXCEPTION : JS_Call(s->js, render, global, 1, &state);
         if (!JS_IsException(tree)) tree = inlay_ui_resolve_vnode(s, tree);
@@ -4321,6 +4327,8 @@ bool rebuild(InlaySurface* s, bool eager_state) {
             build_node(s, tree, 0u, 0u, 0u);
         }
         s->rendering_script = false;
+        if (s->tree.uses_signals && !JS_HasException(s->js))
+            inlay_ui_signal_phase(s, global, "__inlay_signals_end");
         JS_FreeValue(s->js, tree);
         JS_FreeValue(s->js, render);
         JS_FreeValue(s->js, state);
@@ -4592,6 +4600,8 @@ void inlay_ui_dispatch_due_timers(InlaySurface* s, double current) {
     if (due_count) {
         const uint64_t start = SDL_GetPerformanceCounter();
         inlay_ui_begin_tick(s);
+        const JSValue global = JS_GetGlobalObject(s->js);
+        bool local = true;
         for (uint32_t di = 0u; di < due_count; ++di) {
             if (s->timed_out || (s->deadline && SDL_GetPerformanceCounter() >= s->deadline)) { s->timed_out = true; break; }
             auto& timer = s->timers[due[di].slot];
@@ -4633,12 +4643,14 @@ void inlay_ui_dispatch_due_timers(InlaySurface* s, double current) {
             } else {
                 result = JS_Call(s->js, function, JS_UNDEFINED, 0, nullptr);
             }
+            local = local && inlay_ui_signal_result(s, global, result);
             JS_FreeValue(s->js, result);
             JS_FreeValue(s->js, targs);
             JS_FreeValue(s->js, function);
             if (JS_HasException(s->js) && !inlay_ui_isolate_timer_exception(s)) break;
         }
-        if (!JS_HasException(s->js) && !s->timed_out) inlay_ui_rebuild(s, false);
+        if (!JS_HasException(s->js) && !s->timed_out) inlay_ui_commit_event_update(s, global, local);
+        JS_FreeValue(s->js, global);
         inlay_ui_finish_tick_ex(s, start, true);
         etch_request_redraw(s->etch);
     }

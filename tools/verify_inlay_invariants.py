@@ -819,6 +819,43 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> RepoSources:
     )
 
 
+def verify_signal_notifications(deduplicate: bool, detach: bool) -> tuple[bool, int, str]:
+    """Every choice of two inputs for two memos, two writes, and a changed binding."""
+    checked = 0
+    for first, second, previous, current, x, y in itertools.product(range(3), range(3), range(3), range(3), range(2), range(2)):
+        edges = {i: [] for i in range(5)}
+        for memo, mask in [(2, first + 1), (3, second + 1)]:
+            for source in (0, 1):
+                if mask & (1 << source):
+                    edges[source].append(memo)
+        for i in (0, 1):
+            was = bool((previous + 1) & (1 << i))
+            now = bool((current + 1) & (1 << i))
+            if now or (was and not detach):
+                edges[i + 2].append(4)
+        dirty: set[int] = set()
+        notifications = 0
+        def invalidate(source: int) -> None:
+            nonlocal notifications
+            for subscriber in edges[source]:
+                if deduplicate and subscriber in dirty:
+                    continue
+                dirty.add(subscriber)
+                if subscriber == 4:
+                    notifications += 1
+                else:
+                    invalidate(subscriber)
+        invalidate(x)
+        invalidate(y)
+        touched = (1 << x) | (1 << y)
+        expected = bool(((current + 1) & 1 and (first + 1) & touched) or
+                        ((current + 1) & 2 and (second + 1) & touched))
+        if notifications != int(expected):
+            return False, checked, f"notifications={notifications}, expected={int(expected)}, edges={edges}"
+        checked += 1
+    return True, checked, f"{checked} dynamic diamond and batched write cases"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mutate-selftest", action="store_true")
@@ -829,6 +866,9 @@ def main() -> int:
     if args.mutate_selftest:
         print("=== INLAY MUTATION SELF-TEST (every check MUST fail on broken variant) ===")
         mutations: list[tuple[str, bool, str]] = []
+        for dedup, detach in ((False, True), (True, False)):
+            ok, _, msg = verify_signal_notifications(dedup, detach)
+            mutations.append(("signal-dedup" if detach else "signal-detach", ok, msg))
 
         ok1a, _, m1a = verify_portal_input_bfs(False, False)
         mutations.append(("portal-p1", ok1a, m1a))
@@ -969,6 +1009,11 @@ def main() -> int:
         preserve_port_zero=src.origin_preserves_port_zero,
     )
     checks.append(("[7] Portal extract_origin:       ", ok, msg))
+
+    graph = (repo_root / "src/inlay_ui_reactive.cpp").read_text(encoding="utf-8")
+    ok, _, msg = verify_signal_notifications("if (user.dirty) continue;" in graph,
+                                             "release(observer.sources.pop(), observer)" in graph)
+    checks.append(("[8] Signal notifications:        ", ok, msg))
 
     for label, passed, msg in checks:
         print(f"{label}{'PASS' if passed else 'FAIL'} ({msg})")

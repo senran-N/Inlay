@@ -28,7 +28,8 @@ export interface ToggleProps extends CommonProps { checked?:_B;defaultChecked?:_
 export interface CheckboxProps extends CommonProps { checked?:_B;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
 export interface ProgressProps extends CommonProps { value?:_N0;min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
 export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
-export interface BadgeProps extends CommonProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
+export interface TextProps extends CommonProps { bindText?:ReadSignal<SignalText>|(()=>SignalText); }
+export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
 export interface ImageProps extends CommonProps { src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }
 export interface PopoverProps extends CommonProps { open?:_B;onClose?:Ev<_B>; }
 export interface TooltipProps extends CommonProps { tip?:_S; }
@@ -66,6 +67,7 @@ export interface LinkProps extends Omit<SpanProps, "onClick"> { href?:_S;onClick
 export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0>>;onInvalid?:Ev<_S[]>; }
 export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';
 export interface InputProps extends CommonProps {
+  bindValue?:ReadSignal<string>|(()=>string);
   type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;
   name?:_S;value?:_S;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;
   leadingIcon?:IconName|_N0;trailingIcon?:IconName|_N0;required?:_B;minLength?:_N0;maxLength?:_N0;error?:_S;
@@ -190,7 +192,7 @@ declare namespace JSX {
   type Element = InlayNode;
   interface ElementChildrenAttribute { children: {}; }
   interface IntrinsicElements {
-    Box: _C; Row: _C; Col: _C; Card: _C; Form: FormProps; Text: _C; Button: ButtonProps; Input: InputProps; InputGroup: _C;
+    Box: _C; Row: _C; Col: _C; Card: _C; Form: FormProps; Text: TextProps; Button: ButtonProps; Input: InputProps; InputGroup: _C;
     Toggle: ToggleProps; Switch: ToggleProps; Checkbox: CheckboxProps; Tabs: TabsProps; Tab: TabProps; Combobox: SelectProps; Select: SelectProps; SelectTrigger: _C; Option: OptionProps;
     Scroll: ScrollProps; Progress: ProgressProps; Slider: SliderProps; Badge: BadgeProps; Divider: _C; Image: ImageProps; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;
     Span: SpanProps; Link: LinkProps; Modal: ModalProps; Dialog: ModalProps; Popover: PopoverProps; Tooltip: TooltipProps; Split: SplitProps; Spacer: _C; Math: MathProps; Diagram: DiagramProps;
@@ -239,6 +241,13 @@ declare global {
   function registerMessages(l:_S,m:Record<_S,unknown>|_S):_B;function setFallbackLocale(l:_S|null):_B;
   function t(k:_S,p?:Record<_S,_S|_N0|_B>):_S;function formatNumber(v:_N0,o?:NumberFormatOptions):_S;function formatDate(d:_N0|Date,o?:DateFormatOptions):_S;function setUiStrings(s:UiStringsDesc|null):void;
   function useState<T>(i:T|(()=>T)):[T,(n:T|((p:T)=>T))=>void];
+  type SignalText=string|number|null|undefined;
+  interface ReadSignal<T> {get():T} interface Signal<T> extends ReadSignal<T> {set(value:T):void;map<U>(project:(value:T)=>U):ReadSignal<U>}
+  function createSignal<T>(initial:T):Signal<T>;function useSignal<T>(initial:T):Signal<T>;
+  function createMemo<T>(read:()=>T):ReadSignal<T>;function createEffect(fn:()=>void|(()=>void)):()=>void;
+  function useSignalEffect(fn:()=>void|(()=>void),deps?:readonly unknown[]):void;
+  /** Return this token from a synchronous event that only updates signals. */
+  function batchSignals(fn:()=>void):symbol;
   function useReducer<S,A>(r:(s:S,a:A)=>S,i:S):[S,(a:A)=>void];function useReducer<S,I,A>(r:(s:S,a:A)=>S,a:I,i:(x:I)=>S):[S,(a:A)=>void];
   function createContext<T>(v:T):Context<T>;function useContext<T>(c:Context<T>):T;function provideContext<T>(c:Context<T>,v:T):void;
   function useRef<T>(v:T):{current:T};function useMemo<T>(fn:()=>T,d?:readonly unknown[]):T;

@@ -1338,7 +1338,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     const collect = G.__inlay_collect;
                     cache.parent = frame.memo;
                     const ctxMatch = !cache.ctxs || cache.ctxs.every(e => Object.is(readCtxVal(frame.ctx, e.c), e.v));
-                    if (cache.component === component && !cache.dirty && !cache.usesMobileHooks &&
+                    if (cache.component === component && !cache.dirty && !cache.usesMobileHooks && !cache.readsSignals &&
                         ctxMatch && equal(cache.props, props)) {
                         for (const key of cache.scopes) {
                             G.__inlay_seen[key] = ++G.__inlay_visit;
@@ -1359,6 +1359,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                     cache.dirty = false;
                     cache.ctxs = null;
                     cache.usesMobileHooks = false;
+                    cache.readsSignals = false;
                     frame.memo = cache;
                     const scopes = [];
                     G.__inlay_collect = scopes;
@@ -1514,6 +1515,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         JS_SetPropertyStr(s->js, g, "h", JS_DupValue(s->js, fast_h));
         JS_SetPropertyStr(s->js, g, "__jsx", fast_h);
         JS_SetPropertyStr(s->js, g, "__jsxk", fast_jsxk);
+        inlay_ui_register_signals(s, g);
         const JSValue ui_obj = JS_GetPropertyStr(s->js, g, "ui");
         if (JS_IsObject(ui_obj)) {
             JS_SetPropertyStr(s->js, ui_obj, "h", JS_GetPropertyStr(s->js, g, "h"));

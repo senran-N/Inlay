@@ -478,6 +478,49 @@ bool check_model_move_replay_invariants() noexcept {
 }
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+bool check_signal_graph_oracle(EtchContext* ctx) {
+    InlaySurface* s = inlay_surface_create(ctx,nullptr);
+    if (!s) return false;
+    const char source[] = R"JS(
+        const choice=createSignal(false), a=createSignal(0), b=createSignal(0);
+        const x=createMemo(()=>choice.get()?a.get():b.get());
+        const l=createMemo(()=>x.get()*2), r=createMemo(()=>x.get()+1);
+        let renders=0, updates=0;
+        function render(){ ++renders;return h('text',{bindText:choice.map(()=>{++updates;return String(l.get()+r.get())})}); }
+        function onEvent(n,p){
+            if(n==='count'){
+                if(renders!==1 || updates!==p)throw Error('unexpected render or notification count');
+                return batchSignals(()=>{});
+            }
+            return batchSignals(()=>{a.set(p[0]);b.set(p[1]);choice.set(p[2]);a.set(p[0]);});
+        }
+    )JS";
+    bool ok=inlay_surface_set_script(s,{source,sizeof(source)-1u,true});
+    uint32_t rng=127u, notifications=1;
+    bool previous_choice=false;
+    unsigned prior_a=0, prior_b=0;
+    for(unsigned i=0;ok && i<256;++i){
+        rng=rng*1664525u+1013904223u;
+        const unsigned a=(rng>>8)&7u, b=(rng>>19)&7u;
+        const bool choose=(rng>>31)!=0;
+        if (choose!=previous_choice || (previous_choice ? a!=prior_a : b!=prior_b)) ++notifications;
+        char payload[40],expected[16];
+        const int n=std::snprintf(payload,sizeof(payload),"[%u,%u,%s]",a,b,choose?"true":"false");
+        const int len=std::snprintf(expected,sizeof(expected),"%u",3*(choose?a:b)+1);
+        ok=inlay_surface_dispatch(s,ETCH_STR_LIT("update"),{payload,uint32_t(n),false});
+        uint32_t count=0;const auto* nodes=inlay_surface_nodes(s,&count);
+        ok=ok && count==1u && nodes[0].text.length==uint32_t(len) &&
+            std::memcmp(nodes[0].text.chars,expected,len)==0;
+        previous_choice=choose;prior_a=a;prior_b=b;
+    }
+    char expected[16];
+    const int len=std::snprintf(expected,sizeof(expected),"%u",notifications);
+    ok=ok && inlay_surface_dispatch(s,ETCH_STR_LIT("count"),{expected,uint32_t(len),false});
+    if(!ok)std::fprintf(stderr,"signal diamond/dynamic dependency update failed\n");
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 struct HostRecord {
     uint32_t action_calls;
     uint32_t ls_sets;
@@ -750,6 +793,7 @@ int main() {
     ok &= check_mobile_http_framing_invariants();
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
     ok &= check_surface_hmr_timers_bubbling_invariants(ctx);
+    ok &= check_signal_graph_oracle(ctx);
 #endif
     etch_destroy_context(ctx);
     etch_set_current_context(nullptr);

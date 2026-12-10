@@ -10785,6 +10785,137 @@ static bool mapped_reload(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     return ok;
 }
 
+static bool test_signal_bindings(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* path) {
+    InlaySurface* s = inlay_surface_create(ctx, &desc);
+    bool ok = s != nullptr;
+    if (!ok) return false;
+    const char* source = R"JS(
+        const a=createSignal(1), b=createSignal(5), pick=createSignal(true);
+        let count, choose, renders=0, calls=0, effects=0, cleans=0;
+        const left=createMemo(()=>a.get()*2), right=createMemo(()=>a.get()+1);
+        const sum=createMemo(()=>{++calls;return left.get()+right.get()});
+        const watcher=createEffect(()=>{left.get(); right.get(); ++effects;return ()=>{++cleans}});
+        const Label=memo(()=>h('badge',{bindText:()=>String(sum.get())}));
+        function render(state) {
+            ++renders;
+            count=useSignal(3);choose=useSignal(true);
+            const structural=choose.get();
+            return h('col',{},h('text',{text:'root'+renders}),
+                structural ? h(Label,{key:'a'}) : h('badge',{text:'hidden'}),
+                h('text',{bindText:()=>String(pick.get()?a.get():b.get())}),
+                h('input',{bindValue:count.map(String)}),
+                h('input',{type:'password',bindValue:()=>String(count.get())}));
+        }
+        function onEvent(n,p,st) {
+            if(n==='push')return batchSignals(()=>{a.set(p);a.set(p+1);count.set(p)});
+            if(n==='switch')return batchSignals(()=>pick.set(false));
+            if(n==='hide')return batchSignals(()=>choose.set(false));
+            if(n==='reveal')return batchSignals(()=>choose.set(true));
+            if(n==='check')return batchSignals(()=>{if(effects!==p || cleans!==p-1)throw Error('diamond effect executed '+effects+'/'+cleans)});
+            if(n==='dispose'){watcher();return batchSignals(()=>{});}
+            if(n==='stopped')return batchSignals(()=>{if(effects!==p || cleans!==p)throw Error('disposed effect still active')});
+            if(n==='b')return batchSignals(()=>b.set(p));
+            st.other=p;
+        }
+    )JS";
+    ok &= check(inlay_surface_set_script(s,{source,uint32_t(std::strlen(source)),false}),"mount signal field bindings");
+    auto has = [&](InlayUiKind kind, const char* value) {
+        uint32_t n=0; const InlayUiNode* nodes=inlay_surface_nodes(s,&n);
+        for(uint32_t i=0;i<n;++i) {
+            const auto& text=nodes[i].text;
+            if(nodes[i].kind==kind && text.length==std::strlen(value) &&
+               (!text.length || !std::memcmp(text.chars,value,text.length))) return true;
+        }
+        return false;
+    };
+    auto send = [&](const char* name, const char* json) {
+        return inlay_surface_dispatch(s,{name,uint32_t(std::strlen(name)),false},{json,uint32_t(std::strlen(json)),false});
+    };
+    ok &= check(has(INLAY_UI_BADGE,"4") && has(INLAY_UI_INPUT,"3"),"signals mount computed badge and input");
+    ok &= check(send("push","7") && has(INLAY_UI_BADGE,"25") && has(INLAY_UI_INPUT,"7") &&
+                has(INLAY_UI_INPUT,"") && has(INLAY_UI_TEXT,"root1"),"signal update patches native leaves without root render");
+    ok &= check(send("check","2"),"diamond invalidation and repeated writes coalesce");
+    ok &= check(send("switch","null") && has(INLAY_UI_TEXT,"5") && send("push","9") &&
+                has(INLAY_UI_TEXT,"5"),"dynamic signal dependencies unsubscribe the old branch");
+    ok &= check(send("hide","null") && has(INLAY_UI_BADGE,"hidden") && has(INLAY_UI_TEXT,"root2"),
+                "structural signal read reconciles tree");
+    ok &= check(send("push","11") && send("reveal","null") && has(INLAY_UI_BADGE,"37") &&
+                has(INLAY_UI_TEXT,"root3"),"memoized subtree reinstalls bindings after remount");
+    ok &= check(send("legacy","1") && send("b","33") && has(INLAY_UI_TEXT,"33") &&
+                has(INLAY_UI_TEXT,"root4"),"legacy updates rebuild before further local updates");
+    ok &= check(send("dispose","null") && send("push","13") && has(INLAY_UI_BADGE,"43") &&
+                send("stopped","4"),"disposed effects detach");
+    const auto idle=inlay_surface_stats(s).js_ticks;
+    auto view=inlay_surface_view_desc_default();view.id=etch_id("signal-test");view.width_px=320;view.height_px=240;
+    auto frame=etch_frame_desc_default();frame.viewport_w=320;frame.viewport_h=240;
+    for(int i=0;i<12;++i){etch_begin_frame(ctx,&frame);inlay_surface_view(s,&view);etch_end_frame(ctx);}
+    ok &= check(inlay_surface_stats(s).js_ticks==idle,"signal idle frames skip JS");
+    if(path) {
+        ok &= check(write_file(path,"throw Error('bad candidate')") && !inlay_surface_enable_hmr(s,path) &&
+                    send("push","15") && has(INLAY_UI_INPUT,"15"),"failed HMR preserves live graph");
+        ok &= check(write_file(path,source) && inlay_surface_enable_hmr(s,path) &&
+                    has(INLAY_UI_INPUT,"15") && send("push","17") && has(INLAY_UI_BADGE,"55"),
+                    "successful HMR seeds hook signals and replaces dependency graph");
+    }
+    if(!ok) {
+        const EtchStr e=inlay_surface_error(s);
+        std::fprintf(stderr,"Signal test error: %.*s\n",int(e.length),e.chars?e.chars:"");
+    }
+    inlay_surface_destroy(s);
+    return ok;
+}
+
+static bool test_signal_lifetime_and_capacity(EtchContext* ctx, InlaySurfaceDesc desc) {
+    desc.max_text_bytes=4096;
+    auto* s=inlay_surface_create(ctx,&desc);
+    if(!s)return false;
+    const char source[]=R"JS(
+        const shown=createSignal(true), value=createSignal(0), left=createSignal(''), right=createSignal('');
+        let runs=0, cleanups=0;
+        function Child(){ createEffect(()=>{value.get();++runs;return ()=>{++cleanups}});
+            return h('text',{text:'mounted'}); }
+        function render(){return h('col',{},shown.get()?h(Child,{}):null,
+            h('text',{bindText:()=>left.get()}),h('text',{bindText:()=>right.get()}));}
+        function onEvent(n,p){
+            if(n==='side')return batchSignals(()=>{
+                left.set(p?'é'.repeat(1400):'');right.set(p?'':'界'.repeat(900));
+            });
+            if(n==='unmount')return batchSignals(()=>shown.set(false));
+            if(n==='push')return batchSignals(()=>value.set(p));
+            if(n==='check')return batchSignals(()=>{if(runs!==p[0]||cleanups!==p[1])throw Error('effect lifecycle '+runs+'/'+cleanups)});
+        }
+    )JS";
+    bool ok=inlay_surface_set_script(s,{source,sizeof(source)-1u,true});
+    auto view=inlay_surface_view_desc_default();view.id=etch_id("signal-life");view.width_px=320;view.height_px=240;
+    auto frame=etch_frame_desc_default();frame.viewport_w=320;frame.viewport_h=240;
+    for(int i=0;i<3;++i){etch_begin_frame(ctx,&frame);inlay_surface_view(s,&view);etch_end_frame(ctx);}
+    ok &= check(inlay_surface_dispatch(s,ETCH_STR_LIT("check"),ETCH_STR_LIT("[1,0]")) &&
+                inlay_surface_dispatch(s,ETCH_STR_LIT("push"),ETCH_STR_LIT("1")) &&
+                inlay_surface_dispatch(s,ETCH_STR_LIT("check"),ETCH_STR_LIT("[2,1]")),"mounted effect observes dependency");
+    ok &= check(inlay_surface_dispatch(s,ETCH_STR_LIT("unmount"),ETCH_STR_LIT("null")) &&
+                inlay_surface_dispatch(s,ETCH_STR_LIT("push"),ETCH_STR_LIT("2")) &&
+                inlay_surface_dispatch(s,ETCH_STR_LIT("check"),ETCH_STR_LIT("[2,2]")),"unmount disposes subscriptions and cleanup");
+    for(int i=0;ok && i<12;++i){
+        const bool left=(i%2)==0;
+        ok=inlay_surface_dispatch(s,ETCH_STR_LIT("side"),left?ETCH_STR_LIT("true"):ETCH_STR_LIT("false"));
+        uint32_t count=0;const auto* nodes=inlay_surface_nodes(s,&count);
+        const char* unit=left?"é":"界";
+        const uint32_t len=left?2800u:2700u;
+        bool found=false;
+        for(uint32_t j=0;j<count;++j){
+            if(nodes[j].text.length!=len)continue;
+            found=true;
+            for(size_t k=0;k<len;k+=std::strlen(unit)) {
+                if(std::memcmp(nodes[j].text.chars+k,unit,std::strlen(unit))) {found=false;break;}
+            }
+        }
+        ok=ok&&found;
+    }
+    check(ok,"signal fields compact under the configured UTF-8 text limit");
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -11098,6 +11229,8 @@ int main(int argc, char **argv) {
         inlay_surface_destroy(missing);
     }
     ok &= test_scoped_hooks_cls_cache_and_dark(context, functional_desc);
+    ok &= test_signal_bindings(context, functional_desc, argc > 1 ? argv[1] : nullptr);
+    ok &= test_signal_lifetime_and_capacity(context, functional_desc);
     ok &= test_i2_audit_features(context, functional_desc);
     ok &= test_wave2_track_i2(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= custom_widget_surface_props(context, functional_desc);

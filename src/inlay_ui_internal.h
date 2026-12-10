@@ -269,7 +269,8 @@ enum NodeFlags3 : uint8_t {
     Nf3None            = 0u,
     Nf3AnimateChildren = 1u << 0,
     Nf3StaticCacheable = 1u << 1,
-    Nf3StaticCacheHost = 1u << 2
+    Nf3StaticCacheHost = 1u << 2,
+    Nf3BoundText       = 1u << 3
 };
 
 // Compact hot per-node style (128 B = 2 cache lines).
@@ -1654,7 +1655,13 @@ struct CoreNodeExtra {
     bool has_a11y_role;
 };
 
+struct SignalBinding {
+    uint32_t node, offset, capacity, next;
+    JSValue project;
+};
+
 #define INLAY_FOR_EACH_REBUILD_AUX_POOL(X) \
+    X(SignalBinding,        bindings,           binding_count,           binding_cap) \
     X(ColdVisualStyle,      cold_visuals,        cold_visual_count,        cold_visual_cap) \
     X(ShadowSpec,           shadow_pool,         shadow_pool_count,        shadow_pool_cap) \
     X(GradientSpec,         gradient_pool,       gradient_pool_count,      gradient_pool_cap) \
@@ -1703,6 +1710,7 @@ struct CoreNodeExtra {
 
 // Single-ownership per-rebuild tree & widget spec pools (atomically swapped on HMR commit).
 struct RebuildTreePools {
+    bool uses_signals;
     InlayUiNode* nodes;
     NodeStyle* styles;
     uint32_t* node_extra_idx;
@@ -2587,6 +2595,11 @@ void inlay_ui_rejection_tracker(JSContext* js, JSValueConst promise, JSValueCons
 void inlay_ui_sync_state_json(InlaySurface* s);
 bool inlay_ui_drain_jobs(InlaySurface* s);
 bool inlay_ui_rebuild(InlaySurface* s, bool eager_state);
+void inlay_ui_register_signals(InlaySurface* s, JSValueConst global);
+void inlay_ui_signal_phase(InlaySurface* s, JSValueConst global, const char* phase);
+bool inlay_ui_bind_signal(InlaySurface* s, JSValueConst props, uint32_t node);
+bool inlay_ui_signal_result(InlaySurface* s, JSValueConst global, JSValueConst result);
+bool inlay_ui_commit_event_update(InlaySurface* s, JSValueConst global, bool local);
 void inlay_ui_clear_context(InlaySurface* s);
 void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
 void inlay_ui_discard_storage_stage(InlaySurface* stage);

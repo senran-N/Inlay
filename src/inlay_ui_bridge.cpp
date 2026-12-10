@@ -3449,6 +3449,10 @@ void inlay_ui_begin_tick(InlaySurface* s, double budget_scale) {
 
 void inlay_ui_clear_handlers(InlaySurface* s) noexcept {
     if (s->js) {
+        for (uint32_t i = 0u; i < s->tree.binding_count; ++i) {
+            JS_FreeValue(s->js, s->tree.bindings[i].project);
+            s->tree.bindings[i].project = JS_UNDEFINED;
+        }
         for (uint32_t i = 0u; i < s->tree.handler_count; ++i) {
             JS_FreeValue(s->js, s->tree.handlers[i]);
         }
@@ -3537,7 +3541,7 @@ static bool try_trip_error_boundary(InlaySurface* s, JSValueConst global, TextSl
     return false;
 }
 
-static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const WidgetEvent& ev) {
+static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const WidgetEvent& ev, bool& local) {
     if (ev.handler != INLAY_UI_NONE) {
         if (ev.handler >= s->tree.handler_count) return true;
         const JSValue fn = JS_DupValue(s->js, s->tree.handlers[ev.handler]);
@@ -3558,6 +3562,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             }
             JS_FreeValue(s->js, parsed);
         }
+        local = local && inlay_ui_signal_result(s, global, result);
         JS_FreeValue(s->js, result);
         JS_FreeValue(s->js, state);
         JS_FreeValue(s->js, fn);
@@ -3585,10 +3590,12 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             };
             if (!JS_IsException(args[1])) {
                 const JSValue result = JS_Call(s->js, handler, global, 3, args);
+                local = local && inlay_ui_signal_result(s, global, result);
                 JS_FreeValue(s->js, result);
             }
             for (auto arg : args) JS_FreeValue(s->js, arg);
         } else {
+            local = false;
             for (uint32_t i = 0u; i < s->action_count; ++i) {
                 if (inlay_ui_equal(ev.name, s->actions[i].name)) {
                     if (inlay_ui_check_action_authorized(s, ev.name, ev.payload)) {
@@ -3611,7 +3618,14 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
     return true;
 }
 
-static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = false) {
+bool inlay_ui_commit_event_update(InlaySurface* s, JSValueConst global, bool local) {
+    if (local && !s->pending_state && !JS_IsJobPending(s->runtime) &&
+        !inlay_ui_bool_prop(s, global, "__inlay_dirty")) return true;
+    return inlay_ui_rebuild(s, false);
+}
+
+static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = false,
+                      bool layout_changed = false) {
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(s);
     s->stats.has_error = false;
@@ -3619,6 +3633,8 @@ static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_b
     if (!ext(s)->reload_error) s->error[0] = '\0';
     const JSValue global = JS_GetGlobalObject(s->js);
     bool ok = true;
+    bool local = first && !dispatch_back && !layout_changed &&
+                 !s->pending_state && !inlay_ui_effects_ready_to_flush(s);
     if (inlay_ui_effects_ready_to_flush(s) && !JS_HasException(s->js)) {
         inlay_ui_flush_pending_effects(s, global);
         if (JS_IsJobPending(s->runtime) && !JS_HasException(s->js)) inlay_ui_drain_jobs(s);
@@ -3629,7 +3645,7 @@ static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_b
         ok = inlay_ui_install_state(s, global);
     }
     for (const auto* ev = first; ok && ev && !JS_HasException(s->js); ev = ev->next) {
-        ok = dispatch_one_event(s, global, *ev) && ok;
+        ok = dispatch_one_event(s, global, *ev, local) && ok;
     }
     if (dispatch_back && !JS_HasException(s->js) && etch_back_button_pressed(s->etch)) {
         for (uint32_t i = s->back_handler_count; i > 0u; --i) {
@@ -3645,7 +3661,7 @@ static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_b
             }
         }
     }
-    if (!JS_HasException(s->js)) ok = inlay_ui_rebuild(s, false) && ok;
+    if (!JS_HasException(s->js)) ok = inlay_ui_commit_event_update(s, global, local) && ok;
     JS_FreeValue(s->js, global);
     const bool result = inlay_ui_finish_tick_ex(s, start, true) && ok;
     etch_request_redraw(s->etch);
@@ -4137,6 +4153,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             inlay_ui_begin_tick(s);
             const JSValue global = JS_GetGlobalObject(s->js);
             const JSValue cmd_fn = JS_GetPropertyStr(s->js, global, "onCommand");
+            bool local = JS_IsFunction(s->js, cmd_fn);
             for (uint32_t i = 0u; ; ++i) {
                 if (JS_IsFunction(s->js, cmd_fn)) {
                     JSValue id_arg = JS_NewUint32(s->js, cid);
@@ -4149,6 +4166,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                     }
                     JSValue args[2] = {id_arg, JS_GetPropertyStr(s->js, global, "state")};
                     const JSValue res = JS_Call(s->js, cmd_fn, global, 2, args);
+                    local = local && inlay_ui_signal_result(s, global, res);
                     JS_FreeValue(s->js, res);
                     JS_FreeValue(s->js, args[0]);
                     JS_FreeValue(s->js, args[1]);
@@ -4156,8 +4174,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                 if (JS_HasException(s->js) || i + 1u == queue.capacity || !(cid = next())) break;
             }
             JS_FreeValue(s->js, cmd_fn);
+            if (!JS_HasException(s->js)) inlay_ui_commit_event_update(s, global, local);
             JS_FreeValue(s->js, global);
-            if (!JS_HasException(s->js)) inlay_ui_rebuild(s, false);
             inlay_ui_finish_tick_ex(s, start, true);
             etch_request_redraw(s->etch);
         }
@@ -4289,8 +4307,9 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     const WidgetEvent* dispatch_first = ext(s)->inspector_pick_mode ? nullptr : events.first;
     if ((dispatch_first || dispatch_back || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
         s->js && s->loaded && !s->running) {
+        const bool layout_changed = events.vlist_refill || ext(s)->needs_container_rebuild;
         ext(s)->needs_container_rebuild = false;
-        run_batch(s, dispatch_first, dispatch_back);
+        run_batch(s, dispatch_first, dispatch_back, layout_changed);
     }
 }
 
