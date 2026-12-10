@@ -20,7 +20,7 @@ bool check(bool cond, const char* msg) {
 }
 
 static EtchStr make_str(const char* s) {
-    return {s, s ? uint32_t(std::strlen(s)) : 0u};
+    return {s, s ? uint32_t(std::strlen(s)) : 0u, true};
 }
 
 static void feed_str(InlayTerminal* t, const char* s) {
