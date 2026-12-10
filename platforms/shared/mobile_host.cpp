@@ -35,7 +35,9 @@ namespace {
 constexpr uint32_t kMaxStorageEntries = 512u;
 constexpr uint32_t kMaxStorageKeyBytes = 256u;
 constexpr uint32_t kMaxStorageValBytes = 65536u;
+#if !defined(NDEBUG)
 constexpr size_t kMaxDevBundleBytes = 64u * 1024u * 1024u;
+#endif
 
 struct MobileStorageEntry {
     char* key;
