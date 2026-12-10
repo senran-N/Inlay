@@ -2500,11 +2500,12 @@ void draw_navigation_stack(InlaySurface* s, uint32_t index, EtchBoxDesc box,
     float offset = 0.f;
     bool is_tracking = false;
     if (auto* state = mobile_state(s, id)) {
-        if (state->screen != INLAY_UI_NONE && state->screen != active) {
-            etch_spring_handoff(anim_id, state->screen < active ? bounds.w : -bounds.w * 0.24f, 0.f);
+        const uint32_t depth = extra && extra->route_depth ? extra->route_depth - 1u : active;
+        if (state->screen != INLAY_UI_NONE && state->screen != depth) {
+            etch_spring_handoff(anim_id, state->screen < depth ? bounds.w : -bounds.w * 0.24f, 0.f);
             state->tracking = false;
         }
-        state->screen = active;
+        state->screen = depth;
         const auto phase = etch_pointer_gesture_phase(s->etch);
         const EtchVec2 pointer = etch_pointer_pos();
         const auto pointer_state = etch_pointer_state(s->etch);

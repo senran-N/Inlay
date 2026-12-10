@@ -11531,6 +11531,81 @@ bool native_media_probe(EtchContext *ctx, const char *mp4, const char *gif, cons
     return ok;
 }
 
+static bool test_route_history(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* hmr_path) {
+    constexpr const char script[] = R"JS(
+function Page() {
+    const r=useRouter(), params=useParams();
+    return <Col><Text>{JSON.stringify([r.location.pathname,params.id,r.location.query.get('mode'),r.index,r.canGoForward])}</Text>
+        <Button id="open" onClick={()=>r.push('/items/one?mode=read')}>Open</Button></Col>;
+}
+function Shell() {
+    return <Col><Text>shell-layout</Text><Outlet/></Col>;
+}
+export function render() {
+    return <Router id="router" cls="w-full h-full" initialPath="/home">
+        <Route path="/home" component={Page}/>
+        <Route path="/items/:id" component={Page}/>
+        <Route path="/items/static"><Text>static match</Text></Route>
+        <Route path="/docs" layout component={Shell}><Route path=":slug"><Text>doc-leaf</Text></Route></Route>
+        <Route path="/admin" guard={()=>'/home'}><Route path=":id" component={Page}/></Route>
+        <Route path="/loop" guard={()=>'/loop'} component={Page}/>
+        <Route path="/denied" guard={()=>false} component={Page}/>
+    </Router>;
+})JS";
+    auto* s = inlay_surface_create(ctx, &desc);
+    if (!s) return false;
+    const auto has = [&](const char* text) {
+        uint32_t n = 0; const auto* nodes = inlay_surface_nodes(s, &n);
+        for (uint32_t k = 0; k < n; ++k) if (str_eq(nodes[k].text, text)) return true;
+        return false;
+    };
+    struct Events { unsigned count; uint32_t index; InlayRouteChange kind; };
+    Events events = {};
+    inlay_surface_set_route_callback(s, [](InlaySurface*, EtchStr, uint32_t at, InlayRouteChange kind, void* user) {
+        auto& e = *static_cast<Events*>(user); ++e.count; e.index = at; e.kind = kind;
+    }, &events);
+    bool ok = check(hmr_path && write_file(hmr_path, script) && inlay_surface_enable_hmr(s, hmr_path), "load route HMR fixture");
+    const auto route = [&](const char* url) { return inlay_surface_push_deep_link(s, {url, uint32_t(std::strlen(url)), false}); };
+    const auto replace = [&](const char* url) { return inlay_surface_replace_deep_link(s, {url, uint32_t(std::strlen(url)), false}); };
+    ok &= check(has("[\"/home\",null,null,0,false]"), "initial route");
+    ok &= check(route("app://items/%E6%97%A5?mode=a+b#section") &&
+        has("[\"/items/%E6%97%A5\",\"日\",\"a b\",1,false]"), "custom scheme, Unicode parameter and form query");
+    ok &= check(route("https://app.example/items/static") && has("static match"), "static match wins over dynamic");
+    ok &= check(inlay_surface_move_history(s, -1) &&
+        has("[\"/items/%E6%97%A5\",\"日\",\"a b\",1,true]"), "back preserves path and forward history");
+    ok &= check(events.kind == INLAY_ROUTE_TRAVERSE && events.index == 1u, "host receives traverse");
+    ok &= check(!route("/items/\xC0\xAF") && !route("/%") && !route("/denied") && !route("/loop") && !route("/missing") &&
+        !inlay_surface_move_history(s, -3), "rejected URLs and guards preserve current history");
+    ok &= check(route("/docs/intro") && has("shell-layout") && has("doc-leaf"), "nested layout route renders via Outlet");
+    ok &= check(replace("/admin/child") && has("[\"/home\",null,null,2,false]") &&
+        events.kind == INLAY_ROUTE_REPLACE && !inlay_surface_move_history(s, 1),
+        "replace + ancestor guard redirects without growing stack");
+    ok &= check(inlay_surface_move_history(s, -1) && inlay_surface_move_history(s, 1), "forward traversal");
+    const auto published = events.count;
+    ok &= check(write_file(hmr_path, "function render( {") && !inlay_surface_poll_hmr(s) &&
+        has("[\"/home\",null,null,2,false]") && events.count == published, "failed candidate keeps routed view");
+    char revision[sizeof(script) + 40]; std::snprintf(revision, sizeof revision, "%s\n// reload\n", script);
+    ok &= check(write_file(hmr_path, revision) && inlay_surface_poll_hmr(s) &&
+        inlay_surface_move_history(s, -1) && has("[\"/items/%E6%97%A5\",\"日\",\"a b\",1,true]"), "HMR retains complete history");
+    auto view = inlay_surface_view_desc_default(); view.id = etch_id("routed-view"); view.width_px = 390; view.height_px = 500;
+    auto frame = etch_frame_desc_default(); frame.viewport_w = 390; frame.viewport_h = 500;
+    const auto step = [&]() { etch_begin_frame(ctx, &frame); inlay_surface_view(s, &view); etch_end_frame(ctx); };
+    step(); step();
+    uint32_t n = 0; const auto* nodes = inlay_surface_nodes(s, &n);
+    const uint32_t focus_id = find_surface_eid(nodes, n, view.id, "open");
+    etch_request_focus(focus_id); step();
+    ok &= check(etch_focused_id() == focus_id && route("/items/static"), "remember focused control before push");
+    step(); step();
+    ok &= check(inlay_surface_move_history(s, -1), "return to previous focus");
+    for (unsigned j = 0; j < 6; ++j) step();
+    ok &= check(etch_focused_id() == focus_id, "restore focused control on return");
+    const auto count = inlay_surface_stats(s).js_ticks;
+    for (unsigned j = 0; j < 24; ++j) step();
+    ok &= check(inlay_surface_stats(s).js_ticks == count, "settled navigation executes zero JS");
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -11544,6 +11619,11 @@ int main(int argc, char **argv) {
     // Functional checks tolerate host scheduling; deadline checks use a separate default VM.
     auto functional_desc = inlay_surface_desc_default();
     functional_desc.max_tick_ms = 50;
+    if (argc == 3 && std::strcmp(argv[1], "--route-history") == 0) {
+        const bool passed = test_route_history(context, functional_desc, argv[2]);
+        etch_destroy_context(context);
+        return passed ? 0 : 1;
+    }
     auto *surface = inlay_surface_create(context, &functional_desc);
     if (!surface) {
         etch_destroy_context(context);
@@ -11563,7 +11643,12 @@ int main(int argc, char **argv) {
     ok &= test_mobile_bundle(context, functional_desc);
     ok &= test_mobile_declarative_ui(context, functional_desc);
     ok &= test_image_loader_trim(context);
-    if (argc > 1) ok &= test_hmr_storage(context, functional_desc, argv[1]);
+    if (argc > 1) {
+        char route_path[512];
+        std::snprintf(route_path, sizeof(route_path), "%s-route.js", argv[1]);
+        ok &= test_route_history(context, functional_desc, route_path);
+        ok &= test_hmr_storage(context, functional_desc, argv[1]);
+    }
     ok &= test_candidate_host_effects(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= async_action_lifecycle(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= styled_surface_controls(context, functional_desc);

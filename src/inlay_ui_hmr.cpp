@@ -1145,6 +1145,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "let any=false;for(const k in hm){if(!seen[k]){const a=hm[k];for(let j=0;j<a.length;++j){"
         "const sl=a[j];if(sl&&sl.__fx){sl.unmounted=true;sl.queued=false;if(typeof sl.cl==='function'){cls.push(sl.cl);sl.cl=undefined;}}}delete hm[k];delete hmrState[k];delete globalThis.__inlay_eb_map[k];}else any=true;}"
         "globalThis.__inlay_has_hm=any;}"
+        "if(globalThis.__inlay_route&&!globalThis.__inlay_seen[globalThis.__inlay_route.key])globalThis.__inlay_route=null;"
         "for(let j=0;j<cls.length;++j){try{cls[j]();}catch(e){if(!globalThis.__inlay_fx_err)globalThis.__inlay_fx_err={e};}}"
         "return globalThis.__inlay_fx.length>0;};"
         "globalThis.__inlay_flush_effects=()=>{const fx=globalThis.__inlay_fx;if(!fx.length)return;"
@@ -1297,6 +1298,220 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "if(Array.isArray(ch)&&ch.length===1&&typeof ch[0]==='function')return ch[0](p.value);"
         "return ch;}"
         "ctx.Provider=Provider;return ctx;};})();"
+        R"ROUTER(
+        (() => {
+            const G = globalThis;
+            const pageContext = G.createContext(null);
+            function location(input, base) {
+                if (typeof input !== 'string' || !input || /[\u0000-\u0020\\]/.test(input) || input.startsWith('//')) return null;
+                try {
+                    const relative = !/^(?:[/?#]|[A-Za-z][A-Za-z0-9+.-]*:)/.test(input);
+                    const baseHref = relative ? base.split(/[?#]/,1)[0].replace(/\/?$/, '/') : base;
+                    const url = new URL(input, 'https://inlay.local' + baseHref);
+                    if (url.username || url.password) return null;
+                    let path = url.pathname;
+                    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(input) && !/^https?:$/.test(url.protocol)) {
+                        if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(input)) return null;
+                        if (url.hostname) path = '/' + url.hostname + '/' + path;
+                    }
+                    const encoded = [], segments = [];
+                    for (const part of path.split('/')) {
+                        if (!part) continue;
+                        const value = decodeURIComponent(part);
+                        if (value === '.') continue;
+                        if (value === '..') { encoded.pop(); segments.pop(); continue; }
+                        if (/[\u0000-\u001f\u007f]/.test(value)) return null;
+                        encoded.push(encodeURIComponent(value));
+                        segments.push(value);
+                    }
+                    decodeURIComponent(url.search);
+                    decodeURIComponent(url.hash);
+                    const pathname = '/' + encoded.join('/');
+                    return {href: pathname + url.search + url.hash, pathname, query: url.searchParams, hash: url.hash, segments};
+                } catch (_) { return null; }
+            }
+            const childList = value => Array.isArray(value) ? value.flat(Infinity) : [value];
+            function routes(children, parent, table) {
+                for (const node of childList(children)) {
+                    if (!node || node.__fn !== G.Route) continue;
+                    const p = node.props, pattern = p.path;
+                    if (typeof pattern !== 'string') throw TypeError('Route requires a path');
+                    const parts = pattern.split('/').filter(Boolean);
+                    const tokens = parent && !pattern.startsWith('/') ? parent.tokens.concat(parts) : parts;
+                    const views = [], nested = [];
+                    for (const child of childList(p.children)) {
+                        if (child && child.__fn === G.Route) nested.push(child);
+                        else if (child != null && child !== false) views.push(child);
+                    }
+                    if (tokens.some((token, i) => token === '*' && i !== tokens.length - 1))
+                        throw TypeError('A wildcard must end its route');
+                    const route = {tokens, props:p, views, parent, depth:parent ? parent.depth + 1 : 0, ranks:tokens.map(t => t === '*' ? 0 : t.startsWith(':') ? 1 : 2)};
+                    table.push(route);
+                    routes(nested, route, table);
+                }
+            }
+            function rank(a, b) {
+                const n = Math.min(a.ranks.length, b.ranks.length);
+                for (let i = 0; i < n; ++i) if (a.ranks[i] !== b.ranks[i]) return b.ranks[i] - a.ranks[i];
+                if (a.ranks.length !== b.ranks.length) {
+                    if (a.ranks[n] === 0) return 1;
+                    if (b.ranks[n] === 0) return -1;
+                    return b.ranks.length - a.ranks.length;
+                }
+                return b.depth - a.depth;
+            }
+            function match(table, loc) {
+                for (const route of table) {
+                    const parts = loc.segments, tokens = route.tokens, params = Object.create(null);
+                    const wildcard = tokens[tokens.length - 1] === '*';
+                    if (wildcard ? parts.length < tokens.length - 1 : parts.length !== tokens.length) continue;
+                    let i = 0;
+                    for (; i < tokens.length; ++i) {
+                        const token = tokens[i];
+                        if (token === '*') params['*'] = parts.slice(i).join('/');
+                        else if (token[0] === ':') params[token.slice(1)] = parts[i];
+                        else if (token !== parts[i]) break;
+                    }
+                    if (i === tokens.length) return {route, params, location:loc};
+                }
+                return null;
+            }
+            function permitted(table, target, base) {
+                const seen = new Set();
+                // A guard may compute a new URL each time. Bound the redirect chain as well as cycles.
+                for (let redirects = 0; redirects <= 16; ++redirects) {
+                    const loc = location(target, base);
+                    if (!loc || seen.has(loc.href)) return null;
+                    seen.add(loc.href);
+                    const found = match(table, loc);
+                    if (!found) return null;
+                    const chain = [];
+                    for (let route = found.route; route; route = route.parent) chain.push(route);
+                    let redirect;
+                    for (let i = chain.length - 1; i >= 0; --i) {
+                        const guard = chain[i].props.guard;
+                        if (!guard) continue;
+                        const answer = guard({location:loc, params:found.params});
+                        if (answer === false) return null;
+                        if (typeof answer === 'string') { redirect = answer; break; }
+                        if (answer !== true && answer !== undefined) throw TypeError('Invalid route guard result');
+                    }
+                    if (redirect === undefined) return found;
+                    base = loc.href; target = redirect;
+                }
+                return null;
+            }
+            G.Route = function Route() { throw TypeError('Route must be a child of Router or Route'); };
+            G.useRouter = () => {
+                const page = G.useContext(pageContext);
+                if (!page) throw TypeError('useRouter requires Router');
+                return page.router;
+            };
+            G.useParams = () => G.useRouter().params;
+            G.Outlet = function Outlet() { return G.useContext(pageContext)?.outlet || null; };
+            function RoutePage(p) {
+                const r = p.route, outlet = p.outlet;
+                G.provideContext(pageContext, {router:p.router, outlet});
+                const props = {params:p.router.params, location:p.router.location, outlet, children:outlet};
+                if (r.props.component) return G.h(r.props.component, props);
+                if (r.props.render) return r.props.render(props);
+                return r.views.length ? r.views : outlet;
+            }
+            function RouteLink(p) {
+                const {to, replace, onClick, children, ...native} = p;
+                const router = G.useRouter();
+                return G.h('link', {...native, onClick() {
+                    if (typeof onClick === 'function') onClick(to);
+                    else if (typeof onClick === 'string') G.action(onClick,to);
+                    return (replace ? router.replace : router.push)(to, p.id);
+                }}, ...childList(children));
+            }
+            const nativeLink = G.ui.link;
+            G.Link = (p,...children) => !p || p.to === undefined ? G.h('link',p,...children) : G.h(RouteLink,p,...children);
+            G.Link.__ui = true;
+            G.ui.link = (p,...children) => p && p.to !== undefined ? G.h(RouteLink,p,...children) : nativeLink(p,...children);
+            G.Router = function Router(p) {
+                const table = [];
+                routes(p.children, null, table);
+                table.sort(rank);
+                let [history, save] = G.useState(() => {
+                    const initial = location(p.initialPath || '/', '/');
+                    return {entries:initial ? [{href:initial.href,focus:0}] : [], at:0};
+                });
+                const owner = G.useRef(null);
+                const key = G.__inlay_stk[G.__inlay_stk.length - 1].k;
+                if (G.__inlay_route && G.__inlay_route.key !== key && G.__inlay_seen[G.__inlay_route.key])
+                    throw TypeError('Only one Router may be mounted per surface');
+                if (!owner.current) {
+                    owner.current = {key};
+                    const saved = history.entries[history.at];
+                    if (saved) {
+                        const allowed = permitted(table, saved.href, '/');
+                        if (!allowed || allowed.location.href !== saved.href) {
+                            const entries = history.entries.slice();
+                            if (allowed) entries[history.at] = {href:allowed.location.href,focus:0};
+                            history = allowed ? {entries,at:history.at} : {entries:[],at:0};
+                            save(history);
+                        }
+                    }
+                }
+                const handle = owner.current;
+                handle.history = history;
+                G.__inlay_route = handle;
+                const entry = history.entries[history.at];
+                const loc = entry && location(entry.href, '/');
+                const current = loc && match(table, loc);
+                function navigate(target, kind, origin, delta) {
+                    if (G.__inlay_route !== handle) return false;
+                    const old = handle.history, from = old.entries[old.at];
+                    const at = kind === 'traverse' ? old.at + delta : kind === 'push' && from ? old.at + 1 : old.at;
+                    if (kind === 'traverse' && (!delta || !old.entries[at])) return false;
+                    const resolved = permitted(table, kind === 'traverse' ? old.entries[at].href : target, from ? from.href : '/');
+                    if (!resolved) return false;
+                    const href = resolved.location.href;
+                    if (kind !== 'traverse' && from?.href === href) return true;
+                    const entries = kind === 'push' ? old.entries.slice(0,at) : old.entries.slice();
+                    if (from && old.at !== at) entries[old.at] = {href:from.href,focus:typeof origin === 'string' || typeof origin === 'number' ? origin : G.__inlay_focused_id()};
+                    const was = entries[at];
+                    entries[at] = {href,focus:kind === 'traverse' && was.href === href ? was.focus : 0};
+                    if (!handle.published && from) G.__inlay_route_changed(from.href, old.at, 0);
+                    handle.published = true;
+                    handle.history = {entries,at};
+                    save(handle.history);
+                    G.__inlay_route_changed(href, at, kind === 'push' ? 1 : kind === 'traverse' ? 2 : 0);
+                    return true;
+                }
+                handle.push = (to, origin) => navigate(to, 'push', origin, 0);
+                handle.replace = (to, origin) => navigate(to, 'replace', origin, 0);
+                handle.go = delta => Number.isInteger(delta) && navigate(null, 'traverse', null, delta);
+                const router = {
+                    location:loc || location(p.initialPath || '/', '/') || location('/', '/'), params:current?.params || Object.create(null), index:history.at,
+                    canGoBack:history.at > 0, canGoForward:history.at + 1 < history.entries.length,
+                    push:(to, origin) => handle.push(to, origin), replace:to => handle.replace(to), back:() => handle.go(-1), forward:() => handle.go(1)
+                };
+                G.useBackHandler(router.back);
+                G.useEffect(() => {
+                    if (!current) return;
+                    const focus = entry.focus || current.route.props.focus;
+                    if (focus) G.focusElement(focus);
+                    if (!handle.published) {
+                        handle.published = true;
+                        G.__inlay_route_changed(loc.href, history.at, 0);
+                    }
+                }, [entry?.href,history.at]);
+                G.provideContext(pageContext, {router, outlet:null});
+                if (!current) return p.fallback || null;
+                let page = null;
+                for (let r = current.route; r; r = r.parent) {
+                    if (r === current.route || r.props.layout)
+                        page = G.h(RoutePage, {key:r.tokens.join('/'), route:r, router, outlet:page});
+                }
+                return G.h('navigationStack', {id:p.id, width:p.width, height:p.height, cls:p.cls,
+                    title:current.route.props.title || '', routeDepth:history.at, showBack:router.canGoBack,
+                    onBack:router.back}, page);
+            };
+        })();
+        )ROUTER"
         R"JS(
         (() => {
             const G = globalThis;

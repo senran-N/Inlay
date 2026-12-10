@@ -1712,6 +1712,7 @@ struct CoreNodeExtra {
     MobileInputProps mobile_input;
     TextSlice tab_badge;
     uint32_t navigation_actions;
+    uint32_t route_depth;
     TextSlice a11y_label;
     TextSlice a11y_description;
     uint8_t a11y_role;
@@ -1888,6 +1889,8 @@ struct InlaySurface {
     double media_wake_ms;
     InlayImageResolverFn image_resolver_fn;
     void* image_resolver_user_data;
+    InlayRouteChangedFn route_changed;
+    void* route_user;
     InlayConsoleFn console_fn;
     void* console_user_data;
     EtchSyntaxTokenizeFn code_tok_fn;

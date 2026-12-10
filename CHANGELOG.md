@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add surface-owned declarative routing (`<Router>`, `<Route>`, `<Outlet>`, `<Link to>`, `useRouter`, `useParams`), nested route guards with cycle protection, C99 deep-link/history APIs (`inlay_surface_set_route_callback`, `inlay_surface_push_deep_link`, `inlay_surface_replace_deep_link`, `inlay_surface_move_history`), transactional HMR history preservation, focus restoration, native `NavigationStack` transitions, and Web hash-history synchronization.
+
 - Native silent video with project-authorized local MP4 assets, play/pause, looping, seeking, and accessible controls. Animated GIF/WebP images follow native frame deadlines; pausing them does not start a JavaScript timer. Audio, mute and volume are not implemented.
 
 - Add native `<Sortable>` and `<SortableItem>` lists with controlled `onReorder` requests, grouped pointer transfers, FLIP drop handoff, in-list Alt+arrow reordering, and touch long-press / scroll-takeover separation.

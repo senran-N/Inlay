@@ -51,8 +51,8 @@ flowchart TB
 ### Two Core Pillars
 
 1. **Declarative TSX & Transactional HMR (`inlay_ui` + `inlay-dev`)**:
-   - Built-in zero-dependency TypeScript/TSX transpiler and sandboxed QuickJS-NG VM (no filesystem or network globals) with automatic `.inlay/inlay-env.d.ts` IntelliSense generation and staged HMR that preserves live state on syntax/runtime errors.
-   - Composable headless controls (`<Tabs>`, `<Select>`, `<DropdownMenu>`, `<Table>`, `<InputGroup>`, `<Dialog>`, `<Sheet>`, `<Swipeable>`, `<VirtualList>`, `<Presence>`, `<SelectionGroup>`, `<SafeArea>`, `<PullToRefresh>`, `<BottomTabBar>`, `<NavigationStack>`), utility-class cascades (`hover:`, `dark:`, `group-hover:`, `focus-within:`, `@container`, `p-safe`/`pt-safe`/`pb-safe`, `pb-keyboard`, `touch-target`), and a dual-mode 2D GPU `<Canvas>` escape hatch.
+   - Built-in zero-dependency TypeScript/TSX transpiler and sandboxed QuickJS-NG VM (no filesystem or network globals; opt-in origin-scoped networking via `<inlay/inlay_net_c.h>`) with automatic `.inlay/inlay-env.d.ts` IntelliSense generation, opt-in fine-grained signals (`createSignal`, `bindText`, `bindValue`), and staged HMR that snapshots `useState`/`useReducer` as a shared data graph and preserves router history and live state on syntax/runtime errors.
+   - Composable headless controls (`<Tabs>`, `<Select>`, `<DropdownMenu>`, `<Table>`, `<InputGroup>`, `<Dialog>`, `<Sheet>`, `<Swipeable>`, `<VirtualList>`, `<Sortable>`, `<Calendar>`, `<DatePicker>`, `<TimeField>`, `<Video>`, `<Router>`/`<Route>`/`<Outlet>`/`<Link to>`, `<Presence>`, `<SelectionGroup>`, `<SafeArea>`, `<PullToRefresh>`, `<BottomTabBar>`, `<NavigationStack>`), utility-class cascades (`hover:`, `dark:`, `group-hover:`, `focus-within:`, `@container`, `col-start-*`/`row-start-*`/`grid-flow-dense`, `p-safe`/`pt-safe`/`pb-safe`, `pb-keyboard`, `touch-target`), and a dual-mode 2D GPU `<Canvas>` escape hatch.
    - Typed C/C++ interop via synchronous `action(name, payload)`, cancellable async `request(name, payload)`, million-row `InlayModel` bindings, `EtchTextBuffer` `<CodeEditor>`, zero-copy `<Terminal>`, and custom native `<Slot>` views.
 2. **Zero-Browser Rich Content (`inlay_doc`, `inlay_math`, `inlay_diagram`, `inlay_portal`)**:
    - **Streaming Markdown & GFM (`InlayDoc`)**: Incremental CommonMark/GFM parser (`md4c`) with UTF-8 boundary carry, prefix freezing, sticky-bottom LLM streaming, virtualized long documents, cross-block selection, and HTML5 clipboard/export.
@@ -76,10 +76,11 @@ Useful binaries built in `build/`:
 - `cromma_workbench_demo`: Integrated C++ workbench combining streaming docs, math, diagrams, terminal, shader surface, and portal.
 - `inlay_document`: Standalone headless Markdown, TeX math, and Mermaid renderer.
 
-### Mobile Templates (Android & Apple iOS/iPadOS)
+### Mobile & Browser Templates (Android, Apple iOS/iPadOS & WebGPU)
 
 - **Android (Vulkan + Gradle + NDK r29)**: See [platforms/android/README.md](platforms/android/README.md) (`InlayMobileActivity`, `EtchBridge`, `InlayPortalHost`, edge-to-edge safe areas, `.inlaybundle` asset loading, and `adb reverse` wireless HMR).
 - **Apple iOS / iPadOS (Metal + Xcode/CMake)**: See [platforms/ios/README.md](platforms/ios/README.md) (120Hz ProMotion `Info.plist`, QuickJS-NG zero-JIT App Store runtime, CoreText, VoiceOver, and `WKWebView` underlay portal).
+- **Browser Preview (Emscripten + WebGPU + JSPI)**: See [platforms/web/README.md](platforms/web/README.md) (static `inlay-web.zip` export with native `<Router>` hash-history synchronization).
 
 ---
 

@@ -699,6 +699,35 @@ bool submit_view_effect(InlaySurface* s, const ViewEffect& effect) {
     return true;
 }
 
+JSValue js_route_focus(JSContext* js, JSValueConst, int, JSValueConst*) {
+    const auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    EtchContext* prev = etch_current_context();
+    etch_set_current_context(s->etch);
+    const uint32_t focused = etch_focused_id();
+    etch_set_current_context(prev);
+    if (focused) {
+        const auto* storage = ext(s);
+        for (uint32_t i = 0; i < s->tree.node_count; ++i)
+            if (storage->node_drawn_ids[i] == focused) return JS_NewUint32(js, focused);
+    }
+    return JS_NewUint32(js, 0);
+}
+
+JSValue js_route_changed(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s->route_changed || ext(s)->host_surface) return JS_UNDEFINED;
+    uint32_t index = 0, kind = 0;
+    if (argc != 3 || !JS_IsString(argv[0]) || JS_ToUint32(js, &index, argv[1]) < 0 ||
+        JS_ToUint32(js, &kind, argv[2]) < 0 || kind > INLAY_ROUTE_TRAVERSE)
+        return JS_ThrowTypeError(js, "Invalid route notification");
+    size_t len = 0;
+    const char* href = JS_ToCStringLen(js, &len, argv[0]);
+    if (!href) return JS_EXCEPTION;
+    s->route_changed(s, {href, uint32_t(len), false}, index, static_cast<InlayRouteChange>(kind), s->route_user);
+    JS_FreeCString(js, href);
+    return JS_UNDEFINED;
+}
+
 JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch || argc < 1) return JS_NewBool(js, false);
@@ -2867,6 +2896,10 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                       JS_NewCFunction(s->js, js_push_focus_restore, "pushFocusRestorePoint", 0));
     JS_SetPropertyStr(s->js, global, "popFocusRestorePoint",
                       JS_NewCFunction(s->js, js_pop_focus_restore, "popFocusRestorePoint", 0));
+    JS_SetPropertyStr(s->js, global, "__inlay_focused_id",
+                      JS_NewCFunction(s->js, js_route_focus, "__inlay_focused_id", 0));
+    JS_SetPropertyStr(s->js, global, "__inlay_route_changed",
+                      JS_NewCFunction(s->js, js_route_changed, "__inlay_route_changed", 3));
     JS_SetPropertyStr(s->js, global, "setUiZoom",
                       JS_NewCFunction(s->js, js_set_ui_zoom, "setUiZoom", 1));
     JS_SetPropertyStr(s->js, global, "getUiZoom",
@@ -3625,7 +3658,8 @@ bool inlay_ui_commit_event_update(InlaySurface* s, JSValueConst global, bool loc
 }
 
 static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_back = false,
-                      bool layout_changed = false) {
+                      bool layout_changed = false, const char* route_method = nullptr,
+                      JSValueConst route_arg = JS_UNDEFINED) {
     const uint64_t start = SDL_GetPerformanceCounter();
     inlay_ui_begin_tick(s);
     s->stats.has_error = false;
@@ -3633,7 +3667,7 @@ static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_b
     if (!ext(s)->reload_error) s->error[0] = '\0';
     const JSValue global = JS_GetGlobalObject(s->js);
     bool ok = true;
-    bool local = first && !dispatch_back && !layout_changed &&
+    bool local = first && !dispatch_back && !layout_changed && !route_method &&
                  !s->pending_state && !inlay_ui_effects_ready_to_flush(s);
     if (inlay_ui_effects_ready_to_flush(s) && !JS_HasException(s->js)) {
         inlay_ui_flush_pending_effects(s, global);
@@ -3646,6 +3680,19 @@ static bool run_batch(InlaySurface* s, const WidgetEvent* first, bool dispatch_b
     }
     for (const auto* ev = first; ok && ev && !JS_HasException(s->js); ev = ev->next) {
         ok = dispatch_one_event(s, global, *ev, local) && ok;
+    }
+    if (route_method && !JS_HasException(s->js)) {
+        const JSValue router = JS_GetPropertyStr(s->js, global, "__inlay_route");
+        if (JS_IsObject(router)) {
+            const JSValue fn = JS_GetPropertyStr(s->js, router, route_method);
+            const JSValue accepted = JS_Call(s->js, fn, router, 1, &route_arg);
+            ok = JS_IsBool(accepted) && JS_ToBool(s->js, accepted) && ok;
+            JS_FreeValue(s->js, accepted);
+            JS_FreeValue(s->js, fn);
+        } else {
+            ok = false;
+        }
+        JS_FreeValue(s->js, router);
     }
     if (dispatch_back && !JS_HasException(s->js) && etch_back_button_pressed(s->etch)) {
         for (uint32_t i = s->back_handler_count; i > 0u; --i) {
@@ -4051,6 +4098,26 @@ INLAY_API uint64_t inlay_surface_memo_reused_nodes(const InlaySurface* s) {
     return s ? s->memo_reused_nodes : 0u;
 }
 
+
+INLAY_API void inlay_surface_set_route_callback(InlaySurface* s, InlayRouteChangedFn fn, void* user) {
+    if (s) { s->route_changed = fn; s->route_user = user; }
+}
+static bool navigate_url(InlaySurface* s, EtchStr url, const char* method) {
+    if (!s || !s->loaded || s->running || s->drawing || !url.chars || !url.length ||
+        url.length > (s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes) ||
+        !inlay_is_valid_utf8(url.chars, url.length)) return false;
+    const JSValue arg = JS_NewStringLen(s->js, url.chars, url.length);
+    const bool ok = run_batch(s, nullptr, false, false, method, arg);
+    JS_FreeValue(s->js, arg);
+    return ok;
+}
+INLAY_API bool inlay_surface_push_deep_link(InlaySurface* s, EtchStr url) { return navigate_url(s, url, "push"); }
+INLAY_API bool inlay_surface_replace_deep_link(InlaySurface* s, EtchStr url) { return navigate_url(s, url, "replace"); }
+INLAY_API bool inlay_surface_move_history(InlaySurface* s, int32_t delta) {
+    if (!s || !s->loaded || s->running || s->drawing || !delta) return false;
+    const JSValue arg = JS_NewInt32(s->js, delta);
+    return run_batch(s, nullptr, false, false, "go", arg);
+}
 
 INLAY_API bool inlay_surface_dispatch(InlaySurface* s, EtchStr name, EtchStr payload) {
     if (!s || !s->js || !s->loaded || s->running || s->drawing || !name.chars || !name.length ||

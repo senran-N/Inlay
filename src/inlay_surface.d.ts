@@ -68,7 +68,7 @@ export interface TableCellProps extends CommonProps { align?:'left'|'center'|'ri
 export interface ModalProps extends CommonProps { open?:_B;headless?:_B;bare?:_B;onClose?:Ev<_B>; }
 export interface AvatarProps extends CommonProps { name?:_S;initials?:_S;src?:_S;spriteId?:_N0;size?:_N0|'xs'|'sm'|'md'|'lg'|'xl'|'2xl';shape?:'circle'|'squircle'|'rounded';status?:'online'|'busy'|'away'|'offline'|'none';statusColor?:_S;ring?:_B;ringColor?:_S; }
 export interface SpanProps extends CommonProps { bold?:_B;italic?:_B;underline?:_B;strikethrough?:_B;code?:_B; }
-export interface LinkProps extends Omit<SpanProps, "onClick"> { href?:_S;onClick?:Ev<_S|null>; }
+export interface LinkProps extends Omit<SpanProps, "onClick"> { href?:_S;to?:_S;replace?:_B;onClick?:Ev<_S|null>; }
 export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0>>;onInvalid?:Ev<_S[]>; }
 export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';
 export interface InputProps extends CommonProps {
@@ -191,6 +191,12 @@ export interface SafeAreaProps extends CommonProps { edges?:_S;keyboard?:_B; }
 export interface PullToRefreshProps extends CommonProps { refreshing?:_B;threshold?:_N0;onRefresh?:Ev<null>; }
 export interface BottomTabBarProps extends CommonProps { value?:_SN;onChange?:Ev<_SN>; }
 export interface NavigationStackProps extends CommonProps { activeIndex?:_N0;title?:_S;showBack?:_B;actions?:InlayNode;onBack?:Ev<null>; }
+export interface RouteLocation { href:_S;pathname:_S;query:URLSearchParams;hash:_S; }
+export interface RouteMatch { params:Readonly<Record<_S,_S>>;location:RouteLocation; }
+export interface RoutePageProps extends RouteMatch { outlet:InlayNode;children:InlayNode; }
+export interface RouterState extends RouteMatch { index:number;canGoBack:boolean;canGoForward:boolean;push(to:_S):boolean;replace(to:_S):boolean;back():boolean;forward():boolean; }
+export interface RouterProps extends CommonProps { initialPath?:_S;fallback?:InlayNode; }
+export interface RouteProps { path:_S;layout?:_B;title?:_S;focus?:_SN;component?:(p:RoutePageProps)=>InlayNode;render?:(p:RoutePageProps)=>InlayNode;guard?:(m:RouteMatch)=>boolean|string|void;children?:InlayNode; }
 /** Controlled: apply onReorder to the model to commit. Without a handler the source is read-only. In a scrolling view, hold before dragging. Alt+arrow reorders within the focused list. */
 export interface SortableProps extends Omit<CommonProps, "axis"> { listId?:_S;group?:_S;axis?:'x'|'y'|'grid';onReorder?:Ev<{from:_N0;to:_N0;fromList:_S;toList:_S;item:_S}>; }
 export interface SortableItemProps extends CommonProps { itemId?:_S; }
@@ -207,7 +213,7 @@ declare namespace JSX {
     Slot: SlotProps; Portal: PortalProps; Doc: DocProps; CodeEditor: CodeEditorProps; Terminal: TerminalProps; VirtualList: VirtualListProps;
     Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: TreeItemProps;
     Menu: MenuProps; DropdownMenu: MenuProps; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: MenuProps; Avatar: AvatarProps; Toast: ToastProps; Accordion: AccordionProps; Skeleton: SkeletonProps;
-    SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps;
+    SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps; Router: RouterProps; Route: RouteProps; Outlet: {};
     DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; Sortable: SortableProps; SortableItem: SortableItemProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; Calendar: CalendarProps; DatePicker: DatePickerProps; TimeField: TimeFieldProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;
     Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;
     CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;
@@ -238,6 +244,7 @@ declare global {
   function getKeyboardInset():MobileInsets;function useKeyboardInset():MobileInsets;
   function isMobile():_B;function isTouchDensity():_B;
   function useBackHandler(h:()=>_B|void):void;
+  function Router(p:RouterProps):InlayNode;function Route(p:RouteProps):InlayNode;function Outlet():InlayNode;function Link(p:LinkProps):InlayNode;function useRouter():RouterState;function useParams():Readonly<Record<_S,_S>>;
   interface SystemPreferences {darkMode:_B;reducedMotion:_B;highContrast:_B;textScale:_N0;layoutDirection:'ltr'|'rtl';locale:_S;}
   interface NumberFormatOptions {locale?:_S;style?:'decimal'|'currency'|'percent';currency?:_S;minimumFractionDigits?:_N0;maximumFractionDigits?:_N0;useGrouping?:_B;}
   interface DateFormatOptions {locale?:_S;dateStyle?:'none'|'short'|'medium'|'long';timeStyle?:'none'|'short'|'medium'|'long';utc?:_B;timeZone?:'UTC'|'GMT'|'local';}

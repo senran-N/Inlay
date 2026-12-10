@@ -4038,6 +4038,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     }
     if (kind == INLAY_UI_NAVIGATION_STACK && !props_empty && !JS_HasException(s->js)) {
         s->tree.nodes[index].text = inlay_ui_string_prop(s, props, "title");
+        uint32_t depth_value = 0u;
+        if (inlay_ui_opt_uint_prop(s, props, "routeDepth", UINT32_MAX - 1u, &depth_value)) {
+            if (auto* cx = ensure_core_extra(s, index)) cx->route_depth = depth_value + 1u;
+        }
         const JSValue actions = JS_GetPropertyStr(s->js, props, "actions");
         if (!JS_IsUndefined(actions)) {
             const uint32_t slot = build_node(s, actions, depth + 1u, s->desc.max_nodes, path_id);
@@ -4715,6 +4719,10 @@ INLAY_API void inlay_surface_set_doc_hooks(InlaySurface*, InlayCodeHighlightFn, 
 INLAY_API bool inlay_surface_register_module(InlaySurface*, EtchStr, EtchStr) { return false; }
 INLAY_API bool inlay_surface_unregister_module(InlaySurface*, EtchStr) { return false; }
 INLAY_API bool inlay_surface_set_image_resolver(InlaySurface*, InlayImageResolverFn, void*) { return false; }
+INLAY_API void inlay_surface_set_route_callback(InlaySurface*, InlayRouteChangedFn, void*) {}
+INLAY_API bool inlay_surface_push_deep_link(InlaySurface*, EtchStr) { return false; }
+INLAY_API bool inlay_surface_replace_deep_link(InlaySurface*, EtchStr) { return false; }
+INLAY_API bool inlay_surface_move_history(InlaySurface*, int32_t) { return false; }
 INLAY_API bool inlay_surface_dispatch(InlaySurface*, EtchStr, EtchStr) { return false; }
 INLAY_API bool inlay_surface_enable_hmr(InlaySurface*, const char*) { return false; }
 INLAY_API bool inlay_surface_poll_hmr(InlaySurface*) { return false; }

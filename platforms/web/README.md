@@ -1,6 +1,6 @@
 # Export a browser preview (opt-in)
 
-Start with the generated Palette or the [10,000-probe Sensor Monitor](../../examples/sensor-monitor/app.tsx). Both export as static websites with the same TSX release bundle used by the native tools. The sample uses the Inlay C API, Etch WebGPU, SDL input and a supplied font. The host supports the built-in `toggleTheme` action and reserves a 1 MiB Wasm stack for document rendering. It does not provide DOM widgets or a JavaScript imitation of the app.
+Start with the generated Palette or the [10,000-probe Sensor Monitor](../../examples/sensor-monitor/app.tsx). Both export as static websites with the same TSX release bundle used by the native tools. The sample uses the Inlay C API, Etch WebGPU, SDL input and a supplied font. The host supports the built-in `toggleTheme` action, synchronizes `<Router>` navigation with browser hash history (`window.location.hash`, `hashchange`, and `history.pushState`/`replaceState` via `inlay_surface_set_route_callback`, `inlay_surface_push_deep_link`, and `inlay_surface_replace_deep_link`), and reserves a 1 MiB Wasm stack for document rendering. It does not provide DOM widgets or a JavaScript imitation of the app.
 
 **Inputs:** a native `inlay-dev` executable from this checkout, Emscripten with host Python 3.8+, a wasm32 Etch SDK with working WGSL and its installed notice manifest, the matching SDL3 WebGPU and HarfBuzz packages, and a font file with its matching attribution. Use absolute paths. In an Emscripten-enabled shell:
 

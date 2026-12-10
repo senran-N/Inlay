@@ -559,6 +559,16 @@ INLAY_API void inlay_surface_set_doc_hooks(InlaySurface*,InlayCodeHighlightFn hi
 INLAY_API bool inlay_surface_register_module(InlaySurface*,EtchStr module_name,EtchStr source_utf8);
 INLAY_API bool inlay_surface_unregister_module(InlaySurface*,EtchStr module_name);
 INLAY_API bool inlay_surface_set_image_resolver(InlaySurface*,InlayImageResolverFn,void* user_data);
+/* The host chooses the accepted origins/schemes before forwarding a launch URL.
+   Route parameters and history belong to this surface. A refused guard or unknown
+   route returns false. Register the optional callback before loading the app.
+   The borrowed href is valid during the callback. All calls use the owner thread. */
+typedef enum InlayRouteChange { INLAY_ROUTE_REPLACE, INLAY_ROUTE_PUSH, INLAY_ROUTE_TRAVERSE } InlayRouteChange;
+typedef void (*InlayRouteChangedFn)(InlaySurface*, EtchStr href, uint32_t index, InlayRouteChange, void* user_data);
+INLAY_API void inlay_surface_set_route_callback(InlaySurface*, InlayRouteChangedFn, void* user_data);
+INLAY_API bool inlay_surface_push_deep_link(InlaySurface*, EtchStr url);
+INLAY_API bool inlay_surface_replace_deep_link(InlaySurface*, EtchStr url);
+INLAY_API bool inlay_surface_move_history(InlaySurface*, int32_t delta);
 INLAY_API bool inlay_surface_dispatch(InlaySurface*,EtchStr name,EtchStr payload_json);
 INLAY_API bool inlay_surface_enable_hmr(InlaySurface*,const char* script_path);
 INLAY_API bool inlay_surface_poll_hmr(InlaySurface*);

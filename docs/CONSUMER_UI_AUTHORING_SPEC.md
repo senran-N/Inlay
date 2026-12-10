@@ -232,4 +232,29 @@ Concrete pool initial sizes, geometric growth limits, and timeout defaults live 
 
 - **Legacy `<Chart>` Removal**: `INLAY_UI_CHART` and `<Chart>` are removed across the C99 ABI, runtime, inspector, and `.d.ts` declarations; charts use `<Canvas>` (`<CanvasArea>`, `<CanvasPolyline>`, `<CanvasRing>`, `onPaint`).
 - **Explicit Domain Specs & Zero Flag Overloading**: Deleted `NodeStyle::item_count`, `Cf2PositionAbsolute`, `Cf2PositionRelative`, `Nf2Bare`, and `Nf2Leaf` while preserving `sizeof(NodeStyle) == 128`. Widget state (`VirtualListSpec::mode`/`model_name`, `TableSpec::sticky_header`/`numeric_mask`, `TreeSpec`, `TreeItemSpec`, `TermWidgetSpec::title`/`cell_width_px`/`show_chrome_mode`, `AvatarSpec::squircle`, `CoreNodeExtra::flags2`/`slot_props_json`) lives in typed fields rather than bit-packed flags or `ColdVisualStyle::placeholder`.
-- **Transactional `RebuildTreePools` & Modular Widgets**: All per-rebuild pools swap atomically through `RebuildTreePools` (`inlay_ui_reset_rebuild_pools`, `inlay_ui_destroy_rebuild_pools`, `inlay_ui_commit_staged_pools`, `inlay_ui_destroy_transient_state`), eliminating staged HMR `form_states` leaks and preserving measured `@container` widths across hot reloads. Extended widgets are split into `src/inlay_ui_widgets_data.cpp`, `src/inlay_ui_widgets_overlays.cpp`, `src/inlay_ui_widgets_content.cpp`, and `src/inlay_ui_canvas.cpp` sharing `src/inlay_ui_widgets_internal.h`.
+- **Transactional `RebuildTreePools` & Modular Widgets**: All per-rebuild pools swap atomically through `RebuildTreePools` (`inlay_ui_reset_rebuild_pools`, `inlay_ui_destroy_rebuild_pools`, `inlay_ui_commit_staged_pools`, `inlay_ui_destroy_transient_state`), eliminating staged HMR `form_states` leaks and preserving measured `@container` widths across hot reloads. Extended widgets are split into `src/inlay_ui_widgets_data.cpp`, `src/inlay_ui_widgets_overlays.cpp`, `src/inlay_ui_widgets_content.cpp`, `src/inlay_ui_widgets_forms.cpp`, `src/inlay_ui_widgets_sortable.cpp`, and `src/inlay_ui_canvas.cpp` sharing `src/inlay_ui_widgets_internal.h`.
+
+---
+
+## 14. Unreleased Controls, Fine-Grained Signals, Native Media & Declarative Routing (`[Unreleased]`)
+
+### 14.1 Explicit CSS Grid Placement & Dense Auto-Flow
+- Containers and grid children expose `colStart`, `rowStart`, `colSpan`, `rowSpan`, `gridAutoFlow="dense"`, and `cls` utilities `col-start-*`, `-col-start-*`, `row-start-*`, `-row-start-*`, and `grid-flow-dense`, mapping directly onto Etch's explicit grid starts, dense placement, and `z_index`-ordered overlapping cells.
+
+### 14.2 Native `<Calendar>`, `<DatePicker>` & `<TimeField>` (`src/inlay_ui_widgets_forms.cpp`)
+- `<Calendar>` and `<DatePicker>` support `mode="single" | "range"`, `value`, `defaultValue`, `defaultMonth`, `min`, `max`, `disabledDates`, `firstDayOfWeek`, and `headless` (on `<Calendar>`), with Gregorian leap-century validation, localized month/weekday catalogs, desktop popover / touch bottom-sheet adaptation, and `ETCH_A11Y_GRID` / `ETCH_A11Y_GRID_CELL` accessibility semantics.
+- `<TimeField>` exposes `value`, `defaultValue`, `onChange`, and `onSubmit` with keyboard segment navigation and validation.
+
+### 14.3 Native `<Sortable>` & `<SortableItem>` (`src/inlay_ui_widgets_sortable.cpp`)
+- `<Sortable listId group axis="x|y|grid" onReorder={({ from, to, fromList, toList, item }) => ...}>` and `<SortableItem itemId>` run pointer dragging, grouped cross-list transfer previews, touch long-press / scroll-takeover separation, and FLIP drop handoff entirely in C++ at **0 QuickJS ticks during drags**, alongside in-list `Alt+Arrow` keyboard reordering.
+
+### 14.4 Opt-In Fine-Grained Signals & Leaf Patching
+- `createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, and `batchSignals` integrate with `bindText` (`<Text>`) and `bindValue` (`<Input>` / `<Slider>` / `<Progress>`) to patch native leaf text and values in place without rebuilding the JSX tree, preserving zero-JS idle frames.
+
+### 14.5 Native Silent `<Video>` & Animated GIF/WebP `<Image>`
+- `<Video src playing loop controls playbackRate currentTime onTimeUpdate onEnded />` plays project-authorized local MP4 assets through Etch's `VideoSurface` / opt-in native decoders with accessible controls (`ETCH_A11Y_SLIDER` seek range). Audio, mute, and volume are intentionally unimplemented in this silent-video slice.
+- Animated GIF and WebP `<Image>` nodes schedule frames via Etch's native frame deadlines and respect reduced motion and hidden-surface suspension without starting JS timers.
+
+### 14.6 Surface-Owned Declarative `<Router>` & Host History Integration
+- `<Router initialPath fallback>`, `<Route path layout title focus component render guard>`, `<Outlet>`, router-aware `<Link to replace>`, `useRouter()`, and `useParams()` maintain route history in `InlaySurface` so history survives transactional HMR reloads, supports nested layouts and cycle-safe guards, restores per-route focus, drives `<NavigationStack>` transitions, and integrates with native hosts and browser hash history via `inlay_surface_set_route_callback`, `inlay_surface_push_deep_link`, `inlay_surface_replace_deep_link`, and `inlay_surface_move_history`.
+
