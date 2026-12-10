@@ -6,6 +6,9 @@
 #include <etch/etch_c.h>
 #include <inlay/inlay_c.h>
 #include "inlay_mobile_demo.h"
+#if defined(INLAY_MOBILE_EXTRA_HOST)
+#include <inlay_extra_c.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +55,9 @@ struct MobileHostApp {
     SDL_Window* window = nullptr;
     EtchContext* ctx = nullptr;
     InlaySurface* surface = nullptr;
+#if defined(INLAY_MOBILE_EXTRA_HOST)
+    InlayExtra* extra = nullptr;
+#endif
     InlayImageLoader* image_loader = nullptr;
     MobileDiskStorage storage = {};
     uint64_t last_tick_ns = 0u;
@@ -1020,6 +1026,19 @@ extern "C" SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
         return SDL_APP_FAILURE;
     }
 
+#if defined(INLAY_MOBILE_EXTRA_HOST)
+    InlayExtraHost device = inlay_extra_native_host();
+    device.user = app;
+    device.authorize = [](void* data, InlayExtraCapability cap, const char*, size_t) {
+        const auto* host = static_cast<MobileHostApp*>(data);
+        return (uint32_t(INLAY_MOBILE_EXTRA_MASK) & INLAY_EXTRA_BIT(cap)) != 0 &&
+               etch_app_lifecycle_state(host->ctx) == ETCH_APP_LIFECYCLE_FOREGROUND;
+    };
+    device.wake_event_type = SDL_RegisterEvents(1);
+    if (device.wake_event_type == 0) return SDL_APP_FAILURE;
+    app->extra = inlay_extra_attach(app->surface, &device);
+    if (!app->extra) return SDL_APP_FAILURE;
+#endif
     inlay_surface_set_console_callback(app->surface, on_surface_console, app);
     if (app->storage.file_path[0]) {
         inlay_surface_set_storage_hooks_ex(app->surface, mobile_storage_get, mobile_storage_set,
@@ -1060,6 +1079,17 @@ extern "C" SDL_AppResult SDL_AppIterate(void* appstate) {
         return SDL_APP_CONTINUE;
     }
 
+#if defined(INLAY_MOBILE_EXTRA_HOST)
+    for (unsigned budget = 0; budget < 64; ++budget) {
+        auto event = inlay_surface_poll_async_action(app->surface);
+        if (event.kind == INLAY_ASYNC_ACTION_NONE) break;
+        if (!inlay_extra_handle(app->extra, &event) && event.kind == INLAY_ASYNC_ACTION_START) {
+            inlay_surface_complete_async_action(app->surface, event.request_id, false,
+                                                ETCH_STR_LIT("{\"code\":\"unsupported\"}"));
+        }
+    }
+    if (inlay_extra_drain(app->extra)) etch_request_window_redraw(app->ctx, app->window);
+#endif
     if (app->image_loader && inlay_image_loader_poll(app->image_loader, 2u) > 0u) {
         etch_request_window_redraw(app->ctx, app->window);
     }
@@ -1106,6 +1136,9 @@ extern "C" void SDL_AppQuit(void* appstate, SDL_AppResult) {
     if (app->surface) {
         inlay_surface_set_image_resolver(app->surface, nullptr, nullptr);
         inlay_surface_set_storage_hooks_ex(app->surface, nullptr, nullptr, nullptr, nullptr, nullptr);
+#if defined(INLAY_MOBILE_EXTRA_HOST)
+        inlay_extra_destroy(app->extra);
+#endif
         inlay_surface_destroy(app->surface);
     }
     if (app->image_loader) inlay_image_loader_destroy(app->image_loader);

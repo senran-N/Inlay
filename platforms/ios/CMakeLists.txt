@@ -116,6 +116,8 @@ target_link_libraries(InlayMobile PRIVATE
     "-framework GameController"
 )
 
+inlay_link_mobile_extra(InlayMobile)
+
 set_target_properties(InlayMobile PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_LIST_DIR}/Info.plist.in"
     MACOSX_BUNDLE_GUI_IDENTIFIER "${INLAY_IOS_BUNDLE_ID}"

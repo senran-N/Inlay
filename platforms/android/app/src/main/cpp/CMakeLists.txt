@@ -68,6 +68,8 @@ target_link_libraries(inlay_mobile_app PRIVATE
     android
 )
 
+inlay_link_mobile_extra(inlay_mobile_app)
+
 # Ensure JNI entry points from static Etch and Inlay libraries are retained and exported in libinlay_mobile_app.so.
 set(_inlay_jni_exports
     Java_org_etch_EtchBridge_nativeSetKeyboardInsets
