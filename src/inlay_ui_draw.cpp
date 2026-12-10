@@ -2235,6 +2235,7 @@ static bool try_draw_plain_static_text(InlaySurface* s, uint32_t index, uint32_t
 
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events) {
+    if (index == INLAY_UI_NONE || (s->tree.styles[index].flags3 & Nf3Hidden) != 0u) return;
     const auto& n = s->tree.nodes[index];
     const auto& st = s->tree.styles[index];
     const uint32_t id = etch_id_index(parent, n.id);

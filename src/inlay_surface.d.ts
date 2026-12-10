@@ -1,22 +1,34 @@
 export type IconName = 'chevron-down'|'chevron-up'|'chevron-left'|'chevron-right'|'chevrons-up-down'|'arrow-left'|'arrow-right'|'arrow-up'|'arrow-down'|'arrow-up-right'|'external-link'|'panel-left'|'panel-right'|'layout-grid'|'sidebar'|'home'|'menu'|'search'|'plus'|'minus'|'x'|'check'|'copy'|'clipboard'|'edit'|'trash'|'refresh-cw'|'download'|'upload'|'send'|'paperclip'|'sliders-horizontal'|'filter'|'more-horizontal'|'more-vertical'|'command'|'sparkles'|'play'|'pause'|'square'|'crosshair'|'undo'|'info'|'alert-circle'|'alert-triangle'|'check-circle'|'circle-dot'|'clock'|'calendar'|'sun'|'moon'|'eye'|'eye-off'|'lock'|'unlock'|'user'|'users'|'bell'|'star'|'heart'|'folder'|'file-text'|'code'|'terminal'|'settings'|'globe'|'zap'|'layers'|'inbox'|'tag'|(string & {});
-export type InlayNode = { tag: string; props: Record<string, unknown>; children: unknown[] } | string | number | boolean | null | undefined | InlayNode[];
+export type InlayNode = { tag: string; props: Record<string, unknown>; children: unknown[] } | string | number | boolean | null | undefined | ReadSignal<SignalText> | (() => SignalText) | InlayNode[];
+export type Reactive<T> = T | ReadSignal<T> | (() => T);
+export interface DynamicStylePatch {
+  bg?:_S|null;background?:_S|null;color?:_S|null;borderColor?:_S|null;opacity?:_N0|null;
+  width?:_SN|null;height?:_SN|null;gap?:_N0|null;padding?:_N0|null;borderWidth?:_N0|null;radius?:_N0|null;
+  fontSize?:_N0|null;flexGrow?:_N0|null;flexShrink?:_N0|null;
+  translateX?:_N0|null;translateY?:_N0|null;scale?:_N0|null;scaleX?:_N0|null;scaleY?:_N0|null;rotate?:_N0|null;
+}
 type Ev<T = unknown> = ActionName | ((v: T, state: unknown) => void);
 type _S = string; type _N0 = number; type _B = boolean; type _SN = string|number; type _Side = 'top'|'bottom'|'left'|'right';
 type _Al = 'left'|'right'|'top'|'bottom'|'start'|'center'|'end'|'stretch'|'baseline';
 type _Jst = 'start'|'center'|'end'|'between'|'around'|'evenly'|'space-between'|'space-around'|'space-evenly';
 type _Ch = _S|{value?:_S;label?:_S;disabled?:_B};
 export interface CommonProps {
-  id?:_S;key?:_SN;cls?:_S;className?:_S;children?:InlayNode;text?:_S;label?:_S;title?:_S;
-  width?:_SN;height?:_SN;minWidth?:_N0;maxWidth?:_N0;minHeight?:_N0;maxHeight?:_N0;flexGrow?:_N0;flexShrink?:_N0;
+  id?:_S;key?:_SN;cls?:Reactive<_S>;className?:Reactive<_S>;style?:Reactive<DynamicStylePatch|null|undefined>;
+  children?:InlayNode;text?:Reactive<SignalText>;label?:Reactive<SignalText>;title?:Reactive<SignalText>;
+  width?:Reactive<_SN|null|undefined>;height?:Reactive<_SN|null|undefined>;minWidth?:_N0;maxWidth?:_N0;minHeight?:_N0;maxHeight?:_N0;flexGrow?:_N0;flexShrink?:_N0;
   gap?:_N0;padding?:_N0|[_N0,_N0]|[_N0,_N0,_N0,_N0];paddingX?:_N0;paddingY?:_N0;margin?:_N0;axis?:'row'|'col'|'column'|'horizontal'|'vertical';
   justify?:_Jst;align?:_Al;alignItems?:_Al;alignSelf?:'auto'|'start'|'center'|'end'|'stretch'|'baseline';wrap?:_B;clip?:_B;clipChildren?:_B;
   position?:'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow';scrollWithParent?: boolean;selectionGroup?: boolean|string|number;
   inset?:_N0;top?:_N0;right?:_N0;bottom?:_N0;left?:_N0;zIndex?:_N0;
   heroId?:_SN;animateLayout?: boolean;animateChildren?: boolean;group?:_B|_S;gridCols?:_SN;gridRows?:_SN;colSpan?:_N0;rowSpan?:_N0;
-  bg?:_S;background?:_S;hoverBg?:_S;activeBg?:_S;pressBg?:_S;color?:_S;borderColor?:_S;borderWidth?:_N0;focusRingColor?:_S;
-  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:_N0;
+  bg?:Reactive<_S|null|undefined>;background?:Reactive<_S|null|undefined>;hoverBg?:_S;activeBg?:_S;pressBg?:_S;color?:Reactive<_S|null|undefined>;borderColor?:Reactive<_S|null|undefined>;borderWidth?:_N0;focusRingColor?:_S;
+  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:Reactive<_N0>;
   fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;
-  transition?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:_B;stopPropagation?:_B;focusable?:_B;
+  transition?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:Reactive<_B>;visible?:Reactive<_B>;show?:Reactive<_B>;hidden?:Reactive<_B>;stopPropagation?:_B;focusable?:_B;
+  bindText?:ReadSignal<SignalText>|(()=>SignalText);bindCls?:ReadSignal<_S>|(()=>_S);bindStyle?:ReadSignal<DynamicStylePatch|null|undefined>|(()=>DynamicStylePatch|null|undefined);
+  bindOpacity?:ReadSignal<_N0>|(()=>_N0);bindColor?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);bindBg?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);bindBorderColor?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);
+  bindDisabled?:ReadSignal<_B>|(()=>_B);bindChecked?:ReadSignal<_B>|(()=>_B);bindOpen?:ReadSignal<_B>|(()=>_B);bindVisible?:ReadSignal<_B>|(()=>_B);bindHidden?:ReadSignal<_B>|(()=>_B);
+  bindWidth?:ReadSignal<_SN|null|undefined>|(()=>_SN|null|undefined);bindHeight?:ReadSignal<_SN|null|undefined>|(()=>_SN|null|undefined);
   draggable?:_B;dragKind?:_S;dragLabel?:_S;dragData?:unknown;dropAccept?:_S;globalKeys?:_B;consumeKeys?:_B;
   onClick?:ActionName|((s:unknown)=>void);onDoubleClick?:Ev<null>;onRightClick?:Ev<null>;onContextMenu?:Ev<null>;onLongPress?:Ev<null>;onHover?:Ev<_B>;onFocus?:Ev<_B>;
   onDrop?:Ev<{kindHash:_N0;label:_S;data:_S}>;onFileDrop?:Ev<{files:_S[];texts:_S[]}>;onDragHover?:Ev<_B>;
@@ -24,11 +36,11 @@ export interface CommonProps {
   dir?:'ltr'|'rtl'|'auto';ariaLabel?: string;'aria-label'?:_S;ariaDescribedBy?:_S;'aria-describedby'?:_S;ariaDescription?:_S;'aria-description'?:_S;role?:_S;
 }
 export interface ButtonProps extends CommonProps { variant?:'default'|'primary'|'ghost'|'danger';type?:'button'|'submit';icon?:IconName;iconId?:_N0; }
-export interface ToggleProps extends CommonProps { checked?:_B;defaultChecked?:_B;name?:_S;required?:_B;size?:'sm'|'md'|'lg';onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }
-export interface CheckboxProps extends CommonProps { checked?:_B;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
-export interface ProgressProps extends CommonProps { value?:_N0;min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
-export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
-export interface TextProps extends CommonProps { bindText?:ReadSignal<SignalText>|(()=>SignalText); }
+export interface ToggleProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;name?:_S;required?:_B;size?:'sm'|'md'|'lg';onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }
+export interface CheckboxProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
+export interface ProgressProps extends CommonProps { value?:Reactive<_N0>;progress?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);bindProgress?:ReadSignal<_N0>|(()=>_N0);min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
+export interface SliderProps extends CommonProps { value?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
+export interface TextProps extends CommonProps {}
 export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
 export interface VideoProps extends CommonProps { src:_S;playing?:boolean;muted?:boolean;volume?:number;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>; }
 export interface ImageProps extends CommonProps { paused?:boolean;src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }
@@ -74,7 +86,7 @@ export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'pa
 export interface InputProps extends CommonProps {
   bindValue?:ReadSignal<string>|(()=>string);
   type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;
-  name?:_S;value?:_S;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;
+  name?:_S;value?:Reactive<_S>;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;
   leadingIcon?:IconName|_N0;trailingIcon?:IconName|_N0;required?:_B;minLength?:_N0;maxLength?:_N0;error?:_S;
   password?:_B;multiline?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;
   highlights?:{offset:_N0;length:_N0;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0;atomic?:_B}[];ghostText?:_S;ghostColor?:_S;acceptGhostOnTab?:_B;
@@ -257,11 +269,16 @@ declare global {
   function t(k:_S,p?:Record<_S,_S|_N0|_B>):_S;function formatNumber(v:_N0,o?:NumberFormatOptions):_S;function formatDate(d:_N0|Date,o?:DateFormatOptions):_S;function setUiStrings(s:UiStringsDesc|null):void;
   function useState<T>(i:T|(()=>T)):[T,(n:T|((p:T)=>T))=>void];
   type SignalText=string|number|null|undefined;
-  interface ReadSignal<T> {get():T} interface Signal<T> extends ReadSignal<T> {set(value:T):void;map<U>(project:(value:T)=>U):ReadSignal<U>}
+  interface ReadSignal<T> {get():T;peek?():T} interface Signal<T> extends ReadSignal<T> {peek():T;set(value:T):void;map<U>(project:(value:T)=>U):ReadSignal<U>}
   function createSignal<T>(initial:T):Signal<T>;function useSignal<T>(initial:T):Signal<T>;
   function createMemo<T>(read:()=>T):ReadSignal<T>;function createEffect(fn:()=>void|(()=>void)):()=>void;
   function useSignalEffect(fn:()=>void|(()=>void),deps?:readonly unknown[]):void;
-  /** Return this token from a synchronous event that only updates signals. */
+  function untrack<T>(fn:()=>T):T;
+  interface ShowProps<T=unknown> {when:Reactive<T>;keepMounted?:_B;cls?:_S;fallback?:InlayNode;children?:InlayNode|((value:NonNullable<T>)=>InlayNode)}
+  interface ForProps<T=unknown> {each:Reactive<readonly T[]|null|undefined>;fallback?:InlayNode;children:(item:T,index:_N0)=>InlayNode}
+  function Show<T>(props:ShowProps<T>):InlayNode;
+  function For<T>(props:ForProps<T>):InlayNode;
+  /** Return this token from a synchronous event that only updates signals (optional when global state is untouched). */
   function batchSignals(fn:()=>void):symbol;
   function useReducer<S,A>(r:(s:S,a:A)=>S,i:S):[S,(a:A)=>void];function useReducer<S,I,A>(r:(s:S,a:A)=>S,a:I,i:(x:I)=>S):[S,(a:A)=>void];
   function createContext<T>(v:T):Context<T>;function useContext<T>(c:Context<T>):T;function provideContext<T>(c:Context<T>,v:T):void;

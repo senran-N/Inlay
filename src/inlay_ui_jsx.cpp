@@ -1,4 +1,5 @@
 #include "inlay_ui_internal.h"
+#include "inlay_ui_builtins.h"
 #include <cstdio>
 #include <cstring>
 
@@ -8,6 +9,8 @@ constexpr size_t kMaxJsxOutBytes = 8u * 1024u * 1024u;
 constexpr uint32_t kMaxJsxDepth = 128u;
 constexpr uint32_t kMaxParenStack = 128u;
 constexpr uint32_t kMaxTmplStack = 64u;
+constexpr uint32_t kMaxHoistedProps = 256u;
+constexpr size_t kMaxHoistedPropBytes = 1024u;
 
 inline bool is_ascii_alpha(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -42,6 +45,235 @@ inline bool is_jsx_ident_start(char c) noexcept {
 
 inline bool is_jsx_name_part(char c) noexcept {
     return is_jsx_ident_start(c) || is_ascii_digit(c) || c == '-';
+}
+
+bool is_signal_builtin_tag(const char* tag, size_t len, bool has_dot) noexcept {
+    if (has_dot || !tag || len == 0u) return false;
+    if (tag[0] >= 'a' && tag[0] <= 'z') return true;
+    static constexpr const char* kBuiltinJsxNames[] = {
+        "Show", "For",
+#define INLAY_SIG_TAG(J, W, K, D, F) #J,
+#define INLAY_SIG_CHOICE(J, W, K, S) #J,
+#define INLAY_SIG_RAW(W, T)
+#define INLAY_SIG_EXTRA(A, T) #A,
+        INLAY_BUILTIN_TAGS(INLAY_SIG_TAG, INLAY_SIG_CHOICE, INLAY_SIG_RAW, INLAY_SIG_EXTRA)
+#undef INLAY_SIG_TAG
+#undef INLAY_SIG_CHOICE
+#undef INLAY_SIG_RAW
+#undef INLAY_SIG_EXTRA
+    };
+    for (const char* b : kBuiltinJsxNames) {
+        if (std::strlen(b) == len && std::memcmp(b, tag, len) == 0) return true;
+    }
+    return false;
+}
+
+bool is_signal_text_child_tag(const char* tag, size_t len, bool has_dot) noexcept {
+    if (has_dot || !tag || len == 0u) return false;
+    static constexpr const char* kTextTags[] = {
+        "Text", "text", "Badge", "badge", "Button", "button",
+        "Kbd", "kbd", "Span", "span", "Link", "link",
+        "Tooltip", "tooltip", "Tab", "tab", "Option", "option",
+        "MenuItem", "menu-item"
+    };
+    for (const char* t : kTextTags) {
+        if (std::strlen(t) == len && std::memcmp(t, tag, len) == 0) return true;
+    }
+    return false;
+}
+
+bool is_signal_reactive_attr(const char* name, size_t len) noexcept {
+    static constexpr const char* kAttrs[] = {
+        "cls", "className", "text", "label", "value", "color", "bg", "background",
+        "borderColor", "opacity", "width", "height", "disabled", "checked", "open",
+        "visible", "show", "hidden", "progress", "style", "when", "each"
+    };
+    for (const char* a : kAttrs) {
+        if (std::strlen(a) == len && std::memcmp(a, name, len) == 0) return true;
+    }
+    return false;
+}
+
+bool has_use_signals_directive(const char* src, size_t len) noexcept {
+    size_t i = 0u;
+    if (len >= 3u && static_cast<uint8_t>(src[0]) == 0xEFu &&
+        static_cast<uint8_t>(src[1]) == 0xBBu && static_cast<uint8_t>(src[2]) == 0xBFu) {
+        i = 3u;
+    }
+    for (uint32_t stmt = 0u; stmt < 8u && i < len; ++stmt) {
+        while (i < len) {
+            const char c = src[i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';') { ++i; continue; }
+            if (c == '/' && i + 1u < len && src[i + 1u] == '/') {
+                i += 2u;
+                while (i < len && src[i] != '\n') ++i;
+                continue;
+            }
+            if (c == '/' && i + 1u < len && src[i + 1u] == '*') {
+                i += 2u;
+                while (i + 1u < len && !(src[i] == '*' && src[i + 1u] == '/')) ++i;
+                if (i + 1u < len) i += 2u;
+                continue;
+            }
+            break;
+        }
+        if (i >= len || (src[i] != '"' && src[i] != '\'')) return false;
+        const char q = src[i++];
+        const size_t start = i;
+        while (i < len && src[i] != q && src[i] != '\n' && src[i] != '\\') ++i;
+        if (i >= len || src[i] != q) return false;
+        const size_t dlen = i - start;
+        ++i;
+        if (dlen == 11u && std::memcmp(src + start, "use signals", 11u) == 0) return true;
+    }
+    return false;
+}
+
+bool expr_is_const_primitive(const char* s, size_t len) noexcept {
+    size_t a = 0u, b = len;
+    auto ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (a < b && ws(s[a])) ++a;
+    while (b > a && ws(s[b - 1u])) --b;
+    if (a >= b) return false;
+    const size_t n = b - a;
+    const char* p = s + a;
+    if ((n == 4u && std::memcmp(p, "true", 4u) == 0) ||
+        (n == 5u && std::memcmp(p, "false", 5u) == 0) ||
+        (n == 4u && std::memcmp(p, "null", 4u) == 0)) {
+        return true;
+    }
+    if (p[0] == '"' || p[0] == '\'') {
+        const char q = p[0];
+        size_t i = 1u;
+        while (i < n) {
+            if (p[i] == '\\') { i += 2u; continue; }
+            if (p[i] == q) return i + 1u == n;
+            ++i;
+        }
+        return false;
+    }
+    size_t i = 0u;
+    if (p[i] == '-' || p[i] == '+') ++i;
+    if (i >= n || (!is_ascii_digit(p[i]) && p[i] != '.')) return false;
+    bool seen_digit = false;
+    bool seen_dot = false;
+    while (i < n) {
+        if (is_ascii_digit(p[i])) { seen_digit = true; ++i; continue; }
+        if (p[i] == '.' && !seen_dot) { seen_dot = true; ++i; continue; }
+        if ((p[i] == 'e' || p[i] == 'E') && seen_digit) {
+            ++i;
+            if (i < n && (p[i] == '+' || p[i] == '-')) ++i;
+            bool exp_digit = false;
+            while (i < n && is_ascii_digit(p[i])) { exp_digit = true; ++i; }
+            return exp_digit && i == n;
+        }
+        return false;
+    }
+    return seen_digit;
+}
+
+bool expr_is_signal_getter_candidate(const char* s, size_t len, bool reject_jsx) noexcept {
+    auto ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t i = 0u;
+    while (i < len && ws(s[i])) ++i;
+    if (i >= len) return false;
+    // Skip if expression is already a function or arrow function literal.
+    if (len - i >= 8u && std::memcmp(s + i, "function", 8u) == 0 &&
+        (i + 8u == len || !is_ident_part(s[i + 8u]))) {
+        return false;
+    }
+    if (len - i >= 5u && std::memcmp(s + i, "async", 5u) == 0 &&
+        (i + 5u == len || !is_ident_part(s[i + 5u]))) {
+        return false;
+    }
+    if (is_ident_start(s[i])) {
+        size_t j = i + 1u;
+        while (j < len && is_ident_part(s[j])) ++j;
+        while (j < len && ws(s[j])) ++j;
+        if (j + 1u < len && s[j] == '=' && s[j + 1u] == '>') return false;
+    } else if (s[i] == '(') {
+        int depth = 0;
+        size_t j = i;
+        while (j < len) {
+            const char c = s[j];
+            if (c == '\'' || c == '"' || c == '`') {
+                const char q = c;
+                ++j;
+                while (j < len && s[j] != q) { if (s[j] == '\\') ++j; ++j; }
+                if (j < len) ++j;
+                continue;
+            }
+            if (c == '(') ++depth;
+            else if (c == ')') {
+                --depth;
+                if (depth == 0) { ++j; break; }
+            }
+            ++j;
+        }
+        while (j < len && ws(s[j])) ++j;
+        if (j + 1u < len && s[j] == '=' && s[j + 1u] == '>') return false;
+    }
+
+    bool found_get = false;
+    while (i < len) {
+        const char c = s[i];
+        if (c == '\'' || c == '"') {
+            const char q = c;
+            ++i;
+            while (i < len && s[i] != q) { if (s[i] == '\\') ++i; ++i; }
+            if (i < len) ++i;
+            continue;
+        }
+        if (c == '/' && i + 1u < len && s[i + 1u] == '/') {
+            i += 2u;
+            while (i < len && s[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1u < len && s[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < len && !(s[i] == '*' && s[i + 1u] == '/')) ++i;
+            if (i + 1u < len) i += 2u;
+            continue;
+        }
+        if (reject_jsx && c == '_' && i + 6u <= len &&
+            (std::memcmp(s + i, "__jsx(", 6u) == 0 ||
+             (i + 7u <= len && std::memcmp(s + i, "__jsxk(", 7u) == 0))) {
+            return false;
+        }
+        if (c == '.') {
+            size_t j = i + 1u;
+            while (j < len && ws(s[j])) ++j;
+            if (j + 3u <= len && std::memcmp(s + j, "get", 3u) == 0 &&
+                (j + 3u == len || !is_ident_part(s[j + 3u]))) {
+                j += 3u;
+                while (j < len && ws(s[j])) ++j;
+                if (j < len && s[j] == '(') {
+                    ++j;
+                    while (j < len && ws(s[j])) ++j;
+                    if (j < len && s[j] == ')') {
+                        found_get = true;
+                        i = j + 1u;
+                        continue;
+                    }
+                }
+            }
+        }
+        ++i;
+    }
+    return found_get;
+}
+
+uint32_t fnv1a_bytes(const char* data, size_t len) noexcept {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint8_t>(data[i]);
+        h *= 16777619u;
+    }
+    return h;
 }
 
 inline bool is_jsx_attr_part(char c) noexcept {
@@ -540,6 +772,12 @@ void emit_jsx_text_escaped(JsxOut& out, const char* s, size_t n) noexcept {
 // Single-Pass Line-Preserving JS/JSX Transpiler
 // ============================================================================
 
+struct HoistedPropEntry {
+    uint32_t hash;
+    size_t offset;
+    size_t length;
+};
+
 struct JsxTranspiler {
     const char* src;
     size_t len;
@@ -552,6 +790,79 @@ struct JsxTranspiler {
     char* err_buf;
     size_t err_cap;
     bool failed;
+    bool use_signals_mode;
+    HoistedPropEntry* hoisted_entries;
+    uint32_t hoisted_count;
+    char* hoisted_buf;
+    size_t hoisted_len;
+    size_t hoisted_cap;
+
+    void free_hoisted() noexcept {
+        SDL_free(hoisted_entries);
+        SDL_free(hoisted_buf);
+        hoisted_entries = nullptr;
+        hoisted_buf = nullptr;
+        hoisted_count = 0u;
+        hoisted_len = 0u;
+        hoisted_cap = 0u;
+    }
+
+    int32_t intern_hoisted_props(const char* raw, size_t raw_len, uint32_t* out_newlines) noexcept {
+        *out_newlines = 0u;
+        if (raw_len == 0u || raw_len > kMaxHoistedPropBytes) return -1;
+        char norm[kMaxHoistedPropBytes];
+        size_t nlen = 0u;
+        for (size_t i = 0u; i < raw_len; ++i) {
+            if (raw[i] == '\n') {
+                ++(*out_newlines);
+            } else if (raw[i] != '\r') {
+                norm[nlen++] = raw[i];
+            }
+        }
+        if (nlen == 0u) return -1;
+        const uint32_t h = fnv1a_bytes(norm, nlen);
+        for (uint32_t i = 0u; i < hoisted_count; ++i) {
+            if (hoisted_entries[i].hash == h && hoisted_entries[i].length == nlen &&
+                std::memcmp(hoisted_buf + hoisted_entries[i].offset, norm, nlen) == 0) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        if (hoisted_count >= kMaxHoistedProps) return -1;
+        if (!hoisted_entries) {
+            hoisted_entries = static_cast<HoistedPropEntry*>(
+                SDL_malloc(sizeof(HoistedPropEntry) * kMaxHoistedProps));
+            if (!hoisted_entries) return -1;
+        }
+        if (hoisted_len + nlen > hoisted_cap) {
+            size_t nc = hoisted_cap ? (hoisted_cap * 2u) : 1024u;
+            while (nc < hoisted_len + nlen) nc *= 2u;
+            auto* nb = static_cast<char*>(SDL_realloc(hoisted_buf, nc));
+            if (!nb) return -1;
+            hoisted_buf = nb;
+            hoisted_cap = nc;
+        }
+        const uint32_t idx = hoisted_count++;
+        hoisted_entries[idx] = {h, hoisted_len, nlen};
+        std::memcpy(hoisted_buf + hoisted_len, norm, nlen);
+        hoisted_len += nlen;
+        return static_cast<int32_t>(idx);
+    }
+
+    void emit_hoisted_defs() noexcept {
+        if (hoisted_count == 0u || failed) return;
+        out.put('\n');
+        char hdr[96];
+        for (uint32_t i = 0u; i < hoisted_count && !failed; ++i) {
+            const int n = std::snprintf(
+                hdr, sizeof(hdr),
+                "function __inlay_p%u(){return __inlay_p%u._||(__inlay_p%u._=Object.freeze(",
+                i, i, i);
+            if (n > 0) out.write(hdr, static_cast<size_t>(n));
+            out.write(hoisted_buf + hoisted_entries[i].offset, hoisted_entries[i].length);
+            out.lit("));}");
+            check_out_error();
+        }
+    }
 
     char peek(size_t ahead = 0u) const noexcept {
         return (pos + ahead < len) ? src[pos + ahead] : '\0';
@@ -851,6 +1162,9 @@ struct JsxTranspiler {
             uint32_t attr_count = 0u;
             bool only_key_attr = false;
             size_t key_val_start = 0u;
+            bool props_all_const = true;
+            const bool sig_builtin_tag = use_signals_mode &&
+                                         is_signal_builtin_tag(tag_ptr, tag_len, tag_has_dot);
 
             auto finalize_props = [&]() noexcept {
                 if (!has_spread && !in_obj) {
@@ -867,6 +1181,22 @@ struct JsxTranspiler {
                         out.splice(call_pos + 5u, "k", 1u);
                     } else {
                         out.put('}');
+                        if (props_all_const && attr_count > 0u && !out.oom && !out.overflow &&
+                            *out.io_buf && out.len > props_start) {
+                            uint32_t nl_count = 0u;
+                            const int32_t hid = intern_hoisted_props(
+                                *out.io_buf + props_start, out.len - props_start, &nl_count);
+                            if (hid >= 0) {
+                                out.len = props_start;
+                                char call_buf[32];
+                                const int cn = std::snprintf(call_buf, sizeof(call_buf),
+                                                             "__inlay_p%d()", hid);
+                                if (nl_count > 0u) out.put('(');
+                                if (cn > 0) out.write(call_buf, static_cast<size_t>(cn));
+                                for (uint32_t k = 0u; k < nl_count; ++k) out.put('\n');
+                                if (nl_count > 0u) out.put(')');
+                            }
+                        }
                     }
                 } else {
                     if (in_obj) out.put('}');
@@ -902,6 +1232,7 @@ struct JsxTranspiler {
                     break;
                 }
                 if (peek() == '{') {
+                    props_all_const = false;
                     const uint32_t sl = line;
                     const uint32_t sc = col();
                     advance(); // '{'
@@ -991,12 +1322,31 @@ struct JsxTranspiler {
                                 fail_msg(el, ec, "Empty JSX attribute expression");
                                 break;
                             }
+                            const size_t expr_open = out.len;
                             out.put('(');
                             check_out_error();
+                            const size_t expr_body_start = out.len;
                             parse_js_block(true, el, ec);
+                            const size_t expr_body_end = out.len;
                             out.put(')');
                             check_out_error();
+                            if (!failed && !out.oom && !out.overflow && *out.io_buf) {
+                                const char* eptr = *out.io_buf + expr_body_start;
+                                const size_t elen = expr_body_end - expr_body_start;
+                                if (!expr_is_const_primitive(eptr, elen)) {
+                                    props_all_const = false;
+                                }
+                                if (sig_builtin_tag &&
+                                    is_signal_reactive_attr(src + astart, alen) &&
+                                    expr_is_signal_getter_candidate(eptr, elen, false)) {
+                                    out.splice(expr_open, "()=>", 4u);
+                                    check_out_error();
+                                }
+                            } else {
+                                props_all_const = false;
+                            }
                         } else if (peek() == '<') {
+                            props_all_const = false;
                             parse_jsx_element();
                         } else {
                             fail_msg(line, col(), "Expected attribute value after '='");
@@ -1018,6 +1368,8 @@ struct JsxTranspiler {
         }
 
         // Children loop for open element / fragment
+        const bool sig_text_child_tag = use_signals_mode && !is_frag &&
+                                        is_signal_text_child_tag(tag_ptr, tag_len, tag_has_dot);
         while (!failed) {
             if (pos >= len) {
                 fail_tag_msg(open_line, open_col, "Unclosed", tag_ptr, tag_len);
@@ -1081,11 +1433,23 @@ struct JsxTranspiler {
                     advance();
                     continue;
                 }
-                out.lit(",(");
+                out.put(',');
+                const size_t c_open = out.len;
+                out.put('(');
                 check_out_error();
+                const size_t c_body_start = out.len;
                 parse_js_block(true, el, ec);
+                const size_t c_body_end = out.len;
                 out.put(')');
                 check_out_error();
+                if (sig_text_child_tag && !failed && !out.oom && !out.overflow && *out.io_buf) {
+                    const char* cptr = *out.io_buf + c_body_start;
+                    const size_t clen = c_body_end - c_body_start;
+                    if (expr_is_signal_getter_candidate(cptr, clen, true)) {
+                        out.splice(c_open, "()=>", 4u);
+                        check_out_error();
+                    }
+                }
                 continue;
             }
             emit_jsx_text();
@@ -3301,8 +3665,13 @@ bool inlay_jsx_transpile(const char* src, size_t src_len,
     tp.out.initial_cap = eff_len + (eff_len / 2u) + 256u;
     tp.err_buf = err_buf;
     tp.err_cap = err_cap;
+    tp.use_signals_mode = has_use_signals_directive(eff_src, eff_len);
 
     tp.parse_js_block(false);
+    if (!tp.failed) {
+        tp.emit_hoisted_defs();
+    }
+    tp.free_hoisted();
     SDL_free(ts_tmp);
     if (tp.failed) {
         *out_len = 0u;

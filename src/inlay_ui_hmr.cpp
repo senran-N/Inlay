@@ -1056,6 +1056,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     stg->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
     stg->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
     stg->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
+    stg->atom_sig_tag = JS_NewAtom(s->js, "__inlay_sig");
     stg->atoms.tag = JS_NewAtom(s->js, "tag");
     stg->atoms.props = JS_NewAtom(s->js, "props");
     stg->atoms.children = JS_NewAtom(s->js, "children");
@@ -2155,6 +2156,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     live_ext->atom_memo_key = staged->atom_memo_key; staged->atom_memo_key = JS_ATOM_NULL;
     live_ext->atom_memo_rev = staged->atom_memo_rev; staged->atom_memo_rev = JS_ATOM_NULL;
     live_ext->atom_eb_key = staged->atom_eb_key;     staged->atom_eb_key = JS_ATOM_NULL;
+    live_ext->atom_sig_tag = staged->atom_sig_tag;   staged->atom_sig_tag = JS_ATOM_NULL;
+    live_ext->static_props_cache = staged->static_props_cache; staged->static_props_cache = nullptr;
     live_ext->atoms = staged->atoms;                 staged->atoms = {};
     live_ext->has_hot_js_vals = staged->has_hot_js_vals; staged->has_hot_js_vals = false;
     live_ext->globals_installed = staged->globals_installed;
@@ -3034,6 +3037,7 @@ void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t mem
         if (inlay_ui_is_ext_widget(nd.kind) || nd.kind == INLAY_UI_FORM) return;
         if (st.boundary_slot != 0u) return;
         if ((st.flags2 & kNf2Container) != 0u) return;
+        if ((st.flags3 & (Nf3BoundText | Nf3HasSignalBind)) != 0u) return;
         if (st.ext_idx != INLAY_UI_NONE || st.handler != INLAY_UI_NONE) return;
         if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
             const auto& c = s->tree.cold_visuals[st.cold_idx];

@@ -11138,6 +11138,402 @@ static bool test_signal_lifetime_and_capacity(EtchContext* ctx, InlaySurfaceDesc
     return ok;
 }
 
+static bool test_compile_time_fine_grained_signals(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    bool ok = true;
+
+    // 1. TSX `"use signals";` full fine-grained reactive dashboard + auto-local updates + GPU pixel verification.
+    {
+        InlaySurface* s = inlay_surface_create(ctx, &desc);
+        ok &= check(s != nullptr, "phase2a: create surface");
+        if (!s) return false;
+
+        const char* source = R"TSX(
+            "use signals";
+            const count = createSignal(1);
+            const active = createSignal(false);
+            const alpha = createSignal(0.95);
+            const widthPx = createSignal(180);
+            const accentHex = createSignal('#10b981');
+            const shadowMode = createSignal(0);
+            const rows = [
+                { id: 'r0', label: createSignal('Alpha'), load: createSignal(25) },
+                { id: 'r1', label: createSignal('Beta'),  load: createSignal(60) },
+                { id: 'r2', label: createSignal('Gamma'), load: createSignal(85) }
+            ];
+            const doubled = createMemo(() => count.get() * 2);
+            let renders = 0;
+            let rowRenders = 0;
+
+            function RowItem(p) {
+                ++rowRenders;
+                const item = p.item;
+                return (
+                    <Row cls="items-center gap-3 p-2 rounded-md bg-surface">
+                        <Text cls="text-sm font-medium">{item.label.get()}</Text>
+                        <Progress width={120} value={item.load.get()} max={100} />
+                        <Badge text={`${item.load.get()}%`} />
+                    </Row>
+                );
+            }
+
+            function render(state) {
+                ++renders;
+                const snap = untrack(() => count.get());
+                return (
+                    <Col cls="p-4 gap-3 bg-canvas">
+                        <Text id="hdr" cls="text-lg font-bold">
+                            Count: {count.get()} / Double: {doubled.get()} (snap={snap}, r={renders})
+                        </Text>
+                        <Box
+                            id="swatch"
+                            cls={shadowMode.get() === 3
+                                ? "p-3 rounded-lg bg-[#dc2626]"
+                                : (shadowMode.get() === 2
+                                    ? "p-3 md:p-4 grid-cols-2 rounded-lg bg-[#7c3aed]"
+                                    : (shadowMode.get() === 1
+                                        ? "p-3 rounded-lg shadow-lg bg-surface"
+                                        : (active.get() ? "p-3 rounded-lg bg-accent" : "p-3 rounded-lg bg-surface")))}
+                            bg={shadowMode.get() >= 2 ? null : accentHex.get()}
+                            opacity={alpha.get()}
+                            width={widthPx.get()}
+                            height={44}
+                        >
+                            <Text id="swatch_lbl" cls="text-sm font-semibold">
+                                Mode: {active.get() ? "ACTIVE" : "STANDBY"}
+                            </Text>
+                        </Box>
+                        <Row cls="items-center gap-3">
+                            <Progress id="prog" width={200} value={count.get() * 10} max={100} />
+                            <Toggle id="tog" checked={active.get()} label="Live" />
+                            <Checkbox id="chk" checked={active.get()} label="Armed" />
+                            <Button id="btn" text="Trigger" disabled={count.get() >= 5} />
+                        </Row>
+                        <Show when={count.get() > 0} keepMounted fallback={<Text id="km_fb">KM-OFF</Text>}>
+                            <Badge id="km_on" text={`KM-${count.get()}`} />
+                        </Show>
+                        <Show when={count.get() > 0} fallback={<Text id="st_fb">ST-ZERO</Text>}>
+                            <Badge id="st_on" text="ST-POSITIVE" />
+                        </Show>
+                        <Col cls="gap-2">
+                            <For each={rows}>
+                                {(item) => <RowItem key={item.id} item={item} />}
+                            </For>
+                        </Col>
+                    </Col>
+                );
+            }
+
+            function onEvent(name, payload, st) {
+                // Deliberately NO batchSignals(...) wrapper: auto-local detection must keep renders === 1!
+                if (name === 'tick') {
+                    count.set(payload);
+                    active.set((payload & 1) === 0);
+                    alpha.set(0.4 + payload * 0.1);
+                    widthPx.set(160 + payload * 15);
+                    accentHex.set((payload & 1) === 0 ? '#2563eb' : '#10b981');
+                    return;
+                }
+                if (name === 'row1') {
+                    rows[1].label.set('Beta-Live');
+                    rows[1].load.set(92);
+                    return;
+                }
+                if (name === 'zero') {
+                    count.set(0);
+                    return;
+                }
+                if (name === 'shadow') {
+                    shadowMode.set(1);
+                    return;
+                }
+                if (name === 'gradient') {
+                    shadowMode.set(2);
+                    return;
+                }
+                if (name === 'recolor') {
+                    shadowMode.set(3);
+                    return;
+                }
+                if (name === 'mixed') {
+                    count.set(3);
+                    st.legacyBump = (st.legacyBump || 0) + 1;
+                    return;
+                }
+                if (name === 'assert') {
+                    return batchSignals(() => {
+                        if (renders !== payload.renders)
+                            throw Error('renders=' + renders + ' want=' + payload.renders);
+                        if (rowRenders !== payload.rowRenders)
+                            throw Error('rowRenders=' + rowRenders + ' want=' + payload.rowRenders);
+                    });
+                }
+            }
+        )TSX";
+
+        ok &= check(inlay_surface_set_script(s, {source, uint32_t(std::strlen(source)), false}),
+                    "phase2a: compile and mount use-signals TSX app");
+
+        auto send = [&](const char* name, const char* json) {
+            return inlay_surface_dispatch(
+                s, {name, uint32_t(std::strlen(name)), false},
+                {json, uint32_t(std::strlen(json)), false});
+        };
+        auto has_text = [&](InlayUiKind kind, const char* expected) {
+            uint32_t n = 0u;
+            const InlayUiNode* nodes = inlay_surface_nodes(s, &n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (nodes[i].kind == kind && nodes[i].text.length == std::strlen(expected) &&
+                    std::memcmp(nodes[i].text.chars, expected, nodes[i].text.length) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto render_hash = [&](const char* png_name, int settle_frames = 1) {
+            auto view = inlay_surface_view_desc_default();
+            view.id = etch_id("phase2a-view");
+            view.width_px = 560.f;
+            view.height_px = 420.f;
+            auto frame = etch_frame_desc_default();
+            frame.viewport_w = 560u;
+            frame.viewport_h = 420u;
+            frame.dt_seconds = 0.016f;
+            for (int f = 0; f < settle_frames; ++f) {
+                etch_begin_frame(ctx, &frame);
+                inlay_surface_view(s, &view);
+                etch_end_frame(ctx);
+            }
+            uint64_t hash = 14695981039346656037ull;
+            auto pixels = etch_read_pixels_desc_default();
+            pixels.frame_width = 560u;
+            pixels.frame_height = 420u;
+            pixels.clear_color = etch_theme_dark().bg_canvas;
+            pixels.user_data = &hash;
+            pixels.receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) {
+                auto& hsh = *static_cast<uint64_t*>(ud);
+                for (uint32_t y = 0u; y < h; ++y) {
+                    const uint8_t* row = rgba + size_t(y) * pitch;
+                    for (uint32_t x = 0u; x < w * 4u; ++x) {
+                        hsh = (hsh ^ row[x]) * 1099511628211ull;
+                    }
+                }
+                return true;
+            };
+            ok &= check(etch_render_headless_pixels(ctx, &pixels), "phase2a: headless readback");
+            if (png_name) {
+                if (const char* dir = SDL_getenv("INLAY_SIGNALS_PNG_DIR")) {
+                    char pbuf[1024];
+                    std::snprintf(pbuf, sizeof(pbuf), "%s/%s", dir, png_name);
+                    etch_render_headless_png(ctx, 560u, 420u, pbuf, etch_theme_dark().bg_canvas);
+                }
+            }
+            return hash;
+        };
+
+        ok &= check(has_text(INLAY_UI_TEXT, "Count: 1 / Double: 2 (snap=1, r=1)") &&
+                    has_text(INLAY_UI_TEXT, "Mode: STANDBY") &&
+                    has_text(INLAY_UI_BADGE, "KM-1") &&
+                    has_text(INLAY_UI_BADGE, "ST-POSITIVE") &&
+                    has_text(INLAY_UI_TEXT, "Beta") &&
+                    has_text(INLAY_UI_BADGE, "60%"),
+                    "phase2a: initial use-signals mount evaluates interpolated text, Show, and For");
+
+        const uint64_t hash_initial = render_hash("phase2a_initial.png");
+
+        // Rapid auto-local updates WITHOUT batchSignals(...): count 2, 3, 4 stay strictly positive ->
+        // non-keepMounted <Show when={count.get() > 0}> boolean gate stays true -> renders MUST STAY 1!
+        ok &= check(send("tick", "2") && send("tick", "3") && send("tick", "4"),
+                    "phase2a: auto-local signal ticks succeed");
+        ok &= check(has_text(INLAY_UI_TEXT, "Count: 4 / Double: 8 (snap=1, r=1)") &&
+                    has_text(INLAY_UI_TEXT, "Mode: ACTIVE") &&
+                    has_text(INLAY_UI_BADGE, "KM-4"),
+                    "phase2a: fine-grained updates patch interpolated text/cls/bg/opacity/width/toggle/progress with 0 root renders");
+        ok &= check(send("assert", "{\"renders\":1,\"rowRenders\":3}"),
+                    "phase2a: renders===1 and rowRenders===3 after positive-range signal ticks (Show gate & untrack hold)");
+
+        const uint64_t hash_after_tick4 = render_hash("phase2a_tick4.png", 30);
+        ok &= check(hash_after_tick4 != hash_initial,
+                    "phase2a: GPU framebuffer pixels reflect fine-grained bg/opacity/width/progress/text updates (not frozen by SubtreeCache)");
+
+        // Row-level signal update inside <For>: 0 parent renders, 0 sibling row renders!
+        ok &= check(send("row1", "null") &&
+                    has_text(INLAY_UI_TEXT, "Beta-Live") &&
+                    has_text(INLAY_UI_BADGE, "92%") &&
+                    send("assert", "{\"renders\":1,\"rowRenders\":3}"),
+                    "phase2a: For row-level signal updates patch row without parent or sibling re-render");
+
+        // Crossing boolean threshold 4 -> 0 triggers structural Show rebuild (renders: 1 -> 2).
+        ok &= check(send("zero", "null") &&
+                    has_text(INLAY_UI_TEXT, "ST-ZERO") &&
+                    send("assert", "{\"renders\":2,\"rowRenders\":6}"),
+                    "phase2a: Show boolean gate triggers structural rebuild only when boolean condition flips");
+
+        // Dynamic cls introducing preset shadow-lg applies IN-PLACE with 0 rebuilds (renders stays 2)!
+        const uint64_t hash_before_shadow = render_hash(nullptr);
+        ok &= check(send("shadow", "null") &&
+                    send("assert", "{\"renders\":2,\"rowRenders\":6}"),
+                    "phase2a: dynamic cls preset shadow-lg patches in-place without rebuild");
+        const uint64_t hash_after_shadow = render_hash("phase2a_shadow.png");
+        ok &= check(hash_after_shadow != hash_before_shadow,
+                    "phase2a: in-place shadow-lg patch changes rendered GPU pixels");
+
+        // Dynamic cls introducing responsive/pooled grid-tracks cleanly falls back to structural rebuild (renders: 2 -> 3),
+        // AND bg={null} preserves cls bg-[#7c3aed] (100% parity with static Inlay parse_color_prop)!
+        ok &= check(send("gradient", "null") &&
+                    send("assert", "{\"renders\":3,\"rowRenders\":9}"),
+                    "phase2a: dynamic cls introducing responsive/grid-tracks cleanly falls back to structural rebuild");
+        const uint64_t hash_after_grad = render_hash("phase2a_gradient.png");
+        ok &= check(hash_after_grad != hash_after_shadow,
+                    "phase2a: dynamic cls structural fallback updates rendered GPU pixels");
+        {
+            const EtchRect area = {0.f, 0.f, 560.f, 420.f};
+            // swatch has opacity=0.8 (alpha=0.4 + 4*0.1), so alpha byte is round(0.8 * 255) = 204.
+            const uint32_t violet_rgba = etch_color_pack_rgba8(etch_rgb_hex(0x7C3AEDu, 204u));
+            ok &= check(has_rect_prim(ctx, area, violet_rgba, 0u, false),
+                        "phase2a: bg={null} preserves cls bg-[#7c3aed] (never clobbered to transparent)");
+        }
+
+        // Subsequent in-place cls color change while bg={null} applies with 0 rebuilds (live_active_mask)!
+        ok &= check(send("recolor", "null") &&
+                    send("assert", "{\"renders\":3,\"rowRenders\":9}"),
+                    "phase2a: dynamic cls color change while bg={null} patches in-place without rebuild");
+        const uint64_t hash_after_recolor = render_hash("phase2a_recolor.png");
+        ok &= check(hash_after_recolor != hash_after_grad,
+                    "phase2a: in-place cls recolor while bg={null} changes rendered GPU pixels");
+        {
+            const EtchRect area = {0.f, 0.f, 560.f, 420.f};
+            const uint32_t crimson_rgba = etch_color_pack_rgba8(etch_rgb_hex(0xDC2626u, 204u));
+            ok &= check(has_rect_prim(ctx, area, crimson_rgba, 0u, false),
+                        "phase2a: live_active_mask lets dynamic cls bg-[#dc2626] take effect while bg={null}");
+        }
+
+        // Mixed signal + legacy global state mutation MUST rebuild (renders: 3 -> 4).
+        ok &= check(send("mixed", "null") &&
+                    has_text(INLAY_UI_TEXT, "Count: 3 / Double: 6 (snap=3, r=4)") &&
+                    send("assert", "{\"renders\":4,\"rowRenders\":12}"),
+                    "phase2a: mixed signal + legacy state mutation forces full rebuild");
+
+        if (!ok) {
+            const EtchStr err = inlay_surface_error(s);
+            std::fprintf(stderr, "phase2a error: %.*s\n", int(err.length), err.chars ? err.chars : "");
+        }
+        inlay_surface_destroy(s);
+    }
+
+    // 2. Static props cache soundness: user-owned mutable plain JS props object MUST NOT stale-cache.
+    {
+        InlaySurface* s = inlay_surface_create(ctx, &desc);
+        ok &= check(s != nullptr, "phase2a: create mutable-props soundness surface");
+        if (!s) return false;
+        const char* src = R"JS(
+            const shared = { id: 'mut', bg: '#ff0000', width: 100, height: 40 };
+            function render(st) {
+                shared.bg = st.green ? '#00ff00' : '#ff0000';
+                return h('col', { width: 120, height: 60 }, h('box', shared));
+            }
+            function onEvent(n, p, st) { if (n === 'flip') st.green = true; }
+        )JS";
+        ok &= check(inlay_surface_set_script(s, {src, uint32_t(std::strlen(src)), false}),
+                    "phase2a: mount mutable-props soundness script");
+        auto view = inlay_surface_view_desc_default();
+        view.id = etch_id("phase2a-mut");
+        view.width_px = 120.f;
+        view.height_px = 60.f;
+        auto frame = etch_frame_desc_default();
+        frame.viewport_w = 120u;
+        frame.viewport_h = 60u;
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+        const uint32_t red_rgba = etch_color_pack_rgba8(etch_rgb_hex(0xFF0000u, 255u));
+        const uint32_t grn_rgba = etch_color_pack_rgba8(etch_rgb_hex(0x00FF00u, 255u));
+        const EtchRect area = {0.f, 0.f, 120.f, 60.f};
+        ok &= check(has_rect_prim(ctx, area, red_rgba, 0u, false),
+                    "phase2a: mutable JS props initial color is red");
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("flip"), ETCH_STR_LIT("null")),
+                    "phase2a: flip mutable JS props");
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+        ok &= check(has_rect_prim(ctx, area, grn_rgba, 0u, false),
+                    "phase2a: mutable JS props object updates immediately without stale static-props cache hit");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. Performance telemetry: 200-row fine-grained dashboard update median (us) with 0 root renders.
+    {
+        InlaySurface* s = inlay_surface_create(ctx, &desc);
+        ok &= check(s != nullptr, "phase2a: create perf surface");
+        if (!s) return false;
+        const char* perf_src = R"TSX(
+            "use signals";
+            const N = 200;
+            const rows = [];
+            for (let i = 0; i < N; ++i) {
+                rows.push({
+                    id: 'p' + i,
+                    name: 'Service-' + i,
+                    val: createSignal(i % 100),
+                    ok: createSignal((i % 2) === 0)
+                });
+            }
+            let renders = 0;
+            function render() {
+                ++renders;
+                return (
+                    <Col cls="p-3 gap-1">
+                        <For each={rows}>
+                            {(r) => (
+                                <Row key={r.id} cls="items-center gap-2 p-1 rounded-sm bg-surface">
+                                    <Text cls="text-xs font-medium">{r.name}</Text>
+                                    <Badge text={`${r.val.get()}%`} bg={r.ok.get() ? '#10b981' : '#ef4444'} />
+                                    <Progress width={80} value={r.val.get()} max={100} />
+                                </Row>
+                            )}
+                        </For>
+                    </Col>
+                );
+            }
+            function onEvent(n, p) {
+                if (n === 'pulse') {
+                    const r = rows[p % N];
+                    r.val.set((r.val.peek() + 7) % 100);
+                    r.ok.set(!r.ok.peek());
+                } else if (n === 'check' && renders !== 1) {
+                    throw Error('perf renders=' + renders);
+                }
+            }
+        )TSX";
+        ok &= check(inlay_surface_set_script(s, {perf_src, uint32_t(std::strlen(perf_src)), false}),
+                    "phase2a: mount 200-row fine-grained telemetry dashboard");
+        double samples_us[61];
+        for (int i = 0; i < 61; ++i) {
+            char payload[16];
+            std::snprintf(payload, sizeof(payload), "%d", i);
+            const uint64_t t0 = SDL_GetPerformanceCounter();
+            ok &= inlay_surface_dispatch(s, ETCH_STR_LIT("pulse"), {payload, uint32_t(std::strlen(payload)), false});
+            const uint64_t t1 = SDL_GetPerformanceCounter();
+            samples_us[i] = double(t1 - t0) * 1e6 / double(SDL_GetPerformanceFrequency());
+        }
+        for (int i = 1; i < 61; ++i) {
+            const double key = samples_us[i];
+            int j = i - 1;
+            while (j >= 0 && samples_us[j] > key) {
+                samples_us[j + 1] = samples_us[j];
+                --j;
+            }
+            samples_us[j + 1] = key;
+        }
+        ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("check"), ETCH_STR_LIT("null")),
+                    "phase2a: 200-row dashboard stayed at renders===1 across 61 fine-grained updates");
+        std::printf("Fine-grained 200-row (801-node) signal patch median: %.1f us (%.3f ms)\n",
+                    samples_us[30], samples_us[30] / 1000.0);
+        inlay_surface_destroy(s);
+    }
+
+    return ok;
+}
+
 static bool test_picker_semantics(EtchContext* ctx) {
     auto* s = inlay_surface_create(ctx, nullptr);
     if (!s) return false;
@@ -12095,6 +12491,7 @@ int main(int argc, char **argv) {
     ok &= test_scoped_hooks_cls_cache_and_dark(context, functional_desc);
     ok &= test_signal_bindings(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= test_signal_lifetime_and_capacity(context, functional_desc);
+    ok &= test_compile_time_fine_grained_signals(context, functional_desc);
     ok &= test_i2_audit_features(context, functional_desc);
     ok &= test_wave2_track_i2(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= custom_widget_surface_props(context, functional_desc);

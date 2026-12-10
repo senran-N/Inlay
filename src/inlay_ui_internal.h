@@ -270,7 +270,9 @@ enum NodeFlags3 : uint8_t {
     Nf3AnimateChildren = 1u << 0,
     Nf3StaticCacheable = 1u << 1,
     Nf3StaticCacheHost = 1u << 2,
-    Nf3BoundText       = 1u << 3
+    Nf3BoundText       = 1u << 3,
+    Nf3Hidden          = 1u << 4,
+    Nf3HasSignalBind   = 1u << 5
 };
 
 // Compact hot per-node style (128 B = 2 cache lines).
@@ -1719,13 +1721,67 @@ struct CoreNodeExtra {
     bool has_a11y_role;
 };
 
+enum SignalBindingKind : uint8_t {
+    SigBindText = 0u,
+    SigBindValue,
+    SigBindNumValue,
+    SigBindOpacity,
+    SigBindColor,
+    SigBindBg,
+    SigBindBorderColor,
+    SigBindDisabled,
+    SigBindChecked,
+    SigBindOpen,
+    SigBindVisible,
+    SigBindHidden,
+    SigBindWidth,
+    SigBindHeight,
+    SigBindCls,
+    SigBindStyle
+};
+
+enum SignalStyleLiveMask : uint16_t {
+    SigLiveNone        = 0u,
+    SigLiveOpacity     = 1u << 0,
+    SigLiveColor       = 1u << 1,
+    SigLiveBg          = 1u << 2,
+    SigLiveBorderColor = 1u << 3,
+    SigLiveDisabled    = 1u << 4,
+    SigLiveChecked     = 1u << 5,
+    SigLiveOpen        = 1u << 6,
+    SigLiveHidden      = 1u << 7,
+    SigLiveWidth       = 1u << 8,
+    SigLiveHeight      = 1u << 9,
+    SigLiveNumValue    = 1u << 10
+};
+
+enum SignalBindingFlags : uint8_t {
+    SigBindFlagNone         = 0u,
+    SigBindFlagHasBaseStyle = 1u << 0,
+    SigBindFlagActive       = 1u << 1
+};
+
+struct SignalStyleBase {
+    NodeStyle static_style;
+    ColdVisualStyle static_cold;
+    uint32_t node;
+    uint16_t live_mask;
+    uint16_t live_active_mask;
+    uint8_t default_col;
+    uint8_t has_static_cold;
+};
+
 struct SignalBinding {
     uint32_t node, offset, capacity, next;
+    uint32_t style_base_idx;
+    SignalBindingKind kind;
+    uint8_t flags;
     JSValue project;
 };
 
 #define INLAY_FOR_EACH_REBUILD_AUX_POOL(X) \
     X(SignalBinding,        bindings,           binding_count,           binding_cap) \
+    X(SignalStyleBase,      style_bases,        style_base_count,        style_base_cap) \
     X(ColdVisualStyle,      cold_visuals,        cold_visual_count,        cold_visual_cap) \
     X(ShadowSpec,           shadow_pool,         shadow_pool_count,        shadow_pool_cap) \
     X(GradientSpec,         gradient_pool,       gradient_pool_count,      gradient_pool_cap) \
@@ -2238,6 +2294,16 @@ struct RegisteredFontFamily {
     uint16_t font_id;
 };
 
+inline constexpr uint32_t kStaticPropsCacheSlots = 64u;
+struct StaticPropsCacheEntry {
+    JSValue props_ref;
+    NodeStyle style;
+    ColdVisualStyle cold;
+    uint32_t meta;
+    uint8_t has_cold;
+    uint8_t valid;
+};
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
     double last_hmr_check_ms;
@@ -2268,6 +2334,8 @@ struct SurfaceStorage {
     JSAtom atom_memo_key;
     JSAtom atom_memo_rev;
     JSAtom atom_eb_key;
+    JSAtom atom_sig_tag;
+    StaticPropsCacheEntry* static_props_cache;
     HotJsAtoms atoms;
     bool has_hot_js_vals;
     bool globals_installed;
@@ -2680,8 +2748,20 @@ bool inlay_ui_drain_jobs(InlaySurface* s);
 bool inlay_ui_rebuild(InlaySurface* s, bool eager_state);
 void inlay_ui_register_signals(InlaySurface* s, JSValueConst global);
 void inlay_ui_signal_phase(InlaySurface* s, JSValueConst global, const char* phase);
-bool inlay_ui_bind_signal(InlaySurface* s, JSValueConst props, uint32_t node);
+bool inlay_ui_is_signal_value(InlaySurface* s, JSValueConst v) noexcept;
+inline bool inlay_ui_is_reactive_value(InlaySurface* s, JSValueConst v) noexcept {
+    return JS_IsFunction(s->js, v) || inlay_ui_is_signal_value(s, v);
+}
+bool inlay_ui_bind_node_signals(InlaySurface* s, JSValueConst props, uint32_t node,
+                                InlayUiKind kind, bool default_col_hint);
+bool inlay_ui_bind_text_children_signal(InlaySurface* s, JSValueConst children, uint32_t node);
+bool inlay_ui_parse_sizing_value(InlaySurface* s, JSValueConst v, const char* name,
+                                 uint8_t* out_kind, float* out_val,
+                                 uint16_t* io_flags2, uint16_t explicit_bit,
+                                 bool throw_on_invalid = true);
+void inlay_ui_signal_tick_begin(InlaySurface* s, JSValueConst global) noexcept;
 bool inlay_ui_signal_result(InlaySurface* s, JSValueConst global, JSValueConst result);
+bool inlay_ui_signal_can_stay_local(InlaySurface* s, JSValueConst global, JSValueConst result);
 bool inlay_ui_commit_event_update(InlaySurface* s, JSValueConst global, bool local);
 void inlay_ui_clear_context(InlaySurface* s);
 void inlay_ui_commit_storage_stage(InlaySurface* live, InlaySurface* stage);
@@ -2734,8 +2814,21 @@ inline void inlay_ui_note_dir_cls(InlaySurface* s) noexcept {
     e->reads_system_prefs |= kReadsPrefsDir;
     e->last_layout_dir = inlay_ui_effective_is_rtl(s) ? ETCH_LAYOUT_RTL : ETCH_LAYOUT_LTR;
 }
+inline void inlay_ui_clear_static_props_cache(InlaySurface* s) noexcept {
+    if (!s) return;
+    auto* e = inlay_ui_ext(s);
+    if (!e->static_props_cache) return;
+    for (uint32_t i = 0u; i < kStaticPropsCacheSlots; ++i) {
+        if (e->static_props_cache[i].valid) {
+            if (s->js) JS_FreeValue(s->js, e->static_props_cache[i].props_ref);
+            e->static_props_cache[i].props_ref = JS_UNDEFINED;
+            e->static_props_cache[i].valid = 0u;
+        }
+    }
+}
 inline void inlay_ui_clear_memo_cache(InlaySurface* s) noexcept {
     if (!s) return;
+    inlay_ui_clear_static_props_cache(s);
     auto* e = inlay_ui_ext(s);
     if (e->memo_cache) {
         for (uint32_t i = 0u; i < e->memo_cache_cap; ++i) {

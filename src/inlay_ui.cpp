@@ -282,7 +282,7 @@ static void parse_keyed_str_or_int_value(InlaySurface* s, JSValueConst props, No
 template <typename Fn>
 bool peek_str_prop(InlaySurface* s, JSValueConst object, const char* name, Fn&& fn) {
     const JSValue v = JS_GetPropertyStr(s->js, object, name);
-    if (JS_IsUndefined(v) || JS_IsNull(v)) {
+    if (JS_IsUndefined(v) || JS_IsNull(v) || inlay_ui_is_reactive_value(s, v)) {
         JS_FreeValue(s->js, v);
         return false;
     }
@@ -527,74 +527,13 @@ bool parse_font_weight_token(const char* chars, size_t len, uint16_t* out) noexc
 bool parse_sizing_prop(InlaySurface* s, JSValueConst props, const char* name,
                        uint8_t* out_kind, float* out_val, uint16_t* io_flags2, uint16_t explicit_bit) {
     const JSValue v = JS_GetPropertyStr(s->js, props, name);
-    if (JS_IsUndefined(v) || JS_IsNull(v)) {
+    if (JS_IsUndefined(v) || JS_IsNull(v) || inlay_ui_is_reactive_value(s, v)) {
         JS_FreeValue(s->js, v);
         return false;
     }
-    if (JS_IsString(v)) {
-        size_t n = 0u;
-        const char* chars = JS_ToCStringLen(s->js, &n, v);
-        bool ok = false;
-        if (chars) {
-            if (inlay_ui_str_eq(chars, n, "grow") || inlay_ui_str_eq(chars, n, "fill")) {
-                *out_kind = uint8_t(ETCH_SIZING_GROW);
-                *out_val = 0.f;
-                *io_flags2 |= explicit_bit;
-                ok = true;
-            } else if (inlay_ui_str_eq(chars, n, "fit") || inlay_ui_str_eq(chars, n, "auto")) {
-                *out_kind = uint8_t(ETCH_SIZING_FIT);
-                *out_val = 0.f;
-                *io_flags2 |= explicit_bit;
-                ok = true;
-            } else if (n > 1u && chars[n - 1u] == '%' && n < 32u) {
-                char buf[32] = {};
-                std::memcpy(buf, chars, n - 1u);
-                char* end = nullptr;
-                const float pct = std::strtof(buf, &end);
-                if (end != buf && *end == '\0' && std::isfinite(pct) && pct >= 0.f && pct <= 100.f) {
-                    *out_kind = uint8_t(ETCH_SIZING_PERCENT);
-                    *out_val = pct * 0.01f;
-                    *io_flags2 |= explicit_bit;
-                    ok = true;
-                }
-            } else if (n > 0u && n < 32u) {
-                char buf[32] = {};
-                std::memcpy(buf, chars, n);
-                char* end = nullptr;
-                const float px = std::strtof(buf, &end);
-                if (end != buf && *end == '\0' && std::isfinite(px) && px >= -1.f && px <= 16384.f) {
-                    if (px < 0.f) {
-                        *out_kind = uint8_t(ETCH_SIZING_GROW);
-                        *out_val = 0.f;
-                        *io_flags2 |= explicit_bit;
-                    } else if (px > 0.f) {
-                        *out_kind = uint8_t(ETCH_SIZING_FIXED);
-                        *out_val = px;
-                        *io_flags2 |= explicit_bit;
-                    }
-                    ok = true;
-                }
-            }
-            JS_FreeCString(s->js, chars);
-        }
-        JS_FreeValue(s->js, v);
-        if (!ok) JS_ThrowTypeError(s->js, "Invalid UI sizing property: %s", name);
-        return ok;
-    }
-    float num = 0.f;
-    const bool ok = read_float_val(s, v, name, &num, -1.0, 16384.0);
+    const bool ok = inlay_ui_parse_sizing_value(s, v, name, out_kind, out_val, io_flags2, explicit_bit, true);
     JS_FreeValue(s->js, v);
-    if (!ok) return false;
-    if (num < 0.f) {
-        *out_kind = uint8_t(ETCH_SIZING_GROW);
-        *out_val = 0.f;
-        *io_flags2 |= explicit_bit;
-    } else if (num > 0.f) {
-        *out_kind = uint8_t(ETCH_SIZING_FIXED);
-        *out_val = num;
-        *io_flags2 |= explicit_bit;
-    }
-    return true;
+    return ok;
 }
 
 void parse_sizing_limits(InlaySurface* s, JSValueConst props, NodeStyle& st) {
@@ -1386,6 +1325,7 @@ struct PropsSummary {
     bool has_id;
     bool has_key;
     bool has_text;
+    bool has_bind_prop;
 };
 
 PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
@@ -1394,9 +1334,9 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
     JSPropertyEnum* names = nullptr;
     uint32_t count = 0u;
     if (JS_GetOwnPropertyNames(js, &names, &count, props, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
-        return {PmAll, true, true, true};
+        return {PmAll, true, true, true, true};
     }
-    PropsSummary res = {PmNone, false, false, false};
+    PropsSummary res = {PmNone, false, false, false, false};
     auto sw = [](const char* str, const char* pre) noexcept -> bool {
         return std::strncmp(str, pre, std::strlen(pre)) == 0;
     };
@@ -1430,7 +1370,8 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 else if (sw(k, "aria")) mask |= PmA11y;
                 break;
             case 'b':
-                if (std::strcmp(k, "bg") == 0 || std::strcmp(k, "background") == 0) mask |= PmSizing;
+                if (sw(k, "bind")) res.has_bind_prop = true;
+                else if (std::strcmp(k, "bg") == 0 || std::strcmp(k, "background") == 0) mask |= PmSizing;
                 else if (sw(k, "border")) mask |= PmBorderPad;
                 else if (sw(k, "backdrop") || std::strcmp(k, "bottom") == 0) mask |= PmVisualCraft;
                 else if (std::strcmp(k, "blendMode") == 0) mask |= PmComposite;
@@ -1469,6 +1410,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 break;
             case 'h':
                 if (std::strcmp(k, "height") == 0) mask |= PmSizing;
+                else if (std::strcmp(k, "hidden") == 0) mask |= PmOpacity;
                 else if (sw(k, "hover") || std::strcmp(k, "heroId") == 0) mask |= PmVisualCraft | PmTextExtras;
                 break;
             case 'i':
@@ -1514,7 +1456,8 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 else if (std::strcmp(k, "role") == 0) mask |= PmA11y;
                 break;
             case 's':
-                if (std::strcmp(k, "stopPropagation") == 0) mask |= PmOpacity;
+                if (std::strcmp(k, "style") == 0) res.has_bind_prop = true;
+                else if (std::strcmp(k, "stopPropagation") == 0 || std::strcmp(k, "show") == 0) mask |= PmOpacity;
                 else if (std::strcmp(k, "size") == 0) mask |= PmSizing;
                 else if (sw(k, "scale")) mask |= PmTransform;
                 else if (std::strcmp(k, "smallCaps") == 0 || std::strcmp(k, "slashedZero") == 0) mask |= PmFont | PmTextExtras;
@@ -1527,6 +1470,9 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                 else if (std::strcmp(k, "transition") == 0) mask |= PmComposite;
                 else if (std::strcmp(k, "tabularNums") == 0) mask |= PmFont | PmTextExtras;
                 else if (std::strcmp(k, "topRimAlpha") == 0 || std::strcmp(k, "top") == 0) mask |= PmVisualCraft;
+                break;
+            case 'v':
+                if (std::strcmp(k, "visible") == 0) mask |= PmOpacity;
                 break;
             case 'w':
                 if (std::strcmp(k, "width") == 0) mask |= PmSizing;
@@ -1585,12 +1531,22 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     }
     if ((kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX) && (pm & ~(PmAxis | PmCls | PmA11y)) == 0u) return;
 
-    // 2. Shared opacity, transforms, compositing, transitions & event scoping
+    // 2. Shared opacity, visibility, transforms, compositing, transitions & event scoping
     if (pm & PmOpacity) {
         float op = st.opacity;
         if (inlay_ui_opt_number_prop(s, props, "opacity", &op)) {
             st.opacity = std::fmin(1.f, std::fmax(0.f, op));
             st.flags |= NfHasOpacity;
+        }
+        bool vis_v = true;
+        if (inlay_ui_opt_bool_prop(s, props, "visible", &vis_v) && !vis_v) {
+            st.flags3 |= Nf3Hidden;
+        }
+        if (kind != INLAY_UI_PRESENCE && inlay_ui_opt_bool_prop(s, props, "show", &vis_v) && !vis_v) {
+            st.flags3 |= Nf3Hidden;
+        }
+        if (inlay_ui_bool_prop(s, props, "hidden")) {
+            st.flags3 |= Nf3Hidden;
         }
         if (inlay_ui_bool_prop(s, props, "stopPropagation")) {
             if (auto* cx = ensure_core_extra(s, node_index)) cx->flags |= CefStopPropagation;
@@ -3388,7 +3344,8 @@ void append_children(InlaySurface* s, uint32_t parent_index, JSValueConst arr,
 
 // Detect whether a children array contains any VNode object (so <Text> / <Span> / <Link>
 // switches from zero-overhead single-string fast path to rich inline child spans).
-bool children_have_vnode_element(JSContext* js, JSValueConst arr, uint32_t depth) {
+bool children_have_vnode_element(InlaySurface* s, JSValueConst arr, uint32_t depth) {
+    JSContext* js = s->js;
     if (depth > 16u || !JS_IsArray(arr)) return false;
     const JSValue len_v = JS_GetPropertyStr(js, arr, "length");
     uint32_t count = 0u;
@@ -3399,14 +3356,94 @@ bool children_have_vnode_element(JSContext* js, JSValueConst arr, uint32_t depth
         const JSValue child = JS_GetPropertyUint32(js, arr, i);
         bool found = false;
         if (JS_IsArray(child)) {
-            found = children_have_vnode_element(js, child, depth + 1u);
-        } else if (JS_IsObject(child) && !JS_IsNull(child)) {
+            found = children_have_vnode_element(s, child, depth + 1u);
+        } else if (JS_IsObject(child) && !JS_IsNull(child) && !inlay_ui_is_reactive_value(s, child)) {
             found = true;
         }
         JS_FreeValue(js, child);
         if (found) return true;
     }
     return false;
+}
+
+bool children_have_reactive_leaf(InlaySurface* s, JSValueConst arr, uint32_t depth) {
+    JSContext* js = s->js;
+    if (depth > 16u || !JS_IsArray(arr)) return false;
+    const JSValue len_v = JS_GetPropertyStr(js, arr, "length");
+    uint32_t count = 0u;
+    JS_ToUint32(js, &count, len_v);
+    JS_FreeValue(js, len_v);
+    if (count > 2048u) count = 2048u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const JSValue child = JS_GetPropertyUint32(js, arr, i);
+        bool found = false;
+        if (JS_IsArray(child)) {
+            found = children_have_reactive_leaf(s, child, depth + 1u);
+        } else if (inlay_ui_is_reactive_value(s, child)) {
+            found = true;
+        }
+        JS_FreeValue(js, child);
+        if (found) return true;
+    }
+    return false;
+}
+
+bool is_style_cacheable_kind(InlayUiKind kind) noexcept {
+    switch (kind) {
+        case INLAY_UI_BOX:
+        case INLAY_UI_SCROLL:
+        case INLAY_UI_CARD:
+        case INLAY_UI_TEXT:
+        case INLAY_UI_BADGE:
+        case INLAY_UI_KBD:
+        case INLAY_UI_SPAN:
+        case INLAY_UI_DIVIDER:
+        case INLAY_UI_SPACER:
+        case INLAY_UI_BUTTON:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_frozen_static_props(InlaySurface* s, JSValueConst props) noexcept {
+    JSContext* js = s->js;
+    if (JS_IsExtensible(js, props) != 0) return false;
+    JSPropertyEnum* names = nullptr;
+    uint32_t count = 0u;
+    if (JS_GetOwnPropertyNames(js, &names, &count, props, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) return false;
+    bool ok = true;
+    for (uint32_t i = 0u; i < count; ++i) {
+        JSPropertyDescriptor desc = {};
+        if (ok && JS_GetOwnProperty(js, &desc, props, names[i].atom) > 0) {
+            if ((desc.flags & (JS_PROP_WRITABLE | JS_PROP_GETSET)) != 0 ||
+                inlay_ui_is_reactive_value(s, desc.value)) {
+                ok = false;
+            }
+            JS_FreeValue(js, desc.value);
+            JS_FreeValue(js, desc.getter);
+            JS_FreeValue(js, desc.setter);
+        } else {
+            ok = false;
+        }
+        JS_FreeAtom(js, names[i].atom);
+    }
+    js_free(js, names);
+    return ok;
+}
+
+bool cold_style_is_plain_cacheable(const ColdVisualStyle& c) noexcept {
+    if (c.shadow_count != 0u || c.gradient_idx != INLAY_UI_NONE || c.dnd_idx != INLAY_UI_NONE ||
+        c.grid_col_track_cnt != 0u || c.grid_row_track_cnt != 0u || c.item_count != 0u ||
+        c.hero_id != 0u) return false;
+    if (c.on_hover_handler != INLAY_UI_NONE || c.on_hover_action.len != 0u ||
+        c.on_focus_handler != INLAY_UI_NONE || c.on_focus_action.len != 0u ||
+        c.on_key_handler != INLAY_UI_NONE || c.on_key_action.len != 0u ||
+        c.on_text_handler != INLAY_UI_NONE || c.on_text_action.len != 0u) return false;
+    if (c.placeholder.len != 0u || c.src.len != 0u || c.icon_name.len != 0u ||
+        c.trailing_icon_name.len != 0u || c.svg_path.len != 0u ||
+        c.value_str.len != 0u || c.label_str.len != 0u) return false;
+    return true;
 }
 
 // Concatenate plain text children for leaf text-carrying elements (e.g. <Text>Count: {n}</Text>)
@@ -3695,6 +3732,10 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     s->tree.nodes[index] = {INLAY_UI_TEXT, hash_slot_id(sibling_slot, INLAY_UI_TEXT), INLAY_UI_NONE, INLAY_UI_NONE, {}};
     inlay_ui_init_node_style(s->tree.styles[index]);
     s->tree.node_extra_idx[index] = INLAY_UI_NONE;
+    if (vn_idx == INLAY_UI_NONE && inlay_ui_is_reactive_value(s, value)) {
+        inlay_ui_bind_text_children_signal(s, value, index);
+        return index;
+    }
     if (!JS_IsObject(value)) {
         s->tree.nodes[index].text = inlay_ui_copy_text(s, value);
         return index;
@@ -3758,11 +3799,37 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         return INLAY_UI_NONE;
     }
 
-    const PropsSummary ps = props_empty ? PropsSummary{} : scan_props_summary(s, props);
+    auto calc_static_props_meta = [&](float w_px) noexcept -> uint32_t {
+        const uint32_t wb = (w_px >= 1280.f) ? 4u : (w_px >= 1024.f) ? 3u
+                          : (w_px >= 768.f)  ? 2u : (w_px >= 640.f)  ? 1u : 0u;
+        return (uint32_t(kind) & 0xFFu) | (default_col_hint ? 0x100u : 0u) |
+               (wb << 16) | (ext(s)->build_is_rtl ? 0x01000000u : 0u);
+    };
+
+    const uint32_t sp_slot = (!props_empty && is_style_cacheable_kind(kind))
+        ? static_cast<uint32_t>((reinterpret_cast<uintptr_t>(JS_VALUE_GET_PTR(props)) >> 4) &
+                                (kStaticPropsCacheSlots - 1u))
+        : kStaticPropsCacheSlots;
+    bool used_static_props_cache = false;
+    const StaticPropsCacheEntry* sp_hit = nullptr;
+    if (sp_slot < kStaticPropsCacheSlots && stg->static_props_cache) {
+        const auto& e = stg->static_props_cache[sp_slot];
+        if (e.valid && JS_VALUE_GET_PTR(e.props_ref) == JS_VALUE_GET_PTR(props) &&
+            e.meta == calc_static_props_meta(s->current_container_width_px > 0.f
+                                             ? s->current_container_width_px : s->last_view_width_px)) {
+            sp_hit = &e;
+            used_static_props_cache = true;
+        }
+    }
+
+    PropsSummary ps = {};
+    if (!props_empty && !used_static_props_cache) {
+        ps = scan_props_summary(s, props);
+    }
 
     // Assign stable node ID and root-relative path ID BEFORE parsing extended widgets.
     bool explicit_id = false;
-    if (props_empty) {
+    if (props_empty || used_static_props_cache) {
         if (vn_has_key && vn_idx != INLAY_UI_NONE) {
             auto* pool = static_cast<VNodePool*>(JS_GetRuntimeOpaque(s->runtime));
             if (pool && vn_idx < pool->count && (pool->items[vn_idx].flags & NvnHasKey) != 0u) {
@@ -3815,6 +3882,13 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     if (cw_entry && cw_entry->measured && cw_entry->width_px > 1.0f) {
         s->current_container_width_px = cw_entry->width_px;
     }
+    const uint32_t sp_meta_now = calc_static_props_meta(
+        s->current_container_width_px > 0.f ? s->current_container_width_px : s->last_view_width_px);
+    if (used_static_props_cache && sp_hit && sp_hit->meta != sp_meta_now) {
+        used_static_props_cache = false;
+        sp_hit = nullptr;
+        ps = scan_props_summary(s, props);
+    }
 
     if (props_empty) {
         NodeStyle& st = s->tree.styles[index];
@@ -3833,15 +3907,59 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         if (default_col) st.flags |= NfColumn;
         if (kind == INLAY_UI_MATH) st.flags |= NfDisplayMath;
         if (kind == INLAY_UI_POPOVER) st.flags |= NfOpen;
+    } else if (used_static_props_cache && sp_hit) {
+        NodeStyle& st = s->tree.styles[index];
+        st = sp_hit->style;
+        st.cold_idx = INLAY_UI_NONE;
+        if (sp_hit->has_cold) {
+            if (auto* c = inlay_ui_ensure_cold(s, st)) *c = sp_hit->cold;
+        }
     } else {
+        const uint32_t pre_sh = s->tree.shadow_pool_count;
+        const uint32_t pre_gr = s->tree.gradient_pool_count;
+        const uint32_t pre_gt = s->tree.grid_track_count;
+        const uint32_t pre_rc = s->tree.responsive_cls_hits;
+        const uint32_t pre_dc = s->tree.dir_cls_hits;
+        const uint32_t pre_ex = s->tree.core_extra_count;
         parse_style(s, props, kind, s->tree.styles[index], index, default_col_hint, ps.pm);
+        if (sp_slot < kStaticPropsCacheSlots && !JS_HasException(s->js) &&
+            !ps.has_id && !ps.has_key && !ps.has_text && !ps.has_bind_prop &&
+            (ps.pm & (PmClick | PmDndKeys | PmA11y)) == 0u &&
+            s->tree.shadow_pool_count == pre_sh && s->tree.gradient_pool_count == pre_gr &&
+            s->tree.grid_track_count == pre_gt && s->tree.responsive_cls_hits == pre_rc &&
+            s->tree.dir_cls_hits == pre_dc && s->tree.core_extra_count == pre_ex) {
+            const NodeStyle& st_done = s->tree.styles[index];
+            const ColdVisualStyle* cold_done = inlay_ui_get_cold(s, st_done);
+            if (st_done.action.len == 0u && st_done.handler == INLAY_UI_NONE &&
+                st_done.ext_idx == INLAY_UI_NONE &&
+                (!cold_done || cold_style_is_plain_cacheable(*cold_done)) &&
+                is_frozen_static_props(s, props)) {
+                auto* stg_mut = ext(s);
+                if (!stg_mut->static_props_cache) {
+                    stg_mut->static_props_cache = static_cast<StaticPropsCacheEntry*>(
+                        SDL_calloc(kStaticPropsCacheSlots, sizeof(StaticPropsCacheEntry)));
+                }
+                if (stg_mut->static_props_cache) {
+                    auto& dst = stg_mut->static_props_cache[sp_slot];
+                    if (dst.valid) JS_FreeValue(s->js, dst.props_ref);
+                    dst.props_ref = JS_DupValue(s->js, props);
+                    dst.style = st_done;
+                    dst.style.cold_idx = INLAY_UI_NONE;
+                    dst.has_cold = cold_done ? 1u : 0u;
+                    if (cold_done) dst.cold = *cold_done;
+                    dst.meta = sp_meta_now;
+                    dst.valid = 1u;
+                }
+            }
+        }
     }
     auto& mobile_st = s->tree.styles[index];
     if (kind == INLAY_UI_SAFE_AREA) inlay_ui_parse_safe_area(s, props, props_empty, mobile_st);
     if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
         if (auto* c = inlay_ui_ensure_cold(s, mobile_st)) c->cflags3 |= Cf3SafePadBottom;
     }
-    if (!props_empty && (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON || kind == INLAY_UI_TEXT)) {
+    if (!props_empty && !used_static_props_cache &&
+        (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON || kind == INLAY_UI_TEXT)) {
         TextSlice action{};
         uint32_t handler = INLAY_UI_NONE;
         if (inlay_ui_parse_event_prop(s, props, "onLongPress", &action, &handler)) {
@@ -3967,7 +4085,7 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
     } else {
         if (ps.has_text) {
             const JSValue tv = JS_GetProperty(s->js, props, atoms.text);
-            if (!JS_IsUndefined(tv) && !JS_IsNull(tv)) {
+            if (!JS_IsUndefined(tv) && !JS_IsNull(tv) && !inlay_ui_is_reactive_value(s, tv)) {
                 s->tree.nodes[index].text = inlay_ui_copy_text(s, tv);
             }
             JS_FreeValue(s->js, tv);
@@ -4051,9 +4169,9 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
         }
         JS_FreeValue(s->js, actions);
     }
-    if (!props_empty && !JS_HasException(s->js) &&
-        (kind == INLAY_UI_TEXT || kind == INLAY_UI_BADGE || kind == INLAY_UI_INPUT)) {
-        inlay_ui_bind_signal(s, props, index);
+    if (!props_empty && !used_static_props_cache && !JS_HasException(s->js) &&
+        (s->tree.uses_signals || ps.has_bind_prop)) {
+        inlay_ui_bind_node_signals(s, props, index, kind, default_col_hint);
     }
     if (props_owned) JS_FreeValue(s->js, props);
     if (JS_HasException(s->js)) {
@@ -4077,11 +4195,24 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             children_owned = true;
         }
         const bool is_rich_text_host = (kind == INLAY_UI_TEXT || kind == INLAY_UI_SPAN || kind == INLAY_UI_LINK);
-        if (JS_IsString(children) && !is_container_kind(kind) && !s->tree.nodes[index].text.length) {
+        const bool is_leaf_text_host = is_rich_text_host || kind == INLAY_UI_BADGE || kind == INLAY_UI_BUTTON ||
+                                       kind == INLAY_UI_KBD || kind == INLAY_UI_TOOLTIP || kind == INLAY_UI_TAB ||
+                                       kind == INLAY_UI_OPTION || kind == INLAY_UI_MENU_ITEM;
+        const bool has_bound_text = (s->tree.styles[index].flags3 & Nf3BoundText) != 0u;
+        if (is_leaf_text_host && !has_bound_text && !s->tree.nodes[index].text.length &&
+            inlay_ui_is_reactive_value(s, children)) {
+            inlay_ui_bind_text_children_signal(s, children, index);
+        } else if (JS_IsString(children) && !is_container_kind(kind) && !s->tree.nodes[index].text.length &&
+                   !has_bound_text) {
             s->tree.nodes[index].text = inlay_ui_copy_text(s, children);
         } else if (JS_IsArray(children)) {
             bool handled_single_leaf = false;
-            if (is_rich_text_host && !s->tree.nodes[index].text.length) {
+            if (is_leaf_text_host && !has_bound_text && !s->tree.nodes[index].text.length &&
+                !children_have_vnode_element(s, children, 0u) && children_have_reactive_leaf(s, children, 0u)) {
+                inlay_ui_bind_text_children_signal(s, children, index);
+                handled_single_leaf = true;
+            }
+            if (!handled_single_leaf && is_rich_text_host && !s->tree.nodes[index].text.length && !has_bound_text) {
                 const JSValue lv = JS_GetProperty(s->js, children, atoms.length);
                 uint32_t clen = 0u;
                 JS_ToUint32(s->js, &clen, lv);
@@ -4100,12 +4231,12 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                 }
             }
             if (!handled_single_leaf) {
-                if (is_rich_text_host && children_have_vnode_element(s->js, children, 0u)) {
+                if (is_rich_text_host && children_have_vnode_element(s, children, 0u)) {
                     s->tree.styles[index].flags2 |= Nf2RichInline;
                     uint32_t previous = INLAY_UI_NONE;
                     append_children(s, index, children, depth, 0u, path_id, false, &previous);
                     if (!JS_HasException(s->js)) coalesce_inline_text_children(s, index);
-                } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length) {
+                } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length && !has_bound_text) {
                     const uint32_t start_off = s->tree.text_used;
                     uint32_t total_len = 0u;
                     collect_leaf_children_text(s, children, depth + 1u, &total_len);
@@ -4128,7 +4259,8 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
                 s->tree.styles[index].flags2 |= Nf2RichInline;
                 const uint32_t at = build_node(s, children, depth + 1u, 0u, path_id);
                 if (at != INLAY_UI_NONE) s->tree.nodes[index].first_child = at;
-            } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length && !JS_IsObject(children)) {
+            } else if (!is_container_kind(kind) && !s->tree.nodes[index].text.length && !has_bound_text &&
+                       !JS_IsObject(children)) {
                 s->tree.nodes[index].text = inlay_ui_copy_text(s, children);
             } else {
                 const uint32_t at = build_node(s, children, depth + 1u, 0u, path_id);
@@ -4242,7 +4374,7 @@ static void tag_static_cache_subtrees(InlaySurface* s) noexcept {
             st.ext_idx != INLAY_UI_NONE || st.boundary_slot != 0u) return false;
         if ((st.flags & (NfClickable | NfAnimateLayout)) != 0u) return false;
         if ((st.flags2 & (kNf2Container | Nf2RichInline)) != 0u) return false;
-        if ((st.flags3 & Nf3AnimateChildren) != 0u) return false;
+        if ((st.flags3 & (Nf3AnimateChildren | Nf3BoundText | Nf3HasSignalBind | Nf3Hidden)) != 0u) return false;
         if (inlay_ui_get_core_extra(s, idx) != nullptr) return false;
         if (st.cold_idx != INLAY_UI_NONE) {
             const ColdVisualStyle* c = inlay_ui_get_cold(s, st);
@@ -4447,9 +4579,82 @@ EtchStr inlay_ui_copy_text(InlaySurface* s, JSValueConst value) {
     return inlay_ui_slice(s, sl);
 }
 
+bool inlay_ui_parse_sizing_value(InlaySurface* s, JSValueConst v, const char* name,
+                                 uint8_t* out_kind, float* out_val, uint16_t* io_flags2,
+                                 uint16_t explicit_bit, bool throw_on_invalid) {
+    if (JS_IsString(v)) {
+        size_t n = 0u;
+        const char* chars = JS_ToCStringLen(s->js, &n, v);
+        bool ok = false;
+        if (chars) {
+            if (inlay_ui_str_eq(chars, n, "grow") || inlay_ui_str_eq(chars, n, "fill")) {
+                *out_kind = uint8_t(ETCH_SIZING_GROW);
+                *out_val = 0.f;
+                *io_flags2 |= explicit_bit;
+                ok = true;
+            } else if (inlay_ui_str_eq(chars, n, "fit") || inlay_ui_str_eq(chars, n, "auto")) {
+                *out_kind = uint8_t(ETCH_SIZING_FIT);
+                *out_val = 0.f;
+                *io_flags2 |= explicit_bit;
+                ok = true;
+            } else if (n > 1u && chars[n - 1u] == '%' && n < 32u) {
+                char buf[32] = {};
+                std::memcpy(buf, chars, n - 1u);
+                char* end = nullptr;
+                const float pct = std::strtof(buf, &end);
+                if (end != buf && *end == '\0' && std::isfinite(pct) && pct >= 0.f && pct <= 100.f) {
+                    *out_kind = uint8_t(ETCH_SIZING_PERCENT);
+                    *out_val = pct * 0.01f;
+                    *io_flags2 |= explicit_bit;
+                    ok = true;
+                }
+            } else if (n > 0u && n < 32u) {
+                char buf[32] = {};
+                std::memcpy(buf, chars, n);
+                char* end = nullptr;
+                const float px = std::strtof(buf, &end);
+                if (end != buf && *end == '\0' && std::isfinite(px) && px >= -1.f && px <= 16384.f) {
+                    if (px < 0.f) {
+                        *out_kind = uint8_t(ETCH_SIZING_GROW);
+                        *out_val = 0.f;
+                        *io_flags2 |= explicit_bit;
+                    } else if (px > 0.f) {
+                        *out_kind = uint8_t(ETCH_SIZING_FIXED);
+                        *out_val = px;
+                        *io_flags2 |= explicit_bit;
+                    }
+                    ok = true;
+                }
+            }
+            JS_FreeCString(s->js, chars);
+        }
+        if (!ok && throw_on_invalid) JS_ThrowTypeError(s->js, "Invalid UI sizing property: %s", name);
+        return ok;
+    }
+    double dv = 0.0;
+    if (JS_ToFloat64(s->js, &dv, v) < 0) return false;
+    const float num = static_cast<float>(dv);
+    if (!std::isfinite(dv) || !std::isfinite(num) || dv < -1.0 || dv > 16384.0) {
+        if (throw_on_invalid) JS_ThrowTypeError(s->js, "Invalid UI numeric property: %s", name);
+        return false;
+    }
+    if (num < 0.f) {
+        *out_kind = uint8_t(ETCH_SIZING_GROW);
+        *out_val = 0.f;
+        *io_flags2 |= explicit_bit;
+    } else if (num > 0.f) {
+        *out_kind = uint8_t(ETCH_SIZING_FIXED);
+        *out_val = num;
+        *io_flags2 |= explicit_bit;
+    }
+    return true;
+}
+
 TextSlice inlay_ui_string_slice_prop(InlaySurface* s, JSValueConst obj, const char* name) {
     const JSValue v = JS_GetPropertyStr(s->js, obj, name);
-    const TextSlice result = (JS_IsUndefined(v) || JS_IsNull(v)) ? TextSlice{} : inlay_ui_copy_text_slice(s, v);
+    const TextSlice result = (JS_IsUndefined(v) || JS_IsNull(v) || inlay_ui_is_reactive_value(s, v))
+        ? TextSlice{}
+        : inlay_ui_copy_text_slice(s, v);
     JS_FreeValue(s->js, v);
     return result;
 }
@@ -4462,7 +4667,7 @@ EtchStr inlay_ui_string_prop(InlaySurface* s, JSValueConst obj, const char* name
 bool inlay_ui_opt_number_prop(InlaySurface* s, JSValueConst obj, const char* name, float* out,
                               bool unbounded, double min_v, double max_v) {
     const JSValue v = JS_GetPropertyStr(s->js, obj, name);
-    if (JS_IsUndefined(v)) {
+    if (JS_IsUndefined(v) || inlay_ui_is_reactive_value(s, v)) {
         JS_FreeValue(s->js, v);
         return false;
     }
@@ -4473,14 +4678,14 @@ bool inlay_ui_opt_number_prop(InlaySurface* s, JSValueConst obj, const char* nam
 
 bool inlay_ui_bool_prop(InlaySurface* s, JSValueConst obj, const char* name) {
     const JSValue v = JS_GetPropertyStr(s->js, obj, name);
-    const bool result = JS_ToBool(s->js, v) > 0;
+    const bool result = !inlay_ui_is_reactive_value(s, v) && JS_ToBool(s->js, v) > 0;
     JS_FreeValue(s->js, v);
     return result;
 }
 
 bool inlay_ui_opt_bool_prop(InlaySurface* s, JSValueConst obj, const char* name, bool* out) {
     const JSValue v = JS_GetPropertyStr(s->js, obj, name);
-    if (JS_IsUndefined(v)) {
+    if (JS_IsUndefined(v) || inlay_ui_is_reactive_value(s, v)) {
         JS_FreeValue(s->js, v);
         return false;
     }
@@ -4632,6 +4837,7 @@ void inlay_ui_dispatch_due_timers(InlaySurface* s, double current) {
                 timer.args = JS_UNDEFINED;
             }
             JSValue result = JS_UNDEFINED;
+            inlay_ui_signal_tick_begin(s, global);
             if (raf) {
                 JSValue ts = JS_NewFloat64(s->js, current);
                 result = JS_Call(s->js, function, JS_UNDEFINED, 1, &ts);
@@ -4655,7 +4861,7 @@ void inlay_ui_dispatch_due_timers(InlaySurface* s, double current) {
             } else {
                 result = JS_Call(s->js, function, JS_UNDEFINED, 0, nullptr);
             }
-            local = local && inlay_ui_signal_result(s, global, result);
+            local = local && inlay_ui_signal_can_stay_local(s, global, result);
             JS_FreeValue(s->js, result);
             JS_FreeValue(s->js, targs);
             JS_FreeValue(s->js, function);

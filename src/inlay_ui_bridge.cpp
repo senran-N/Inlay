@@ -3582,6 +3582,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
         JSValue result = JS_UNDEFINED;
         const bool bare_click =
             ev.is_click && (!ev.payload.length || inlay_ui_equal(ev.payload, "null"));
+        inlay_ui_signal_tick_begin(s, global);
         if (bare_click) {
             JSValue args[] = {state};
             result = JS_Call(s->js, fn, global, 1, args);
@@ -3595,7 +3596,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             }
             JS_FreeValue(s->js, parsed);
         }
-        local = local && inlay_ui_signal_result(s, global, result);
+        local = local && inlay_ui_signal_can_stay_local(s, global, result);
         JS_FreeValue(s->js, result);
         JS_FreeValue(s->js, state);
         JS_FreeValue(s->js, fn);
@@ -3622,8 +3623,9 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
                 JS_GetPropertyStr(s->js, global, "state")
             };
             if (!JS_IsException(args[1])) {
+                inlay_ui_signal_tick_begin(s, global);
                 const JSValue result = JS_Call(s->js, handler, global, 3, args);
-                local = local && inlay_ui_signal_result(s, global, result);
+                local = local && inlay_ui_signal_can_stay_local(s, global, result);
                 JS_FreeValue(s->js, result);
             }
             for (auto arg : args) JS_FreeValue(s->js, arg);
@@ -3758,6 +3760,20 @@ void inlay_ui_clear_context(InlaySurface* s) {
         if (storage->atom_eb_key != JS_ATOM_NULL) {
             JS_FreeAtom(s->js, storage->atom_eb_key);
             storage->atom_eb_key = JS_ATOM_NULL;
+        }
+        if (storage->atom_sig_tag != JS_ATOM_NULL) {
+            JS_FreeAtom(s->js, storage->atom_sig_tag);
+            storage->atom_sig_tag = JS_ATOM_NULL;
+        }
+        if (storage->static_props_cache) {
+            for (uint32_t i = 0u; i < kStaticPropsCacheSlots; ++i) {
+                if (storage->static_props_cache[i].valid) {
+                    JS_FreeValue(s->js, storage->static_props_cache[i].props_ref);
+                    storage->static_props_cache[i].valid = 0u;
+                }
+            }
+            SDL_free(storage->static_props_cache);
+            storage->static_props_cache = nullptr;
         }
         auto free_atom = [&](JSAtom& atom) noexcept {
             if (atom != JS_ATOM_NULL) {
@@ -3989,6 +4005,7 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
     storage->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
     storage->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
     storage->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
+    storage->atom_sig_tag = JS_NewAtom(s->js, "__inlay_sig");
     return s;
 }
 
@@ -4236,8 +4253,9 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                         }
                     }
                     JSValue args[2] = {id_arg, JS_GetPropertyStr(s->js, global, "state")};
+                    inlay_ui_signal_tick_begin(s, global);
                     const JSValue res = JS_Call(s->js, cmd_fn, global, 2, args);
-                    local = local && inlay_ui_signal_result(s, global, res);
+                    local = local && inlay_ui_signal_can_stay_local(s, global, res);
                     JS_FreeValue(s->js, res);
                     JS_FreeValue(s->js, args[0]);
                     JS_FreeValue(s->js, args[1]);
