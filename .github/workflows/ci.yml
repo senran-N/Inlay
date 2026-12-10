@@ -361,6 +361,14 @@ jobs:
             -DINLAY_INSTALL=OFF -DETCH_COMPILE_SHADERS=OFF
           cmake --build build-inlay-android --parallel
 
+      - name: Cache Android Java compile-check deps
+        if: matrix.abi == 'arm64-v8a'
+        id: cache-java-deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/inlay-java-deps
+          key: inlay-android-java-deps-v1-webkit1.12.0-ann1.8.2-kt1.9.24
+
       - name: Compile-check InlayPortalHost.java
         if: matrix.abi == 'arm64-v8a'
         run: |
@@ -368,10 +376,21 @@ jobs:
           ANDROID_JAR="$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/platforms" -maxdepth 2 -name android.jar | sort -V | tail -n 1)"
           DEPS_DIR="${{ runner.temp }}/inlay-java-deps"
           mkdir -p "${DEPS_DIR}" "${{ runner.temp }}/inlay-java-classes"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.12.0/webkit-1.12.0.aar" -o "${DEPS_DIR}/webkit.aar"
-          unzip -oq "${DEPS_DIR}/webkit.aar" classes.jar -d "${DEPS_DIR}/webkit"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation-jvm/1.8.2/annotation-jvm-1.8.2.jar" -o "${DEPS_DIR}/annotation.jar"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" -o "${DEPS_DIR}/kotlin-stdlib.jar"
+          if [ ! -f "${DEPS_DIR}/webkit/classes.jar" ]; then
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.12.0/webkit-1.12.0.aar" -o "${DEPS_DIR}/webkit.aar"
+            unzip -oq "${DEPS_DIR}/webkit.aar" classes.jar -d "${DEPS_DIR}/webkit"
+          fi
+          if [ ! -f "${DEPS_DIR}/annotation.jar" ]; then
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation-jvm/1.8.2/annotation-jvm-1.8.2.jar" -o "${DEPS_DIR}/annotation.jar"
+          fi
+          if [ ! -f "${DEPS_DIR}/kotlin-stdlib.jar" ]; then
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              "https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" \
+              -o "${DEPS_DIR}/kotlin-stdlib.jar" \
+            || curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+              "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" \
+              -o "${DEPS_DIR}/kotlin-stdlib.jar"
+          fi
           javac -Werror -Xlint:all \
             -cp "${ANDROID_JAR}:${DEPS_DIR}/webkit/classes.jar:${DEPS_DIR}/annotation.jar:${DEPS_DIR}/kotlin-stdlib.jar" \
             -d "${{ runner.temp }}/inlay-java-classes" \

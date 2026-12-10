@@ -7,6 +7,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #endif
 
 namespace {
@@ -18,6 +20,19 @@ bool update_digest(const void* bytes, size_t size, uint8_t digest[32]) noexcept 
                                    static_cast<ULONG>(size), digest, 32);
     BCryptCloseAlgorithmProvider(sha, 0);
     return status >= 0;
+#elif defined(__APPLE__)
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const auto* p = static_cast<const uint8_t*>(bytes);
+    size_t left = size;
+    while (left > 0u) {
+        const CC_LONG chunk = left > 0x40000000u ? 0x40000000u : static_cast<CC_LONG>(left);
+        CC_SHA256_Update(&ctx, p, chunk);
+        p += chunk;
+        left -= chunk;
+    }
+    CC_SHA256_Final(digest, &ctx);
+    return true;
 #else
     inlay_bundle::sha256(bytes, size, digest);
     return true;
