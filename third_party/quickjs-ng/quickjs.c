@@ -38572,6 +38572,11 @@ typedef struct BCWriterState {
     bool allow_bytecode;
     bool allow_sab;
     bool allow_reference;
+#ifdef INLAY_QJS_HOOK_SNAPSHOT
+    bool optional_root_unsupported;
+    size_t snapshot_limit;
+    uint32_t snapshot_steps;
+#endif
     bool allow_source;
     bool allow_debug;
     uint32_t first_atom;
@@ -38586,6 +38591,13 @@ typedef struct BCWriterState {
     /* list of referenced objects (used if allow_reference = true) */
     JSObjectList object_list;
 } BCWriterState;
+
+#ifdef INLAY_QJS_HOOK_SNAPSHOT
+#define BC_UNTRANSFERABLE(s) ((s)->optional_root_unsupported = true)
+static JSValue snapshot_array_item(BCWriterState *s, JSValueConst obj, uint32_t index);
+#else
+#define BC_UNTRANSFERABLE(s) ((void)0)
+#endif
 
 #ifdef ENABLE_DUMPS // JS_DUMP_READ_OBJECT
 static const char * const bc_tag_str[] = {
@@ -39009,7 +39021,12 @@ static int JS_WriteArray(BCWriterState *s, JSValueConst obj)
         goto fail1;
     bc_put_leb128(s, len);
     for(i = 0; i < len; i++) {
-        val = JS_GetPropertyUint32(s->ctx, obj, i);
+#ifdef INLAY_QJS_HOOK_SNAPSHOT
+        if (s->snapshot_limit && (!p->fast_array || i >= p->u.array.count))
+            val = snapshot_array_item(s, obj, i);
+        else
+#endif
+            val = JS_GetPropertyUint32(s->ctx, obj, i);
         if (JS_IsException(val))
             goto fail1;
         ret = JS_WriteObjectRec(s, val);
@@ -39050,6 +39067,7 @@ static int JS_WriteObjectTag(BCWriterState *s, JSValueConst obj)
             atom = pr->atom;
             if (atom != JS_ATOM_NULL && (pr->flags & JS_PROP_ENUMERABLE)) {
                 if (pr->flags & JS_PROP_TMASK) {
+                    BC_UNTRANSFERABLE(s);
                     JS_ThrowTypeError(s->ctx, "only value properties are supported");
                     goto fail;
                 }
@@ -39087,6 +39105,7 @@ static int JS_WriteArrayBuffer(BCWriterState *s, JSValueConst obj)
     JSObject *p = JS_VALUE_GET_OBJ(obj);
     JSArrayBuffer *abuf = p->u.array_buffer;
     if (abuf->detached) {
+        BC_UNTRANSFERABLE(s);
         JS_ThrowTypeErrorDetachedArrayBuffer(s->ctx);
         return -1;
     }
@@ -39130,6 +39149,11 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
 {
     uint32_t tag;
 
+#ifdef INLAY_QJS_HOOK_SNAPSHOT
+    if (s->snapshot_limit && (++s->snapshot_steps & 255u) == 0 &&
+        s->ctx->rt->interrupt_handler && s->ctx->rt->interrupt_handler(s->ctx,s->ctx->rt->interrupt_opaque))
+        return -1;
+#endif
     if (js_check_stack_overflow(s->ctx->rt, 0)) {
         JS_ThrowStackOverflow(s->ctx);
         return -1;
@@ -39254,6 +39278,7 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
                 if (is_typed_array(p->class_id)) {
                     ret = JS_WriteTypedArray(s, obj);
                 } else {
+                    BC_UNTRANSFERABLE(s);
                     JS_ThrowTypeError(s->ctx, "unsupported object class");
                     ret = -1;
                 }
@@ -39273,6 +39298,7 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
         {
             JSAtomStruct *p = JS_VALUE_GET_PTR(obj);
             if (p->atom_type != JS_ATOM_TYPE_GLOBAL_SYMBOL && p->atom_type != JS_ATOM_TYPE_SYMBOL) {
+                BC_UNTRANSFERABLE(s);
                 JS_ThrowTypeError(s->ctx, "unsupported symbol type");
                 goto fail;
             }
@@ -39283,6 +39309,7 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
         break;
     default:
     invalid_tag:
+        BC_UNTRANSFERABLE(s);
         JS_ThrowInternalError(s->ctx, "unsupported tag (%d)", tag);
         goto fail;
     }
@@ -39341,13 +39368,8 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     return -1;
 }
 
-uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
-                         int flags, JSSABTab *psab_tab)
+static void bc_writer_init(BCWriterState *s, JSContext *ctx, int flags)
 {
-    BCWriterState ss, *s = &ss;
-    uint32_t h;
-    DynBuf *d;
-
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
     s->allow_bytecode = ((flags & JS_WRITE_OBJ_BYTECODE) != 0);
@@ -39362,14 +39384,38 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
         s->first_atom = 1;
     js_dbuf_init(ctx, &s->dbuf);
     js_object_list_init(&s->object_list);
+}
+
+/* The public writer and local optional-root writer share one format finalizer.
+   Neither caller owns a second implementation of the header or checksum. */
+static int bc_writer_finish(BCWriterState *s)
+{
+    DynBuf *d = &s->dbuf;
+    if (JS_WriteObjectAtoms(s) || dbuf_error(d))
+        return -1;
+    put_u32(&d->buf[1], bc_csum(&d->buf[5], d->size - 5));
+    return 0;
+}
+
+static void bc_writer_free_tables(BCWriterState *s)
+{
+    js_object_list_end(s->ctx, &s->object_list);
+    js_free(s->ctx, s->atom_to_idx);
+    js_free(s->ctx, s->idx_to_atom);
+}
+
+uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
+                         int flags, JSSABTab *psab_tab)
+{
+    BCWriterState ss, *s = &ss;
+
+    bc_writer_init(s, ctx, flags);
 
     if (JS_WriteObjectRec(s, obj))
         goto fail;
-    if (JS_WriteObjectAtoms(s))
+    if (bc_writer_finish(s))
         goto fail;
-    js_object_list_end(ctx, &s->object_list);
-    js_free(ctx, s->atom_to_idx);
-    js_free(ctx, s->idx_to_atom);
+    bc_writer_free_tables(s);
     *psize = s->dbuf.size;
     if (psab_tab) {
         psab_tab->tab = s->sab_tab;
@@ -39377,15 +39423,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     } else {
         js_free(ctx, s->sab_tab);
     }
-    // don't include version and checksum fields in checksum
-    d = &s->dbuf;
-    h = bc_csum(&d->buf[5], d->size - 5);
-    put_u32(&d->buf[1], h);
-    return d->buf;
+    return s->dbuf.buf;
  fail:
-    js_object_list_end(ctx, &s->object_list);
-    js_free(ctx, s->atom_to_idx);
-    js_free(ctx, s->idx_to_atom);
+    bc_writer_free_tables(s);
     dbuf_free(&s->dbuf);
     *psize = 0;
     if (psab_tab) {
@@ -39400,6 +39440,10 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
 {
     return JS_WriteObject2(ctx, psize, obj, flags, NULL);
 }
+#ifdef INLAY_QJS_HOOK_SNAPSHOT
+#include "inlay-hook-snapshot.inc"
+#endif
+
 
 typedef struct BCReaderState {
     JSContext *ctx;

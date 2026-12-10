@@ -1,6 +1,7 @@
 #include "inlay_ui_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include "inlay_ui_builtins.h"
+#include "inlay-hook-snapshot.h"
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_iostream.h>
 #include <cstdio>
@@ -1523,88 +1524,45 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
     return !JS_HasException(s->js);
 }
 
-static JSAtom transfer_hook_key(JSContext* from, JSContext* to, JSAtom atom) {
-    size_t length = 0u;
-    const char* text = JS_AtomToCStringLen(from, &length, atom);
-    if (!text) return JS_ATOM_NULL;
-    const JSAtom key = JS_NewAtomLen(to, text, length);
-    JS_FreeCString(from, text);
-    return key;
-}
-
-static bool copy_hook_slots(InlaySurface* live, InlaySurface* staged, JSValueConst from, JSValueConst to,
-                            size_t& remaining) {
-    JSPropertyEnum* props = nullptr;
-    uint32_t count = 0u;
-    if (JS_GetOwnPropertyNames(live->js, &props, &count, from, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
-        return false;
-    bool ok = true;
-    for (uint32_t i = 0u; i < count && ok; ++i) {
-        if (inlay_ui_interrupt(live->js, live)) { ok = false; break; }
-        const JSValue value = JS_GetProperty(live->js, from, props[i].atom);
-        size_t size = 0u;
-        uint8_t* bytes = JS_IsException(value) ? nullptr :
-            JS_WriteObject(live->js, &size, value, JS_WRITE_OBJ_REFERENCE);
-        JS_FreeValue(live->js, value);
-        if (!bytes) {
-            // Functions and other VM-local values are initialized by the candidate.
-            JS_FreeValue(live->js, JS_GetException(live->js));
-            continue;
-        }
-        const JSAtom key = size <= remaining ? transfer_hook_key(live->js, staged->js, props[i].atom) : JS_ATOM_NULL;
-        if (key != JS_ATOM_NULL) {
-            const JSValue copy = JS_ReadObject(staged->js, bytes, size, JS_READ_OBJ_REFERENCE);
-            ok = !JS_IsException(copy) && JS_DefinePropertyValue(staged->js, to, key, copy, JS_PROP_C_W_E) >= 0;
-            JS_FreeAtom(staged->js, key);
-            remaining -= size;
-        } else {
-            ok = false;
-        }
-        js_free(live->js, bytes);
-    }
-    JS_FreePropertyEnum(live->js, props, count);
-    return ok;
-}
-
 static bool seed_hmr_hooks(InlaySurface* live, InlaySurface* staged) {
-    const bool was_timed_out = live->timed_out;
+    const bool old_timeout = live->timed_out;
+    const auto old_deadline = live->deadline;
     live->deadline = staged->deadline;
-    const JSValue global = JS_GetGlobalObject(live->js);
-    const JSValue state = JS_GetPropertyStr(live->js, global, "__inlay_hmr_state");
-    JS_FreeValue(live->js, global);
-    const JSValue seed = JS_NewObjectProto(staged->js, JS_NULL);
+    const JSValue source_global = JS_GetGlobalObject(live->js);
+    const JSValue hooks = JS_GetPropertyStr(live->js, source_global, "__inlay_hmr_state");
+    JS_FreeValue(live->js, source_global);
+    const JSValue seed = JS_IsObject(hooks)
+                             ? inlay_qjs_snapshot_hooks(live->js, staged->js, hooks, live->desc.max_state_bytes)
+                             : JS_EXCEPTION;
+    JS_FreeValue(live->js, hooks);
+    bool ok = !JS_IsException(seed) && !live->timed_out;
+    if (JS_HasException(live->js))
+        JS_FreeValue(live->js, JS_GetException(live->js));
+    live->timed_out = old_timeout;
+    live->deadline = old_deadline;
+    // The wire reader normally creates ordinary objects. These two private maps
+    // intentionally have no prototype: omitted slots must not inherit a seed.
     JSPropertyEnum* components = nullptr;
-    uint32_t count = 0u;
-    bool ok = !JS_IsException(seed) && !JS_IsException(state);
-    if (ok && JS_IsObject(state)) {
-        ok = JS_GetOwnPropertyNames(live->js, &components, &count, state,
-                                    JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) >= 0;
+    uint32_t count = 0;
+    JSContext* js = staged->js;
+    if (ok)
+        ok = JS_SetPrototype(js, seed, JS_NULL) >= 0 &&
+             JS_GetOwnPropertyNames(js, &components, &count, seed, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) >= 0;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        const JSValue slots = JS_GetProperty(js, seed, components[i].atom);
+        ok = !JS_IsException(slots) && JS_SetPrototype(js, slots, JS_NULL) >= 0 && !inlay_ui_interrupt(js, staged);
+        JS_FreeValue(js, slots);
     }
-    size_t remaining = live->desc.max_state_bytes;
-    for (uint32_t i = 0u; i < count && ok; ++i) {
-        const JSValue slots = JS_GetProperty(live->js, state, components[i].atom);
-        const JSValue dest = JS_NewObjectProto(staged->js, JS_NULL);
-        const JSAtom key = transfer_hook_key(live->js, staged->js, components[i].atom);
-        ok = key != JS_ATOM_NULL && !JS_IsException(dest) && JS_IsObject(slots) &&
-            copy_hook_slots(live, staged, slots, dest, remaining) &&
-            JS_DefinePropertyValue(staged->js, seed, key, JS_DupValue(staged->js, dest), JS_PROP_C_W_E) >= 0;
-        JS_FreeAtom(staged->js, key);
-        JS_FreeValue(staged->js, dest);
-        JS_FreeValue(live->js, slots);
-    }
-    if (components) JS_FreePropertyEnum(live->js, components, count);
-    JS_FreeValue(live->js, state);
-    if (JS_HasException(live->js)) JS_FreeValue(live->js, JS_GetException(live->js));
-    ok = ok && !live->timed_out;
-    live->timed_out = was_timed_out;
-    live->deadline = 0u;
+    if (components)
+        JS_FreePropertyEnum(js, components, count);
     if (ok) {
-        const JSValue target = JS_GetGlobalObject(staged->js);
-        ok = JS_SetPropertyStr(staged->js, target, "__inlay_hmr_seed", JS_DupValue(staged->js, seed)) >= 0;
-        JS_FreeValue(staged->js, target);
+        const JSValue target = JS_GetGlobalObject(js);
+        ok = JS_SetPropertyStr(js, target, "__inlay_hmr_seed", JS_DupValue(js, seed)) >= 0;
+        JS_FreeValue(js, target);
     }
-    JS_FreeValue(staged->js, seed);
-    if (!ok && !JS_HasException(staged->js)) JS_ThrowInternalError(staged->js, "Unable to migrate useState during reload");
+    JS_FreeValue(js, seed);
+    if (!ok && !JS_HasException(staged->js))
+        JS_ThrowInternalError(staged->js, "Unable to migrate hook state during reload");
     return ok;
 }
 

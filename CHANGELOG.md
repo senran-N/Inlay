@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Snapshot `useState` and `useReducer` hooks as a single shared data graph across HMR reloads, preserving cross-hook aliases, cycles, Map/Set keys, and shared typed-array backing stores without invoking live accessors.
+
 - Route native file-dialog results to the requesting QuickJS VM via per-VM Etch file-dialog inboxes, preserving host default inbox isolation across script replacement and teardown.
 
 - `dispatchCommand` refuses full callback queues before recording recent commands and preserves FIFO ordering across frames and callback reentry.

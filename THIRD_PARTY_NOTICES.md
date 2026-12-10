@@ -6,6 +6,13 @@ QuickJS-NG v0.18.0, commit d7215b0ad3fc2c562e8317fd9bca058fd4863804.
 Source: https://github.com/quickjs-ng/quickjs/tree/v0.18.0
 Upstream notice: [third_party/quickjs-ng/LICENSE](third_party/quickjs-ng/LICENSE).
 
+Local integration: the `INLAY_QJS_HOOK_SNAPSHOT` build enables a private optional-root
+snapshot adapter in `third_party/quickjs-ng/inlay-hook-snapshot.inc`. It uses the pinned writer's reference
+and atom tables, stock binary format and stock reader. Its private classification and
+array-property hooks must be rechecked when updating QuickJS-NG; no public QuickJS API
+is added. The project tests cross-hook aliases, cycles, optional-root rollback, budget
+rejection and non-executing accessor handling.
+
 The MIT License (MIT)
 
 Copyright (c) 2017-2026 Fabrice Bellard

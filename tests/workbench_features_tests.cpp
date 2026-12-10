@@ -1485,6 +1485,132 @@ function render() {
     return ok;
 }
 
+bool test_hmr_hook_graph(EtchContext* ctx) {
+    const char* path = "hmr_hook_graph_workbench.jsx";
+    auto d = inlay_surface_desc_default();
+    d.max_tick_ms = 150;
+    auto* s = inlay_surface_create(ctx, &d);
+    if (!check(s != nullptr, "hook graph surface"))
+        return false;
+    const char* script = R"JS(
+        const item={name:REVISION};item.self=item;
+        const source={items:[item], map:new Map([[item,new Set([item])]])};
+        const backing=new ArrayBuffer(8);
+        function Child(p){
+            const [selected]=useReducer(x=>x,p.item);
+            const [again]=useState(p.item);
+            const [view]=useState(new Uint8Array(backing));
+            const [buffer]=useState(backing);
+            const [fn]=useState(()=>()=>REVISION);
+            const [bad]=useState(()=>({ok:p.item,fn:()=>REVISION}));
+            return ui.text([selected.name,selected===again,selected===p.item,
+                selected.self===selected,p.source.map.get(selected)?.has(selected)===true,
+                view.buffer===buffer,fn(),bad.fn()].join('|'));
+        }
+        function App(){
+            // Across the 127/128 varint boundary, omitted roots must not leave
+            // dangling reference IDs, atom indices, or a stale property count.
+            for(let i=0;i<132;i++){
+                const [v]=useState(()=>i<128?{discard:{i},fn:()=>REVISION}:{id:i,item});
+                if(i>=128 && v.id!==i)throw Error('misplaced hook slot');
+            }
+            const [saved]=useState(source);return <Child item={saved.items[0]} source={saved}/>;
+        }
+        function render(){return <App/>;}
+    )JS";
+    auto load = [&](const char* rev, bool initial) {
+        char source[3600];
+        std::snprintf(source, sizeof(source), "const REVISION='%s';\n%s", rev, script);
+        return SDL_SaveFile(path, source, std::strlen(source)) &&
+               (initial ? inlay_surface_enable_hmr(s, path) : inlay_surface_poll_hmr(s));
+    };
+    auto value = [&](const char* expected) {
+        uint32_t n = 0;
+        auto nodes = inlay_surface_nodes(s, &n);
+        if (n == 1 && nodes && !str_eq(nodes[0].text, expected))
+            std::printf("HMR actual: %.*s\n", int(nodes[0].text.length), nodes[0].text.chars);
+        return n == 1 && nodes && str_eq(nodes[0].text, expected);
+    };
+    bool ok = check(load("v1", true) && value("v1|true|true|true|true|true|v1|v1"),
+                    "hook graph has aliases before reload");
+    ok &= check(load("revision2", false) && value("v1|true|true|true|true|true|revision2|revision2"),
+                "successful HMR keeps cross-state/reducer/component aliases, Map/Set keys, cycles and shared view "
+                "backing; functions reset");
+    std::remove(path);
+    inlay_surface_destroy(s);
+    return ok;
+}
+
+bool test_hmr_graph_bounds(EtchContext* ctx) {
+    const char* path = "hmr_hook_graph_bounds.jsx";
+    auto d = inlay_surface_desc_default();
+    d.max_state_bytes = 1400;
+    d.max_tick_ms = 200;
+    auto* s = inlay_surface_create(ctx, &d);
+    if (!check(s != nullptr, "bounded HMR surface"))
+        return false;
+    const char* script = R"JS(
+        let resize, reads=0, showComputed=false;
+        function App(){
+            const [data,set]=useState(()=>new Uint8Array(900));resize=set;
+            const [other]=useState(data);
+            const [bad]=useState(()=>{
+                const value={};
+                for(let i=0;i<30;i++) value['discard'+i]={k:i};
+                value.shared=data;value.large=new Uint8Array(4200);value.fn=()=>REV;return value;
+            });
+            const [after]=useState(()=>({k:data,discard28:{deep:'same'}}));
+            const [getterArray]=useState(()=>{
+                let a=[];Object.defineProperty(a,0,{get(){reads++;return REV;}});
+                return a;
+            });
+            const [holes]=useState(()=>{const a=[];a.length=5;a[4]=7;return a;});
+            const current=showComputed?getterArray[0]:null;
+            return ui.text([REV,data.byteLength,other===data,after.k===other,
+                typeof bad.fn,typeof Object.getOwnPropertyDescriptor(getterArray,0).get,
+                reads,holes[0]===undefined,holes[4],Object.hasOwn(holes,0)].join('|')+(showComputed?'|'+current:''));
+        }
+        function onEvent(type){if(type==='large')resize(new Uint8Array(2400));if(type==='show')showComputed=true;}
+        function render(){return <App/>;}
+    )JS";
+    auto load = [&](const char* rev, bool first) {
+        char buf[2200];
+        std::snprintf(buf, sizeof(buf), "const REV='%s';\n%s", rev, script);
+        return SDL_SaveFile(path, buf, std::strlen(buf)) &&
+               (first ? inlay_surface_enable_hmr(s, path) : inlay_surface_poll_hmr(s));
+    };
+    auto eq = [&](const char* v) {
+        uint32_t n = 0;
+        const auto* p = inlay_surface_nodes(s, &n);
+        if (n == 1 && p && !str_eq(p[0].text, v))
+            std::printf("bounded actual: %.*s\n", int(p[0].text.length), p[0].text.chars);
+        return n == 1 && p && str_eq(p[0].text, v);
+    };
+    bool ok = check(load("a", true) && eq("a|900|true|true|function|function|0|true|7|false"),
+                    "bounded fixture initially valid");
+    ok &=
+        check(load("bb", false) && eq("bb|900|true|true|function|function|0|true|7|true"),
+              "shared bytes charged once; discarded slot does not pollute ref/atom tables; accessor slot resets");
+    // Exercise an observable rejection BEFORE replacing the live VM. Migration
+    // must not call the getter in the old VM, even if the candidate render fails.
+    const char* fail = "function render(){throw Error('uncommitted revision');}";
+    ok &= check(SDL_SaveFile(path, fail, std::strlen(fail)) && !inlay_surface_poll_hmr(s) &&
+                    inlay_surface_dispatch(s, ETCH_STR_LIT("observe"), ETCH_STR_LIT("{}")) &&
+                    eq("bb|900|true|true|function|function|0|true|7|true"),
+                "failed staging did not invoke a live getter");
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("large"), ETCH_STR_LIT("{}")) &&
+                    eq("bb|2400|false|true|function|function|0|true|7|true") && !load("ccc", false) &&
+                    inlay_surface_dispatch(s, ETCH_STR_LIT("observe"), ETCH_STR_LIT("{}")) &&
+                    eq("bb|2400|false|true|function|function|0|true|7|true"),
+                "oversized transferable graph rejects candidate; live tree and hooks survive");
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("show"), ETCH_STR_LIT("{}")) &&
+                    eq("bb|2400|false|true|function|function|1|true|7|true|bb"),
+                "current revision may execute its own getter during ordinary app rendering");
+    std::remove(path);
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 bool test_hmr_rebuild_pools_and_container_queries(EtchContext* ctx) {
     bool ok = true;
     InlaySurfaceDesc desc = inlay_surface_desc_default();
@@ -1501,87 +1627,55 @@ bool test_hmr_rebuild_pools_and_container_queries(EtchContext* ctx) {
     auto write_file_str = [](const char* path, const char* body) -> bool {
         return SDL_SaveFile(path, body, std::strlen(body));
     };
-    const char* script_v1 =
-        "function render(st) {\n"
-        "  return (\n"
-        "    <Row width={800} height={240}>\n"
-        "      <Box width={520} height={240} />\n"
-        "      <Box id='narrow_ct' cls='@container flex-1' height={240}>\n"
-        "        <Form id='hmr_form'>\n"
-        "          <Box id='probe_box' cls='w-[80px] @md:w-[220px]' height={40}>\n"
-        "            <Input name='q' value='v1' />\n"
-        "          </Box>\n"
-        "        </Form>\n"
-        "      </Box>\n"
-        "    </Row>\n"
-        "  );\n"
-        "}\n";
-    const char* script_v2 =
-        "function render(st) {\n"
-        "  return (\n"
-        "    <Row width={800} height={240}>\n"
-        "      <Box width={520} height={240} />\n"
-        "      <Box id='narrow_ct' cls='@container flex-1' height={240}>\n"
-        "        <Form id='hmr_form'>\n"
-        "          <Box id='probe_box' cls='w-[80px] @md:w-[220px]' height={40}>\n"
-        "            <Input name='q' value='v2-reloaded' />\n"
-        "          </Box>\n"
-        "        </Form>\n"
-        "      </Box>\n"
-        "    </Row>\n"
-        "  );\n"
-        "}\n";
-
-    if (write_file_str(hmr_path, script_v1)) {
-        ok &= check(inlay_surface_enable_hmr(s, hmr_path) && !inlay_surface_stats(s).has_error,
-                    "HMR enable with @container + <Form>");
-        EtchFrameDesc fd = etch_frame_desc_default();
-        fd.viewport_w = 800u;
-        fd.viewport_h = 240u;
-        InlaySurfaceViewDesc sv = inlay_surface_view_desc_default();
-        sv.id = etch_id("hmr_rebuild_pools_view");
-        sv.width_px = 800.f;
-        sv.height_px = 240.f;
-        for (int f = 0; f < 3; ++f) {
-            etch_begin_frame(ctx, &fd);
-            inlay_surface_view(s, &sv);
-            etch_end_frame(ctx);
-        }
-        uint32_t probe_eid = 0u;
-        {
-            uint32_t ncnt = 0u;
-            const InlayUiNode* nodes = inlay_surface_nodes(s, &ncnt);
-            const uint32_t probe_hash = etch_id("probe_box");
-            for (uint32_t i = 0u; i < ncnt; ++i) {
-                if (nodes[i].id == probe_hash) {
-                    const EtchRect b = etch_element_bounds(etch_id_index(
-                        etch_id_index(etch_id_index(etch_id_index(sv.id, nodes[0].id), nodes[2].id), nodes[3].id),
-                        nodes[i].id));
-                    (void)b;
-                    probe_eid = nodes[i].id;
-                    break;
-                }
-            }
-            ok &= check(probe_eid != 0u, "found @container probe box before HMR");
-        }
-        const uint64_t ticks_before = inlay_surface_stats(s).js_ticks;
-        // Overwrite with different file size so SDL_GetPathInfo sees the change immediately
-        ok &= check(write_file_str(hmr_path, script_v2), "write HMR v2 script");
-        ok &= check(inlay_surface_poll_hmr(s) && !inlay_surface_stats(s).has_error,
-                    "HMR v2 transactional reload with <Form> succeeded");
-        // Verify narrow_ct's measured width (~280px, < @md 448px) was preserved during staged rebuild:
-        // zero extra container-width rebuild should fire on the frame immediately after HMR!
-        const uint64_t ticks_after_hmr = inlay_surface_stats(s).js_ticks;
-        etch_begin_frame(ctx, &fd);
-        inlay_surface_view(s, &sv);
-        etch_end_frame(ctx);
-        const uint64_t ticks_after_frame = inlay_surface_stats(s).js_ticks;
-        ok &= check(ticks_after_hmr > ticks_before, "HMR executed staged reload tick");
-        ok &= check(ticks_after_frame == ticks_after_hmr,
-                    "HMR preserved @container measured width with zero post-reload flash rebuild");
-        std::remove(hmr_path);
+    const char* script_v1 = R"JS(
+function render() {
+    return <Col id="outer" width={800} height={240}>
+        <Row id="nrow" width={800} height={100}><Box width={520}/>
+          <Box id="narrow" height={100} cls="@container flex-1"><Form id="nform">
+            <Box id="nprobe" height={40} cls="w-[80px] @md:w-[220px]"/>
+          </Form></Box>
+        </Row>
+        <Row id="wrow" width={800} height={100}><Box width={120}/>
+          <Box id="wide" height={100} cls="@container flex-1"><Form id="wform">
+            <Box id="wprobe" height={40} cls="w-[80px] @md:w-[220px]"/>
+          </Form></Box>
+        </Row>
+    </Col>;
+}
+)JS";
+    auto fd = etch_frame_desc_default(); fd.viewport_w = 800; fd.viewport_h = 240;
+    auto sv = inlay_surface_view_desc_default();
+    sv.id = etch_id("hmr_rebuild_pools_view"); sv.width_px = 800.f; sv.height_px = 240.f;
+    auto draw = [&]() { etch_begin_frame(ctx,&fd); inlay_surface_view(s,&sv); etch_end_frame(ctx); };
+    auto geometry = [&](const char* stage,float wide_width) {
+        const auto outer = etch_id_index(sv.id,etch_id("outer"));
+        const auto narrow = etch_id_index(etch_id_index(outer,etch_id("nrow")),etch_id("narrow"));
+        const auto wide = etch_id_index(etch_id_index(outer,etch_id("wrow")),etch_id("wide"));
+        const auto n = etch_element_bounds(etch_id_index(etch_id_index(narrow,etch_id("nform")),etch_id("nprobe")));
+        const auto w = etch_element_bounds(etch_id_index(etch_id_index(wide,etch_id("wform")),etch_id("wprobe")));
+        const bool dimensions = std::fabs(etch_element_bounds(narrow).w-280.f)<1.f &&
+                                std::fabs(etch_element_bounds(wide).w-680.f)<1.f &&
+                                std::fabs(n.w-80.f)<1.f && std::fabs(w.w-wide_width)<1.f &&
+                                std::fabs(n.h-40.f)<1.f && std::fabs(w.h-40.f)<1.f;
+        if (!dimensions) std::printf("HMR geometry %s: narrow %.1fx%.1f, wide %.1fx%.1f\n",stage,n.w,n.h,w.w,w.h);
+        return check(dimensions,stage);
+    };
+    if (!check(write_file_str(hmr_path,script_v1),"create required HMR layout fixture")) {
+        inlay_surface_destroy(s); return false;
     }
-
+    ok &= check(inlay_surface_enable_hmr(s,hmr_path),"load nested container fixture");
+    draw(); draw(); draw();
+    ok &= geometry("settled narrow and wide container bounds before HMR",220.f);
+    const auto before = inlay_surface_stats(s).js_ticks;
+    char script_v2[2048];
+    std::snprintf(script_v2,sizeof(script_v2),"%s\n// revision 2",script_v1);
+    for (char* pos=std::strstr(script_v2,"220px"); pos; pos=std::strstr(pos+3,"220px")) pos[2]='4';
+    ok &= check(write_file_str(hmr_path,script_v2) && inlay_surface_poll_hmr(s),"commit changed HMR layout");
+    const auto reloaded = inlay_surface_stats(s).js_ticks;
+    draw();
+    ok &= geometry("first committed frame retains narrow and wide container bounds",224.f);
+    ok &= check(reloaded>before && inlay_surface_stats(s).js_ticks==reloaded,"no post-reload layout correction tick");
+    std::remove(hmr_path);
     inlay_surface_destroy(s);
     return ok;
 }
@@ -1721,6 +1815,8 @@ int main() {
     ok &= test_orca_round2_bridge(ctx);
     ok &= test_orca_round3_surface(ctx);
     ok &= test_orca_round4_convergence(ctx);
+    ok &= test_hmr_hook_graph(ctx);
+    ok &= test_hmr_graph_bounds(ctx);
     ok &= test_hmr_rebuild_pools_and_container_queries(ctx);
     ok &= test_doc_search_reveals_on_query_frame(ctx);
 
