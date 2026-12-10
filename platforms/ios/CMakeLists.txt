@@ -12,6 +12,9 @@ set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
+# Match Ninja/Clang warning flags under the Xcode generator (which defaults GCC_WARN_64_TO_32_BIT_CONVERSION=YES).
+set(CMAKE_XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION "NO")
+
 # Force static dependencies for iOS App Store distribution.
 set(ETCH_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ETCH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
