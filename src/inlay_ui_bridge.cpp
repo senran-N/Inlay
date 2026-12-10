@@ -2886,12 +2886,6 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     }
     JS_SetPropertyStr(s->js, global, "fuzzyMatch",
                       JS_NewCFunction(s->js, js_fuzzy_match, "fuzzyMatch", 2));
-    JS_SetPropertyStr(s->js, global, "clipboardWrite",
-                      JS_NewCFunction(s->js, js_clipboard_write, "clipboardWrite", 1));
-    JS_SetPropertyStr(s->js, global, "clipboardRead",
-                      JS_NewCFunction(s->js, js_clipboard_read, "clipboardRead", 0));
-    JS_SetPropertyStr(s->js, global, "clipboardReadImage",
-                      JS_NewCFunction(s->js, js_clipboard_read_image, "clipboardReadImage", 0));
     JS_SetPropertyStr(s->js, global, "pushFocusRestorePoint",
                       JS_NewCFunction(s->js, js_push_focus_restore, "pushFocusRestorePoint", 0));
     JS_SetPropertyStr(s->js, global, "popFocusRestorePoint",
@@ -2900,8 +2894,6 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                       JS_NewCFunction(s->js, js_route_focus, "__inlay_focused_id", 0));
     JS_SetPropertyStr(s->js, global, "__inlay_route_changed",
                       JS_NewCFunction(s->js, js_route_changed, "__inlay_route_changed", 3));
-    JS_SetPropertyStr(s->js, global, "setUiZoom",
-                      JS_NewCFunction(s->js, js_set_ui_zoom, "setUiZoom", 1));
     JS_SetPropertyStr(s->js, global, "getUiZoom",
                       JS_NewCFunction(s->js, js_get_ui_zoom, "getUiZoom", 0));
     JS_SetPropertyStr(s->js, global, "focusElement",
@@ -2916,32 +2908,6 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                       JS_NewCFunction(s->js, js_scroll_into_view, "scrollIntoView", 3));
     JS_SetPropertyStr(s->js, global, "measureElement",
                       JS_NewCFunction(s->js, js_measure_element, "measureElement", 1));
-    JS_SetPropertyStr(s->js, global, "openUrl",
-                      JS_NewCFunction(s->js, js_open_url, "openUrl", 1));
-    JS_SetPropertyStr(s->js, global, "notifyDesktop",
-                      JS_NewCFunction(s->js, js_notify_desktop, "notifyDesktop", 3));
-    JS_SetPropertyStr(s->js, global, "openFileDialog",
-                      JS_NewCFunction(s->js, js_open_file_dialog, "openFileDialog", 1));
-    JS_SetPropertyStr(s->js, global, "openFolderDialog",
-                      JS_NewCFunction(s->js, js_open_folder_dialog, "openFolderDialog", 1));
-    JS_SetPropertyStr(s->js, global, "saveFileDialog",
-                      JS_NewCFunction(s->js, js_save_file_dialog, "saveFileDialog", 1));
-    JS_SetPropertyStr(s->js, global, "registerCommand",
-                      JS_NewCFunction(s->js, js_register_command, "registerCommand", 1));
-    JS_SetPropertyStr(s->js, global, "unregisterCommand",
-                      JS_NewCFunction(s->js, js_unregister_command, "unregisterCommand", 1));
-    JS_SetPropertyStr(s->js, global, "dispatchCommand",
-                      JS_NewCFunction(s->js, js_dispatch_command, "dispatchCommand", 1));
-    JS_SetPropertyStr(s->js, global, "pushCommandScope",
-                      JS_NewCFunction(s->js, js_push_command_scope, "pushCommandScope", 1));
-    JS_SetPropertyStr(s->js, global, "popCommandScope",
-                      JS_NewCFunction(s->js, js_pop_command_scope, "popCommandScope", 0));
-    JS_SetPropertyStr(s->js, global, "saveDockLayout",
-                      JS_NewCFunction(s->js, js_save_dock_layout, "saveDockLayout", 1));
-    JS_SetPropertyStr(s->js, global, "loadDockLayout",
-                      JS_NewCFunction(s->js, js_load_dock_layout, "loadDockLayout", 2));
-    JS_SetPropertyStr(s->js, global, "detachDockPane",
-                      JS_NewCFunction(s->js, js_detach_dock_pane, "detachDockPane", 2));
     JS_SetPropertyStr(s->js, global, "encodeTerminalKey",
                       JS_NewCFunction(s->js, js_encode_terminal_key, "encodeTerminalKey", 3));
     JS_SetPropertyStr(s->js, global, "encodeTerminalMouseSgr",
@@ -2959,18 +2925,54 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     }
     JS_SetPropertyStr(s->js, global, "btoa", JS_NewCFunction(s->js, js_btoa, "btoa", 1));
     JS_SetPropertyStr(s->js, global, "atob", JS_NewCFunction(s->js, js_atob, "atob", 1));
-    {
-        const JSValue ls = JS_NewObject(s->js);
-        JS_SetPropertyStr(s->js, ls, "getItem", JS_NewCFunction(s->js, js_ls_get_item, "getItem", 1));
-        JS_SetPropertyStr(s->js, ls, "setItem", JS_NewCFunction(s->js, js_ls_set_item, "setItem", 2));
-        JS_SetPropertyStr(s->js, ls, "removeItem", JS_NewCFunction(s->js, js_ls_remove_item, "removeItem", 1));
-        JS_SetPropertyStr(s->js, ls, "clear", JS_NewCFunction(s->js, js_ls_clear, "clear", 0));
-        JS_SetPropertyStr(s->js, ls, "key", JS_NewCFunction(s->js, js_ls_key, "key", 1));
-        const JSAtom len_atom = JS_NewAtom(s->js, "length");
-        const JSValue len_get = JS_NewCFunction(s->js, js_ls_length, "get length", 0);
-        JS_DefinePropertyGetSet(s->js, ls, len_atom, len_get, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-        JS_FreeAtom(s->js, len_atom);
-        JS_SetPropertyStr(s->js, global, "localStorage", ls);
+    if (!s->desc.sandbox) {
+        JS_SetPropertyStr(s->js, global, "clipboardWrite",
+                          JS_NewCFunction(s->js, js_clipboard_write, "clipboardWrite", 1));
+        JS_SetPropertyStr(s->js, global, "clipboardRead",
+                          JS_NewCFunction(s->js, js_clipboard_read, "clipboardRead", 0));
+        JS_SetPropertyStr(s->js, global, "clipboardReadImage",
+                          JS_NewCFunction(s->js, js_clipboard_read_image, "clipboardReadImage", 0));
+        JS_SetPropertyStr(s->js, global, "setUiZoom",
+                          JS_NewCFunction(s->js, js_set_ui_zoom, "setUiZoom", 1));
+        JS_SetPropertyStr(s->js, global, "openUrl",
+                          JS_NewCFunction(s->js, js_open_url, "openUrl", 1));
+        JS_SetPropertyStr(s->js, global, "notifyDesktop",
+                          JS_NewCFunction(s->js, js_notify_desktop, "notifyDesktop", 3));
+        JS_SetPropertyStr(s->js, global, "openFileDialog",
+                          JS_NewCFunction(s->js, js_open_file_dialog, "openFileDialog", 1));
+        JS_SetPropertyStr(s->js, global, "openFolderDialog",
+                          JS_NewCFunction(s->js, js_open_folder_dialog, "openFolderDialog", 1));
+        JS_SetPropertyStr(s->js, global, "saveFileDialog",
+                          JS_NewCFunction(s->js, js_save_file_dialog, "saveFileDialog", 1));
+        JS_SetPropertyStr(s->js, global, "registerCommand",
+                          JS_NewCFunction(s->js, js_register_command, "registerCommand", 1));
+        JS_SetPropertyStr(s->js, global, "unregisterCommand",
+                          JS_NewCFunction(s->js, js_unregister_command, "unregisterCommand", 1));
+        JS_SetPropertyStr(s->js, global, "dispatchCommand",
+                          JS_NewCFunction(s->js, js_dispatch_command, "dispatchCommand", 1));
+        JS_SetPropertyStr(s->js, global, "pushCommandScope",
+                          JS_NewCFunction(s->js, js_push_command_scope, "pushCommandScope", 1));
+        JS_SetPropertyStr(s->js, global, "popCommandScope",
+                          JS_NewCFunction(s->js, js_pop_command_scope, "popCommandScope", 0));
+        JS_SetPropertyStr(s->js, global, "saveDockLayout",
+                          JS_NewCFunction(s->js, js_save_dock_layout, "saveDockLayout", 1));
+        JS_SetPropertyStr(s->js, global, "loadDockLayout",
+                          JS_NewCFunction(s->js, js_load_dock_layout, "loadDockLayout", 2));
+        JS_SetPropertyStr(s->js, global, "detachDockPane",
+                          JS_NewCFunction(s->js, js_detach_dock_pane, "detachDockPane", 2));
+        {
+            const JSValue ls = JS_NewObject(s->js);
+            JS_SetPropertyStr(s->js, ls, "getItem", JS_NewCFunction(s->js, js_ls_get_item, "getItem", 1));
+            JS_SetPropertyStr(s->js, ls, "setItem", JS_NewCFunction(s->js, js_ls_set_item, "setItem", 2));
+            JS_SetPropertyStr(s->js, ls, "removeItem", JS_NewCFunction(s->js, js_ls_remove_item, "removeItem", 1));
+            JS_SetPropertyStr(s->js, ls, "clear", JS_NewCFunction(s->js, js_ls_clear, "clear", 0));
+            JS_SetPropertyStr(s->js, ls, "key", JS_NewCFunction(s->js, js_ls_key, "key", 1));
+            const JSAtom len_atom = JS_NewAtom(s->js, "length");
+            const JSValue len_get = JS_NewCFunction(s->js, js_ls_length, "get length", 0);
+            JS_DefinePropertyGetSet(s->js, ls, len_atom, len_get, JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+            JS_FreeAtom(s->js, len_atom);
+            JS_SetPropertyStr(s->js, global, "localStorage", ls);
+        }
     }
     JS_SetPropertyStr(s->js, global, "Atomics", JS_UNDEFINED);
     JS_SetPropertyStr(s->js, global, "SharedArrayBuffer", JS_UNDEFINED);
@@ -4170,7 +4172,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (ext(s)->pending_effects) inlay_ui_run_post_layout_effects(s);
 
     // Async native file/folder/save dialog completion bridge.
-    if (s->loaded && !s->stats.has_error) {
+    if (s->loaded && !s->stats.has_error && !s->desc.sandbox) {
         bool any_dialog_pending = false;
         uint32_t failed_tag = 0u;
         for (const auto& pd : ext(s)->pending_dialogs) {
@@ -4225,7 +4227,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     }
 
     // Command registry triggered-command dispatch -> global onCommand(id, state).
-    if (s->loaded && !s->stats.has_error) {
+    if (s->loaded && !s->stats.has_error && !s->desc.sandbox) {
         auto* stg = ext(s);
         auto& queue = stg->commands;
         // Snapshot this frame's budget, not its storage: a handler may enqueue
@@ -4315,7 +4317,8 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     box.id = input.id;
     box.axis = ETCH_AXIS_COL;
     box.width = input.width_px > 0.f ? etch_sizing_fixed(input.width_px) : etch_sizing_grow(0.f, 0.f);
-    box.height = input.height_px > 0.f ? etch_sizing_fixed(input.height_px) : etch_sizing_grow(0.f, 0.f);
+    box.height = input.height_px > 0.f ? etch_sizing_fixed(input.height_px)
+                                       : (input.fit_height ? etch_sizing_fit(0.f, 0.f) : etch_sizing_grow(0.f, 0.f));
     box.clip_children = true;
     etch_begin_box(&box);
 

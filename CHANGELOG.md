@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add typed declarative interactive cards (`InlayCardSpec`, `inlay_card_spec_default`, `inlay_surface_render_card`, `inlay_surface_card_dispatch_action`, `inlay_surface_card_set_state` in `<inlay/inlay_c.h>` and `src/inlay_cards.cpp`) with strict JSON schema validation, fail-closed depth/node/field/action caps, typed state/action/binding/visibility/enabled expressions, zero-JS-tick layout rendering into native Etch controls, and headless D3D12/Vulkan regression coverage (`tests/cards_tests.cpp`).
+
+- Fix GCC `-Werror=format-truncation` buffer sizing in `src/inlay_ui_widgets_pickers.cpp`, macOS Clang `-Wc++11-narrowing` in `tools/inlay_release_services.h`, dynamic `.d.ts` buffer sizing in `tests/workbench_features_tests.cpp`, headless reduced-motion override restoration in `tests/ui_tests.cpp`, and transient Maven retry resilience in `.github/workflows/ci.yml`.
+
 - Add production terminal emulator & native PTY engine (`<inlay/inlay_terminal_c.h>`, `src/inlay_terminal.cpp`, `src/inlay_terminal_win32.cpp`, `src/inlay_terminal_posix.cpp`, `src/inlay_terminal_stub.cpp`) with VT100/xterm-256color/truecolor state machine, DECSTBM scroll regions, alternate screen (1049), DEC private modes (DECCKM/DECAWM/DECTCEM/bracketed paste/mouse reporting), UTF-8 wide CJK/Emoji cell layout, OSC 0/2 titles, OSC 8 hyperlinks, scrollback ring with viewport offset and search, selection text extraction, native non-blocking Windows ConPTY and POSIX `openpty`/`fork` PTY backend, and zero-copy `inlay_terminal_bind()` integration with `<Terminal>`.
 
 - Fix `inlay_terminal_snapshot_default()` selection highlight default (`etch_color_theme_auto()`) so `<Terminal>` selections render visibly without manual override, synchronize `src/inlay_surface.d.ts` with runtime `<Terminal>` props and opt-in network globals (`fetch`, `Headers`, `Response`, `RequestInit`, `AbortController`, `AbortSignal`, `WebSocket`), and silence CMake 4 `CMP0207` normalization warnings in `cmake/InlayWindowsRuntime.cmake`.

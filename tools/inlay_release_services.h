@@ -58,7 +58,8 @@ struct Loopback {
         if (now >= until)
             return false;
         const Uint64 ms = until - now;
-        timeval tv{long(ms / 1000), long(ms % 1000) * 1000};
+        timeval tv{static_cast<decltype(timeval{}.tv_sec)>(ms / 1000),
+                   static_cast<decltype(timeval{}.tv_usec)>((ms % 1000) * 1000)};
         fd_set interested, errors;
         FD_ZERO(&interested);
         FD_ZERO(&errors);

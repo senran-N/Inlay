@@ -355,6 +355,7 @@ typedef struct InlaySurfaceDesc {
  uint32_t max_nodes,max_text_bytes;
  bool disable_jsx; /* When false (default), scripts with JSX/TSX syntax auto-transpile cleanly. */
  uint32_t max_state_bytes; /* 0 = default 262144 (clamped to 1024..16777216). */
+ bool sandbox; /* Capability-isolated sub-surface: strips OS/FS/clipboard/storage/command/network globals. */
 } InlaySurfaceDesc;
 typedef enum InlayUiKind {
  INLAY_UI_BOX, INLAY_UI_TEXT, INLAY_UI_BUTTON, INLAY_UI_INPUT, INLAY_UI_TOGGLE,
@@ -386,7 +387,8 @@ typedef struct InlayUiNode {InlayUiKind kind;uint32_t id,first_child,next_siblin
 typedef struct InlaySurfaceViewDesc {
  uint32_t struct_size;
  uint32_t id;
- float width_px,height_px; /* <= 0 grows to fill parent container (etch_sizing_grow). */
+ float width_px,height_px; /* <= 0 grows to fill parent container (etch_sizing_grow) unless fit_height is set. */
+ bool fit_height; /* When height_px <= 0, size height to fit content (etch_sizing_fit) instead of grow. */
 } InlaySurfaceViewDesc;
 /* last_reload_ms measures engine reload; total includes filesystem read latency. */
 typedef struct InlaySurfaceStats {

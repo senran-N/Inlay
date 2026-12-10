@@ -645,11 +645,11 @@ function render(st) {
     key={};key.type=SDL_EVENT_KEY_DOWN;key.key.key=SDLK_DOWN;key.key.mod=SDL_KMOD_ALT;etch_process_event(ctx,&key);
     frame.key_mods=ETCH_MOD_ALT;step();frame.key_mods=0;for(int i=0;i<40;i++) step();
     ok &= check(state_has("\"count\":3") && state_has("\"item\":\"r1\"") && state_has("\"to\":1"),"sortable: Alt+Down moves focused item");
-    auto prefs=etch_system_preferences(ctx); const auto saved=prefs; prefs.reduced_motion=true;
+    auto prefs=etch_system_preferences(ctx); prefs.reduced_motion=true;
     etch_set_system_preferences_override(ctx,&prefs);step();step();card=rect("r1");
     step(card.x+4,card.y+4,true);step(card.x+4,card.y+29,true);step(card.x+4,card.y+29);step();
     ok &= check(state_has("\"count\":4") && rect("r1").y>card.y+5,"sortable: reduced-motion drop settles without a spring");
-    etch_set_system_preferences_override(ctx,&saved);
+    etch_set_system_preferences_override(ctx,nullptr);
     if (!ok) std::printf("SORTABLE_DEBUG state=%s rect=%.1f,%.1f:%.1fx%.1f dest=%.1f,%.1f\n",
         inlay_surface_state_json(s).chars,a.x,a.y,a.w,a.h,empty.x,empty.y);
     constexpr char grid[] = R"JS(

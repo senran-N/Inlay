@@ -42,7 +42,7 @@ function(inlay_cpp target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
  endif()
 endfunction()
-add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp src/inlay_i18n.cpp src/inlay_terminal.cpp)
+add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp src/inlay_i18n.cpp src/inlay_terminal.cpp src/inlay_cards.cpp)
 add_library(Inlay::inlay ALIAS inlay)
 inlay_cpp(inlay)
 if(WIN32)
@@ -144,6 +144,7 @@ set(_inlay_header_deps
  "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_c.h"
  "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay.h"
  "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_updater_c.h"
+ "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_cards_c.h"
  "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_internal.h")
 if(NOT _inlay_etch_includes)
  get_target_property(_inlay_etch_includes Etch::etch INTERFACE_INCLUDE_DIRECTORIES)
@@ -178,7 +179,7 @@ set_source_files_properties(
 set_source_files_properties(
  src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp
  src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp
- src/inlay_portal.cpp src/inlay_portal_webview2.cpp
+ src/inlay_cards.cpp src/inlay_portal.cpp src/inlay_portal_webview2.cpp
  PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps}")
 set_source_files_properties(
  src/inlay_model.cpp src/inlay_ui.cpp src/inlay_ui_inspector.cpp src/inlay_i18n.cpp
@@ -314,8 +315,16 @@ if(INLAY_BUILD_TESTS)
   endif()
   add_test(NAME sandbox_reactive_hmr COMMAND inlay_ui_tests ${CMAKE_CURRENT_BINARY_DIR}/hmr-fixture.js ${CMAKE_CURRENT_BINARY_DIR}/surface-check.png ${CMAKE_CURRENT_BINARY_DIR}/diagnostic-check.png)
   set_tests_properties(sandbox_reactive_hmr PROPERTIES TIMEOUT 120)
+  add_executable(inlay_cards_tests tests/cards_tests.cpp)
+  inlay_cpp(inlay_cards_tests)
+  target_include_directories(inlay_cards_tests SYSTEM PRIVATE third_party/monocypher)
+  target_compile_definitions(inlay_cards_tests PRIVATE INLAY_ENABLE_NET=$<BOOL:${INLAY_ENABLE_NET}>)
+  target_link_libraries(inlay_cards_tests PRIVATE Inlay::inlay)
+  add_test(NAME inlay_cards_contract COMMAND inlay_cards_tests)
+  set_tests_properties(inlay_cards_contract PROPERTIES TIMEOUT 60)
   if(WIN32)
    add_custom_command(TARGET inlay_ui_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:inlay_ui_tests> $<TARGET_FILE_DIR:inlay_ui_tests> COMMAND_EXPAND_LISTS)
+   add_custom_command(TARGET inlay_cards_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:inlay_cards_tests> $<TARGET_FILE_DIR:inlay_cards_tests> COMMAND_EXPAND_LISTS)
   endif()
  endif()
  add_executable(inlay_c_abi_smoke tests/consumer.c)

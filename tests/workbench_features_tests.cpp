@@ -510,9 +510,10 @@ static bool test_orca_round2_bridge(EtchContext* ctx) {
                 "OS file drop delivered to onFileDrop");
 
     // Verify .d.ts includes Round 2 declarations
-    char dts[24576] = {};
-    const uint32_t dlen = inlay_surface_export_dts(s, dts, uint32_t(sizeof(dts)));
-    ok &= check(dlen > 0u &&
+    const uint32_t dreq = inlay_surface_export_dts(s, nullptr, 0u);
+    char* dts = dreq > 0u ? static_cast<char*>(std::calloc(size_t(dreq) + 1u, 1u)) : nullptr;
+    const uint32_t dlen = dts ? inlay_surface_export_dts(s, dts, dreq + 1u) : 0u;
+    ok &= check(dts && dlen == dreq &&
                 std::strstr(dts, "fuzzyMatch(") != nullptr &&
                 std::strstr(dts, "setUiZoom(") != nullptr &&
                 std::strstr(dts, "inlineHighlights?:") != nullptr &&
@@ -521,6 +522,7 @@ static bool test_orca_round2_bridge(EtchContext* ctx) {
                 std::strstr(dts, "canvas(") != nullptr &&
                 std::strstr(dts, "chart(") == nullptr,
                 "export_dts documents Canvas and omits deleted Chart");
+    std::free(dts);
 
     // Multi-surface shared InlayModel smoke (2 surfaces bound to 1 host model)
     InlayModel* shared_model = inlay_model_create([](uint32_t i, InlayModelRow* out, void*) -> bool {
@@ -1283,9 +1285,10 @@ function render(s) {
                     kv.sets >= 1u && kv.gets >= 2u && kv.removes >= 1u,
                     "r4 host C localStorage hooks invoked cleanly");
 
-        char dts[49152] = {};
-        const uint32_t dlen = inlay_surface_export_dts(s, dts, uint32_t(sizeof(dts)));
-        ok &= check(dlen > 0u && dlen < uint32_t(sizeof(dts)) &&
+        const uint32_t dreq = inlay_surface_export_dts(s, nullptr, 0u);
+        char* dts = dreq > 0u ? static_cast<char*>(std::calloc(size_t(dreq) + 1u, 1u)) : nullptr;
+        const uint32_t dlen = dts ? inlay_surface_export_dts(s, dts, dreq + 1u) : 0u;
+        ok &= check(dts && dlen == dreq &&
                     std::strstr(dts, "showMinimap?: boolean") != nullptr &&
                     std::strstr(dts, "hunkActions?:") != nullptr &&
                     std::strstr(dts, "onDiagramNodeClick?:") != nullptr &&
@@ -1293,6 +1296,7 @@ function render(s) {
                     std::strstr(dts, "URLSearchParams") != nullptr &&
                     std::strstr(dts, "localStorage") != nullptr,
                     "r4 export_dts covers all Round 4 APIs & globals");
+        std::free(dts);
 
         inlay_surface_set_storage_hooks(s, nullptr, nullptr, nullptr, nullptr);
         inlay_surface_bind_text_buffer(s, ETCH_STR_LIT("r4.ts"), nullptr);

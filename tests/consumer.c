@@ -1,4 +1,5 @@
 #include <inlay/inlay_c.h>
+#include <inlay/inlay_cards_c.h>
 #include <inlay/inlay_terminal_c.h>
 #include <inlay/inlay_updater_c.h>
 #include <string.h>
@@ -81,6 +82,14 @@ int main(void) {
    trust.struct_size=(uint32_t)sizeof(InlayUpdateTrust);
    trust.application_id=ETCH_STR_LIT("c99.app");
    if(inlay_update_verify(&trust,NULL,0u,&verified))return 1;
+   if(inlay_surface_load_signed_bundle(NULL,&trust,NULL,0u,NULL))return 1;
+   {
+    InlayCardHostDesc chd=inlay_card_host_desc_default();
+    InlayCardHostStats chs={0};
+    if(chd.struct_size!=sizeof(chd) || inlay_card_host_create(NULL,&chd)!=NULL)return 1;
+    if(inlay_card_host_stats(NULL,&chs))return 1;
+    inlay_card_host_destroy(NULL);
+   }
    if(inlay_update_store_open_ex(NULL,&trust,NULL,0u,&open_status)!=NULL ||
       open_status!=INLAY_UPDATE_OPEN_FAILED)return 1;
    if(inlay_update_begin_ex(NULL,&verified)!=INLAY_UPDATE_SELECTION_FAILED)return 1;

@@ -78,7 +78,7 @@ void iso_day(int day, char (&out)[16]) {
     std::snprintf(out, sizeof(out), "%04d-%02d-%02d", day / 10000, day / 100 % 100, day % 100);
 }
 
-void iso_time(int minutes, char (&out)[8]) {
+void iso_time(int minutes, char (&out)[24]) {
     std::snprintf(out, sizeof(out), "%02d:%02d", minutes / 60, minutes % 60);
 }
 
@@ -296,12 +296,12 @@ void time_field(InlaySurface* s, const NodeStyle& st, const PickerSpec& spec, Pi
                                  : (part + delta + limit) % limit;
                 state.minutes = segment ? state.minutes / 60 * 60 + part : part * 60 + state.minutes % 60;
                 etch_request_redraw(s->etch);
-                char value[8];
+                char value[24];
                 iso_time(state.minutes, value);
                 queue_slice_event(s, events, spec.change_action, spec.change_handler, inlay_ui_input_json(s->etch, value, 5));
             }
             if (focused && (etch_consume_key_pressed(SDLK_RETURN, false) || etch_consume_key_pressed(SDLK_KP_ENTER, false))) {
-                char value[8];
+                char value[24];
                 iso_time(state.minutes, value);
                 queue_slice_event(s, events, spec.submit_action, spec.submit_handler, inlay_ui_input_json(s->etch, value, 5));
             }
@@ -317,7 +317,7 @@ void time_field(InlaySurface* s, const NodeStyle& st, const PickerSpec& spec, Pi
         if (etch_focused(sid)) { box.background = theme.surface_selected; box.border_color = theme.focus_ring; box.border_width = 1; }
         else if (!disabled && etch_hovered(sid)) box.background = theme.surface_hover;
         etch_begin_box(&box);
-        char val[8];
+        char val[16];
         std::snprintf(val, sizeof(val), "%02d", part);
         const auto vs = etch_str_cstr(val);
         const uint32_t states = (etch_focused(sid) ? uint32_t(ETCH_A11Y_STATE_FOCUSED) : 0u) |
@@ -437,7 +437,7 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
             const bool blocked = disabled || !selectable(s, spec, date, date);
             const bool endpoint = date == state.selected.start || date == state.selected.end;
             const bool selected = endpoint || (date > state.selected.start && date < state.selected.end);
-            char n[4], iso[16];
+            char n[16], iso[16];
             std::snprintf(n, sizeof(n), "%d", d);
             iso_day(date, iso);
             cell_label(cid, etch_str_cstr(n), etch_str_cstr(iso), ETCH_A11Y_GRID_CELL, theme,

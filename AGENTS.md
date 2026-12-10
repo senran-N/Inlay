@@ -22,6 +22,7 @@ Read `CLAUDE.md` first and follow the companion Etch contract in `../Etch/AGENTS
 | No private Etch includes (`etch/src/*`) | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
 | Strict C99 public header hygiene (`inlay_c.h`, `inlay_net_c.h`, `inlay_terminal_c.h`, `inlay_updater_c.h`, `inlay_extra_c.h`) | `cmake/check_repo_guardrails.cmake` + C99 `tests/consumer.c` | `ctest` (`inlay_repo_guardrails`, `inlay_c_abi_smoke`, `inlay_downstream_consumers`) |
 | Production VT100/xterm terminal & native PTY engine (`<inlay/inlay_terminal_c.h>`) | `tests/terminal_tests.cpp` (`inlay_terminal_tests`) | `ctest` (VT parser, scrollback, OSC 8, ConPTY/POSIX PTY, zero-copy `<Terminal>` D3D12/Vulkan render) |
+| Typed declarative interactive cards (`InlayCardSpec`, `inlay_surface_render_card`) | `tests/cards_tests.cpp` (`inlay_cards_tests`) | `ctest` (fail-closed validation, state/action round-trip, D3D12/Vulkan render) |
 | No forbidden STL containers or RTTI in `src/`, `tools/`, & `extensions/` | `cmake/check_repo_guardrails.cmake` | `ctest` (`inlay_repo_guardrails`) |
 | Authenticated Ed25519 bundles, 3-slot atomic updater, rollback, delta reconstruction & recovery | `tests/updater_tests.cpp` (`inlay_signed_update_and_rollback`) | `ctest` |
 | Default-off host-authorized `Inlay::inlay_extra` capability/lease contract | `tests/extra_tests.cpp` (`inlay_extra_contract`) | `ctest` with `-DINLAY_ENABLE_EXTRA=ON` |
