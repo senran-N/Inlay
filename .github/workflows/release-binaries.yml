@@ -442,10 +442,11 @@ jobs:
         if: steps.tag.outputs.name != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.name }}
         run: |
           set -euo pipefail
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "Inlay $TAG" --generate-notes
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GH_REPO" --title "Inlay $TAG" --generate-notes
           fi
-          gh release upload "$TAG" release-assets/inlay-* release-assets/SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "$GH_REPO" release-assets/inlay-* release-assets/SHA256SUMS.txt --clobber
