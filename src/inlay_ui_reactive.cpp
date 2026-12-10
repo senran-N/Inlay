@@ -196,6 +196,19 @@ constexpr char graph[] = R"JS(
     }
     function run(observer) {
         observer.dirty = false;
+        if (observer.kind === 'binding') {
+            const prev = active;
+            observer.used = 0;
+            active = observer;
+            let result;
+            try { result = observer.fn(); }
+            finally {
+                active = prev;
+                while (observer.sources.length > observer.used) release(observer.sources.pop(), observer);
+            }
+            writes.push(observer.slot, result);
+            return;
+        }
         if (observer.kind === 'fields') {
             const prev = active;
             observer.used = 0;
@@ -214,23 +227,14 @@ constexpr char graph[] = R"JS(
             cleanup();
         }
         const result = evaluate(observer);
-        if (observer.kind === 'binding') {
-            writes.push(observer.slot, result);
-        } else if (typeof result === 'function') {
+        if (typeof result === 'function') {
             if (observer.stopped) result(); else observer.cleanup = result;
         }
     }
     function publish() {
         if (!writes.length) return;
         try {
-            // Bound the call argument stack while accepting arbitrary numbers of mounted fields.
-            if (writes.length <= 128) {
-                if (!patch(...writes)) { root.dirty = true; forceRootRebuild = true; }
-            } else {
-                for (let i = 0; i < writes.length; i += 128) {
-                    if (!patch(...writes.slice(i, i + 128))) { root.dirty = true; forceRootRebuild = true; break; }
-                }
-            }
+            if (!patch(writes)) { root.dirty = true; forceRootRebuild = true; }
         }
         finally { writes.length = 0; }
     }
@@ -492,29 +496,43 @@ void restore_live_style_fields(NodeStyle& dst, const NodeStyle& prev, uint16_t l
 
 JSValue patch_text(InlaySurface* s, uint32_t slot, JSValueConst value) {
     JSContext* js = s->js;
+    char int_buf[16];
     size_t size = 0;
     const char* str = nullptr;
-    if (!JS_IsUndefined(value) && !JS_IsNull(value)) {
+    bool free_cstr = false;
+    if (JS_VALUE_GET_TAG(value) == JS_TAG_INT) {
+        int32_t iv = JS_VALUE_GET_INT(value);
+        uint32_t uv = iv < 0 ? (0u - static_cast<uint32_t>(iv)) : static_cast<uint32_t>(iv);
+        char* p = int_buf + sizeof(int_buf);
+        do {
+            *--p = static_cast<char>('0' + (uv % 10u));
+            uv /= 10u;
+        } while (uv != 0u);
+        if (iv < 0) *--p = '-';
+        str = p;
+        size = static_cast<size_t>((int_buf + sizeof(int_buf)) - p);
+    } else if (!JS_IsUndefined(value) && !JS_IsNull(value)) {
         str = JS_ToCStringLen(js, &size, value);
         if (!str) return JS_EXCEPTION;
+        free_cstr = true;
     }
     auto& b = s->tree.bindings[slot];
     auto& node = s->tree.nodes[b.node];
     if (size > b.capacity) {
         const uint32_t remaining = s->desc.max_text_bytes - s->tree.text_used;
         if (size > remaining) {
-            JS_FreeCString(js, str);
+            if (free_cstr) JS_FreeCString(js, str);
             // An update can reclaim earlier growth regions by rebuilding; a fresh mount cannot.
             return s->rendering_script ? JS_ThrowRangeError(js, "UI text capacity exceeded") : JS_FALSE;
         }
         const uint32_t grow = SDL_min(remaining, SDL_max(static_cast<uint32_t>(size), b.capacity * 2u));
-        if (!inlay_ui_ensure_text_space(s, grow)) { JS_FreeCString(js, str); return JS_EXCEPTION; }
+        if (!inlay_ui_ensure_text_space(s, grow)) { if (free_cstr) JS_FreeCString(js, str); return JS_EXCEPTION; }
         b.offset = s->tree.text_used;
         b.capacity = grow;
         s->tree.text_used += grow;
     }
     if (size) std::memcpy(s->tree.text + b.offset, str, size);
-    JS_FreeCString(js, str);
+    if (free_cstr) JS_FreeCString(js, str);
     const uint32_t len = static_cast<uint32_t>(size);
     const uint32_t ex = s->tree.node_extra_idx[b.node];
     if (node.kind == INLAY_UI_INPUT && ex != INLAY_UI_NONE &&
@@ -872,6 +890,28 @@ JSValue patch_binding(InlaySurface* s, uint32_t slot, JSValueConst value) {
 
 JSValue publish_bindings(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (argc == 1 && JS_IsArray(argv[0])) {
+        int64_t len64 = 0;
+        if (JS_GetLength(js, argv[0], &len64) != 0 || len64 < 0 || len64 > UINT32_MAX || (len64 & 1) != 0)
+            return JS_ThrowTypeError(js, "Invalid signal binding batch");
+        const uint32_t len = static_cast<uint32_t>(len64);
+        for (uint32_t i = 0u; i < len; i += 2u) {
+            const JSValue sv = JS_GetPropertyUint32(js, argv[0], i);
+            if (JS_IsException(sv)) return JS_EXCEPTION;
+            uint32_t slot = 0u;
+            const int rc = JS_ToUint32(js, &slot, sv);
+            JS_FreeValue(js, sv);
+            if (rc != 0 || slot >= s->tree.binding_count)
+                return JS_ThrowRangeError(js, "Invalid signal binding index");
+            const JSValue val = JS_GetPropertyUint32(js, argv[0], i + 1u);
+            if (JS_IsException(val)) return JS_EXCEPTION;
+            const JSValue applied = patch_binding(s, slot, val);
+            JS_FreeValue(js, val);
+            if (JS_IsException(applied) || !JS_ToBool(js, applied)) return applied;
+        }
+        if (!s->rendering_script) ++s->tree_revision;
+        return JS_TRUE;
+    }
     if (argc & 1)
         return JS_ThrowTypeError(js, "Invalid signal binding batch");
     for (int i = 0; i < argc; i += 2) {

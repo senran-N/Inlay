@@ -461,6 +461,8 @@ INLAY_API bool inlay_net_attach(InlaySurface* s, const InlayNetPolicy* policy) {
 INLAY_API bool inlay_net_attach_manifest(InlaySurface* s, EtchStr json) {
     if (!s || s->desc.sandbox || !json.chars || !json.length || s->loaded)
         return false;
+    if (!inlay_ui_ensure_parse_vm(s))
+        return false;
     JSContext* js = s->js;
     auto root = inlay_ui_parse_json(s, json, uint32_t(max_payload));
     JSValue perms = JS_UNDEFINED, list = JS_UNDEFINED;

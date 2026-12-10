@@ -4,6 +4,7 @@
 #include "inlay-hook-snapshot.h"
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_iostream.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -934,6 +935,51 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
     })();
 )JS";
 
+// Process-wide immutable QuickJS bytecode cache for built-in bootstrap chunks.
+// Serialized QuickJS bytecode (JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE) is
+// runtime-independent, so sharing it across surfaces/cards/reloads skips JS source parsing.
+struct SharedBootstrapBc {
+    std::atomic<int> state; // 0 = empty, 1 = publishing, 2 = ready
+    const uint8_t* data;
+    size_t len;
+};
+static SharedBootstrapBc g_shared_bootstrap_bc = {};
+static SharedBootstrapBc g_shared_globals_bc = {};
+
+static bool read_shared_bc(const SharedBootstrapBc& cache, const uint8_t** out_data, size_t* out_len) noexcept {
+    if (cache.state.load(std::memory_order_acquire) == 2 && cache.data && cache.len > 0u) {
+        *out_data = cache.data;
+        *out_len = cache.len;
+        return true;
+    }
+    return false;
+}
+
+static void publish_shared_bc(SharedBootstrapBc& cache, JSContext* ctx, JSValueConst fn) noexcept {
+    int expected = 0;
+    if (!cache.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
+    size_t bc_len = 0u;
+    uint8_t* raw = JS_WriteObject(ctx, &bc_len, fn,
+                                  JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
+    if (raw) {
+        if (bc_len > 0u) {
+            auto* copy = static_cast<uint8_t*>(SDL_malloc(bc_len));
+            if (copy) {
+                std::memcpy(copy, raw, bc_len);
+                cache.data = copy;
+                cache.len = bc_len;
+                cache.state.store(2, std::memory_order_release);
+                js_free(ctx, raw);
+                return;
+            }
+        }
+        js_free(ctx, raw);
+    } else if (JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    cache.state.store(0, std::memory_order_release);
+}
+
 static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueConst*, int magic) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
     auto* stg = s ? ext(s) : nullptr;
@@ -954,8 +1000,13 @@ static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueC
             JS_FreeAtom(ctx, a);
         }
         bool ran = false;
-        if (stg->bootstrap_globals_bc && stg->bootstrap_globals_bc_len > 0u) {
-            const JSValue fn = JS_ReadObject(ctx, stg->bootstrap_globals_bc, stg->bootstrap_globals_bc_len, JS_READ_OBJ_BYTECODE);
+        const uint8_t* bc_ptr = stg->bootstrap_globals_bc;
+        size_t bc_sz = stg->bootstrap_globals_bc_len;
+        if (!bc_ptr || bc_sz == 0u) {
+            (void)read_shared_bc(g_shared_globals_bc, &bc_ptr, &bc_sz);
+        }
+        if (bc_ptr && bc_sz > 0u) {
+            const JSValue fn = JS_ReadObject(ctx, bc_ptr, bc_sz, JS_READ_OBJ_BYTECODE);
             if (!JS_IsException(fn)) {
                 const JSValue r = JS_EvalFunction(ctx, fn);
                 ran = !JS_IsException(r);
@@ -967,24 +1018,7 @@ static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueC
             const JSValue fn = JS_Eval(ctx, kBootstrapGlobalsSrc, sizeof(kBootstrapGlobalsSrc) - 1u,
                                        "<inlay-web>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
             if (!JS_IsException(fn)) {
-                if (!stg->bootstrap_globals_bc) {
-                    size_t bc_len = 0u;
-                    uint8_t* raw = JS_WriteObject(ctx, &bc_len, fn,
-                                                  JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
-                    if (raw) {
-                        if (bc_len > 0u) {
-                            auto* copy = static_cast<uint8_t*>(SDL_malloc(bc_len));
-                            if (copy) {
-                                std::memcpy(copy, raw, bc_len);
-                                stg->bootstrap_globals_bc = copy;
-                                stg->bootstrap_globals_bc_len = bc_len;
-                            }
-                        }
-                        js_free(ctx, raw);
-                    } else if (JS_HasException(ctx)) {
-                        JS_FreeValue(ctx, JS_GetException(ctx));
-                    }
-                }
+                publish_shared_bc(g_shared_globals_bc, ctx, fn);
                 const JSValue r = JS_EvalFunction(ctx, fn);
                 JS_FreeValue(ctx, r);
             }
@@ -1682,8 +1716,13 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         )JS";
 
     bool ran_bc = false;
-    if (stg->bootstrap_bc && stg->bootstrap_bc_len > 0u) {
-        const JSValue fn = JS_ReadObject(s->js, stg->bootstrap_bc, stg->bootstrap_bc_len, JS_READ_OBJ_BYTECODE);
+    const uint8_t* boot_ptr = stg->bootstrap_bc;
+    size_t boot_sz = stg->bootstrap_bc_len;
+    if (!boot_ptr || boot_sz == 0u) {
+        (void)read_shared_bc(g_shared_bootstrap_bc, &boot_ptr, &boot_sz);
+    }
+    if (boot_ptr && boot_sz > 0u) {
+        const JSValue fn = JS_ReadObject(s->js, boot_ptr, boot_sz, JS_READ_OBJ_BYTECODE);
         if (!JS_IsException(fn)) {
             const JSValue br = JS_EvalFunction(s->js, fn);
             ran_bc = !JS_IsException(br);
@@ -1697,24 +1736,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         const JSValue fn = JS_Eval(s->js, bootstrap, sizeof(bootstrap) - 1u, "<inlay>",
                                    JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
         if (!JS_IsException(fn)) {
-            if (!stg->bootstrap_bc) {
-                size_t bc_len = 0u;
-                uint8_t* raw = JS_WriteObject(s->js, &bc_len, fn,
-                                              JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE);
-                if (raw) {
-                    if (bc_len > 0u) {
-                        auto* copy = static_cast<uint8_t*>(SDL_malloc(bc_len));
-                        if (copy) {
-                            std::memcpy(copy, raw, bc_len);
-                            stg->bootstrap_bc = copy;
-                            stg->bootstrap_bc_len = bc_len;
-                        }
-                    }
-                    js_free(s->js, raw);
-                } else if (JS_HasException(s->js)) {
-                    JS_FreeValue(s->js, JS_GetException(s->js));
-                }
-            }
+            publish_shared_bc(g_shared_bootstrap_bc, s->js, fn);
             const JSValue br = JS_EvalFunction(s->js, fn);
             JS_FreeValue(s->js, br);
         }

@@ -3454,7 +3454,33 @@ static bool ensure_json_scratch(InlaySurface* s, uint32_t need) noexcept {
     return true;
 }
 
+bool inlay_ui_ensure_parse_vm(InlaySurface* s) noexcept {
+    if (s->runtime && s->js) return true;
+    auto* storage = ext(s);
+    if (!s->runtime) {
+        s->runtime = JS_NewRuntime();
+        if (!s->runtime) return false;
+        JS_SetMemoryLimit(s->runtime, s->desc.memory_limit_bytes);
+        JS_SetMaxStackSize(s->runtime, s->desc.max_stack_bytes);
+        JS_SetInterruptHandler(s->runtime, inlay_ui_interrupt, s);
+        JS_SetHostPromiseRejectionTracker(s->runtime, inlay_ui_rejection_tracker, s);
+    }
+    if (!s->js) {
+        s->js = JS_NewContext(s->runtime);
+        if (!s->js) return false;
+        JS_SetContextOpaque(s->js, s);
+        storage->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
+        storage->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
+        storage->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
+        storage->atom_sig_tag = JS_NewAtom(s->js, "__inlay_sig");
+    }
+    return true;
+}
+
 JSValue inlay_ui_parse_json(InlaySurface* s, EtchStr json, uint32_t max_bytes) {
+    if (!inlay_ui_ensure_parse_vm(s)) {
+        return JS_EXCEPTION;
+    }
     const uint32_t limit = max_bytes > 0u
         ? max_bytes
         : (s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes);
@@ -4009,7 +4035,7 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
     storage->i18n = inlay_i18n_create();
     inlay_ui_sync_surface_i18n_locale(s);
 
-    const uint32_t init_nodes = d.max_nodes < 256u ? d.max_nodes : 256u;
+    const uint32_t init_nodes = d.max_nodes < 64u ? d.max_nodes : 64u;
     const uint32_t init_text = d.max_text_bytes < kInitTextBytes ? d.max_text_bytes : kInitTextBytes;
     s->tree.nodes = static_cast<InlayUiNode*>(SDL_calloc(init_nodes, sizeof(InlayUiNode)));
     s->tree.styles = static_cast<NodeStyle*>(SDL_calloc(init_nodes, sizeof(NodeStyle)));
@@ -4023,26 +4049,11 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
 
     const bool text_ok = inlay_grow_pod(s->tree.text, s->tree.text_capacity, init_text, init_text, d.max_text_bytes);
     const bool scratch_ok = ensure_json_scratch(s, 4096u);
-    s->runtime = JS_NewRuntime();
     if (!s->tree.nodes || !s->tree.styles || !s->tree.node_extra_idx || !storage->node_drawn_ids || !text_ok || !s->tree.text ||
-        !scratch_ok || !s->json_scratch || !s->runtime || !inlay_ui_save_state(s, "{}", 2u)) {
+        !scratch_ok || !s->json_scratch || !inlay_ui_save_state(s, "{}", 2u)) {
         inlay_surface_destroy(s);
         return nullptr;
     }
-    JS_SetMemoryLimit(s->runtime, d.memory_limit_bytes);
-    JS_SetMaxStackSize(s->runtime, d.max_stack_bytes);
-    JS_SetInterruptHandler(s->runtime, inlay_ui_interrupt, s);
-    JS_SetHostPromiseRejectionTracker(s->runtime, inlay_ui_rejection_tracker, s);
-    s->js = JS_NewContext(s->runtime);
-    if (!s->js) {
-        inlay_surface_destroy(s);
-        return nullptr;
-    }
-    JS_SetContextOpaque(s->js, s);
-    storage->atom_memo_key = JS_NewAtom(s->js, "__memoKey");
-    storage->atom_memo_rev = JS_NewAtom(s->js, "__memoRev");
-    storage->atom_eb_key = JS_NewAtom(s->js, "__ebKey");
-    storage->atom_sig_tag = JS_NewAtom(s->js, "__inlay_sig");
     return s;
 }
 
@@ -4125,7 +4136,7 @@ INLAY_API bool inlay_surface_set_state_json(InlaySurface* s, EtchStr json) {
     if (!s || !json.chars || !json.length) return false;
     const uint32_t limit = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
     if (json.length > limit) return false;
-    if (!s->js) return false;
+    if (!inlay_ui_ensure_parse_vm(s)) return false;
     const JSValue parsed = inlay_ui_parse_json(s, json);
     if (JS_IsException(parsed)) {
         const JSValue exception = JS_GetException(s->js);

@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add opt-in reproducible TSX/QuickJS benchmark harness (`benchmarks/inlay_bench.cpp`, `-DINLAY_BUILD_BENCHMARKS=ON`) covering resting idle, 100K/1M `InlayModel` and TSX `renderItem` virtual lists, 600-cell live dashboard (VDOM, closure Signal, and direct `.map` Signal projection), 20K-word resize, and cold-startup waterfall profiling (`--profile-startup`).
+- Optimize reactive signal & UI draw hot paths: zero-slice array batching in `publish_bindings`, stack ASCII conversion for `JS_TAG_INT` text bindings, fast `#RRGGBB`/`#RRGGBBAA` parsing, plain `<Box>` fast draw path (`try_draw_plain_box` preserving `@container` path IDs), and cold-style-gated hover/press/focus queries.
+- Eliminate eager throwaway QuickJS runtime creation in `inlay_surface_create()`, start node pools at 64 entries, and share immutable compiled QuickJS bootstrap bytecode across surfaces/cards/HMR reloads (`SharedBootstrapBc`) to cut cold surface creation and idle memory.
+
 ## [0.2.0] - 2026-12-10
 
 Minor release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.2` C99 ABI).

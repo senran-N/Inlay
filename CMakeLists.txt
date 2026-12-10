@@ -8,6 +8,7 @@ if(CMAKE_CROSSCOMPILING)
 endif()
 option(INLAY_BUILD_TESTS "Build Inlay checks" ${_inlay_build_default})
 option(INLAY_BUILD_EXAMPLES "Build document demo" ${_inlay_build_default})
+option(INLAY_BUILD_BENCHMARKS "Build Inlay TSX benchmark suite" ${_inlay_build_default})
 option(INLAY_BUILD_TOOLS "Build standalone inlay-dev HMR CLI host" ${_inlay_build_default})
 option(INLAY_INSTALL "Enable packaging" ${PROJECT_IS_TOP_LEVEL})
 option(INLAY_ENABLE_SCRIPT "Enable QuickJS-NG sandboxed reactive UI surfaces" ON)
@@ -734,6 +735,20 @@ if(INLAY_INSTALL)
   get_filename_component(folder "${rel}" DIRECTORY)
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${rel}" DESTINATION "${CMAKE_INSTALL_DOCDIR}/${folder}")
  endforeach()
+endif()
+
+if(INLAY_BUILD_BENCHMARKS AND INLAY_ENABLE_SCRIPT)
+ add_executable(inlay_bench benchmarks/inlay_bench.cpp)
+ inlay_cpp(inlay_bench)
+ target_link_libraries(inlay_bench PRIVATE Inlay::inlay)
+ if(WIN32)
+  target_link_libraries(inlay_bench PRIVATE psapi)
+  add_custom_command(TARGET inlay_bench POST_BUILD
+   COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:inlay_bench>>,copy_if_different,true>
+           $<TARGET_RUNTIME_DLLS:inlay_bench>
+           $<$<BOOL:$<TARGET_RUNTIME_DLLS:inlay_bench>>:$<TARGET_FILE_DIR:inlay_bench>>
+   COMMAND_EXPAND_LISTS VERBATIM)
+ endif()
 endif()
 
 # Stock mobile wiring is a separate opt-in from building the library. Even

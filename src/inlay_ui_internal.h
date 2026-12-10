@@ -2724,6 +2724,7 @@ inline ColdVisualStyle* inlay_ui_ensure_cold(InlaySurface* s, NodeStyle& st) {
 // ============================================================================
 
 // Core VM / JS property, reconciler & tick lifecycle helpers (src/inlay_ui.cpp)
+bool inlay_ui_ensure_parse_vm(InlaySurface* s) noexcept;
 JSValue inlay_ui_parse_json(InlaySurface* s, EtchStr json, uint32_t max_bytes = 0u);
 bool inlay_ui_ensure_timers_cap(InlaySurface* s, uint32_t needed) noexcept;
 bool inlay_ui_ensure_async_actions_cap(InlaySurface* s, uint32_t needed) noexcept;

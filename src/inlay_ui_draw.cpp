@@ -2012,10 +2012,12 @@ void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const Etch
     }
 
     // State overrides (hover / press / focus / group-hover / group-active / focus-within) & transitions.
+    // Skip C ABI state queries entirely when there is no cold visual style consuming them.
     const bool disabled = (st.flags & NfDisabled) != 0u;
-    const bool hov = !disabled && allows_hover(s) && etch_hovered(id);
-    const bool prs = !disabled && etch_pressed(id);
-    const bool foc = !disabled && etch_focused(id);
+    const bool need_state_queries = !disabled && (cold != nullptr);
+    const bool hov = need_state_queries && allows_hover(s) && etch_hovered(id);
+    const bool prs = need_state_queries && etch_pressed(id);
+    const bool foc = need_state_queries && etch_focused(id);
     bool g_hov = false;
     bool g_prs = false;
     if (!disabled && cold && (cold->cflags2 & (Cf2HasGroupHover | Cf2HasGroupActive))) {
@@ -2233,6 +2235,70 @@ static bool try_draw_plain_static_text(InlaySurface* s, uint32_t index, uint32_t
     return true;
 }
 
+static bool try_draw_plain_box(InlaySurface* s, uint32_t index, uint32_t id,
+                               const InlayUiNode& n, const NodeStyle& st,
+                               const EtchTheme& theme, WidgetEvents* events) {
+    if (n.kind != INLAY_UI_BOX || st.cold_idx != INLAY_UI_NONE ||
+        st.color.set ||
+        (st.flags & (NfHasSize | NfHasFontId | NfHasOpacity | NfHasScrollX | NfHasScrollY |
+                     NfDisabled | NfAnimateLayout | NfClickable)) != 0u ||
+        (st.flags2 & kNf2Container) != 0u ||
+        (st.flags3 & (Nf3AnimateChildren | Nf3StaticCacheHost | Nf3Hidden)) != 0u ||
+        st.boundary_slot != 0u || get_core_extra(s, index) != nullptr ||
+        ext(s)->focus_within_depth != 0u || ext(s)->selection_group_depth != 0u ||
+        ext(s)->group_depth != 0u || ext(s)->active_form != nullptr ||
+        ext(s)->inspector_open || ext(s)->inspector_pick_mode ||
+        ext(s)->in_presence_replay || ext(s)->draw_is_rtl ||
+        has_event(st.action, st.handler)) {
+        return false;
+    }
+    inlay_ui_stamp_drawn(s, index, id);
+    auto box = etch_box_desc_default();
+    box.id = id;
+    box.axis = (st.flags & NfColumn) ? ETCH_AXIS_COL : ETCH_AXIS_ROW;
+    if (box.axis == ETCH_AXIS_ROW && etch_active_layout_direction(s->etch) == ETCH_LAYOUT_RTL) {
+        return false;
+    }
+    box.width = inlay_ui_resolve_sizing(s, st, nullptr, false, box.width);
+    box.height = inlay_ui_resolve_sizing(s, st, nullptr, true, box.height);
+    if (st.flags & NfHasPadding) box.padding = st.padding;
+    if (st.flags & NfHasGap) box.gap = st.gap;
+    if (st.flags & NfHasAlignX) box.align_x = static_cast<EtchAlignX>(st.align_x);
+    if (st.flags & NfHasAlignY) box.align_y = static_cast<EtchAlignY>(st.align_y);
+    if (st.flags & NfHasJustify) box.justify = static_cast<EtchJustify>(st.justify);
+    if (st.flags & NfHasAlignSelf) box.align_self = static_cast<EtchAlignSelf>(st.align_self);
+    if (st.flags & NfHasFlexGrow) box.flex_grow = st.flex_grow;
+    if (st.flags & NfHasFlexShrink) box.flex_shrink = st.flex_shrink;
+    if (st.flags & NfHasWrap) box.wrap = (st.flags & NfWrapFlag) != 0u;
+    if (st.flags & NfShrinkWidth) box.shrink_width = true;
+    if (st.flags & NfShrinkHeight) box.shrink_height = true;
+    if (st.bg.set) box.background = inlay_ui_resolve_color(st.bg, theme, box.background);
+    if (st.flags & NfHasBorderWidth) box.border_width = std::fmax(0.f, st.border_width);
+    if (st.border_color.set) {
+        box.border_color = inlay_ui_resolve_color(st.border_color, theme, theme.border_subtle);
+    } else if (box.border_width > 0.f) {
+        box.border_color = theme.border_subtle;
+    }
+    if (st.flags & NfRadiusSet) box.radius = inlay_ui_resolve_corners(st, nullptr, theme, 0.f);
+    if (st.flags & NfHasClipChildren) box.clip_children = (st.flags & NfClipChildren) != 0u;
+    box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
+
+    etch_begin_box(&box);
+    if (n.first_child != INLAY_UI_NONE) {
+        const uint32_t prev_draw_path = ext(s)->draw_path_id;
+        ext(s)->draw_path_id = etch_id_index(prev_draw_path, n.id);
+        const bool prev_col = s->draw_parent_col;
+        s->draw_parent_col = (box.axis == ETCH_AXIS_COL);
+        for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+            inlay_ui_draw_node(s, at, id, theme, events);
+        }
+        s->draw_parent_col = prev_col;
+        ext(s)->draw_path_id = prev_draw_path;
+    }
+    etch_end_box();
+    return true;
+}
+
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events) {
     if (index == INLAY_UI_NONE || (s->tree.styles[index].flags3 & Nf3Hidden) != 0u) return;
@@ -2241,6 +2307,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     const uint32_t id = etch_id_index(parent, n.id);
 
     if (try_draw_plain_static_text(s, index, id, n, st, theme)) return;
+    if (try_draw_plain_box(s, index, id, n, st, theme, events)) return;
 
     // Exit-motion presence gating for <Presence>, <Modal>, and <Popover> (no single-frame hard cutoffs!).
     EtchPresenceResult pres = {true, 1.0f, false};

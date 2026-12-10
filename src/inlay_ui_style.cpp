@@ -995,6 +995,11 @@ EtchEasingSpec resolve_easing_spec(const TransitionSpec& trans) noexcept {
 
 ColorRef inlay_ui_parse_color(const char* chars, size_t len) noexcept {
     if (!chars || len == 0u) return {};
+    // Fast path for untrimmed 6/8-digit #hex colors (the dominant dynamic binding case).
+    if ((len == 7u || len == 9u) && chars[0] == '#') {
+        EtchColor c = {};
+        if (parse_hex_color(chars, len, &c)) return inlay_color_ref_rgba(c, 255u);
+    }
     trim_slice(chars, len);
     if (len == 0u) return {};
 
