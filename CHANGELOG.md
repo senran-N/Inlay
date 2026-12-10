@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.2.1` C99 ABI).
+
 - Add one-line prebuilt CLI installers (`scripts/install.sh`, `scripts/install.ps1`) and cross-platform portable binary release workflow (`.github/workflows/release-binaries.yml` for Windows x64, macOS arm64, and Linux x64 with `SHA256SUMS.txt` verification and fresh-host smoke checks).
 - Add AI-agent and developer onboarding guides (`llms.txt`, `skills/inlay/SKILL.md`, `docs/API_REFERENCE.md`) synchronized with `src/inlay_surface.d.ts`.
 - Add `inlay-dev init --template palette|counter|todo|workbench` multi-template scaffolding, `inlay-dev run` command alias, and runnable `examples/counter` + `examples/todo` starter projects with headless `inlay:test` suites.

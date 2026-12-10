@@ -220,51 +220,97 @@ jobs:
           cp -R "${RUNNER_TEMP}/stage-raw/share/doc/inlay" "$STAGE/share/doc/inlay"
           cp Inlay/LICENSE Inlay/THIRD_PARTY_NOTICES.md Inlay/llms.txt "$STAGE/"
 
-          python3 - "$STAGE/bin/inlay-dev" "$STAGE/lib" <<'PY'
+          BREW_PREFIX="$(brew --prefix)"
+          python3 - "$STAGE/bin/inlay-dev" "$STAGE/lib" "$BREW_PREFIX" <<'PY'
           import os, pathlib, shutil, subprocess, sys
 
           cli = pathlib.Path(sys.argv[1]).resolve()
           libdir = pathlib.Path(sys.argv[2]).resolve()
+          brew_prefix = pathlib.Path(sys.argv[3]).resolve()
+
+          def rpaths_of(bin_path):
+              out = subprocess.check_output(["otool", "-l", str(bin_path)], text=True)
+              lines = out.splitlines()
+              res = []
+              for i, line in enumerate(lines):
+                  if "cmd LC_RPATH" in line:
+                      for j in range(i + 1, min(i + 6, len(lines))):
+                          s = lines[j].strip()
+                          if s.startswith("path "):
+                              res.append(s[5:].split(" (offset", 1)[0].strip())
+                              break
+              return res
 
           def deps_of(bin_path):
+              id_lines = [l.strip() for l in subprocess.check_output(["otool", "-D", str(bin_path)], text=True).splitlines()[1:] if l.strip()]
+              self_id = id_lines[0] if id_lines else ""
               out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True)
               res = []
               for line in out.splitlines()[1:]:
                   dep = line.strip().split(" (", 1)[0]
-                  if dep.startswith("/System/") or dep.startswith("/usr/lib/") or dep.startswith("@"):
+                  if dep == self_id or dep.startswith("/System/") or dep.startswith("/usr/lib/"):
                       continue
-                  if pathlib.Path(dep).resolve() == bin_path:
+                  if dep.startswith("/") and pathlib.Path(dep).resolve() == bin_path:
                       continue
                   res.append(dep)
               return res
 
+          def resolve_dep(dep, orig_bin):
+              if dep.startswith("/"):
+                  p = pathlib.Path(dep)
+                  if p.exists():
+                      return p.resolve()
+              rel = dep.split("/", 1)[1] if "/" in dep else dep
+              name = pathlib.Path(dep).name
+              candidates = [
+                  orig_bin.parent / rel,
+                  orig_bin.parent / name,
+                  brew_prefix / "lib" / name,
+              ]
+              for rp in rpaths_of(orig_bin):
+                  rp_dir = pathlib.Path(rp.replace("@loader_path", str(orig_bin.parent)).replace("@executable_path", str(orig_bin.parent)))
+                  candidates.append(rp_dir / rel)
+                  candidates.append(rp_dir / name)
+              for c in candidates:
+                  if c.exists():
+                      return c.resolve()
+              raise SystemExit(f"Unable to resolve macOS dependency {dep} from {orig_bin}")
+
           seen = {}
+          orig_map = {cli: cli}
           queue = [cli]
           while queue:
               cur = queue.pop(0)
+              orig_cur = orig_map[cur]
               for dep in deps_of(cur):
-                  real = pathlib.Path(dep).resolve()
                   name = pathlib.Path(dep).name
+                  want_ref = f"@executable_path/../lib/{name}" if cur == cli else f"@loader_path/{name}"
+                  if dep == want_ref and (libdir / name).exists():
+                      continue
+                  real = resolve_dep(dep, orig_cur)
                   dest = libdir / name
                   if name not in seen:
                       shutil.copy2(real, dest)
                       os.chmod(dest, 0o755)
                       seen[name] = dest
+                      orig_map[dest] = real
                       queue.append(dest)
-                  target_ref = f"@executable_path/../lib/{name}" if cur == cli else f"@loader_path/{name}"
-                  subprocess.check_call(["install_name_tool", "-change", dep, target_ref, str(cur)])
+                  if dep != want_ref:
+                      subprocess.check_call(["install_name_tool", "-change", dep, want_ref, str(cur)])
 
           for name, dest in seen.items():
               subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{name}", str(dest)])
               subprocess.check_call(["codesign", "--force", "--sign", "-", str(dest)])
           subprocess.check_call(["codesign", "--force", "--sign", "-", str(cli)])
 
-          # Assert zero external Homebrew / usr/local references remain.
+          # Assert every non-system dep is rewritten to bundled lib/ and exists on disk.
           for p in [cli, *seen.values()]:
-              bad = deps_of(p)
-              if bad:
-                  raise SystemExit(f"Unbundled non-system deps in {p}: {bad}")
-          print(f"Bundled {len(seen)} macOS dylibs cleanly.")
+              for dep in deps_of(p):
+                  name = pathlib.Path(dep).name
+                  expected = f"@executable_path/../lib/{name}" if p == cli else f"@loader_path/{name}"
+                  if dep != expected or not (libdir / name).exists():
+                      raise SystemExit(f"Unbundled non-system dep in {p}: {dep}")
+          print(f"Bundled {len(seen)} macOS dylibs cleanly (including @rpath transitive deps).")
           PY
 
           mkdir -p dist

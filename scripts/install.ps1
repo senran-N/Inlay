@@ -1,7 +1,7 @@
 # Inlay CLI installer for Windows (x64).
 # Usage:
 #   irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex
-#   $env:INLAY_VERSION = 'v0.2.0'; irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex
+#   $env:INLAY_VERSION = 'v0.2.1'; irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:INLAY_REPO) { $env:INLAY_REPO } else { 'senran-N/Inlay' }

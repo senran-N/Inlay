@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: ${{ github.repository_owner }}/Etch
-          ref: 9e4ab056b90b99bbcce97b66533f3989e80952d0
+          ref: 742fcee503d8d038503eff3c45a0a1b71873f57f
           path: Etch
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
