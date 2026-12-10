@@ -63,7 +63,7 @@ flowchart TB
 
 ## Build & Verify
 
-Inlay builds with **CMake 3.24+** and **Ninja**, automatically using a sibling `../Etch` checkout when `Etch 0.1` is not pre-installed.
+Inlay builds with **CMake 3.24+** and **Ninja**, automatically using a sibling `../Etch` checkout when `Etch 0.2` is not pre-installed.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -93,7 +93,7 @@ Include `<inlay/inlay_c.h>` from pure C99 or `<inlay/inlay.h>` from C++20:
 cmake_minimum_required(VERSION 3.24)
 project(my_app LANGUAGES C CXX)
 
-# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.1 CONFIG REQUIRED)
+# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.2 CONFIG REQUIRED)
 add_subdirectory(external/Inlay)
 
 add_executable(my_app main.cpp)

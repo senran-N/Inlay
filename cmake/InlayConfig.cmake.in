@@ -1,6 +1,6 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
-find_dependency(Etch 0.1 CONFIG REQUIRED)
+find_dependency(Etch 0.2 CONFIG REQUIRED)
 if(@INLAY_ENABLE_NET@ AND NOT WIN32 AND NOT APPLE)
  find_dependency(CURL 7.86)
 endif()

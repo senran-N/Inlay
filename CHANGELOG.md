@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+Minor release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.2` C99 ABI).
+
+- Harden `InlayTerminal` ConPTY/POSIX PTY lifecycle (safe non-blocking reader/writer shutdown, thread-safe resize/title/hyperlinks, UTF-8/wide-cell bounds, bracketed paste injection guarding, and C99 ABI struct-size checks) and `InlayCardHost` sandbox isolation (per-document multi-slot card routing, strict capability gating, and memory/action budgets).
+
+- Accelerate Ed25519 bundle SHA-256 verification on macOS and iOS with Apple CommonCrypto (`CC_SHA256`) and harden Android Java dependency caching in CI.
+
 - Add sandboxed, streaming-aware interactive TSX / Ed25519 signed-bundle card host (`<inlay/inlay_cards_c.h>`, `src/inlay_cards.cpp`, `InlayCardHost`, `inlay_card_host_create`, `inlay_card_host_attach_doc_view`, `inlay_card_host_bind_surface`) for `InlayDoc` fenced code blocks (`inlay-card`/`inlay-tsx`), backed by capability-isolated child surfaces (`InlaySurfaceDesc::sandbox`), measured intrinsic height (`InlaySurfaceViewDesc::fit_height`), atomic signed-bundle loading (`inlay_surface_load_signed_bundle`), LRU eviction, explicit action allowlists + audit hooks, and D3D12/Vulkan regression tests (`tests/cards_tests.cpp`).
 
 - Fix GCC `-Werror=format-truncation` buffer sizing in `src/inlay_ui_widgets_pickers.cpp`, macOS Clang `-Wc++11-narrowing` in `tools/inlay_release_services.h`, dynamic `.d.ts` buffer sizing in `tests/workbench_features_tests.cpp`, headless reduced-motion override restoration in `tests/ui_tests.cpp`, and transient Maven retry resilience in `.github/workflows/ci.yml`.
