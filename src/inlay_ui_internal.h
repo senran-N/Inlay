@@ -2210,6 +2210,9 @@ struct SurfaceStorage {
     uint8_t* bootstrap_globals_bc;
     size_t bootstrap_globals_bc_len;
     InlaySurface* host_surface;
+#if defined(INLAY_ENABLE_NET)
+    struct InlayNet* net;
+#endif
     bool validating_candidate;
     HostEffect* host_effects;
     CommandEffect* staged_commands;
@@ -2669,6 +2672,12 @@ void inlay_ui_retire_async_actions(InlaySurface* s) noexcept;
 AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexcept;
 bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload);
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global);
+#if defined(INLAY_ENABLE_NET)
+bool inlay_net_install(InlaySurface*, JSValueConst global);
+void inlay_net_shutdown(InlaySurface*);
+void inlay_net_retire_vm(InlaySurface*);
+void inlay_net_pump(InlaySurface*);
+#endif
 void inlay_ui_commit_host_effects(InlaySurface* live, InlaySurface* stage);
 void inlay_ui_discard_host_effects(InlaySurface* stage);
 

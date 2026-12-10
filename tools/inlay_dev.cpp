@@ -22,6 +22,9 @@
 #include "inlay_check_program.h"
 #include "inlay_starter.h"
 #include "inlay_release_graph.h"
+#if defined(INLAY_ENABLE_NET)
+#include <inlay/inlay_net_c.h>
+#endif
 #include <inlay/inlay.h>
 #include "inlay_cli_renderer.h"
 #include <SDL3/SDL.h>
@@ -1314,6 +1317,19 @@ struct WatchedModule {
     bool seen_in_scan;
 };
 
+#if defined(INLAY_ENABLE_NET)
+bool load_net_permissions(InlaySurface* s, const char* root) {
+    char path[kPathCap] = {};
+    if (!join_path(root,"inlay.json",path,sizeof(path))) return false;
+    if (!path_exists_file(path)) return true;
+    size_t size = 0;
+    char* json = static_cast<char*>(SDL_LoadFile(path,&size));
+    const bool ok = json && size <= UINT32_MAX && inlay_net_attach_manifest(s,{json,uint32_t(size),false});
+    SDL_free(json);
+    if (!ok) std::fprintf(stderr,"inlay-dev: invalid network permissions in %s\n",path);
+    return ok;
+}
+#endif
 struct ProjectWatcher {
     char project_root[kPathCap];
     char entry_dir[kPathCap];
@@ -2969,6 +2985,9 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
         host->doc,
         {kDefaultHostDocMd, static_cast<uint32_t>(sizeof(kDefaultHostDocMd) - 1u), true});
 
+#if defined(INLAY_ENABLE_NET)
+    if (host->watch_disk && !load_net_permissions(host->surface,host->watcher.project_root)) return false;
+#endif
     bind_default_host_surface_api(host->surface, host->doc, host->editor_buf, host);
     inlay_surface_set_console_callback(host->surface, on_surface_console, host);
     inlay_surface_set_image_resolver(host->surface, dev_image_resolver, host);
@@ -4017,6 +4036,9 @@ bool dev_register_test_entry(InlaySurface* surface, const char* path) noexcept {
     char label[160] = {};
     bool disk = false;
     if (!resolve_project_entry(path, false, &watcher, label, sizeof(label), &disk) || !disk) return false;
+#if defined(INLAY_ENABLE_NET)
+    if (!load_net_permissions(surface, watcher.project_root)) { watcher_free(&watcher); return false; }
+#endif
     if (!select_bundler(watcher, true, false)) return false;
     if (watcher.bundler) {
         const bool ok = dev_bundler_poll(watcher.bundler, surface, true) > 0;

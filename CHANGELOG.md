@@ -33,18 +33,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Hosts can opt into origin-scoped streaming HTTP and WebSocket access with the network plugin and `inlay.json` network permissions.
+
 - Package a desktop TSX project and its assets as a standalone Windows application, macOS app bundle, or Linux AppDir with `inlay-dev package` on the target platform.
 
 - Build TSX applications with project-local Rolldown and npm packages. Runtime errors and console stacks identify the original source file, line, and column.
-- Run interactive TSX application tests on a headless GPU with `inlay-dev test`. The `inlay:test` module drives input and queries accessibility nodes. Use `--trace --json` for frame and memory measurements.
 
+- Run interactive TSX application tests on a headless GPU with `inlay-dev test`. The `inlay:test` module drives input and queries accessibility nodes. Use `--trace --json` for frame and memory measurements.
 
 ### Changed
 
 - Split form widgets and the surface lifecycle into dedicated compilation units within the UI runtime.
+- Overlap Wasm runtime startup with app bundle fetching in the browser preview host.
 
 ### Fixed
 
+- Stop a recreated Android activity from being closed by a dying prior SDL activity instance, and release unhandled Android Back input back to the system.
+- Keep host page keyboard focus intact when an embedded browser preview starts.
 - Widen the wall-clock timing margin in the 65-toast preservation test in `tests/ui_tests.cpp` (`durationMs={600}` with elapsed-time sleep) to eliminate CI scheduler jitter flakes on macOS runners.
 
 ## [0.1.3] - 2026-12-07

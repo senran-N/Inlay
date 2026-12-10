@@ -1928,6 +1928,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     release_borrowed();
 
     // Retire old live runtime, timers, handlers, memo cache, and started async actions.
+#if defined(INLAY_ENABLE_NET)
+    if (live_ext->net) inlay_net_retire_vm(s);
+#endif
     inlay_ui_clear_context(s);
     if (s->runtime) {
         JS_FreeRuntime(s->runtime);

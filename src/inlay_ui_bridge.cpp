@@ -2801,6 +2801,9 @@ static JSValue js_set_ui_strings(JSContext* js, JSValueConst, int argc, JSValueC
 }
 
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
+#if defined(INLAY_ENABLE_NET)
+    if (!inlay_net_install(s, global)) return;
+#endif
     const struct { const char* name; int magic; int argc; } prefs_helpers[] = {
         {"getSystemPreferences", PrefsGetAll, 0}, {"useSystemPreferences", PrefsGetAll, 0},
         {"getLocale", PrefsGetLocale, 0}, {"useLocale", PrefsGetLocale, 0},
@@ -3931,6 +3934,9 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
 
 INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     if (!s) return;
+#if defined(INLAY_ENABLE_NET)
+    inlay_net_shutdown(s);
+#endif
     auto* storage = ext(s);
     SDL_free(s->actions);
     SDL_free(s->slots);
@@ -4051,6 +4057,9 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         s->running || s->drawing) {
         return;
     }
+#if defined(INLAY_ENABLE_NET)
+    if (ext(s)->net && s->loaded) inlay_net_pump(s);
+#endif
     ++s->frame_counter;
     ext(s)->last_view_id = input.id;
 

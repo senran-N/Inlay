@@ -1,5 +1,8 @@
 #include <inlay/inlay_c.h>
 #include "inlay_cli_renderer.h"
+#if defined(INLAY_ENABLE_NET)
+#include <inlay/inlay_net_c.h>
+#endif
 #include <SDL3/SDL.h>
 
 #include <cmath>
@@ -338,6 +341,12 @@ bool run_case_file(Host& h, const char* entry, bool trace) {
         if (++h.steps > kMaxSteps) return SDL_SetError("test exceeded the step budget");
         const InlayAsyncActionEvent ev = inlay_surface_poll_async_action(h.surface);
         if (ev.kind == INLAY_ASYNC_ACTION_NONE) {
+#if defined(INLAY_ENABLE_NET)
+            if (inlay_net_pending(h.surface)) {
+                SDL_Delay(2);
+                waiting=0;
+            } else
+#endif
             if (++waiting > 240) return SDL_SetError("test did not complete after 240 frames without a driver request");
             if (!step(h)) return false;
             continue;
