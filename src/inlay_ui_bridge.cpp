@@ -842,21 +842,15 @@ struct DialogEffect {
     EtchFileDialogFilter* filters;
     uint32_t filter_count;
     uint32_t slot;
-    uint32_t tag;
-    uint8_t kind;
+    EtchFileDialogKind kind;
     bool allow_many;
 };
 
 bool start_dialog(InlaySurface* live, const DialogEffect& dialog) {
-    if (dialog.kind == 0u) {
-        return etch_open_file_dialog(live->etch, nullptr, dialog.filters, dialog.filter_count,
-                                     dialog.location, dialog.tag, dialog.allow_many);
-    }
-    if (dialog.kind == 1u) {
-        return etch_open_folder_dialog(live->etch, nullptr, dialog.location, dialog.tag, dialog.allow_many);
-    }
-    return etch_open_save_file_dialog(live->etch, nullptr, dialog.filters, dialog.filter_count,
-                                      dialog.location, dialog.tag);
+    auto*& inbox = ext(live)->dialog_inbox;
+    if (!inbox) inbox = etch_create_file_dialog_inbox(live->etch);
+    return inbox && etch_start_file_dialog(inbox, dialog.kind, nullptr, dialog.filters, dialog.filter_count,
+                                           dialog.location, dialog.slot + 1u, dialog.allow_many);
 }
 
 void apply_dialog(InlaySurface* live, const DialogEffect& dialog) {
@@ -885,7 +879,7 @@ bool stage_dialog(InlaySurface* s, const DialogEffect& request, const char* cons
     return true;
 }
 
-JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_t kind) {
+JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, EtchFileDialogKind kind) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     auto* stg = ext(s);
     JSValue settle[2] = {JS_UNDEFINED, JS_UNDEFINED};
@@ -952,13 +946,10 @@ JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_
     for (auto& dialog : stg->pending_dialogs) {
         if (!dialog.active) { slot = &dialog; break; }
     }
-    uint32_t tag = 0u;
     bool started = false;
     if (slot && !JS_HasException(js)) {
-        tag = ++stg->next_dialog_tag;
-        if (tag == 0u) tag = ++stg->next_dialog_tag;
         const DialogEffect request{def_loc, filter_count ? filters : nullptr, filter_count,
-                                   static_cast<uint32_t>(slot - stg->pending_dialogs), tag, kind, allow_many};
+                                   static_cast<uint32_t>(slot - stg->pending_dialogs), kind, allow_many};
         started = stg->host_surface ? stage_dialog(s, request, filter_strs) : start_dialog(s, request);
     }
     if (def_loc) JS_FreeCString(js, def_loc);
@@ -972,18 +963,18 @@ JSValue start_js_file_dialog(JSContext* js, int argc, JSValueConst* argv, uint8_
         JS_FreeValue(js, promise);
         return JS_EXCEPTION;
     }
-    *slot = {tag, {settle[0], settle[1]}, true, false};
+    *slot = {{settle[0], settle[1]}, true, false};
     return promise;
 }
 
 JSValue js_open_file_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    return start_js_file_dialog(js, argc, argv, 0u);
+    return start_js_file_dialog(js, argc, argv, ETCH_DIALOG_OPEN_FILE);
 }
 JSValue js_open_folder_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    return start_js_file_dialog(js, argc, argv, 1u);
+    return start_js_file_dialog(js, argc, argv, ETCH_DIALOG_OPEN_FOLDER);
 }
 JSValue js_save_file_dialog(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
-    return start_js_file_dialog(js, argc, argv, 2u);
+    return start_js_file_dialog(js, argc, argv, ETCH_DIALOG_SAVE_FILE);
 }
 
 static char* b64_encode_alloc(const uint8_t* bytes, size_t len, size_t* out_len) noexcept {
@@ -1213,9 +1204,9 @@ JSValue js_unregister_command(JSContext* js, JSValueConst, int argc, JSValueCons
 }
 
 bool dispatch_command(InlaySurface* s, uint32_t cid) {
-    if (!etch_dispatch_command(s->etch, cid)) return false;
-    auto* storage = ext(s);
-    if (storage->pending_cmd_count < 8u) storage->pending_cmds[storage->pending_cmd_count++] = cid;
+    auto& queue = ext(s)->commands;
+    if (queue.count == queue.capacity || !etch_dispatch_command(s->etch, cid)) return false;
+    queue.push(cid);
     etch_request_redraw(s->etch);
     return true;
 }
@@ -1230,10 +1221,12 @@ JSValue js_dispatch_command(JSContext* js, JSValueConst, int argc, JSValueConst*
     const uint32_t cid = resolve_command_id(nullptr, js, argv[0], false);
     if (!cid) return JS_NewBool(js, false);
     if (!ext(s)->host_surface) return JS_NewBool(js, dispatch_command(s, cid));
-    if (!command_matches(s, cid, true)) return JS_NewBool(js, false);
+    auto& reservations = ext(s)->commands;
+    if (reservations.count == reservations.capacity || !command_matches(s, cid, true)) return JS_NewBool(js, false);
     auto* effect = stage_effect<uint32_t, apply_dispatch>(s);
     if (!effect) return JS_EXCEPTION;
     *effect = cid;
+    ++reservations.count;
     return JS_NewBool(js, true);
 }
 
@@ -3682,6 +3675,8 @@ void inlay_ui_clear_context(InlaySurface* s) {
         inlay_ui_clear_rejections(s);
         inlay_ui_clear_timers(s);
         auto* storage = ext(s);
+        etch_destroy_file_dialog_inbox(storage->dialog_inbox);
+        storage->dialog_inbox = nullptr;
         for (auto& pd : storage->pending_dialogs) {
             if (pd.active) {
                 JS_FreeValue(s->js, pd.settle[0]);
@@ -4078,7 +4073,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             if (!pd.active) continue;
             any_dialog_pending = true;
             if (pd.start_failed) {
-                failed_tag = pd.tag;
+                failed_tag = static_cast<uint32_t>(&pd - ext(s)->pending_dialogs) + 1u;
                 break;
             }
         }
@@ -4090,11 +4085,11 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                 dres.ready = dres.cancelled = dres.error = true;
                 dres.request_tag = failed_tag;
             } else {
-                dres = etch_poll_file_dialog(s->etch, &darena);
+                dres = etch_poll_file_dialog_inbox(ext(s)->dialog_inbox, &darena);
             }
-            if (dres.ready) {
-                for (auto& pd : ext(s)->pending_dialogs) {
-                    if (!pd.active || pd.tag != dres.request_tag) continue;
+            if (dres.ready && dres.request_tag && dres.request_tag <= SDL_arraysize(ext(s)->pending_dialogs)) {
+                auto& pd = ext(s)->pending_dialogs[dres.request_tag - 1u];
+                if (pd.active) {
                     const JSValue resolve_fn = pd.settle[0];
                     const JSValue reject_fn = pd.settle[1];
                     pd = {};
@@ -4120,7 +4115,6 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                     if (!JS_HasException(s->js)) inlay_ui_rebuild(s, false);
                     inlay_ui_finish_tick_ex(s, start, true);
                     etch_request_redraw(s->etch);
-                    break;
                 }
             }
         }
@@ -4129,27 +4123,25 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     // Command registry triggered-command dispatch -> global onCommand(id, state).
     if (s->loaded && !s->stats.has_error) {
         auto* stg = ext(s);
-        uint32_t trig[8] = {};
-        uint32_t trig_n = 0u;
-        for (uint32_t pi = 0u; pi < stg->pending_cmd_count && trig_n < 8u; ++pi) {
-            trig[trig_n++] = stg->pending_cmds[pi];
-        }
-        stg->pending_cmd_count = 0u;
-        while (trig_n < 8u) {
-            const uint32_t cid = etch_poll_triggered_command(s->etch);
-            if (!cid) break;
-            trig[trig_n++] = cid;
-        }
-        if (trig_n > 0u) {
+        auto& queue = stg->commands;
+        // Snapshot this frame's budget, not its storage: a handler may enqueue
+        // another command or throw. Uninvoked callbacks stay in FIFO order.
+        uint32_t admitted = queue.count;
+        auto next = [&]() -> uint32_t {
+            if (admitted) { --admitted; return queue.pop(); }
+            return etch_poll_triggered_command(s->etch);
+        };
+        uint32_t cid = next();
+        if (cid) {
             const uint64_t start = SDL_GetPerformanceCounter();
             inlay_ui_begin_tick(s);
             const JSValue global = JS_GetGlobalObject(s->js);
             const JSValue cmd_fn = JS_GetPropertyStr(s->js, global, "onCommand");
-            if (JS_IsFunction(s->js, cmd_fn)) {
-                for (uint32_t ti = 0u; ti < trig_n && !JS_HasException(s->js); ++ti) {
-                    JSValue id_arg = JS_NewUint32(s->js, trig[ti]);
+            for (uint32_t i = 0u; ; ++i) {
+                if (JS_IsFunction(s->js, cmd_fn)) {
+                    JSValue id_arg = JS_NewUint32(s->js, cid);
                     for (uint32_t ni = 0u; ni < stg->command_name_count; ++ni) {
-                        if (stg->command_names[ni].id == trig[ti]) {
+                        if (stg->command_names[ni].id == cid) {
                             JS_FreeValue(s->js, id_arg);
                             id_arg = JS_NewString(s->js, stg->command_names[ni].name);
                             break;
@@ -4161,6 +4153,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
                     JS_FreeValue(s->js, args[0]);
                     JS_FreeValue(s->js, args[1]);
                 }
+                if (JS_HasException(s->js) || i + 1u == queue.capacity || !(cid = next())) break;
             }
             JS_FreeValue(s->js, cmd_fn);
             JS_FreeValue(s->js, global);

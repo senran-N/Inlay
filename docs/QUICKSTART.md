@@ -69,7 +69,9 @@ To try a larger data set, run `inlay-dev examples/sensor-monitor`. Click **Recei
 
 ## Path B: Embed `InlaySurface` & `InlayDoc` in C++20 / C99
 
-Script loading and hot reload evaluate the candidate before publishing host writes. On success, storage mutations, commands, console messages, and bound actions without an audit hook run in script order against the committed surface. File dialog requests start after commit and settle through the usual frame loop.
+Script loading and hot reload evaluate the candidate before publishing host writes. On success, storage mutations, commands, console messages, and bound actions without an audit hook run in script order against the committed surface. File dialog requests start after commit and settle through the usual frame loop. Each VM receives results on its own Etch file-dialog inbox: native hosts may continue to poll their default inbox independently. A successful script replacement retires its predecessor's requests; a rejected candidate leaves the live VM intact. Script-enabled builds need the companion Etch SDK declaring `etch_create_file_dialog_inbox` and `etch_start_file_dialog`.
+
+`dispatchCommand(id)` returns `false` for an unknown/disabled command or when the surface already has eight callbacks pending. A capacity refusal does not update native command history. A later frame frees space; retry only if your application still wants the operation. During candidate evaluation, admission also accounts for callbacks already pending on the live surface.
 
 Run `openUrl`, `notifyDesktop`, `clipboardWrite`, `loadDockLayout`, `detachDockPane`, `pushFocusRestorePoint`, `popFocusRestorePoint`, and calls to `action` or `request` that invoke a host audit hook from callbacks on the committed surface. Their synchronous results depend on live host effects, so calling them during candidate evaluation raises a script error. Storage getters can supply values during candidate evaluation. Action and slot binding changes and action policy updates return `false` during evaluation. Staged actions use the host binding and policy in effect when each action commits.
 

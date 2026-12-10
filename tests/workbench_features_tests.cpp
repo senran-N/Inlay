@@ -20,6 +20,63 @@ bool str_eq(EtchStr s, const char* lit) {
     return s.length == n && (n == 0u || (s.chars != nullptr && std::memcmp(s.chars, lit, n) == 0));
 }
 
+bool test_command_admission(EtchContext* ctx) {
+    auto* s = inlay_surface_create(ctx, nullptr);
+    if (!check(s != nullptr, "command admission surface")) return false;
+    constexpr uint32_t first = 71101u;
+    bool ok = true;
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        auto c = etch_command_desc_default(); c.id = first + i; c.name = ETCH_STR_LIT("route");
+        c.enabled = i != 11u;
+        ok &= check(etch_register_command(ctx, &c), "native command registered");
+    }
+    auto draw = [&]() {
+        auto fd = etch_frame_desc_default(); fd.viewport_w = 200u; fd.viewport_h = 100u;
+        auto v = inlay_surface_view_desc_default(); v.id = etch_id("admission.view");
+        etch_begin_frame(ctx, &fd); inlay_surface_view(s, &v); etch_end_frame(ctx);
+    };
+    auto equals = [&](const char* expected) {
+        uint32_t n = 0; const auto* nodes = inlay_surface_nodes(s, &n);
+        return n == 1u && nodes && str_eq(nodes[0].text, expected);
+    };
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+        state.seen=[];state.accept=[];
+        function onEvent(name) {
+            if (name==='fill') for(let i=0;i<9;i++)state.accept.push(+dispatchCommand(71101+i));
+            if (name==='retry') {state.accept=[];for(const id of [71112,71999,71109])state.accept.push(+dispatchCommand(id));}
+        }
+        function onCommand(id){state.seen.push(id-71100);}
+        function render(){return ui.text(state.accept.join('')+'|'+state.seen.join(','));}
+    )JS")), "committed command handler loaded");
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("fill"), ETCH_STR_LIT("{}")) &&
+                equals("111111110|") && etch_recent_command_at(ctx, 0u) == first+7u,
+                "ninth live command refused before changing MRU");
+    draw(); draw();
+    ok &= check(equals("111111110|1,2,3,4,5,6,7,8"), "admitted commands exactly once, FIFO");
+    ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("retry"), ETCH_STR_LIT("{}")) &&
+                equals("001|1,2,3,4,5,6,7,8") && etch_recent_command_at(ctx, 0u) == first+8u,
+                "disabled and unknown rejected; previously full command now accepted");
+    // Seven more slots remain; old pending event consumes one. Failed staging cannot
+    // publish its MRU changes, borrow a live slot or consume live callbacks.
+    ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT(
+        "dispatchCommand(71111);function render(){throw Error('cancel candidate');}")) &&
+        etch_recent_command_at(ctx,0u) == first+8u, "discarded candidate leaves MRU untouched");
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+        state.seen=[];state.accept=[];
+        for(let i=0;i<9;i++)state.accept.push(+dispatchCommand(71101+i));
+        function onCommand(id){state.seen.push(id-71100);if(id===71109)state.n=dispatchCommand(71111);}
+        function render(){return ui.text(state.accept.join('')+'|'+state.seen.join(','));}
+    )JS")) && equals("111111100|") && etch_recent_command_at(ctx, 0u) == first+6u,
+                "stage reports seven reserved, two refused before commit");
+    draw();
+    ok &= check(equals("111111100|9,1,2,3,4,5,6,7"), "staged and existing dispatch share one FIFO");
+    draw(); draw();
+    ok &= check(equals("111111100|9,1,2,3,4,5,6,7,11"), "reentrant dispatch delivered once on later frame");
+    inlay_surface_destroy(s);
+    for (uint32_t i = 0; i < 12u; ++i) etch_unregister_command(ctx, first+i);
+    return ok;
+}
+
 bool test_builtin_choice_contract(EtchContext* ctx) {
     InlaySurfaceDesc desc = inlay_surface_desc_default();
     InlaySurface* surface = inlay_surface_create(ctx, &desc);
@@ -1657,6 +1714,7 @@ int main() {
     }
 
     bool ok = true;
+    ok &= test_command_admission(ctx);
     ok &= test_builtin_choice_contract(ctx);
     ok &= test_inbox_drain_to_surface(ctx);
     ok &= test_ade_surface_upgrades(ctx);

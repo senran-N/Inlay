@@ -1975,10 +1975,23 @@ bool inlay_ui_register_module(RegisteredModuleSet& set, EtchStr name, EtchStr so
 void inlay_ui_free_modules(RegisteredModuleSet& set) noexcept;
 
 struct PendingDialogSlot {
-    uint32_t tag;
     JSValue settle[2];
     bool active;
     bool start_failed;
+};
+
+// Callback admission and bounded delivery use the same storage. Dequeue just before
+// invoking JS so newly admitted work cannot evict an older undelivered command.
+struct PendingCommands {
+    static constexpr uint32_t capacity = 8u;
+    uint32_t ids[capacity], head, count;
+    void push(uint32_t id) noexcept { ids[(head + count++) % capacity] = id; }
+    uint32_t pop() noexcept {
+        uint32_t id = ids[head];
+        head = (head + 1u) % capacity;
+        --count;
+        return id;
+    }
 };
 
 struct CommandNameEntry {
@@ -2222,12 +2235,11 @@ struct SurfaceStorage {
     uint32_t module_count;
     uint32_t module_cap;
     PendingDialogSlot pending_dialogs[8];
-    uint32_t next_dialog_tag;
+    EtchFileDialogInbox* dialog_inbox; // belongs to this committed VM, never borrowed by staging
     CommandNameEntry* command_names;
     uint32_t command_name_count;
     uint32_t command_name_cap;
-    uint32_t pending_cmds[8];
-    uint32_t pending_cmd_count;
+    PendingCommands commands;
     uint32_t last_view_id;
     InlayStorageGetFn storage_get_fn;
     InlayStorageSetFn storage_set_fn;

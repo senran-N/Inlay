@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Route native file-dialog results to the requesting QuickJS VM via per-VM Etch file-dialog inboxes, preserving host default inbox isolation across script replacement and teardown.
+
+- `dispatchCommand` refuses full callback queues before recording recent commands and preserves FIFO ordering across frames and callback reentry.
+
 - Embed the Inlay version in the iOS host Info.plist and reject explicitly missing app bundles at configure time.
 
 - Export an opt-in browser app and its declared notices as `inlay-web.zip` with the `inlay_web_export` build target.

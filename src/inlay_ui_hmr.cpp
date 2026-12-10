@@ -1655,7 +1655,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     staged->audit_user = live_ext->audit_user;
     staged->async_actions_closed = live_ext->async_actions_closed;
     staged->next_async_action = live_ext->next_async_action;
-    staged->next_dialog_tag = live_ext->next_dialog_tag;
+    // A staged callback must reserve space alongside commands already acknowledged to the host.
+    staged->commands.count = live_ext->commands.count;
     if (is_hmr && live_ext->container_width_count > 0u) {
         if (inlay_grow_pod(staged->container_widths, staged->container_width_cap,
                            live_ext->container_width_count, kContainerWidthInitCap, kContainerWidthHardCap)) {
@@ -1949,7 +1950,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         }
     }
     live_ext->next_async_action = staged->next_async_action;
-    live_ext->next_dialog_tag = staged->next_dialog_tag;
     std::memcpy(live_ext->pending_dialogs, staged->pending_dialogs, sizeof(live_ext->pending_dialogs));
     SDL_free(live_ext->command_names);
     live_ext->command_names = staged->command_names;
