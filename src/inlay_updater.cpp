@@ -92,6 +92,17 @@ extern "C" INLAY_API bool inlay_update_verify(const InlayUpdateTrust* trust, con
     return verify_release(trust, bytes, size, out) == Verification::Verified;
 }
 
+extern "C" INLAY_API bool inlay_surface_load_signed_bundle(InlaySurface* surface, const InlayUpdateTrust* trust,
+                                                           const void* signed_bytes, size_t size_bytes,
+                                                           uint64_t* out_version) {
+    if (!surface || !trust || !signed_bytes || !size_bytes) return false;
+    InlayVerifiedBundle verified = {};
+    if (!inlay_update_verify(trust, signed_bytes, size_bytes, &verified)) return false;
+    if (!inlay_surface_load_bundle(surface, verified.payload, verified.payload_size)) return false;
+    if (out_version) *out_version = verified.version;
+    return true;
+}
+
 #include <SDL3/SDL.h>
 #include <cstdio>
 #include <new>

@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Add typed declarative interactive cards (`InlayCardSpec`, `inlay_card_spec_default`, `inlay_surface_render_card`, `inlay_surface_card_dispatch_action`, `inlay_surface_card_set_state` in `<inlay/inlay_c.h>` and `src/inlay_cards.cpp`) with strict JSON schema validation, fail-closed depth/node/field/action caps, typed state/action/binding/visibility/enabled expressions, zero-JS-tick layout rendering into native Etch controls, and headless D3D12/Vulkan regression coverage (`tests/cards_tests.cpp`).
+- Add sandboxed, streaming-aware interactive TSX / Ed25519 signed-bundle card host (`<inlay/inlay_cards_c.h>`, `src/inlay_cards.cpp`, `InlayCardHost`, `inlay_card_host_create`, `inlay_card_host_attach_doc_view`, `inlay_card_host_bind_surface`) for `InlayDoc` fenced code blocks (`inlay-card`/`inlay-tsx`), backed by capability-isolated child surfaces (`InlaySurfaceDesc::sandbox`), measured intrinsic height (`InlaySurfaceViewDesc::fit_height`), atomic signed-bundle loading (`inlay_surface_load_signed_bundle`), LRU eviction, explicit action allowlists + audit hooks, and D3D12/Vulkan regression tests (`tests/cards_tests.cpp`).
 
 - Fix GCC `-Werror=format-truncation` buffer sizing in `src/inlay_ui_widgets_pickers.cpp`, macOS Clang `-Wc++11-narrowing` in `tools/inlay_release_services.h`, dynamic `.d.ts` buffer sizing in `tests/workbench_features_tests.cpp`, headless reduced-motion override restoration in `tests/ui_tests.cpp`, and transient Maven retry resilience in `.github/workflows/ci.yml`.
 

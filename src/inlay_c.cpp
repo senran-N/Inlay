@@ -129,6 +129,7 @@ INLAY_API InlaySurfaceDesc inlay_surface_desc_default(void) {
  d.max_text_bytes = 1024u * 1024u;
  d.disable_jsx = false;
  d.max_state_bytes = 256u * 1024u;
+ d.sandbox = false;
  return d;
 }
 
@@ -137,6 +138,7 @@ INLAY_API InlaySurfaceViewDesc inlay_surface_view_desc_default(void) {
  d.struct_size = uint32_t(sizeof(InlaySurfaceViewDesc));
  d.width_px = 640.f;
  d.height_px = 480.f;
+ d.fit_height = false;
  return d;
 }
 

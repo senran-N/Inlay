@@ -421,7 +421,7 @@ INLAY_API InlayNetPolicy inlay_net_policy_default(void) {
 }
 INLAY_API bool inlay_net_attach(InlaySurface* s, const InlayNetPolicy* policy) {
     InlayNetPolicy p = inlay_net_policy_default();
-    if (!s || s->loaded || inlay_ui_ext(s)->net || !policy || !inlay_read_abi_struct(policy, &p) ||
+    if (!s || s->desc.sandbox || s->loaded || inlay_ui_ext(s)->net || !policy || !inlay_read_abi_struct(policy, &p) ||
         !p.origins || !p.origin_count || !p.max_connections || !p.timeout_ms || p.timeout_ms > INT32_MAX)
         return false;
     auto* net = static_cast<InlayNet*>(SDL_calloc(1, sizeof(InlayNet)));
@@ -459,7 +459,7 @@ INLAY_API bool inlay_net_attach(InlaySurface* s, const InlayNetPolicy* policy) {
     return true;
 }
 INLAY_API bool inlay_net_attach_manifest(InlaySurface* s, EtchStr json) {
-    if (!s || !json.chars || !json.length || s->loaded)
+    if (!s || s->desc.sandbox || !json.chars || !json.length || s->loaded)
         return false;
     JSContext* js = s->js;
     auto root = inlay_ui_parse_json(s, json, uint32_t(max_payload));

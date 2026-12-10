@@ -22,6 +22,11 @@ typedef struct InlayVerifiedBundle {
 /* The verified payload borrows the caller's immutable signed bytes. */
 INLAY_API bool inlay_update_verify(const InlayUpdateTrust* trust, const void* signed_bytes,
                                    size_t size, InlayVerifiedBundle* out_bundle);
+/* Atomically verify an Ed25519-signed bundle against `trust` and load it into `surface`.
+   On verification or load failure, `surface` keeps its previous active VM and state untouched. */
+INLAY_API bool inlay_surface_load_signed_bundle(InlaySurface* surface, const InlayUpdateTrust* trust,
+                                                const void* signed_bytes, size_t size_bytes,
+                                                uint64_t* out_version);
 
 /* Authenticated, crash-recoverable full-bundle updates. directory must exist,
  * be persistent and private to the application. This API owns only its fixed
