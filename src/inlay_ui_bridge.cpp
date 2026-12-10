@@ -610,11 +610,24 @@ uint32_t find_rendered_node_rec(const InlaySurface* s, uint32_t idx, uint32_t pa
     return 0u;
 }
 
+bool contains_rendered_eid_rec(const InlaySurface* s, uint32_t idx, uint32_t parent_id,
+                               uint32_t target_eid, uint32_t depth) noexcept {
+    if (idx == INLAY_UI_NONE || idx >= s->tree.node_count || depth > 64u) return false;
+    const auto& n = s->tree.nodes[idx];
+    const uint32_t eid = etch_id_index(parent_id, n.id);
+    if (eid == target_eid) return true;
+    for (uint32_t ch = n.first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
+        if (contains_rendered_eid_rec(s, ch, eid, target_eid, depth + 1u)) return true;
+    }
+    return false;
+}
+
 uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueConst val,
                                InlayUiKind* kind = nullptr) noexcept {
     if (kind) *kind = INLAY_UI_BOX;
     if (!s || JS_IsUndefined(val) || JS_IsNull(val)) return 0u;
     if (JS_IsNumber(val)) {
+        if (s->desc.sandbox) return 0u;
         uint32_t u = 0u;
         return JS_ToUint32(js, &u, val) == 0 ? u : 0u;
     }
@@ -628,7 +641,7 @@ uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueCons
     const uint32_t raw_id = h ? h : 1u;
     JS_FreeCString(js, chars);
     const InlaySurface* target = s;
-    if (!s->tree.node_count && ext(s)->host_surface) target = ext(s)->host_surface;
+    if (!s->desc.sandbox && !s->tree.node_count && ext(s)->host_surface) target = ext(s)->host_surface;
     if (target->tree.node_count > 0u && ext(target)->last_view_id != 0u) {
         uint32_t index = INLAY_UI_NONE;
         const uint32_t found = find_rendered_node_rec(target, 0u, ext(target)->last_view_id, raw_id, 0u, &index);
@@ -637,7 +650,7 @@ uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueCons
             return found;
         }
     }
-    return raw_id;
+    return s->desc.sandbox ? 0u : raw_id;
 }
 
 enum class ViewOperation { Focus, Scroll, Bottom, IntoView };
@@ -745,6 +758,16 @@ JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* ar
 JSValue js_blur_element(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     if (!s || !s->etch) return JS_UNDEFINED;
+    if (s->desc.sandbox) {
+        EtchContext* prev = etch_current_context();
+        etch_set_current_context(s->etch);
+        const uint32_t focused = etch_focused_id();
+        etch_set_current_context(prev);
+        if (!focused || !s->tree.node_count || !ext(s)->last_view_id ||
+            !contains_rendered_eid_rec(s, 0u, ext(s)->last_view_id, focused, 0u)) {
+            return JS_UNDEFINED;
+        }
+    }
     return submit_view_effect(s, {ViewOperation::Focus, 0u, {}, 0u, 0.0, 0.0})
         ? JS_UNDEFINED : JS_EXCEPTION;
 }
@@ -2832,26 +2855,15 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
         {"getLayoutDirection", PrefsGetDir, 0}, {"useLayoutDirection", PrefsGetDir, 0},
         {"getTextScale", PrefsGetTextScale, 0}, {"useTextScale", PrefsGetTextScale, 0}
     };
-    for (const auto& helper : prefs_helpers) {
-        JS_SetPropertyStr(s->js, global, helper.name,
-                          JS_NewCFunctionMagic(s->js, js_prefs_helper, helper.name, helper.argc,
-                                               JS_CFUNC_generic_magic, helper.magic));
-    }
-    JS_SetPropertyStr(s->js, global, "setLocale", JS_NewCFunction(s->js, js_set_locale, "setLocale", 1));
-    JS_SetPropertyStr(s->js, global, "setLayoutDirection", JS_NewCFunction(s->js, js_set_layout_direction, "setLayoutDirection", 1));
-    JS_SetPropertyStr(s->js, global, "registerMessages", JS_NewCFunction(s->js, js_register_messages, "registerMessages", 2));
-    JS_SetPropertyStr(s->js, global, "setFallbackLocale", JS_NewCFunction(s->js, js_set_fallback_locale, "setFallbackLocale", 1));
     JS_SetPropertyStr(s->js, global, "t", JS_NewCFunction(s->js, js_translate, "t", 2));
     JS_SetPropertyStr(s->js, global, "formatNumber", JS_NewCFunction(s->js, js_format_number, "formatNumber", 2));
     JS_SetPropertyStr(s->js, global, "formatDate", JS_NewCFunction(s->js, js_format_date, "formatDate", 2));
-    JS_SetPropertyStr(s->js, global, "setUiStrings", JS_NewCFunction(s->js, js_set_ui_strings, "setUiStrings", 1));
-    const struct { const char* name; int magic; int argc; } mobile_helpers[] = {
-        {"haptic", MobileHaptic, 1}, {"getSafeArea", MobileSafeArea, 0}, {"useSafeArea", MobileSafeArea, 0},
+    const struct { const char* name; int magic; int argc; } mobile_readonly[] = {
+        {"getSafeArea", MobileSafeArea, 0}, {"useSafeArea", MobileSafeArea, 0},
         {"getKeyboardInset", MobileKeyboardInset, 0}, {"useKeyboardInset", MobileKeyboardInset, 0},
-        {"isMobile", MobilePlatform, 0}, {"isTouchDensity", MobileDensity, 0},
-        {"useBackHandler", MobileBackHandler, 1}
+        {"isMobile", MobilePlatform, 0}, {"isTouchDensity", MobileDensity, 0}
     };
-    for (const auto& helper : mobile_helpers) {
+    for (const auto& helper : mobile_readonly) {
         JS_SetPropertyStr(s->js, global, helper.name,
                           JS_NewCFunctionMagic(s->js, js_mobile_helper, helper.name, helper.argc,
                                                JS_CFUNC_generic_magic, helper.magic));
@@ -2886,14 +2898,6 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     }
     JS_SetPropertyStr(s->js, global, "fuzzyMatch",
                       JS_NewCFunction(s->js, js_fuzzy_match, "fuzzyMatch", 2));
-    JS_SetPropertyStr(s->js, global, "pushFocusRestorePoint",
-                      JS_NewCFunction(s->js, js_push_focus_restore, "pushFocusRestorePoint", 0));
-    JS_SetPropertyStr(s->js, global, "popFocusRestorePoint",
-                      JS_NewCFunction(s->js, js_pop_focus_restore, "popFocusRestorePoint", 0));
-    JS_SetPropertyStr(s->js, global, "__inlay_focused_id",
-                      JS_NewCFunction(s->js, js_route_focus, "__inlay_focused_id", 0));
-    JS_SetPropertyStr(s->js, global, "__inlay_route_changed",
-                      JS_NewCFunction(s->js, js_route_changed, "__inlay_route_changed", 3));
     JS_SetPropertyStr(s->js, global, "getUiZoom",
                       JS_NewCFunction(s->js, js_get_ui_zoom, "getUiZoom", 0));
     JS_SetPropertyStr(s->js, global, "focusElement",
@@ -2926,6 +2930,28 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     JS_SetPropertyStr(s->js, global, "btoa", JS_NewCFunction(s->js, js_btoa, "btoa", 1));
     JS_SetPropertyStr(s->js, global, "atob", JS_NewCFunction(s->js, js_atob, "atob", 1));
     if (!s->desc.sandbox) {
+        for (const auto& helper : prefs_helpers) {
+            JS_SetPropertyStr(s->js, global, helper.name,
+                              JS_NewCFunctionMagic(s->js, js_prefs_helper, helper.name, helper.argc,
+                                                   JS_CFUNC_generic_magic, helper.magic));
+        }
+        JS_SetPropertyStr(s->js, global, "setLocale", JS_NewCFunction(s->js, js_set_locale, "setLocale", 1));
+        JS_SetPropertyStr(s->js, global, "setLayoutDirection", JS_NewCFunction(s->js, js_set_layout_direction, "setLayoutDirection", 1));
+        JS_SetPropertyStr(s->js, global, "registerMessages", JS_NewCFunction(s->js, js_register_messages, "registerMessages", 2));
+        JS_SetPropertyStr(s->js, global, "setFallbackLocale", JS_NewCFunction(s->js, js_set_fallback_locale, "setFallbackLocale", 1));
+        JS_SetPropertyStr(s->js, global, "setUiStrings", JS_NewCFunction(s->js, js_set_ui_strings, "setUiStrings", 1));
+        JS_SetPropertyStr(s->js, global, "haptic",
+                          JS_NewCFunctionMagic(s->js, js_mobile_helper, "haptic", 1, JS_CFUNC_generic_magic, MobileHaptic));
+        JS_SetPropertyStr(s->js, global, "useBackHandler",
+                          JS_NewCFunctionMagic(s->js, js_mobile_helper, "useBackHandler", 1, JS_CFUNC_generic_magic, MobileBackHandler));
+        JS_SetPropertyStr(s->js, global, "pushFocusRestorePoint",
+                          JS_NewCFunction(s->js, js_push_focus_restore, "pushFocusRestorePoint", 0));
+        JS_SetPropertyStr(s->js, global, "popFocusRestorePoint",
+                          JS_NewCFunction(s->js, js_pop_focus_restore, "popFocusRestorePoint", 0));
+        JS_SetPropertyStr(s->js, global, "__inlay_focused_id",
+                          JS_NewCFunction(s->js, js_route_focus, "__inlay_focused_id", 0));
+        JS_SetPropertyStr(s->js, global, "__inlay_route_changed",
+                          JS_NewCFunction(s->js, js_route_changed, "__inlay_route_changed", 3));
         JS_SetPropertyStr(s->js, global, "clipboardWrite",
                           JS_NewCFunction(s->js, js_clipboard_write, "clipboardWrite", 1));
         JS_SetPropertyStr(s->js, global, "clipboardRead",
@@ -3313,6 +3339,15 @@ INLAY_API void inlay_surface_set_doc_hooks(InlaySurface* s, InlayCodeHighlightFn
 }
 
 } // extern "C"
+
+void inlay_surface_set_doc_fence_hooks(InlaySurface* s, InlayCustomFenceEstimateFn fence_est,
+                                       InlayCustomFenceRenderFn fence_ren, void* fence_user) noexcept {
+    if (!s) return;
+    s->doc_fence_est = fence_est;
+    s->doc_fence_ren = fence_ren;
+    s->doc_fence_user_data = fence_user;
+    etch_request_redraw(s->etch);
+}
 
 bool inlay_ui_register_module(RegisteredModuleSet& set, EtchStr name, EtchStr source,
                               bool pretranspiled) noexcept {

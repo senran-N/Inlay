@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,25 +23,98 @@ using CreatePseudoConsoleFn = HRESULT(WINAPI*)(COORD, HANDLE, HANDLE, DWORD, Con
 using ResizePseudoConsoleFn = HRESULT(WINAPI*)(ConPtyHandle, COORD);
 using ClosePseudoConsoleFn  = void(WINAPI*)(ConPtyHandle);
 
+constexpr DWORD  kPipeBufBytes        = 65536u;
+constexpr size_t kMaxPendingWrite     = 256u * 1024u;
+constexpr uint64_t kExitQuietGraceMs  = 50u;
+
 struct ConPtyApi {
     CreatePseudoConsoleFn create;
     ResizePseudoConsoleFn resize;
     ClosePseudoConsoleFn  close;
-    bool resolved;
 };
 
-ConPtyApi& conpty_api() noexcept {
-    static ConPtyApi api{};
-    if (!api.resolved) {
-        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-        if (k32) {
-            api.create = reinterpret_cast<CreatePseudoConsoleFn>(GetProcAddress(k32, "CreatePseudoConsole"));
-            api.resize = reinterpret_cast<ResizePseudoConsoleFn>(GetProcAddress(k32, "ResizePseudoConsole"));
-            api.close  = reinterpret_cast<ClosePseudoConsoleFn>(GetProcAddress(k32, "ClosePseudoConsole"));
-        }
-        api.resolved = true;
+ConPtyApi load_conpty_api() noexcept {
+    ConPtyApi api{};
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        api.create = reinterpret_cast<CreatePseudoConsoleFn>(GetProcAddress(k32, "CreatePseudoConsole"));
+        api.resize = reinterpret_cast<ResizePseudoConsoleFn>(GetProcAddress(k32, "ResizePseudoConsole"));
+        api.close  = reinterpret_cast<ClosePseudoConsoleFn>(GetProcAddress(k32, "ClosePseudoConsole"));
     }
     return api;
+}
+
+const ConPtyApi& conpty_api() noexcept {
+    static const ConPtyApi api = load_conpty_api();
+    return api;
+}
+
+std::atomic<uint64_t> g_pipe_seq{1u};
+
+bool create_async_input_pipe(HANDLE* out_read, HANDLE* out_write) noexcept {
+    *out_read = nullptr;
+    *out_write = nullptr;
+    const DWORD pid = GetCurrentProcessId();
+    const uint64_t seq = g_pipe_seq.fetch_add(1u, std::memory_order_relaxed);
+    wchar_t name[96] = {};
+    std::swprintf(name, 96u, L"\\\\.\\pipe\\inlay_pty_in_%lu_%llu",
+                  static_cast<unsigned long>(pid), static_cast<unsigned long long>(seq));
+
+    HANDLE server = CreateNamedPipeW(
+        name,
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_WAIT,
+        1u,
+        kPipeBufBytes,
+        0u,
+        0u,
+        nullptr);
+    if (server == INVALID_HANDLE_VALUE) return false;
+
+    OVERLAPPED conn_ov{};
+    conn_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!conn_ov.hEvent) {
+        CloseHandle(server);
+        return false;
+    }
+    BOOL conn_ok = ConnectNamedPipe(server, &conn_ov);
+    const DWORD conn_err = conn_ok ? ERROR_SUCCESS : GetLastError();
+    if (!conn_ok && conn_err != ERROR_IO_PENDING && conn_err != ERROR_PIPE_CONNECTED) {
+        CloseHandle(conn_ov.hEvent);
+        CloseHandle(server);
+        return false;
+    }
+
+    HANDLE client = CreateFileW(
+        name,
+        GENERIC_READ,
+        0u,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (client == INVALID_HANDLE_VALUE) {
+        CancelIoEx(server, &conn_ov);
+        DWORD ignored = 0u;
+        GetOverlappedResult(server, &conn_ov, &ignored, TRUE);
+        CloseHandle(conn_ov.hEvent);
+        CloseHandle(server);
+        return false;
+    }
+
+    if (!conn_ok && conn_err == ERROR_IO_PENDING) {
+        DWORD ignored = 0u;
+        if (!GetOverlappedResult(server, &conn_ov, &ignored, TRUE)) {
+            CloseHandle(client);
+            CloseHandle(conn_ov.hEvent);
+            CloseHandle(server);
+            return false;
+        }
+    }
+    CloseHandle(conn_ov.hEvent);
+    *out_read = client;
+    *out_write = server;
+    return true;
 }
 
 struct WideBuf {
@@ -84,9 +158,10 @@ bool wide_append(WideBuf* b, const wchar_t* s, size_t n) noexcept {
 }
 
 bool utf8_to_wide(EtchStr s, WideBuf* out) noexcept {
+    if (!wide_reserve(out, 1u)) return false;
     out->len = 0u;
-    if (out->data) out->data[0] = L'\0';
-    if (!s.chars || s.length == 0u) return wide_reserve(out, 1u);
+    out->data[0] = L'\0';
+    if (!s.chars || s.length == 0u) return true;
     const int needed = MultiByteToWideChar(CP_UTF8, 0, s.chars, int(s.length), nullptr, 0);
     if (needed <= 0) return false;
     if (!wide_reserve(out, size_t(needed) + 1u)) return false;
@@ -247,9 +322,112 @@ struct InlayTerminalPty {
     HANDLE out_read;
     HANDLE proc_handle;
     HANDLE thread_handle;
+    HANDLE write_event;
+    OVERLAPPED write_ov;
+    char* inflight_buf;
+    size_t inflight_cap;
+    size_t inflight_len;
+    bool write_inflight;
+    char* pending_buf;
+    size_t pending_len;
+    size_t pending_cap;
+    uint64_t exit_quiet_since_ms;
     bool child_exited;
     int32_t exit_code;
 };
+
+namespace {
+
+void cancel_and_close_input(InlayTerminalPty* pty) noexcept {
+    if (!pty) return;
+    if (pty->in_write) {
+        if (pty->write_inflight) {
+            CancelIoEx(pty->in_write, &pty->write_ov);
+            DWORD ignored = 0u;
+            GetOverlappedResult(pty->in_write, &pty->write_ov, &ignored, TRUE);
+            pty->write_inflight = false;
+            pty->inflight_len = 0u;
+        }
+        CloseHandle(pty->in_write);
+        pty->in_write = nullptr;
+    }
+    pty->pending_len = 0u;
+}
+
+void close_console_deadlock_free(InlayTerminalPty* pty) noexcept {
+    if (!pty) return;
+    const ConPtyApi& api = conpty_api();
+    // Break the output pipe BEFORE ClosePseudoConsole so conhost can never block flushing into out_write.
+    if (pty->out_read) {
+        CloseHandle(pty->out_read);
+        pty->out_read = nullptr;
+    }
+    cancel_and_close_input(pty);
+    if (pty->hpc && api.close) {
+        api.close(pty->hpc);
+        pty->hpc = nullptr;
+    }
+}
+
+bool pump_pending_write(InlayTerminalPty* pty) noexcept {
+    if (!pty || !pty->in_write) return false;
+    for (;;) {
+        if (pty->write_inflight) {
+            DWORD wrote = 0u;
+            if (!GetOverlappedResult(pty->in_write, &pty->write_ov, &wrote, FALSE)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING) return true;
+                pty->write_inflight = false;
+                pty->inflight_len = 0u;
+                return false;
+            }
+            pty->write_inflight = false;
+            pty->inflight_len = 0u;
+        }
+        if (pty->pending_len == 0u) return true;
+        const size_t chunk = pty->pending_len > kPipeBufBytes ? kPipeBufBytes : pty->pending_len;
+        if (chunk > pty->inflight_cap) {
+            auto* grown = static_cast<char*>(SDL_realloc(pty->inflight_buf, chunk));
+            if (!grown) return false;
+            pty->inflight_buf = grown;
+            pty->inflight_cap = chunk;
+        }
+        std::memcpy(pty->inflight_buf, pty->pending_buf, chunk);
+        pty->inflight_len = chunk;
+        const size_t remain = pty->pending_len - chunk;
+        if (remain > 0u) std::memmove(pty->pending_buf, pty->pending_buf + chunk, remain);
+        pty->pending_len = remain;
+
+        ResetEvent(pty->write_event);
+        std::memset(&pty->write_ov, 0, sizeof(pty->write_ov));
+        pty->write_ov.hEvent = pty->write_event;
+        DWORD wrote = 0u;
+        if (WriteFile(pty->in_write, pty->inflight_buf, DWORD(chunk), &wrote, &pty->write_ov)) {
+            pty->inflight_len = 0u;
+            continue;
+        }
+        const DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            pty->write_inflight = true;
+            return true;
+        }
+        pty->inflight_len = 0u;
+        return false;
+    }
+}
+
+void check_child_exit(InlayTerminalPty* pty) noexcept {
+    if (!pty || pty->child_exited || !pty->proc_handle) return;
+    if (WaitForSingleObject(pty->proc_handle, 0u) == WAIT_OBJECT_0) {
+        DWORD code = 0u;
+        if (GetExitCodeProcess(pty->proc_handle, &code)) {
+            pty->exit_code = static_cast<int32_t>(code);
+        }
+        pty->child_exited = true;
+    }
+}
+
+} // namespace
 
 namespace inlay_term {
 
@@ -264,8 +442,8 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
 
     HANDLE in_read = nullptr, in_write = nullptr;
     HANDLE out_read = nullptr, out_write = nullptr;
-    if (!CreatePipe(&in_read, &in_write, nullptr, 0)) return nullptr;
-    if (!CreatePipe(&out_read, &out_write, nullptr, 0)) {
+    if (!create_async_input_pipe(&in_read, &in_write)) return nullptr;
+    if (!CreatePipe(&out_read, &out_write, nullptr, kPipeBufBytes)) {
         CloseHandle(in_read);
         CloseHandle(in_write);
         return nullptr;
@@ -283,7 +461,6 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
         return nullptr;
     }
 
-    // Build UTF-16 command line.
     WideBuf cmd{}, arg_w{}, cwd_w{}, env_w{};
     bool ok = true;
     if (desc && desc->program.chars && desc->program.length > 0u) {
@@ -347,8 +524,11 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
         return nullptr;
     }
 
+    HANDLE write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     auto* pty = static_cast<InlayTerminalPty*>(SDL_calloc(1u, sizeof(InlayTerminalPty)));
-    if (!pty) {
+    if (!pty || !write_event) {
+        if (write_event) CloseHandle(write_event);
+        SDL_free(pty);
         TerminateProcess(pi.hProcess, 1u);
         CloseHandle(out_read);
         CloseHandle(in_write);
@@ -362,18 +542,8 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
     pty->out_read = out_read;
     pty->proc_handle = pi.hProcess;
     pty->thread_handle = pi.hThread;
+    pty->write_event = write_event;
     return pty;
-}
-
-static void check_child_exit(InlayTerminalPty* pty) noexcept {
-    if (!pty || pty->child_exited || !pty->proc_handle) return;
-    if (WaitForSingleObject(pty->proc_handle, 0u) == WAIT_OBJECT_0) {
-        DWORD code = 0u;
-        if (GetExitCodeProcess(pty->proc_handle, &code)) {
-            pty->exit_code = static_cast<int32_t>(code);
-        }
-        pty->child_exited = true;
-    }
 }
 
 void pty_terminate(InlayTerminalPty* pty) noexcept {
@@ -388,21 +558,14 @@ void pty_terminate(InlayTerminalPty* pty) noexcept {
 
 void pty_destroy(InlayTerminalPty* pty) noexcept {
     if (!pty) return;
-    const ConPtyApi& api = conpty_api();
     pty_terminate(pty);
-    // Deadlock-free ConPTY teardown: break output pipe first so ClosePseudoConsole cannot block.
-    if (pty->out_read) {
-        CloseHandle(pty->out_read);
-        pty->out_read = nullptr;
+    close_console_deadlock_free(pty);
+    if (pty->write_event) {
+        CloseHandle(pty->write_event);
+        pty->write_event = nullptr;
     }
-    if (pty->in_write) {
-        CloseHandle(pty->in_write);
-        pty->in_write = nullptr;
-    }
-    if (pty->hpc && api.close) {
-        api.close(pty->hpc);
-        pty->hpc = nullptr;
-    }
+    SDL_free(pty->inflight_buf);
+    SDL_free(pty->pending_buf);
     if (pty->proc_handle) {
         WaitForSingleObject(pty->proc_handle, 100u);
         CloseHandle(pty->proc_handle);
@@ -424,16 +587,21 @@ bool pty_resize(InlayTerminalPty* pty, uint32_t cols, uint32_t rows) noexcept {
 
 bool pty_write(InlayTerminalPty* pty, const char* data, size_t len) noexcept {
     if (!pty || !pty->in_write || !data || len == 0u) return false;
-    size_t sent = 0u;
-    while (sent < len) {
-        const DWORD chunk = (len - sent) > 65536u ? 65536u : DWORD(len - sent);
-        DWORD wrote = 0u;
-        if (!WriteFile(pty->in_write, data + sent, chunk, &wrote, nullptr) || wrote == 0u) {
-            return false;
-        }
-        sent += wrote;
+    if (!pump_pending_write(pty)) return false;
+    if (len > kMaxPendingWrite || pty->pending_len > kMaxPendingWrite - len) return false;
+    const size_t need = pty->pending_len + len;
+    if (need > pty->pending_cap) {
+        size_t next = pty->pending_cap ? pty->pending_cap * 2u : 4096u;
+        while (next < need) next *= 2u;
+        if (next > kMaxPendingWrite) next = kMaxPendingWrite;
+        auto* grown = static_cast<char*>(SDL_realloc(pty->pending_buf, next));
+        if (!grown) return false;
+        pty->pending_buf = grown;
+        pty->pending_cap = next;
     }
-    return true;
+    std::memcpy(pty->pending_buf + pty->pending_len, data, len);
+    pty->pending_len += len;
+    return pump_pending_write(pty);
 }
 
 size_t pty_read_nonblocking(InlayTerminalPty* pty, char* out_buf, size_t cap, bool* out_eof) noexcept {
@@ -442,40 +610,37 @@ size_t pty_read_nonblocking(InlayTerminalPty* pty, char* out_buf, size_t cap, bo
         if (out_eof) *out_eof = true;
         return 0u;
     }
+    if (pty->in_write && (pty->write_inflight || pty->pending_len > 0u)) {
+        pump_pending_write(pty);
+    }
     DWORD avail = 0u;
     if (!PeekNamedPipe(pty->out_read, nullptr, 0u, nullptr, &avail, nullptr)) {
         check_child_exit(pty);
+        close_console_deadlock_free(pty);
         if (out_eof) *out_eof = true;
         return 0u;
     }
     if (avail > 0u) {
+        pty->exit_quiet_since_ms = 0u;
         const DWORD want = (cap < size_t(avail)) ? DWORD(cap) : avail;
         DWORD got = 0u;
         if (ReadFile(pty->out_read, out_buf, want, &got, nullptr) && got > 0u) {
             return size_t(got);
         }
         check_child_exit(pty);
+        close_console_deadlock_free(pty);
         if (out_eof) *out_eof = true;
         return 0u;
     }
     check_child_exit(pty);
     if (pty->child_exited && pty->hpc) {
-        // Pipe is empty and child has exited: close ConPTY so conhost flushes any final tail & closes pipe.
-        const ConPtyApi& api = conpty_api();
-        if (api.close) {
-            api.close(pty->hpc);
-            pty->hpc = nullptr;
+        const uint64_t now = SDL_GetTicks();
+        if (pty->exit_quiet_since_ms == 0u) {
+            pty->exit_quiet_since_ms = now ? now : 1u;
+        } else if (now >= pty->exit_quiet_since_ms && (now - pty->exit_quiet_since_ms) >= kExitQuietGraceMs) {
+            close_console_deadlock_free(pty);
+            if (out_eof) *out_eof = true;
         }
-        // Re-check once immediately in case conhost flushed trailing bytes during shutdown.
-        avail = 0u;
-        if (PeekNamedPipe(pty->out_read, nullptr, 0u, nullptr, &avail, nullptr) && avail > 0u) {
-            const DWORD want = (cap < size_t(avail)) ? DWORD(cap) : avail;
-            DWORD got = 0u;
-            if (ReadFile(pty->out_read, out_buf, want, &got, nullptr) && got > 0u) {
-                return size_t(got);
-            }
-        }
-        if (out_eof) *out_eof = true;
     }
     return 0u;
 }

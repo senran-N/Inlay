@@ -11,8 +11,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 
 struct InlayTerminalPty {
     int master_fd;
@@ -23,8 +29,17 @@ struct InlayTerminalPty {
 
 namespace {
 
-char* dup_etch_str(EtchStr s) noexcept {
-    if (!s.chars || s.length == 0u) return nullptr;
+char** process_environ() noexcept {
+#if defined(__APPLE__)
+    char*** envp = _NSGetEnviron();
+    return envp ? *envp : nullptr;
+#else
+    return environ;
+#endif
+}
+
+char* dup_etch_str_or_empty(EtchStr s) noexcept {
+    if (!s.chars || s.length == 0u) return SDL_strdup("");
     auto* out = static_cast<char*>(SDL_malloc(size_t(s.length) + 1u));
     if (!out) return nullptr;
     std::memcpy(out, s.chars, s.length);
@@ -32,10 +47,144 @@ char* dup_etch_str(EtchStr s) noexcept {
     return out;
 }
 
+bool env_vec_set(char*** arr, uint32_t* count, uint32_t* cap, const char* key, size_t klen, const char* val, size_t vlen) noexcept {
+    if (!key || klen == 0u) return true;
+    auto* entry = static_cast<char*>(SDL_malloc(klen + 1u + vlen + 1u));
+    if (!entry) return false;
+    std::memcpy(entry, key, klen);
+    entry[klen] = '=';
+    if (vlen > 0u) std::memcpy(entry + klen + 1u, val, vlen);
+    entry[klen + 1u + vlen] = '\0';
+
+    for (uint32_t i = 0u; i < *count; ++i) {
+        const char* cur = (*arr)[i];
+        if (cur && std::strncmp(cur, key, klen) == 0 && cur[klen] == '=') {
+            SDL_free((*arr)[i]);
+            (*arr)[i] = entry;
+            return true;
+        }
+    }
+    if (*count + 2u > *cap) {
+        const uint32_t next = *cap ? (*cap * 2u) : 64u;
+        auto** grown = static_cast<char**>(SDL_realloc(*arr, size_t(next) * sizeof(char*)));
+        if (!grown) {
+            SDL_free(entry);
+            return false;
+        }
+        *arr = grown;
+        *cap = next;
+    }
+    (*arr)[(*count)++] = entry;
+    (*arr)[*count] = nullptr;
+    return true;
+}
+
+char** build_child_envp(const InlayTerminalSpawnDesc* desc, const char** out_path_val) noexcept {
+    char** arr = nullptr;
+    uint32_t count = 0u;
+    uint32_t cap = 0u;
+    bool ok = true;
+
+    char** parent_env = process_environ();
+    if (parent_env) {
+        for (size_t i = 0u; parent_env[i] && ok; ++i) {
+            const char* eq = std::strchr(parent_env[i], '=');
+            if (!eq || eq == parent_env[i]) continue;
+            const size_t klen = size_t(eq - parent_env[i]);
+            const char* val = eq + 1;
+            ok = env_vec_set(&arr, &count, &cap, parent_env[i], klen, val, std::strlen(val));
+        }
+    }
+    if (ok) ok = env_vec_set(&arr, &count, &cap, "TERM", 4u, "xterm-256color", 14u);
+    if (ok) ok = env_vec_set(&arr, &count, &cap, "COLORTERM", 9u, "truecolor", 9u);
+
+    if (ok && desc && desc->env && desc->env_count > 0u) {
+        for (uint32_t i = 0u; i < desc->env_count && ok; ++i) {
+            if (!desc->env[i].key.chars || desc->env[i].key.length == 0u) continue;
+            const char* v = desc->env[i].value.chars ? desc->env[i].value.chars : "";
+            const size_t vl = desc->env[i].value.chars ? desc->env[i].value.length : 0u;
+            ok = env_vec_set(&arr, &count, &cap, desc->env[i].key.chars, desc->env[i].key.length, v, vl);
+        }
+    }
+    if (!ok) {
+        for (uint32_t i = 0u; i < count; ++i) SDL_free(arr[i]);
+        SDL_free(arr);
+        return nullptr;
+    }
+    if (!arr) {
+        arr = static_cast<char**>(SDL_calloc(1u, sizeof(char*)));
+        if (!arr) return nullptr;
+    }
+    if (out_path_val) {
+        *out_path_val = nullptr;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (std::strncmp(arr[i], "PATH=", 5u) == 0) {
+                *out_path_val = arr[i] + 5u;
+                break;
+            }
+        }
+    }
+    return arr;
+}
+
+void free_strv(char** v) noexcept {
+    if (!v) return;
+    for (size_t i = 0u; v[i]; ++i) SDL_free(v[i]);
+    SDL_free(v);
+}
+
+char* resolve_executable_path(const char* prog, const char* path_env) noexcept {
+    if (!prog || !prog[0]) return nullptr;
+    if (std::strchr(prog, '/') != nullptr) return SDL_strdup(prog);
+    const char* search = (path_env && path_env[0]) ? path_env : "/usr/bin:/bin";
+    const size_t plen = std::strlen(prog);
+    const char* p = search;
+    while (*p) {
+        const char* colon = std::strchr(p, ':');
+        const size_t dlen = colon ? size_t(colon - p) : std::strlen(p);
+        const char* dir = dlen ? p : ".";
+        const size_t eff_dlen = dlen ? dlen : 1u;
+        auto* cand = static_cast<char*>(SDL_malloc(eff_dlen + 1u + plen + 1u));
+        if (!cand) return nullptr;
+        std::memcpy(cand, dir, eff_dlen);
+        cand[eff_dlen] = '/';
+        std::memcpy(cand + eff_dlen + 1u, prog, plen + 1u);
+        struct stat st{};
+        if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) && access(cand, X_OK) == 0) {
+            return cand;
+        }
+        SDL_free(cand);
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return SDL_strdup(prog);
+}
+
+bool get_slave_pty_name(int master_fd, char* out_buf, size_t out_cap) noexcept {
+#if defined(__APPLE__) && defined(TIOCPTYGNAME)
+    char tmp[128] = {};
+    if (ioctl(master_fd, TIOCPTYGNAME, tmp) != 0) return false;
+    const size_t n = std::strlen(tmp);
+    if (n == 0u || n >= out_cap) return false;
+    std::memcpy(out_buf, tmp, n + 1u);
+    return true;
+#else
+    return ptsname_r(master_fd, out_buf, out_cap) == 0 && out_buf[0] != '\0';
+#endif
+}
+
+pid_t waitpid_no_eintr(pid_t pid, int* status, int options) noexcept {
+    pid_t r = -1;
+    do {
+        r = waitpid(pid, status, options);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 void check_child_exit(InlayTerminalPty* pty) noexcept {
     if (!pty || pty->child_exited || pty->child_pid <= 0) return;
     int status = 0;
-    const pid_t r = waitpid(pty->child_pid, &status, WNOHANG);
+    const pid_t r = waitpid_no_eintr(pty->child_pid, &status, WNOHANG);
     if (r == pty->child_pid) {
         pty->child_exited = true;
         if (WIFEXITED(status)) pty->exit_code = WEXITSTATUS(status);
@@ -59,18 +208,11 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
         close(master_fd);
         return nullptr;
     }
-    const char* slave_name_raw = ptsname(master_fd);
-    if (!slave_name_raw) {
-        close(master_fd);
-        return nullptr;
-    }
     char slave_path[256] = {};
-    const size_t slen = std::strlen(slave_name_raw);
-    if (slen == 0u || slen >= sizeof(slave_path)) {
+    if (!get_slave_pty_name(master_fd, slave_path, sizeof(slave_path))) {
         close(master_fd);
         return nullptr;
     }
-    std::memcpy(slave_path, slave_name_raw, slen + 1u);
 
     const int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
@@ -81,33 +223,25 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
     ws.ws_row = static_cast<unsigned short>(rows > 65535u ? 65535u : rows);
     ioctl(master_fd, TIOCSWINSZ, &ws);
 
-    // Pre-allocate argv, cwd, and env strings before fork() so child stays async-signal-safe.
+    // Pre-allocate argv, envp, resolved executable path, and cwd BEFORE fork()
+    // so the post-fork child executes strictly async-signal-safe syscalls.
     const char* default_shell = std::getenv("SHELL");
     if (!default_shell || !default_shell[0]) default_shell = "/bin/sh";
     char* prog = (desc && desc->program.chars && desc->program.length > 0u)
-        ? dup_etch_str(desc->program) : SDL_strdup(default_shell);
+        ? dup_etch_str_or_empty(desc->program) : SDL_strdup(default_shell);
     const uint32_t arg_count = (desc && desc->args) ? desc->arg_count : 0u;
     auto** argv = static_cast<char**>(SDL_calloc(size_t(arg_count) + 2u, sizeof(char*)));
-    char* cwd = (desc && desc->cwd.chars && desc->cwd.length > 0u) ? dup_etch_str(desc->cwd) : nullptr;
-    const uint32_t env_count = (desc && desc->env) ? desc->env_count : 0u;
-    auto** env_k = env_count ? static_cast<char**>(SDL_calloc(env_count, sizeof(char*))) : nullptr;
-    auto** env_v = env_count ? static_cast<char**>(SDL_calloc(env_count, sizeof(char*))) : nullptr;
+    char* cwd = (desc && desc->cwd.chars && desc->cwd.length > 0u) ? dup_etch_str_or_empty(desc->cwd) : nullptr;
+    const char* path_val = nullptr;
+    char** envp = build_child_envp(desc, &path_val);
+    char* exec_path = prog ? resolve_executable_path(prog, path_val) : nullptr;
 
-    bool prep_ok = (prog != nullptr) && (argv != nullptr);
+    bool prep_ok = (prog != nullptr) && (argv != nullptr) && (envp != nullptr) && (exec_path != nullptr);
     if (prep_ok) {
         argv[0] = prog;
         for (uint32_t i = 0u; i < arg_count; ++i) {
-            argv[i + 1u] = desc->args[i].chars ? dup_etch_str(desc->args[i]) : SDL_strdup("");
+            argv[i + 1u] = dup_etch_str_or_empty(desc->args[i]);
             if (!argv[i + 1u]) { prep_ok = false; break; }
-        }
-    }
-    if (prep_ok && env_count > 0u) {
-        if (!env_k || !env_v) prep_ok = false;
-        for (uint32_t i = 0u; i < env_count && prep_ok; ++i) {
-            if (!desc->env[i].key.chars || desc->env[i].key.length == 0u) continue;
-            env_k[i] = dup_etch_str(desc->env[i].key);
-            env_v[i] = desc->env[i].value.chars ? dup_etch_str(desc->env[i].value) : SDL_strdup("");
-            if (!env_k[i] || !env_v[i]) prep_ok = false;
         }
     }
 
@@ -117,15 +251,9 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
             SDL_free(argv);
         }
         SDL_free(prog);
+        SDL_free(exec_path);
         SDL_free(cwd);
-        if (env_k) {
-            for (uint32_t i = 0u; i < env_count; ++i) SDL_free(env_k[i]);
-            SDL_free(env_k);
-        }
-        if (env_v) {
-            for (uint32_t i = 0u; i < env_count; ++i) SDL_free(env_v[i]);
-            SDL_free(env_v);
-        }
+        free_strv(envp);
     };
 
     if (!prep_ok) {
@@ -154,12 +282,7 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
         if (cwd && cwd[0]) {
             if (chdir(cwd) != 0) { /* continue with inherited cwd */ }
         }
-        setenv("TERM", "xterm-256color", 1);
-        setenv("COLORTERM", "truecolor", 1);
-        for (uint32_t i = 0u; i < env_count; ++i) {
-            if (env_k[i] && env_k[i][0]) setenv(env_k[i], env_v[i] ? env_v[i] : "", 1);
-        }
-        execvp(argv[0], argv);
+        execve(exec_path, argv, envp);
         _exit(127);
     }
 
@@ -167,7 +290,8 @@ InlayTerminalPty* pty_spawn(const InlayTerminalSpawnDesc* desc, uint32_t cols, u
     auto* pty = static_cast<InlayTerminalPty*>(SDL_calloc(1u, sizeof(InlayTerminalPty)));
     if (!pty) {
         kill(-pid, SIGKILL);
-        waitpid(pid, nullptr, 0);
+        kill(pid, SIGKILL);
+        waitpid_no_eintr(pid, nullptr, 0);
         close(master_fd);
         return nullptr;
     }
@@ -181,14 +305,16 @@ void pty_terminate(InlayTerminalPty* pty) noexcept {
     check_child_exit(pty);
     if (!pty->child_exited) {
         kill(-pty->child_pid, SIGHUP);
+        kill(pty->child_pid, SIGHUP);
         for (int i = 0; i < 10 && !pty->child_exited; ++i) {
             SDL_Delay(10);
             check_child_exit(pty);
         }
         if (!pty->child_exited) {
             kill(-pty->child_pid, SIGKILL);
+            kill(pty->child_pid, SIGKILL);
             int status = 0;
-            if (waitpid(pty->child_pid, &status, 0) == pty->child_pid) {
+            if (waitpid_no_eintr(pty->child_pid, &status, 0) == pty->child_pid) {
                 pty->child_exited = true;
                 pty->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 137;
             }

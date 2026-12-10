@@ -1,4 +1,5 @@
 #include "inlay_terminal_internal.h"
+#include "inlay_internal.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -425,9 +426,12 @@ void scroll_region_up(InlayTerminal* t, uint32_t top, uint32_t bottom, uint32_t 
         return;
     }
 
-    for (uint32_t r = top; r <= bottom - count; ++r) {
-        std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r + count), size_t(t->cols) * sizeof(EtchTerminalCell));
-        *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r + count);
+    if (count < region_h) {
+        const uint32_t copy_end = bottom - count;
+        for (uint32_t r = top; r <= copy_end; ++r) {
+            std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r + count), size_t(t->cols) * sizeof(EtchTerminalCell));
+            *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r + count);
+        }
     }
     for (uint32_t r = bottom + 1u - count; r <= bottom; ++r) {
         clear_row_cells(active_row_ptr(t, r), 0u, t->cols, bce);
@@ -441,10 +445,13 @@ void scroll_region_down(InlayTerminal* t, uint32_t top, uint32_t bottom, uint32_
     if (count > region_h) count = region_h;
     const EtchTerminalColor bce = t->pen.bg;
 
-    for (uint32_t r = bottom; r >= top + count; --r) {
-        std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r - count), size_t(t->cols) * sizeof(EtchTerminalCell));
-        *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r - count);
-        if (r == top + count) break;
+    if (count < region_h) {
+        const uint32_t stop = top + count;
+        for (uint32_t r = bottom; ; --r) {
+            std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r - count), size_t(t->cols) * sizeof(EtchTerminalCell));
+            *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r - count);
+            if (r == stop) break;
+        }
     }
     for (uint32_t r = top; r < top + count; ++r) {
         clear_row_cells(active_row_ptr(t, r), 0u, t->cols, bce);
@@ -1050,18 +1057,26 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
         }
         case 'X': { // ECH
             uint32_t n = csi_param_or(t, 0u, 1u);
-            if (t->cursor_col + n > t->cols) n = t->cols - t->cursor_col;
+            if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-            repair_wide_at(rptr, t->cols, t->cursor_col, bce);
-            if (t->cursor_col + n < t->cols) repair_wide_at(rptr, t->cols, t->cursor_col + n, bce);
-            clear_row_cells(rptr, t->cursor_col, t->cursor_col + n, bce);
+            const uint32_t end = t->cursor_col + n;
+            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
+                rptr[t->cursor_col - 1u] = blank_cell(bce);
+            }
+            if (end < t->cols && rptr[end].width == 0u) {
+                rptr[end] = blank_cell(bce);
+            }
+            clear_row_cells(rptr, t->cursor_col, end, bce);
             break;
         }
         case '@': { // ICH
             uint32_t n = csi_param_or(t, 0u, 1u);
             if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-            repair_wide_at(rptr, t->cols, t->cursor_col, bce);
+            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
+                rptr[t->cursor_col - 1u] = blank_cell(bce);
+                rptr[t->cursor_col] = blank_cell(bce);
+            }
             const uint32_t move = t->cols - t->cursor_col - n;
             if (move > 0u) {
                 std::memmove(rptr + t->cursor_col + n, rptr + t->cursor_col, size_t(move) * sizeof(EtchTerminalCell));
@@ -1074,11 +1089,16 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             uint32_t n = csi_param_or(t, 0u, 1u);
             if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-            repair_wide_at(rptr, t->cols, t->cursor_col, bce);
-            if (t->cursor_col + n < t->cols) repair_wide_at(rptr, t->cols, t->cursor_col + n, bce);
-            const uint32_t move = t->cols - t->cursor_col - n;
+            const uint32_t end = t->cursor_col + n;
+            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
+                rptr[t->cursor_col - 1u] = blank_cell(bce);
+            }
+            if (end < t->cols && rptr[end].width == 0u) {
+                rptr[end] = blank_cell(bce);
+            }
+            const uint32_t move = t->cols - end;
             if (move > 0u) {
-                std::memmove(rptr + t->cursor_col, rptr + t->cursor_col + n, size_t(move) * sizeof(EtchTerminalCell));
+                std::memmove(rptr + t->cursor_col, rptr + end, size_t(move) * sizeof(EtchTerminalCell));
             }
             clear_row_cells(rptr, t->cols - n, t->cols, bce);
             *active_wrap_ptr(t, t->cursor_row) = 0u;
@@ -1556,10 +1576,7 @@ INLAY_API InlayTerminalSpawnDesc inlay_terminal_spawn_desc_default(void) {
 
 INLAY_API InlayTerminal* inlay_terminal_create(const InlayTerminalDesc* desc) {
     InlayTerminalDesc cfg = inlay_terminal_desc_default();
-    if (desc) {
-        if (desc->struct_size != sizeof(InlayTerminalDesc)) return nullptr;
-        cfg = *desc;
-    }
+    if (desc && !inlay_read_abi_struct(desc, &cfg)) return nullptr;
     const uint32_t cols = clamp_u32(cfg.columns ? cfg.columns : 80u, kMinCols, kMaxCols);
     const uint32_t rows = clamp_u32(cfg.rows ? cfg.rows : 24u, kMinRows, kMaxRows);
     const uint32_t sb = cfg.scrollback_lines <= kMaxScrollback ? cfg.scrollback_lines : kMaxScrollback;
@@ -1635,10 +1652,7 @@ INLAY_API bool inlay_terminal_pty_supported(void) {
 INLAY_API bool inlay_terminal_spawn(InlayTerminal* term, const InlayTerminalSpawnDesc* desc) {
     if (!term) return false;
     InlayTerminalSpawnDesc cfg = inlay_terminal_spawn_desc_default();
-    if (desc) {
-        if (desc->struct_size != sizeof(InlayTerminalSpawnDesc)) return false;
-        cfg = *desc;
-    }
+    if (desc && !inlay_read_abi_struct(desc, &cfg)) return false;
     if (term->pty) {
         inlay_term::pty_destroy(term->pty);
         term->pty = nullptr;
@@ -1686,25 +1700,38 @@ INLAY_API bool inlay_terminal_paste(InlayTerminal* term, const char* utf8, size_
     if (!term->mode_bracketed_paste) {
         return inlay_terminal_write(term, utf8, len);
     }
-    static constexpr char kStart[] = "\x1b[200~";
-    static constexpr char kEnd[]   = "\x1b[201~";
-    if (!inlay_terminal_write(term, kStart, sizeof(kStart) - 1u)) return false;
-    // Strip embedded bracketed-paste control sequences to prevent paste escape injection.
-    size_t seg_start = 0u;
+    static constexpr char kStart[]   = "\x1b[200~";
+    static constexpr char kEnd[]     = "\x1b[201~";
+    static constexpr char kC1Start[] = "\xc2\x9b" "200~";
+    static constexpr char kC1End[]   = "\xc2\x9b" "201~";
+    // Compact into a stack/heap scratch buffer with stack-rewind matching so nested
+    // payloads like "\x1b[\x1b[201~201~" cannot reconstruct a live terminator.
+    char stack_buf[4096];
+    char* out = stack_buf;
+    char* heap_buf = nullptr;
+    if (len > sizeof(stack_buf)) {
+        heap_buf = static_cast<char*>(SDL_malloc(len));
+        if (!heap_buf) return false;
+        out = heap_buf;
+    }
+    size_t out_len = 0u;
     for (size_t i = 0u; i < len; ++i) {
-        if (i + 6u <= len &&
-            (std::memcmp(utf8 + i, kStart, 6u) == 0 || std::memcmp(utf8 + i, kEnd, 6u) == 0)) {
-            if (i > seg_start) {
-                if (!inlay_terminal_write(term, utf8 + seg_start, i - seg_start)) return false;
+        out[out_len++] = utf8[i];
+        while (out_len >= 6u) {
+            const char* tail = out + out_len - 6u;
+            if (std::memcmp(tail, kStart, 6u) == 0 || std::memcmp(tail, kEnd, 6u) == 0 ||
+                std::memcmp(tail, kC1Start, 6u) == 0 || std::memcmp(tail, kC1End, 6u) == 0) {
+                out_len -= 6u;
+            } else {
+                break;
             }
-            i += 5u;
-            seg_start = i + 1u;
         }
     }
-    if (len > seg_start) {
-        if (!inlay_terminal_write(term, utf8 + seg_start, len - seg_start)) return false;
-    }
-    return inlay_terminal_write(term, kEnd, sizeof(kEnd) - 1u);
+    bool ok = inlay_terminal_write(term, kStart, sizeof(kStart) - 1u);
+    if (ok && out_len > 0u) ok = inlay_terminal_write(term, out, out_len);
+    if (ok) ok = inlay_terminal_write(term, kEnd, sizeof(kEnd) - 1u);
+    SDL_free(heap_buf);
+    return ok;
 }
 
 INLAY_API bool inlay_terminal_is_running(const InlayTerminal* term) {
@@ -1876,6 +1903,7 @@ INLAY_API void inlay_terminal_scroll_to_bottom(InlayTerminal* term) {
 INLAY_API void inlay_terminal_scroll_info(const InlayTerminal* term, InlayTerminalScrollInfo* out_info) {
     if (!out_info) return;
     *out_info = {};
+    out_info->struct_size = uint32_t(sizeof(InlayTerminalScrollInfo));
     if (!term) return;
     out_info->scrollback_lines = term->alt_screen ? 0u : term->scrollback_count;
     out_info->scrollback_cap = term->scrollback_cap;
@@ -1891,6 +1919,7 @@ INLAY_API uint64_t inlay_terminal_revision(const InlayTerminal* term) {
 INLAY_API void inlay_terminal_modes(const InlayTerminal* term, InlayTerminalModes* out_modes) {
     if (!out_modes) return;
     *out_modes = {};
+    out_modes->struct_size = uint32_t(sizeof(InlayTerminalModes));
     if (!term) return;
     out_modes->app_cursor = term->mode_app_cursor;
     out_modes->bracketed_paste = term->mode_bracketed_paste;

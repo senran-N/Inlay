@@ -57,6 +57,7 @@ struct CardSlot {
     uint32_t block_index;
     uint32_t body_len;
     uint64_t body_hash;
+    uint64_t body_hash_hi;
     uint64_t last_used_tick;
     uint64_t verified_version;
     float measured_height_px;
@@ -70,6 +71,16 @@ static uint64_t fnv1a_64(const char* data, uint32_t len) noexcept {
     for (uint32_t i = 0u; i < len; ++i) {
         h ^= static_cast<uint8_t>(data[i]);
         h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_64_hi(const char* data, uint32_t len) noexcept {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t(len) * 0xBF58476D1CE4E5B9ull);
+    for (uint32_t i = len; i > 0u; --i) {
+        h ^= static_cast<uint8_t>(data[i - 1u]);
+        h *= 0x94D049BB133111EBull;
+        h ^= (h >> 31);
     }
     return h;
 }
@@ -189,7 +200,7 @@ static bool decode_base64_alloc(EtchStr input, uint8_t** out_bytes, size_t* out_
         const char ch = input.chars[i];
         if (is_ascii_ws(ch)) continue;
         if (ch == '=') {
-            if (qlen < 2) { SDL_free(buf); return false; }
+            if (qlen < 2 || pad_seen >= 2) { SDL_free(buf); return false; }
             quad[qlen++] = -2;
             ++pad_seen;
         } else {
@@ -250,6 +261,10 @@ struct InlayCardHost {
     CardSlot* slots;
     uint32_t slot_capacity;
     CardActionBinding* bindings;
+    InlaySurface** retired;
+    uint32_t retired_count;
+    uint32_t retired_cap;
+    size_t last_frame_arena_used;
     char* state_json;
     uint32_t state_json_len;
     uint64_t lru_clock;
@@ -261,6 +276,34 @@ struct InlayCardHost {
 };
 
 namespace {
+
+static void flush_retired_surfaces(InlayCardHost* host) noexcept {
+    if (!host || host->retired_count == 0u) return;
+    for (uint32_t i = 0u; i < host->retired_count; ++i) {
+        if (host->retired[i]) inlay_surface_destroy(host->retired[i]);
+    }
+    host->retired_count = 0u;
+}
+
+static void retire_surface(InlayCardHost* host, InlaySurface* surf) noexcept {
+    if (!surf) return;
+    if (host && host->ctx && etch_frame_in_progress(host->ctx)) {
+        if (host->retired_count == host->retired_cap) {
+            const uint32_t next = host->retired_cap ? (host->retired_cap * 2u) : 8u;
+            auto* grown = static_cast<InlaySurface**>(
+                SDL_realloc(host->retired, size_t(next) * sizeof(InlaySurface*)));
+            if (grown) {
+                host->retired = grown;
+                host->retired_cap = next;
+            }
+        }
+        if (host->retired_count < host->retired_cap) {
+            host->retired[host->retired_count++] = surf;
+            return;
+        }
+    }
+    inlay_surface_destroy(surf);
+}
 
 static bool matches_card_language(const InlayCardHost* host, EtchStr lang) noexcept {
     if (!host || !lang.chars || lang.length == 0u) return false;
@@ -290,21 +333,22 @@ static void card_action_trampoline(InlaySurface*, EtchStr payload_json, void* us
     host->desc.on_action(host, slot.block_index, name_str, payload_json, host->desc.action_user_data);
 }
 
-static void release_slot(CardSlot& slot) noexcept {
+static void release_slot(InlayCardHost* host, CardSlot& slot) noexcept {
     if (slot.surface) {
-        inlay_surface_destroy(slot.surface);
+        retire_surface(host, slot.surface);
         slot.surface = nullptr;
     }
     slot = {};
 }
 
 static bool compile_slot(InlayCardHost* host, uint32_t slot_index, uint32_t block_index,
-                         EtchStr body, uint64_t body_hash) noexcept {
+                         EtchStr body, uint64_t body_hash, uint64_t body_hash_hi) noexcept {
     CardSlot& slot = host->slots[slot_index];
-    release_slot(slot);
+    release_slot(host, slot);
     slot.active = true;
     slot.block_index = block_index;
     slot.body_hash = body_hash;
+    slot.body_hash_hi = body_hash_hi;
     slot.body_len = body.length;
     slot.last_used_tick = ++host->lru_clock;
     slot.measured_height_px = host->desc.default_height_px;
@@ -395,24 +439,23 @@ static bool compile_slot(InlayCardHost* host, uint32_t slot_index, uint32_t bloc
     return true;
 }
 
-static uint32_t find_slot_by_hash(const InlayCardHost* host, uint64_t hash, uint32_t len,
-                                  uint32_t prefer_block) noexcept {
+static uint32_t find_slot_by_hash(const InlayCardHost* host, uint64_t hash, uint64_t hash_hi,
+                                  uint32_t len, uint32_t prefer_block, bool require_exact_block) noexcept {
     uint32_t fallback = UINT32_MAX;
     for (uint32_t i = 0u; i < host->slot_capacity; ++i) {
         const CardSlot& s = host->slots[i];
-        if (!s.active || s.body_hash != hash || s.body_len != len) continue;
+        if (!s.active || s.body_hash != hash || s.body_hash_hi != hash_hi || s.body_len != len) continue;
         if (prefer_block != UINT32_MAX && s.block_index == prefer_block) return i;
-        if (fallback == UINT32_MAX) fallback = i;
+        if (!require_exact_block && fallback == UINT32_MAX) fallback = i;
     }
-    return fallback;
+    return require_exact_block ? UINT32_MAX : fallback;
 }
 
 static uint32_t acquire_slot(InlayCardHost* host, uint32_t block_index, EtchStr body,
-                             uint64_t body_hash) noexcept {
-    const uint32_t existing = find_slot_by_hash(host, body_hash, body.length, block_index);
+                             uint64_t body_hash, uint64_t body_hash_hi) noexcept {
+    const uint32_t existing = find_slot_by_hash(host, body_hash, body_hash_hi, body.length, block_index, true);
     if (existing != UINT32_MAX) {
         CardSlot& slot = host->slots[existing];
-        slot.block_index = block_index;
         slot.last_used_tick = ++host->lru_clock;
         ++host->cache_hits;
         return existing;
@@ -441,7 +484,7 @@ static uint32_t acquire_slot(InlayCardHost* host, uint32_t block_index, EtchStr 
         }
         ++host->evicted_total;
     }
-    compile_slot(host, target, block_index, body, body_hash);
+    compile_slot(host, target, block_index, body, body_hash, body_hash_hi);
     return target;
 }
 
@@ -568,8 +611,10 @@ static float card_fence_estimate(EtchStr language, EtchStr body, float available
         }
     }
 
-    const uint64_t hash = fnv1a_64(body.chars ? body.chars : "", body.length);
-    const uint32_t idx = find_slot_by_hash(host, hash, body.length, UINT32_MAX);
+    const char* bp = body.chars ? body.chars : "";
+    const uint64_t hash = fnv1a_64(bp, body.length);
+    const uint64_t hash_hi = fnv1a_64_hi(bp, body.length);
+    const uint32_t idx = find_slot_by_hash(host, hash, hash_hi, body.length, UINT32_MAX, false);
     if (idx != UINT32_MAX) {
         const CardSlot& slot = host->slots[idx];
         if (slot.measured_height_px >= kMinCardHeightPx) {
@@ -585,6 +630,12 @@ static void card_fence_render(uint32_t block_index, uint32_t row_id, EtchStr lan
     auto* host = static_cast<InlayCardHost*>(user_data);
     if (!host || !matches_card_language(host, language)) return;
 
+    const size_t cur_arena = etch_frame_stats(host->ctx).arena_used_bytes;
+    if (cur_arena < host->last_frame_arena_used) {
+        flush_retired_surfaces(host);
+    }
+    host->last_frame_arena_used = cur_arena;
+
     const EtchTheme theme = etch_get_theme(host->ctx);
     const float avail_w = std::fmax(64.f, available_width_px);
 
@@ -596,8 +647,10 @@ static void card_fence_render(uint32_t block_index, uint32_t row_id, EtchStr lan
         }
     }
 
-    const uint64_t body_hash = fnv1a_64(body.chars ? body.chars : "", body.length);
-    const uint32_t slot_idx = acquire_slot(host, block_index, body, body_hash);
+    const char* bp = body.chars ? body.chars : "";
+    const uint64_t body_hash = fnv1a_64(bp, body.length);
+    const uint64_t body_hash_hi = fnv1a_64_hi(bp, body.length);
+    const uint32_t slot_idx = acquire_slot(host, block_index, body, body_hash, body_hash_hi);
     CardSlot& slot = host->slots[slot_idx];
 
     const uint32_t outer_id = etch_id_index(row_id, 0xC400u);
@@ -833,6 +886,8 @@ INLAY_API InlayCardHost* inlay_card_host_create(EtchContext* ctx, const InlayCar
 INLAY_API void inlay_card_host_destroy(InlayCardHost* host) {
     if (!host) return;
     inlay_card_host_clear(host);
+    flush_retired_surfaces(host);
+    SDL_free(host->retired);
     SDL_free(host->slots);
     SDL_free(host->bindings);
     SDL_free(host->state_json);
@@ -843,9 +898,14 @@ INLAY_API void inlay_card_host_destroy(InlayCardHost* host) {
 }
 
 INLAY_API bool inlay_card_host_set_state_json(InlayCardHost* host, EtchStr json_utf8) {
-    if (!host || !json_utf8.chars || json_utf8.length == 0u || json_utf8.length > 1024u * 1024u) {
+    if (!host || !json_utf8.chars || json_utf8.length == 0u || json_utf8.length > 256u * 1024u) {
         return false;
     }
+    InlayJsonScanner sc{json_utf8.chars, json_utf8.length, 0u};
+    if (!sc.skip_value_bounded(0u, 64u)) return false;
+    sc.skip_ws();
+    if (sc.pos != sc.len) return false;
+
     auto* copy = static_cast<char*>(SDL_malloc(size_t(json_utf8.length) + 1u));
     if (!copy) return false;
     std::memcpy(copy, json_utf8.chars, json_utf8.length);
@@ -905,20 +965,23 @@ INLAY_API bool inlay_card_host_bind_surface(InlayCardHost* host, InlaySurface* s
                                             const InlayDoc* doc) {
     if (!host || !surface) return false;
     host->doc = doc;
-    inlay_surface_set_doc_hooks(surface, nullptr, nullptr,
-                                card_fence_estimate, card_fence_render, host);
+    inlay_surface_set_doc_fence_hooks(surface, card_fence_estimate, card_fence_render, host);
     return true;
 }
 
 INLAY_API void inlay_card_host_clear(InlayCardHost* host) {
     if (!host || !host->slots) return;
     for (uint32_t i = 0u; i < host->slot_capacity; ++i) {
-        release_slot(host->slots[i]);
+        release_slot(host, host->slots[i]);
+    }
+    if (!host->ctx || !etch_frame_in_progress(host->ctx)) {
+        flush_retired_surfaces(host);
     }
 }
 
 INLAY_API bool inlay_card_host_stats(const InlayCardHost* host, InlayCardHostStats* out_stats) {
     if (!host || !out_stats) return false;
+    if (out_stats->struct_size != 0u && out_stats->struct_size < sizeof(InlayCardHostStats)) return false;
     InlayCardHostStats s = {};
     s.struct_size = uint32_t(sizeof(InlayCardHostStats));
     for (uint32_t i = 0u; i < host->slot_capacity; ++i) {

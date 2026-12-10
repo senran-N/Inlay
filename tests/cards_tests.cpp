@@ -100,14 +100,16 @@ static size_t build_signed_card_markdown(const char* tsx, const char* app_id, ui
 struct ActionCapture {
     int action_count;
     int audit_count;
+    uint32_t last_block;
     char last_name[64];
     char last_payload[256];
 };
 
-static void on_card_action(InlayCardHost* /*host*/, uint32_t /*block_index*/,
+static void on_card_action(InlayCardHost* /*host*/, uint32_t block_index,
                            EtchStr action_name, EtchStr payload_json, void* user_data) {
     auto* cap = static_cast<ActionCapture*>(user_data);
     ++cap->action_count;
+    cap->last_block = block_index;
     const size_t nl = action_name.length < sizeof(cap->last_name) - 1u
                           ? action_name.length
                           : sizeof(cap->last_name) - 1u;
@@ -172,6 +174,8 @@ static void test_cards_streaming_sandbox_and_actions(EtchContext* ctx, const cha
     InlayCardHost* host = inlay_card_host_create(ctx, &hdesc);
     check(host != nullptr, "cards: create host");
     inlay_card_host_set_document(host, doc);
+    check(!inlay_card_host_set_state_json(host, make_str("{bad json")),
+          "cards: reject invalid JSON state before any cards exist");
     check(inlay_card_host_set_state_json(host, make_str("{\"cluster\":\"us-east-1\",\"fps\":120}")),
           "cards: push shared JSON state");
 
@@ -433,6 +437,58 @@ static void test_cards_instruction_budget_and_surface_bind(EtchContext* ctx) {
     inlay_surface_destroy(parent);
     inlay_card_host_destroy(host);
     inlay_doc_destroy(doc);
+
+    // Sandbox host-global isolation & duplicate-body independent block routing.
+    {
+        auto cfg2 = inlay_doc_config_default();
+        InlayDoc* d2 = inlay_doc_create(ctx, &cfg2);
+        ActionCapture cap2 = {};
+        auto hd2 = inlay_card_host_desc_default();
+        hd2.max_cached_cards = 4u;
+        hd2.allowed_actions_csv = make_str("ping");
+        hd2.on_action = on_card_action;
+        hd2.action_user_data = &cap2;
+        InlayCardHost* h2 = inlay_card_host_create(ctx, &hd2);
+        inlay_card_host_set_document(h2, d2);
+
+        const char* dup_md =
+            "```inlay-card\n"
+            "export default function Card() {\n"
+            "  const isolated = (typeof setLocale === 'undefined') && (typeof setUiStrings === 'undefined') &&\n"
+            "                   (typeof haptic === 'undefined') && (typeof pushFocusRestorePoint === 'undefined') &&\n"
+            "                   (typeof getSystemPreferences === 'undefined') && (focusElement(12345) === false);\n"
+            "  return <Box id=\"c\"><Text>{isolated ? 'SANDBOX_OK' : 'LEAKED'}</Text></Box>;\n"
+            "}\n"
+            "export function onEvent(n) { if (n === 'go') action('ping', { ok: typeof setLocale === 'undefined' && focusElement(999) === false }); }\n"
+            "```\n\n"
+            "```inlay-card\n"
+            "export default function Card() {\n"
+            "  const isolated = (typeof setLocale === 'undefined') && (typeof setUiStrings === 'undefined') &&\n"
+            "                   (typeof haptic === 'undefined') && (typeof pushFocusRestorePoint === 'undefined') &&\n"
+            "                   (typeof getSystemPreferences === 'undefined') && (focusElement(12345) === false);\n"
+            "  return <Box id=\"c\"><Text>{isolated ? 'SANDBOX_OK' : 'LEAKED'}</Text></Box>;\n"
+            "}\n"
+            "export function onEvent(n) { if (n === 'go') action('ping', { ok: typeof setLocale === 'undefined' && focusElement(999) === false }); }\n"
+            "```\n";
+        inlay_doc_set_utf8(d2, make_str(dup_md));
+        render_doc_frame(ctx, d2, h2, 640.f, 520.f);
+        render_doc_frame(ctx, d2, h2, 640.f, 520.f);
+
+        InlayCardHostStats st2 = {};
+        check(inlay_card_host_stats(h2, &st2), "cards_iso: stats");
+        check(st2.active_cards == 2u && st2.error_cards == 0u,
+              "cards_iso: identical card bodies keep distinct slots per block_index");
+        check(inlay_card_host_dispatch(h2, 0u, make_str("go"), make_str("{}")), "cards_iso: dispatch block 0");
+        const uint32_t first_blk = cap2.last_block;
+        const bool first_ok = std::strstr(cap2.last_payload, "true") != nullptr;
+        check(inlay_card_host_dispatch(h2, 1u, make_str("go"), make_str("{}")), "cards_iso: dispatch block 1");
+        const uint32_t second_blk = cap2.last_block;
+        check(first_ok && first_blk == 0u && second_blk == 1u && cap2.action_count == 2,
+              "cards_iso: sandbox globals stripped and identical cards route distinct block_index");
+
+        inlay_card_host_destroy(h2);
+        inlay_doc_destroy(d2);
+    }
 }
 
 } // namespace

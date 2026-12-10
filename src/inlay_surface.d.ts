@@ -23,7 +23,7 @@ export interface CommonProps {
   heroId?:_SN;animateLayout?: boolean;animateChildren?: boolean;group?:_B|_S;gridCols?:_SN;gridRows?:_SN;colSpan?:_N0;rowSpan?:_N0;
   bg?:Reactive<_S|null|undefined>;background?:Reactive<_S|null|undefined>;hoverBg?:_S;activeBg?:_S;pressBg?:_S;color?:Reactive<_S|null|undefined>;borderColor?:Reactive<_S|null|undefined>;borderWidth?:_N0;focusRingColor?:_S;
   radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:Reactive<_N0>;
-  fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;
+  fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;bold?:_B;italic?:_B;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;
   transition?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:Reactive<_B>;visible?:Reactive<_B>;show?:Reactive<_B>;hidden?:Reactive<_B>;stopPropagation?:_B;focusable?:_B;
   bindText?:ReadSignal<SignalText>|(()=>SignalText);bindCls?:ReadSignal<_S>|(()=>_S);bindStyle?:ReadSignal<DynamicStylePatch|null|undefined>|(()=>DynamicStylePatch|null|undefined);
   bindOpacity?:ReadSignal<_N0>|(()=>_N0);bindColor?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);bindBg?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);bindBorderColor?:ReadSignal<_S|null|undefined>|(()=>_S|null|undefined);

@@ -759,3 +759,5 @@ bool inlay_ui_model_read(const InlayModel* model, uint32_t index, InlayModelRow*
 bool inlay_ui_model_replay_scroll_delta(const InlayModel* model, uint64_t since_rev,
                                         uint32_t first_visible, int64_t* out_row_delta) noexcept;
 void inlay_ui_model_bind_context_if_unset(InlayModel* model, EtchContext* ctx) noexcept;
+void inlay_surface_set_doc_fence_hooks(InlaySurface* s, InlayCustomFenceEstimateFn fence_est,
+                                       InlayCustomFenceRenderFn fence_ren, void* fence_user) noexcept;

@@ -39,6 +39,7 @@ typedef struct InlayTerminalSpawnDesc {
 } InlayTerminalSpawnDesc;
 
 typedef struct InlayTerminalModes {
+    uint32_t struct_size;
     bool app_cursor;            /* DECCKM (CSI ? 1 h/l) */
     bool bracketed_paste;       /* Mode 2004 (CSI ? 2004 h/l) */
     bool mouse_reporting;       /* Any of modes 1000/1002/1003 active */
@@ -52,6 +53,7 @@ typedef struct InlayTerminalModes {
 } InlayTerminalModes;
 
 typedef struct InlayTerminalScrollInfo {
+    uint32_t struct_size;
     uint32_t scrollback_lines;  /* Historical lines currently available above active screen */
     uint32_t scrollback_cap;    /* Configured scrollback ring capacity */
     uint32_t viewport_offset;   /* Lines scrolled up from live bottom (0 = live bottom) */
@@ -62,7 +64,7 @@ typedef struct InlayTerminalScrollInfo {
 INLAY_API InlayTerminalDesc inlay_terminal_desc_default(void);
 INLAY_API InlayTerminalSpawnDesc inlay_terminal_spawn_desc_default(void);
 
-/* Lifecycle */
+/* Lifecycle (each InlayTerminal instance is single-threaded; independent instances may run on separate threads). */
 INLAY_API InlayTerminal* inlay_terminal_create(const InlayTerminalDesc* desc);
 INLAY_API void inlay_terminal_destroy(InlayTerminal* term);
 INLAY_API void inlay_terminal_reset(InlayTerminal* term);

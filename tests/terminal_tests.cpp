@@ -398,6 +398,104 @@ void test_selection_search_queries_paste_sync_resize() {
           "resize: grow pulls scrollback lines L0..L2 cleanly back into viewport");
 
     inlay_terminal_destroy(t);
+
+    // Zero-init C99 ABI struct compatibility + struct_size on output descriptors.
+    {
+        InlayTerminalDesc zero_d{};
+        InlayTerminal* zt = inlay_terminal_create(&zero_d);
+        check(zt != nullptr, "abi: zero-initialized InlayTerminalDesc accepted");
+        if (zt) {
+            InlayTerminalModes zm{};
+            inlay_terminal_modes(zt, &zm);
+            check(zm.struct_size == sizeof(InlayTerminalModes), "abi: modes sets struct_size");
+            InlayTerminalScrollInfo zs{};
+            inlay_terminal_scroll_info(zt, &zs);
+            check(zs.struct_size == sizeof(InlayTerminalScrollInfo) && zs.columns == 80u && zs.rows == 24u,
+                  "abi: scroll_info sets struct_size and defaults");
+
+            // Alt-screen full scroll (CSI 99 S / CSI 99 M) and top-anchored DECSTBM full scroll:
+            // regression for scroll_region_up unsigned underflow when count == region_h.
+            feed_str(zt, "\x1b[?1049hABC\r\nDEF\x1b[99S\x1b[H\x1b[99M\x1b[99T\x1b[?1049l");
+            feed_str(zt, "\x1b[1;5rA\r\nB\r\nC\r\nD\r\nE\x1b[5S\x1b[5T\x1b[r");
+            InlayTerminalSnapshot zsnap = inlay_terminal_snapshot_default();
+            check(inlay_terminal_snapshot(zt, &zsnap) && zsnap.rows == 24u,
+                  "scroll: alt-screen and top-anchored DECSTBM full-region scrolls stay safe");
+            inlay_terminal_destroy(zt);
+        }
+    }
+
+    // Wide-char ECH / ICH / DCH boundary preservation (zero orphaned width==0 cells, intact adjacent CJK).
+    {
+        auto wd = inlay_terminal_desc_default();
+        wd.columns = 10u;
+        wd.rows = 2u;
+        InlayTerminal* wt = inlay_terminal_create(&wd);
+        check(wt != nullptr, "wide-edit: create terminal");
+        if (wt) {
+            // Row: "a" (0) + "中" (1,2) + "文" (3,4) + "b" (5)
+            feed_str(wt, "a\xE4\xB8\xAD\xE6\x96\x87" "b");
+            // ECH 2 at col 1 erases "中" (cols 1..2); "文" at cols 3..4 MUST stay intact!
+            feed_str(wt, "\x1b[1;2H\x1b[2X");
+            InlayTerminalSnapshot s1 = inlay_terminal_snapshot_default();
+            inlay_terminal_snapshot(wt, &s1);
+            check(cell_at(s1, 3u, 0u).codepoint == 0x6587u && cell_at(s1, 3u, 0u).width == 2u &&
+                  cell_at(s1, 4u, 0u).width == 0u,
+                  "wide-edit: ECH preserves intact wide char immediately after erased span");
+
+            // ICH 1 on the right half (col 4) of "文": blanks col 3..4, shifts intact 'b' right, zero orphan width==0!
+            feed_str(wt, "\x1b[1;5H\x1b[1@");
+            InlayTerminalSnapshot s2 = inlay_terminal_snapshot_default();
+            inlay_terminal_snapshot(wt, &s2);
+            bool any_orphan = false;
+            for (uint32_t c = 0u; c < s2.columns; ++c) {
+                if (cell_at(s2, c, 0u).width == 0u && (c == 0u || cell_at(s2, c - 1u, 0u).width != 2u)) {
+                    any_orphan = true;
+                }
+            }
+            check(!any_orphan && cell_at(s2, 6u, 0u).codepoint == uint32_t('b'),
+                  "wide-edit: ICH on continuation half leaves no orphaned width==0 cell");
+
+            // DCH 1 at col 0 on "a中文b" (deleting 'a') must keep "中" (now cols 0..1) and "文" (cols 2..3) intact!
+            inlay_terminal_reset(wt);
+            feed_str(wt, "a\xE4\xB8\xAD\xE6\x96\x87" "b\x1b[1;1H\x1b[1P");
+            InlayTerminalSnapshot s3 = inlay_terminal_snapshot_default();
+            inlay_terminal_snapshot(wt, &s3);
+            check(cell_at(s3, 0u, 0u).codepoint == 0x4E2Du && cell_at(s3, 0u, 0u).width == 2u &&
+                  cell_at(s3, 1u, 0u).width == 0u && cell_at(s3, 2u, 0u).codepoint == 0x6587u &&
+                  cell_at(s3, 3u, 0u).width == 0u,
+                  "wide-edit: DCH preserves wide chars immediately after deleted span");
+            inlay_terminal_destroy(wt);
+        }
+    }
+
+    // Nested bracketed-paste injection resistance (fixed-point rewind).
+    {
+        struct PasteCapture {
+            char buf[256];
+            size_t len;
+        } pcap{};
+        auto on_paste_write = [](const char* data, size_t len, void* ud) {
+            auto* c = static_cast<PasteCapture*>(ud);
+            const size_t avail = sizeof(c->buf) - c->len;
+            const size_t n = len < avail ? len : avail;
+            if (n > 0u) std::memcpy(c->buf + c->len, data, n);
+            c->len += n;
+        };
+        auto pd = inlay_terminal_desc_default();
+        pd.write_fn = on_paste_write;
+        pd.write_user_data = &pcap;
+        InlayTerminal* pt = inlay_terminal_create(&pd);
+        check(pt != nullptr, "paste-sec: create terminal");
+        if (pt) {
+            feed_str(pt, "\x1b[?2004h");
+            const char nested[] = "ok\x1b[\x1b[201~201~evil\xc2\x9b\xc2\x9b" "201~201~end";
+            check(inlay_terminal_paste(pt, nested, sizeof(nested) - 1u), "paste-sec: nested paste succeeds");
+            const char expected[] = "\x1b[200~okevilend\x1b[201~";
+            check(pcap.len == sizeof(expected) - 1u && std::memcmp(pcap.buf, expected, pcap.len) == 0,
+                  "paste-sec: nested ESC[201~ and C1 CSI 201~ cannot reconstruct terminator");
+            inlay_terminal_destroy(pt);
+        }
+    }
 }
 
 void test_real_os_pty() {
@@ -479,9 +577,12 @@ void test_real_os_pty() {
         desc.rows = 24u;
         InlayTerminal* t = inlay_terminal_create(&desc);
         auto sp = inlay_terminal_spawn_desc_default();
-        InlayTerminalEnv env[] = {{make_str("INLAY_CUSTOM_TOKEN"), make_str("LIVE_9001")}};
+        InlayTerminalEnv env[] = {
+            {make_str("INLAY_EMPTY_VAR"), make_str("")},
+            {make_str("INLAY_CUSTOM_TOKEN"), make_str("LIVE_9001")},
+        };
         sp.env = env;
-        sp.env_count = 1u;
+        sp.env_count = 2u;
 #ifdef _WIN32
         EtchStr args[] = {make_str("/Q")};
         sp.program = make_str("cmd.exe");
