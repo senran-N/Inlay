@@ -14,7 +14,7 @@ for repo in Inlay Etch SDL HarfBuzz; do printf '%s %s\n' "$repo" "$(git -C "$rep
 sim=(-DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0)
 for mode in host simulator; do
     prefix="$out/deps-$mode"
-    common=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$prefix" -DCMAKE_INSTALL_LIBDIR=lib)
+    common=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$prefix" -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_LIBDIR=lib)
     if [[ $mode == simulator ]]; then common+=("${sim[@]}"); fi
     cmake -S SDL -B "$out/sdl-$mode" "${common[@]}" -DSDL_STATIC=ON -DSDL_SHARED=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
     cmake --build "$out/sdl-$mode" --target install --parallel 3
