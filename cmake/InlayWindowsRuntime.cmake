@@ -35,6 +35,9 @@ function(inlay_resolve_windows_dlls output runner direct search_dirs)
       string(APPEND system_regex "${c}")
     endif()
   endforeach()
+  if(POLICY CMP0207)
+    cmake_policy(SET CMP0207 NEW)
+  endif()
   file(GET_RUNTIME_DEPENDENCIES EXECUTABLES "${runner}"
     DIRECTORIES ${dirs}
     RESOLVED_DEPENDENCIES_VAR closure

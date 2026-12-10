@@ -104,8 +104,10 @@ export interface DocProps extends CommonProps {
   onFindResult?:Ev<{count:_N0;activeIndex:_N0}>;onTaskToggle?:Ev<{blockIndex:_N0;checked:_B}>;onDiagramNodeClick?:Ev<{nodeId:_S;blockIndex:_N0}>;
 }
 export interface TerminalProps extends CommonProps {
-  buffer?:TerminalName;ansi?:_S;autoFit?:_B;focusable?:_B;interactiveSelection?:_B;palette?:_S[];captureInput?:_B;bracketedPaste?:_B;mouseReporting?:_B;appCursor?:_B;
-  searchMatches?:{row:_N0;startCol:_N0;endCol:_N0;active?:_B}[];cursorShape?:'underline'|'block'|'bar'|'hollow';cursorVisible?:_B;
+  buffer?:TerminalName;ansi?:_S;lines?:_S[];showChrome?:_B;cols?:_N0;rows?:_N0;cellWidth?:_N0;cursorCol?:_N0;cursorRow?:_N0;cursorColor?:_S;
+  autoFit?:_B;focusable?:_B;interactiveSelection?:_B;palette?:_S[];captureInput?:_B;bracketedPaste?:_B;mouseReporting?:_B;appCursor?:_B;
+  searchColor?:_S;searchActiveColor?:_S;searchMatches?:{row:_N0;startCol:_N0;endCol:_N0;active?:_B}[];
+  cursorShape?:'underline'|'block'|'bar'|'beam'|'hollow';cursorVisible?:_B;
   onCellClick?:Ev<{col:_N0;row:_N0;right:_B}>;onLinkClick?:Ev<{hyperlinkId:_N0;col:_N0;row:_N0}>;onResize?:Ev<{cols:_N0;rows:_N0}>;
   onSelectionChange?:Ev<{hasSelection:_B;startCol:_N0;startRow:_N0;endCol:_N0;endRow:_N0}>;onWheel?:Ev<{deltaY:_N0}>;
   onInput?:Ev<{text:_S;keyCode:_N0;mods:_N0;repeat:_B;vt:_S}>;onPaste?:Ev<{text:_S}>;onMouse?:Ev<{button:_N0;col:_N0;row:_N0;down:_B;released:_B;moved:_B;sgr:_S}>;
@@ -148,6 +150,41 @@ declare class TextEncoder {readonly encoding:_S;encode(i?:_S):Uint8Array;encodeI
 declare class TextDecoder {readonly encoding:_S;constructor(l?:_S);decode(i?:ArrayBuffer|ArrayBufferView):_S;}
 declare class URLSearchParams implements Iterable<[_S,_S]> {readonly size:_N0;constructor(i?:_S|_S[][]|Record<_S,_S>|URLSearchParams);append(n:_S,v:_S):void;delete(n:_S):void;get(n:_S):_S|null;getAll(n:_S):_S[];has(n:_S):_B;set(n:_S,v:_S):void;sort():void;entries():IterableIterator<[_S,_S]>;keys():IterableIterator<_S>;values():IterableIterator<_S>;forEach(cb:(v:_S,k:_S,p:URLSearchParams)=>void):void;[Symbol.iterator]():IterableIterator<[_S,_S]>;toString():_S;}
 declare class URL {protocol:_S;username:_S;password:_S;hostname:_S;port:_S;host:_S;readonly origin:_S;pathname:_S;search:_S;readonly searchParams:URLSearchParams;hash:_S;readonly href:_S;constructor(u:_S,b?:_S|URL);toString():_S;toJSON():_S;}
+export interface AbortSignal {
+  readonly aborted:_B;readonly reason:unknown;
+  onabort?:((ev:{type:'abort';target:AbortSignal})=>void)|null;
+  addEventListener(type:_S,fn:(ev:any)=>void):void;removeEventListener(type:_S,fn:(ev:any)=>void):void;
+}
+declare class AbortController {readonly signal:AbortSignal;constructor();abort(reason?:unknown):void;}
+declare class Headers implements Iterable<[_S,_S]> {
+  constructor(init?:Headers|[_S,_S][]|Record<_S,_S>);
+  append(name:_S,value:_S):void;get(name:_S):_S|null;has(name:_S):_B;
+  [Symbol.iterator]():IterableIterator<[_S,_S]>;
+}
+export interface ResponseBodyReader {
+  read():Promise<{done:false;value:Uint8Array}|{done:true;value:undefined}>;
+  cancel():Promise<void>;releaseLock():void;
+}
+export interface Response {
+  readonly status:_N0;readonly ok:_B;readonly headers:Headers;readonly url:_S;readonly bodyUsed:_B;
+  readonly body:{getReader():ResponseBodyReader;cancel():Promise<void>};
+  text():Promise<_S>;json<T=any>():Promise<T>;arrayBuffer():Promise<ArrayBuffer>;
+}
+export interface RequestInit {
+  method?:_S;headers?:Headers|[_S,_S][]|Record<_S,_S>;body?:_S|ArrayBuffer|ArrayBufferView|null;signal?:AbortSignal;
+}
+declare function fetch(url:_S|URL,init?:RequestInit):Promise<Response>;
+declare class WebSocket {
+  static readonly CONNECTING:0;static readonly OPEN:1;static readonly CLOSING:2;static readonly CLOSED:3;
+  readonly url:_S;readonly readyState:_N0;binaryType:'arraybuffer';
+  onopen?:((ev:{type:'open';target:WebSocket})=>void)|null;
+  onmessage?:((ev:{type:'message';target:WebSocket;data:_S|ArrayBuffer})=>void)|null;
+  onerror?:((ev:{type:'error';target:WebSocket;message?:_S})=>void)|null;
+  onclose?:((ev:{type:'close';target:WebSocket;code:_N0;wasClean:_B})=>void)|null;
+  constructor(url:_S|URL);
+  addEventListener(type:_S,fn:(ev:any)=>void):void;removeEventListener(type:_S,fn:(ev:any)=>void):void;
+  send(data:_S|ArrayBuffer|ArrayBufferView):void;close(code?:_N0,reason?:_S):void;
+}
 
 type _N = InlayNode; type _C = CommonProps;
 declare namespace ui {
@@ -239,6 +276,9 @@ type _InlayTextEncoder = TextEncoder; type _InlayTextEncoderCtor = typeof TextEn
 type _InlayTextDecoder = TextDecoder; type _InlayTextDecoderCtor = typeof TextDecoder;
 type _InlayURLSearchParams = URLSearchParams; type _InlayURLSearchParamsCtor = typeof URLSearchParams;
 type _InlayURL = URL; type _InlayURLCtor = typeof URL;
+type _InlayAbortController = AbortController; type _InlayAbortControllerCtor = typeof AbortController;
+type _InlayHeaders = Headers; type _InlayHeadersCtor = typeof Headers;
+type _InlayWebSocket = WebSocket; type _InlayWebSocketCtor = typeof WebSocket;
 
 declare global {
   namespace JSX {
@@ -295,6 +335,10 @@ declare global {
   type TextDecoder = _InlayTextDecoder;const TextDecoder:_InlayTextDecoderCtor;
   type URLSearchParams = _InlayURLSearchParams;const URLSearchParams:_InlayURLSearchParamsCtor;
   type URL = _InlayURL;const URL:_InlayURLCtor;
+  type AbortController = _InlayAbortController;const AbortController:_InlayAbortControllerCtor;
+  type Headers = _InlayHeaders;const Headers:_InlayHeadersCtor;
+  type WebSocket = _InlayWebSocket;const WebSocket:_InlayWebSocketCtor;
+  function fetch(url:_S|URL,init?:RequestInit):Promise<Response>;
   const crypto:{randomUUID():_S;getRandomValues<T extends ArrayBufferView>(array:T):T};const performance:{now():_N0};
   function ErrorBoundary(p:{key?:_SN;resetKey?:unknown;render?:()=>_N;children?:_N|(()=>_N);fallback?:(err:unknown,retry:()=>void)=>_N}):_N;
   function btoa(d:_S):_S;function atob(d:_S):_S;function queueMicrotask(fn:()=>void):void;function structuredClone<T>(v:T):T;

@@ -42,9 +42,16 @@ function(inlay_cpp target)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
  endif()
 endfunction()
-add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp src/inlay_i18n.cpp)
+add_library(inlay STATIC src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp src/inlay_i18n.cpp src/inlay_terminal.cpp)
 add_library(Inlay::inlay ALIAS inlay)
 inlay_cpp(inlay)
+if(WIN32)
+ target_sources(inlay PRIVATE src/inlay_terminal_win32.cpp)
+elseif(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+ target_sources(inlay PRIVATE src/inlay_terminal_stub.cpp)
+else()
+ target_sources(inlay PRIVATE src/inlay_terminal_posix.cpp)
+endif()
 add_library(inlay_ed25519 OBJECT third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
 set_target_properties(inlay_ed25519 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_include_directories(inlay_ed25519 PRIVATE third_party/monocypher)
@@ -161,6 +168,13 @@ if(INLAY_ENABLE_NET)
  set_source_files_properties(src/inlay_net_win32.cpp src/inlay_net_apple.mm src/inlay_net_curl.cpp
   PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps};${_inlay_net_headers}")
 endif()
+set(_inlay_terminal_headers
+ "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_terminal_c.h"
+ "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_terminal_internal.h")
+set_source_files_properties(
+ src/inlay_terminal.cpp src/inlay_terminal_win32.cpp
+ src/inlay_terminal_posix.cpp src/inlay_terminal_stub.cpp
+ PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps};${_inlay_terminal_headers}")
 set_source_files_properties(
  src/inlay_c.cpp src/inlay_doc.cpp src/inlay_view.cpp src/inlay_math.cpp
  src/inlay_diagram.cpp src/inlay_inbox.cpp src/inlay_image_loader.cpp
@@ -580,6 +594,13 @@ endif()
             "-DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/examples/palette/app.test.js"
             "-DREQUEST=${_renderer_arg}" "-DEXPECTED=${_renderer_name}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_renderer_precedence.cmake")
   endif()
+  add_executable(inlay_terminal_tests tests/terminal_tests.cpp)
+  inlay_cpp(inlay_terminal_tests)
+  target_link_libraries(inlay_terminal_tests PRIVATE Inlay::inlay)
+  set_property(SOURCE tests/terminal_tests.cpp APPEND PROPERTY OBJECT_DEPENDS
+   "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_terminal_c.h")
+  add_test(NAME inlay_terminal_contract COMMAND inlay_terminal_tests)
+  set_tests_properties(inlay_terminal_contract PROPERTIES TIMEOUT 60)
   add_test(NAME inlay_dev_sensor_monitor COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/examples/sensor-monitor" --json)
   if(INLAY_ENABLE_NET)
    add_executable(inlay_net_tests tests/net_tests.cpp)

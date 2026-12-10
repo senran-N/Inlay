@@ -226,6 +226,7 @@ INLAY_API InlayTerminalSnapshot inlay_terminal_snapshot_default(void) {
  s.selection_start_row = -1;
  s.selection_end_col = -1;
  s.selection_end_row = -1;
+ s.selection_color = etch_color_theme_auto();
  return s;
 }
 }

@@ -1,4 +1,5 @@
 #include <inlay/inlay_c.h>
+#include <inlay/inlay_terminal_c.h>
 #include <inlay/inlay_updater_c.h>
 #include <string.h>
 static bool decorate(InlayInlineKind kind,EtchStr text,EtchStr url,EtchTextSpan* span,void* user) {
@@ -128,6 +129,19 @@ int main(void) {
   }
   const InlayTerminalSnapshot tsnap=inlay_terminal_snapshot_default();
   if(tsnap.struct_size!=(uint32_t)sizeof(InlayTerminalSnapshot) || !tsnap.cursor_visible)return 1;
+  {
+   InlayTerminalDesc tdesc=inlay_terminal_desc_default();
+   InlayTerminal* term=inlay_terminal_create(&tdesc);
+   InlayTerminalSnapshot live_snap=inlay_terminal_snapshot_default();
+   char sel_buf[64];
+   if(!term || tdesc.struct_size!=(uint32_t)sizeof(InlayTerminalDesc))return 1;
+   inlay_terminal_feed(term,"\x1b[32mC99\x1b[0m",12u);
+   if(!inlay_terminal_snapshot(term,&live_snap) || live_snap.columns!=80u || live_snap.rows!=24u)return 1;
+   inlay_terminal_set_selection(term,0,0,3,0,false);
+   if(inlay_terminal_copy_selection(term,0,0,3,0,false,sel_buf,sizeof(sel_buf))!=3u ||
+      memcmp(sel_buf,"C99",3u)!=0)return 1;
+   inlay_terminal_destroy(term);
+  }
   const InlayPortalState pstate=inlay_portal_state_default();
   if(pstate.struct_size!=(uint32_t)sizeof(InlayPortalState) || pstate.zoom_factor!=1.0f)return 1;
   const InlayPortalFindResult pfind=inlay_portal_find_result_default();
