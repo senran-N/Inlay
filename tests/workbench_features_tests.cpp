@@ -342,7 +342,7 @@ static bool test_ade_surface_upgrades(EtchContext* ctx) {
         ok &= check(st.chars && std::strstr(st.chars, "\"termCols\":0") == nullptr,
                     "terminal onResize reported visible columns");
 
-        char dts[40960] = {};
+        char dts[65536] = {};
         const uint32_t dlen = inlay_surface_export_dts(s, dts, uint32_t(sizeof(dts)));
         ok &= check(dlen > 0u &&
                     std::strstr(dts, "TerminalName = 'pty0'") != nullptr &&
@@ -883,7 +883,7 @@ function onEvent(name, payload, s) {
     }
 
     // Verify .d.ts includes all Round 3 declarations
-    char dts[40960] = {};
+    char dts[65536] = {};
     const uint32_t dlen = inlay_surface_export_dts(s, dts, uint32_t(sizeof(dts)));
     ok &= check(dlen > 0u && dlen < uint32_t(sizeof(dts)) &&
                 std::strstr(dts, "DiffViewProps") != nullptr &&

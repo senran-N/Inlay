@@ -3834,6 +3834,7 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     auto* storage = ext(s);
     inlay_ui_free_svg_icon_cache(s);
     inlay_ui_free_presence_snapshots(s);
+    inlay_ui_sweep_media(s, true);
     inlay_ui_free_widget_caches(s);
     SDL_free(s->sort_slots); s->sort_slots = nullptr; s->sort_slot_cap = 0u; s->sort_drag = {}; s->sort_handoff = {};
     inlay_ui_destroy_rebuild_pools(s->tree);
@@ -3946,6 +3947,7 @@ INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySu
 
 INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     if (!s) return;
+    SDL_free(s->media_asset_root);
 #if defined(INLAY_ENABLE_NET)
     inlay_net_shutdown(s);
 #endif
@@ -4073,6 +4075,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (ext(s)->net && s->loaded) inlay_net_pump(s);
 #endif
     ++s->frame_counter;
+    s->media_wake_ms = 0.0;
     ext(s)->last_view_id = input.id;
 
     const double current = inlay_ui_now_ms(s);
@@ -4269,6 +4272,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         }
     }
     etch_end_box();
+    inlay_ui_sweep_media(s, false);
     if (ext(s)->pending_effects) {
         if (ext(s)->drawn_tree_rev >= ext(s)->pending_effects_tree_rev) {
             if (ext(s)->effect_layout_marker_id == 0u) {
@@ -4314,11 +4318,29 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     }
 }
 
+INLAY_API bool inlay_surface_set_video_policy(InlaySurface* s, const InlayVideoPolicy* policy) {
+    if (!s || s->drawing || s->running) return false;
+    if (policy && (policy->struct_size < sizeof(*policy) || !policy->read || !policy->release ||
+                   (policy->transfer != ETCH_VIDEO_GPU_IMPORT && policy->transfer != ETCH_VIDEO_CPU_UPLOAD))) return false;
+    char* const root = policy && policy->asset_root ? SDL_strdup(policy->asset_root) : nullptr;
+    if (policy && policy->asset_root && !root) return false;
+    inlay_ui_sweep_media(s, true);
+    SDL_free(s->media_asset_root);
+    s->media_asset_root = root;
+    s->media_policy = {};
+    if (policy) {
+        s->media_policy = *policy;
+        s->media_policy.asset_root = root;
+    }
+    etch_request_redraw(s->etch);
+    return true;
+}
+
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface* s) {
     if (!s || !s->loaded || s->stats.has_error) return -1;
     if (ext(s)->pending_effects) return 0;
-    bool has = false;
-    double soonest = 0.0;
+    bool has = s->media_wake_ms > 0.0;
+    double soonest = s->media_wake_ms;
     for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
         const auto& timer = s->timers[ti];
         if (JS_IsUndefined(timer.function)) continue;

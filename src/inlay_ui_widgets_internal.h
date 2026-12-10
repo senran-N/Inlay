@@ -10,6 +10,21 @@
 #include <cstdlib>
 #include <cstring>
 
+struct InlayMediaSlot {
+    uint32_t id;
+    bool video, playing, desired, ended, had_seek;
+    float rate, last_seek;
+    double position, anchor, last_event;
+    uint64_t seen, duration;
+    size_t animated_vram;
+    bool budget_retry, recognized_animation;
+    uint64_t blocked_epoch;
+    char* key;
+    char* snapshot;
+    EtchAnimatedImage* animation;
+    EtchVideoSurface* movie;
+};
+
 constexpr uint32_t kRetainedDocs = 16u;
 constexpr uint32_t kTermCacheCap = 8u;
 constexpr uint32_t kTableSortCacheCap = 8u;

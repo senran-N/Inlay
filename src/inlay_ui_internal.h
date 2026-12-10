@@ -406,6 +406,15 @@ enum GridAutoMode : uint8_t {
 enum class InlayDirMode : uint8_t { Unset = 0u, Ltr = 1u, Rtl = 2u, Auto = 3u };
 enum class InlayDirOverride : uint8_t { Inherit = 0u, Ltr = 1u, Rtl = 2u };
 
+// Only Video nodes consume an entry in the rebuild-owned extension pool. Event
+// handler indices and text slices have exactly the same lifetime as this tree.
+struct InlayVideoSpec {
+    TextSlice src, media_time_action, media_end_action;
+    uint32_t media_time_handler, media_end_handler;
+    float media_rate, media_seek;
+    bool media_play, media_loop, media_controls, media_has_seek, media_time_event, media_end_event;
+};
+
 struct ColdVisualStyle {
     uint32_t cflags;
     uint32_t cflags2;
@@ -511,6 +520,7 @@ struct ColdVisualStyle {
     TextSlice label_str;
     float exit_scale;
     float exit_y;
+    bool media_paused;
     // Secondary widget properties
     TextSlice placeholder;
     TextSlice src;
@@ -1747,6 +1757,7 @@ struct SignalBinding {
     X(TermSearchMatchItem,  term_search_matches, term_search_match_count,  term_search_match_cap) \
     X(DockSpaceSpec,        dock_space_specs,    dock_space_spec_count,    dock_space_spec_cap) \
     X(DockPaneSpec,         dock_pane_specs,     dock_pane_spec_count,     dock_pane_spec_cap) \
+    X(InlayVideoSpec,       video_specs,         video_spec_count,         video_spec_cap) \
     X(SheetSpec,            sheet_specs,         sheet_spec_count,         sheet_spec_cap) \
     X(HoverCardSpec,        hover_card_specs,    hover_card_spec_count,    hover_card_spec_cap) \
     X(ChoiceItemSpec,       choice_items,        choice_item_count,        choice_item_cap) \
@@ -1869,6 +1880,12 @@ struct InlaySurface {
     uint32_t content_count, content_cap;
     TerminalBinding* terminals;
     uint32_t terminal_count, terminal_cap;
+    InlayVideoPolicy media_policy;
+    char* media_asset_root;
+    struct InlayMediaSlot* media_slots;
+    uint32_t media_count, media_capacity;
+    uint64_t media_budget_epoch;
+    double media_wake_ms;
     InlayImageResolverFn image_resolver_fn;
     void* image_resolver_user_data;
     InlayConsoleFn console_fn;
@@ -2912,6 +2929,13 @@ float inlay_ui_tween_scalar(InlaySurface* s, uint32_t element_id, uint16_t prop_
 
 // Extended native & composite widgets (src/inlay_ui_widgets_*.cpp + src/inlay_ui_canvas.cpp)
 bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept;
+bool inlay_ui_parse_video(InlaySurface*, JSValueConst, NodeStyle&);
+void inlay_ui_draw_video(InlaySurface*, uint32_t, uint32_t, const EtchTheme&, WidgetEvents*);
+enum class InlayAnimationResult { NotAnimation, Frame, Unavailable };
+InlayAnimationResult inlay_ui_resolve_animated(InlaySurface*, uint32_t, const ColdVisualStyle&, InlayImageResult*);
+void inlay_ui_sweep_media(InlaySurface*, bool) noexcept;
+EtchAnimatedImage* inlay_load_animation_asset(InlaySurface*, InlayMediaSlot*, const void*, size_t);
+
 bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
                                InlayUiKind kind, InlayUiNode& node, NodeStyle& st,
                                uint32_t path_id);

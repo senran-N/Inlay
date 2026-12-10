@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Native silent video with project-authorized local MP4 assets, play/pause, looping, seeking, and accessible controls. Animated GIF/WebP images follow native frame deadlines; pausing them does not start a JavaScript timer. Audio, mute and volume are not implemented.
+
 - Add native `<Sortable>` and `<SortableItem>` lists with controlled `onReorder` requests, grouped pointer transfers, FLIP drop handoff, in-list Alt+arrow reordering, and touch long-press / scroll-takeover separation.
 
 - Add native `<Calendar>`, `<DatePicker>`, and `<TimeField>` widgets with Gregorian leap-century validation, localized month/weekday catalogs, desktop popover / touch bottom-sheet adaptation, and explicit TSX CSS Grid placement utilities (`col-start-*`, `-col-start-*`, `row-start-*`, `-row-start-*`, `grid-flow-dense`).

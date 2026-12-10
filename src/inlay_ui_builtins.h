@@ -49,6 +49,7 @@
     TAG(Badge, "badge", BADGE, Plain, Other) \
     TAG(Divider, "divider", DIVIDER, Plain, Factory) \
     TAG(Image, "image", IMAGE, Plain, Factory) \
+    TAG(Video, "video", VIDEO, Plain, Factory) \
     TAG(Modal, "modal", MODAL, Plain, Factory) \
     EXTRA(Dialog, Modal) \
     TAG(Popover, "popover", POPOVER, Plain, Factory) \

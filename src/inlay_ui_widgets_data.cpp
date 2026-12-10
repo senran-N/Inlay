@@ -1958,6 +1958,7 @@ bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
         case INLAY_UI_SORTABLE:
         case INLAY_UI_SORTABLE_ITEM:
         case INLAY_UI_SWIPEABLE:
+        case INLAY_UI_VIDEO:
             return true;
         default:
             return false;
@@ -2040,6 +2041,7 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
         case INLAY_UI_SORTABLE:
         case INLAY_UI_SORTABLE_ITEM: return inlay_ui_parse_sortable(s, kind, props, has_props, st);
         case INLAY_UI_SWIPEABLE:    return inlay_ui_parse_swipeable_widget(s, props, has_props, st);
+        case INLAY_UI_VIDEO:        return inlay_ui_parse_video(s, props, st);
         default:                    return true;
     }
 }
@@ -2152,6 +2154,10 @@ void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint
         case INLAY_UI_SORTABLE_ITEM:
             inlay_ui_stamp_drawn(s, index, id);
             inlay_ui_draw_sortable(s, index, id, theme, use_layer, events);
+            break;
+        case INLAY_UI_VIDEO:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_video(s, index, id, theme, events);
             break;
         case INLAY_UI_SWIPEABLE:
             inlay_ui_stamp_drawn(s, index, id);

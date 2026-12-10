@@ -3935,8 +3935,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         etch_box(&box);
     } else if (n.kind == INLAY_UI_IMAGE) {
         InlayImageResult resolved = {};
-        const bool has_resolved = !(st.flags2 & Nf2HasSprite) && cold && cold->src.len > 0u &&
-            inlay_ui_resolve_image(s, n.text, inlay_ui_slice(s, cold->src), &resolved) &&
+        const bool needs_asset = !(st.flags2 & Nf2HasSprite) && cold && cold->src.len > 0u;
+        const auto animation = needs_asset ? inlay_ui_resolve_animated(s, id, *cold, &resolved)
+                                           : InlayAnimationResult::NotAnimation;
+        const bool has_resolved = needs_asset &&
+            (animation == InlayAnimationResult::Frame ||
+             (animation == InlayAnimationResult::NotAnimation &&
+              inlay_ui_resolve_image(s, n.text, inlay_ui_slice(s, cold->src), &resolved))) &&
             std::isfinite(resolved.width_px) && std::isfinite(resolved.height_px) &&
             resolved.width_px > 0.f && resolved.height_px > 0.f;
         if (((st.flags2 & Nf2HasSprite) && cold && cold->sprite_id != ETCH_INVALID_SPRITE) || has_resolved) {

@@ -1,0 +1,368 @@
+#include "inlay_ui_widgets_internal.h"
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_iostream.h>
+#include <cfloat>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+// The holder owns its borrowed Etch frame until the next request; never share
+// a mutable frame between two independently paused instances of the same src.
+
+namespace {
+void release_slot(InlayMediaSlot &m) noexcept {
+    if (m.movie)
+        etch_destroy_video_surface(m.movie);
+    if (m.animation)
+        etch_destroy_animated_image(m.animation);
+    if (m.snapshot) {
+        SDL_RemovePath(m.snapshot);
+        SDL_free(m.snapshot);
+    }
+    SDL_free(m.key);
+    m = {};
+}
+
+bool animated_suffix(EtchStr src) noexcept {
+    return (src.length >= 4u && !SDL_strncasecmp(src.chars + src.length - 4u, ".gif", 4u)) ||
+           (src.length >= 5u && !SDL_strncasecmp(src.chars + src.length - 5u, ".webp", 5u));
+}
+
+// The native video API takes a filename; feed it only a new private snapshot
+// of the exact bytes authorized by the host, never a re-opened project path.
+char *snapshot_mp4(const void *bytes, size_t size) noexcept {
+    const auto *b = static_cast<const uint8_t *>(bytes);
+    if (size < 12u || std::memcmp(b + 4, "ftyp", 4u))
+        return nullptr;
+#if defined(_WIN32)
+    wchar_t tmp[MAX_PATH + 1]{}, path[MAX_PATH + 1]{}, tag[40]{};
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    GUID guid{};
+    if (!n || n >= MAX_PATH || FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, tag, 40) ||
+        swprintf_s(path, MAX_PATH, L"%lsinlay-media-%ls.mp4", tmp, tag) < 0)
+        return nullptr;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return nullptr;
+    size_t off = 0;
+    while (off < size) {
+        const DWORD chunk = DWORD(SDL_min(size - off, size_t(1048576)));
+        DWORD done = 0;
+        if (!WriteFile(h, b + off, chunk, &done, nullptr) || !done)
+            break;
+        off += done;
+    }
+    const BOOL closed = CloseHandle(h);
+    char utf8[MAX_PATH * 4]{};
+    char *result = off == size && closed &&
+                           WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr)
+                       ? SDL_strdup(utf8)
+                       : nullptr;
+    if (!result)
+        DeleteFileW(path);
+    return result;
+#else
+    char path[] = "/tmp/inlay-media-XXXXXX.mp4";
+    const int fd = mkstemps(path, 4);
+    if (fd < 0)
+        return nullptr;
+    size_t off = 0;
+    while (off < size) {
+        const ssize_t written = write(fd, b + off, size - off);
+        if (written <= 0)
+            break;
+        off += static_cast<size_t>(written);
+    }
+    const int closed = close(fd);
+    char *result = (off == size && closed == 0) ? SDL_strdup(path) : nullptr;
+    if (!result)
+        unlink(path);
+    return result;
+#endif
+}
+
+InlayMediaSlot *mount(InlaySurface *s, uint32_t id, EtchStr src, bool video, double now) {
+    if (!s->media_policy.read || !src.length)
+        return nullptr;
+    InlayMediaSlot *slot = nullptr;
+    for (uint32_t i = 0; i < s->media_count; ++i)
+        if (s->media_slots[i].id == id) {
+            slot = s->media_slots + i;
+            break;
+        }
+    if (slot && slot->video == video && SDL_strlen(slot->key) == src.length &&
+        !std::memcmp(slot->key, src.chars, src.length) &&
+        (!slot->budget_retry || slot->blocked_epoch == s->media_budget_epoch)) {
+        slot->seen = s->frame_counter;
+        return slot;
+    }
+    char *key = static_cast<char *>(SDL_malloc(size_t(src.length) + 1u));
+    if (!key)
+        return nullptr;
+    std::memcpy(key, src.chars, src.length);
+    key[src.length] = 0;
+    if (slot) {
+        if (slot->animation)
+            ++s->media_budget_epoch;
+        release_slot(*slot);
+    } else {
+        if (!inlay_grow_pod(s->media_slots, s->media_capacity, s->media_count + 1u, 4u, s->desc.max_nodes)) {
+            SDL_free(key);
+            return nullptr;
+        }
+        slot = s->media_slots + s->media_count++;
+    }
+    *slot = {};
+    slot->id = id;
+    slot->video = video;
+    slot->key = key;
+    slot->seen = s->frame_counter;
+    slot->anchor = now;
+    slot->rate = 1.f;
+    slot->duration = UINT64_MAX;
+    const void *bytes = nullptr;
+    size_t size = 0;
+    if (!s->media_policy.read(src, s->media_policy.asset_root, &bytes, &size, s->media_policy.user))
+        return slot;
+    if (bytes && size && size <= 268435456u) {
+        if (video) {
+            if (etch_native_video_available())
+                slot->snapshot = snapshot_mp4(bytes, size);
+            if (slot->snapshot) {
+                auto desc = etch_native_video_desc_default();
+                desc.source = slot->snapshot;
+                desc.transfer = s->media_policy.transfer;
+                slot->movie = etch_open_native_video(s->etch, &desc);
+                if (!slot->movie) {
+                    SDL_RemovePath(slot->snapshot);
+                    SDL_free(slot->snapshot);
+                    slot->snapshot = nullptr;
+                }
+            }
+        } else
+            slot->animation = inlay_load_animation_asset(s, slot, bytes, size);
+    }
+    s->media_policy.release(bytes, s->media_policy.user);
+    return slot;
+}
+
+void advance(InlayMediaSlot &m, double now, bool desired, float rate) noexcept {
+    if (m.playing)
+        m.position += SDL_max(0., now - m.anchor) * double(m.rate);
+    m.anchor = now;
+    m.rate = rate;
+    if (m.desired != desired) {
+        m.playing = desired;
+        if (desired && m.ended) {
+            m.position = 0.0;
+            m.ended = false;
+        }
+        m.desired = desired;
+    }
+}
+
+void schedule(InlaySurface *s, double at) noexcept {
+    if (s->media_wake_ms <= 0. || at < s->media_wake_ms)
+        s->media_wake_ms = at;
+}
+uint64_t position_ms(double v) noexcept { return static_cast<uint64_t>(SDL_clamp(v, 0., 9.0e15)); }
+void frame_wake(InlaySurface *s, const InlayMediaSlot &m, EtchMediaFrame f, double now) noexcept {
+    if (m.playing && f.next_ms != UINT64_MAX)
+        schedule(s, now + SDL_max(1., (double(f.next_ms) - m.position) / double(m.rate)));
+}
+} // namespace
+
+bool inlay_ui_parse_video(InlaySurface *s, JSValueConst props, NodeStyle &style) {
+    const char *const audio_keys[] = {"muted", "volume"};
+    for (const char *key : audio_keys) {
+        const JSValue v = JS_GetPropertyStr(s->js, props, key);
+        const bool absent = JS_IsUndefined(v);
+        const bool failed = JS_IsException(v);
+        JS_FreeValue(s->js, v);
+        if (failed)
+            return false;
+        if (!absent) {
+            JS_ThrowTypeError(s->js, "Video.%s is not supported: this backend is silent", key);
+            return false;
+        }
+    }
+    const uint32_t at = inlay_ui_alloc_pool(s, s->tree.video_specs, s->tree.video_spec_count,
+                                            s->tree.video_spec_cap, 1u, s->desc.max_nodes);
+    if (at == INLAY_UI_NONE)
+        return false;
+    style.ext_idx = at;
+    InlayVideoSpec parsed = {};
+    auto *c = &parsed;
+    c->src = inlay_ui_string_slice_prop(s, props, "src");
+    c->media_play = inlay_ui_bool_prop(s, props, "playing");
+    c->media_loop = inlay_ui_bool_prop(s, props, "loop");
+    c->media_controls = inlay_ui_bool_prop(s, props, "controls");
+    c->media_rate = 1.f;
+    (void)inlay_ui_opt_number_prop(s, props, "playbackRate", &c->media_rate, false, 0.0625, 16.);
+    c->media_has_seek = inlay_ui_opt_number_prop(s, props, "currentTime", &c->media_seek, false, 0., 864000.);
+    c->media_time_handler = INLAY_UI_NONE;
+    c->media_end_handler = INLAY_UI_NONE;
+    c->media_time_event =
+        inlay_ui_parse_event_prop(s, props, "onTimeUpdate", &c->media_time_action, &c->media_time_handler);
+    c->media_end_event =
+        inlay_ui_parse_event_prop(s, props, "onEnded", &c->media_end_action, &c->media_end_handler);
+    s->tree.video_specs[at] = parsed;
+    return true;
+}
+
+void inlay_ui_sweep_media(InlaySurface *s, bool all) noexcept {
+    bool freed = false;
+    for (uint32_t i = 0; i < s->media_count;) {
+        if (!all && s->media_slots[i].seen == s->frame_counter) {
+            ++i;
+            continue;
+        }
+        if (s->media_slots[i].animation) {
+            ++s->media_budget_epoch;
+            freed = true;
+        }
+        release_slot(s->media_slots[i]);
+        --s->media_count;
+        if (i != s->media_count)
+            s->media_slots[i] = s->media_slots[s->media_count];
+    }
+    if (freed && !all)
+        for (uint32_t i = 0; i < s->media_count; ++i)
+            if (s->media_slots[i].budget_retry) {
+                etch_request_redraw(s->etch);
+                break;
+            }
+    if (all) {
+        SDL_free(s->media_slots);
+        s->media_slots = nullptr;
+        s->media_capacity = 0u;
+        s->media_wake_ms = 0.;
+    }
+}
+
+InlayAnimationResult inlay_ui_resolve_animated(InlaySurface *s, uint32_t id, const ColdVisualStyle &cold,
+                                               InlayImageResult *out) {
+    const EtchStr src = inlay_ui_slice(s, cold.src);
+    if (!animated_suffix(src))
+        return InlayAnimationResult::NotAnimation;
+    const double now = inlay_ui_now_ms(s);
+    auto *m = mount(s, id, src, false, now);
+    if (!m || !m->recognized_animation)
+        return InlayAnimationResult::NotAnimation;
+    if (!m->animation)
+        return InlayAnimationResult::Unavailable;
+    advance(*m, now, !cold.media_paused, 1.f);
+    const auto f = etch_animated_image_frame(m->animation, position_ms(m->position), true);
+    frame_wake(s, *m, f, now);
+    if (!f.texture)
+        return InlayAnimationResult::Unavailable;
+    *out = {f.texture, float(f.width), float(f.height), 0.f};
+    return InlayAnimationResult::Frame;
+}
+
+void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const EtchTheme &theme,
+                         WidgetEvents *events) {
+    const auto &style = s->tree.styles[index];
+    const auto *cold = inlay_ui_get_cold(s, style);
+    const auto *c = &s->tree.video_specs[style.ext_idx];
+    const auto now = inlay_ui_now_ms(s);
+    auto *m = mount(s, id, inlay_ui_slice(s, c->src), true, now);
+    auto box = etch_box_desc_default();
+    box.id = id;
+    box.width = inlay_ui_resolve_sizing(s, style, cold, false, etch_sizing_fixed(320.f));
+    box.height = inlay_ui_resolve_sizing(s, style, cold, true, etch_sizing_fit(0.f, 0.f));
+    etch_begin_box(&box);
+    etch_emit_a11y_node(id, ETCH_A11Y_GROUP, ETCH_STR_LIT("Video"), {}, 0u, 0u, 0.f, etch_element_bounds(id));
+    if (m && m->movie) {
+        advance(*m, now, c->media_play, c->media_rate);
+        if (c->media_has_seek && (!m->had_seek || m->last_seek != c->media_seek)) {
+            m->position = double(c->media_seek) * 1000.;
+            m->last_seek = c->media_seek;
+            m->ended = false;
+        }
+        m->had_seek = c->media_has_seek;
+        if (m->duration != UINT64_MAX && m->duration && m->position >= double(m->duration) && c->media_loop)
+            m->position = std::fmod(m->position, double(m->duration));
+        const auto f = etch_video_surface_frame(m->movie, position_ms(m->position), true);
+        const auto status = etch_video_surface_status(m->movie);
+        m->duration = status.duration_ms;
+        if (status.state == ETCH_VIDEO_FRAME_ENDED && !m->ended) {
+            if (c->media_loop) {
+                m->position = 0.;
+                schedule(s, now + 1.);
+            } else {
+                m->ended = true;
+                m->playing = false;
+                if (m->duration != UINT64_MAX)
+                    m->position = double(m->duration);
+                if (c->media_end_event)
+                    queue_slice_event(s, events, c->media_end_action, c->media_end_handler,
+                                      ETCH_STR_LIT("null"));
+            }
+        }
+        if (f.texture) {
+            auto image = etch_image_desc_default();
+            image.id = etch_id_index(id, 0x19u);
+            image.texture = f.texture;
+            image.width = etch_sizing_percent(1.f);
+            image.height = etch_sizing_fit(0.f, 0.f);
+            image.aspect_ratio = float(f.width) / float(f.height);
+            if (style.flags & NfRadiusSet)
+                image.radius = inlay_ui_resolve_corners(style, cold, theme, 0.f);
+            image.fit = ETCH_IMAGE_FIT_CONTAIN;
+            etch_image(&image);
+        }
+        if (m->playing && c->media_time_event && now - m->last_event >= 250.) {
+            m->last_event = now;
+            char payload[64];
+            const int n = std::snprintf(payload, sizeof(payload), "%.3f", m->position / 1000.);
+            if (n > 0 && size_t(n) < sizeof(payload)) {
+                const auto slice = inlay_ui_frame_text(s, {payload, uint32_t(n), false});
+                queue_slice_event(s, events, c->media_time_action, c->media_time_handler, slice);
+            }
+        }
+        frame_wake(s, *m, f, now);
+        if (c->media_controls) {
+            auto button = etch_button_desc_default();
+            button.id = etch_id_index(id, 0x20u);
+            button.label = m->playing ? ETCH_STR_LIT("Pause") : ETCH_STR_LIT("Play");
+            if (etch_button(&button)) {
+                if (m->ended) {
+                    m->position = 0.;
+                    m->ended = false;
+                }
+                m->playing = !m->playing;
+                m->anchor = now;
+                etch_request_redraw(s->etch);
+            }
+            if (m->duration != UINT64_MAX && m->duration) {
+                float value = float(m->position / 1000.);
+                auto slider = etch_slider_desc_default();
+                slider.id = etch_id_index(id, 0x21u);
+                slider.label = ETCH_STR_LIT("Seek");
+                slider.value = &value;
+                slider.min_value = 0.f;
+                slider.max_value = float(double(m->duration) / 1000.);
+                if (etch_slider(&slider)) {
+                    m->position = double(value) * 1000.;
+                    m->ended = false;
+                    m->anchor = now;
+                    etch_request_redraw(s->etch);
+                }
+            }
+        }
+    } else {
+        auto label = etch_text_desc_default();
+        etch_text(ETCH_STR_LIT("Video unavailable"), &label);
+    }
+    etch_end_box();
+}
+#endif

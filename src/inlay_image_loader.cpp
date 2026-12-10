@@ -560,3 +560,43 @@ INLAY_API bool inlay_image_loader_resolve(EtchStr src, InlayImageResult* out, vo
  return false;
 }
 } // extern "C"
+
+#if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
+#include "inlay_ui_widgets_internal.h"
+// The decoder owns CPU frames and a single GPU canvas for each playing instance.
+// Reserve its validated canvas dimensions before decoding and evict only textures
+// not borrowed by this render pass. Static WebP/PNG/JPEG stay on the normal loader.
+EtchAnimatedImage* inlay_load_animation_asset(InlaySurface* s, InlayMediaSlot* owner, const void* data, size_t size) {
+ const auto* bytes = static_cast<const uint8_t*>(data);
+ const bool gif = size >= 14u && (!std::memcmp(bytes,"GIF87a",6u) || !std::memcmp(bytes,"GIF89a",6u));
+ const bool webp = size >= 30u && !std::memcmp(bytes,"RIFF",4u) &&
+     !std::memcmp(bytes+8u,"WEBPVP8X",8u) && (bytes[20] & 2u);
+ if (!gif && !webp) return nullptr;
+ owner->recognized_animation=true;
+ uint32_t w=0,h=0;
+ if (gif) { w=uint32_t(bytes[6])+(uint32_t(bytes[7])<<8); h=uint32_t(bytes[8])+(uint32_t(bytes[9])<<8); }
+ else {
+  w=1u+uint32_t(bytes[24])+(uint32_t(bytes[25])<<8)+(uint32_t(bytes[26])<<16);
+  h=1u+uint32_t(bytes[27])+(uint32_t(bytes[28])<<8)+(uint32_t(bytes[29])<<16);
+ }
+ const uint64_t needed=uint64_t(w)*h*4u;
+ const size_t limit=s->media_policy.max_animated_vram_bytes ? s->media_policy.max_animated_vram_bytes : 64u*1024u*1024u;
+ if (!w || !h || needed>limit) return nullptr;
+ size_t used=0;
+ for(uint32_t i=0;i<s->media_count;++i) used+=s->media_slots[i].animated_vram;
+ while(used>limit-size_t(needed)){
+  InlayMediaSlot* oldest=nullptr;
+  for(uint32_t i=0;i<s->media_count;++i){
+   auto& m=s->media_slots[i];
+   if(m.animation && m.seen!=s->frame_counter && (!oldest || m.seen<oldest->seen)) oldest=&m;
+  }
+  if(!oldest){owner->budget_retry=true;owner->blocked_epoch=s->media_budget_epoch;return nullptr;}
+  used-=oldest->animated_vram;oldest->animated_vram=0;
+  etch_destroy_animated_image(oldest->animation);oldest->animation=nullptr;oldest->budget_retry=true;oldest->blocked_epoch=++s->media_budget_epoch;
+ }
+ const auto desc = etch_animated_image_desc_default();
+ auto* image=etch_load_animated_image_memory(s->etch,data,size,&desc);
+ if(image) owner->animated_vram=size_t(needed);
+ return image;
+}
+#endif

@@ -122,6 +122,17 @@ typedef struct InlayImageResult {
  struct SDL_GPUTexture* texture;
  float width_px,height_px,radius_px;
 } InlayImageResult;
+/* Silent media playback. A host supplies only authorized asset bytes (never a script-supplied filesystem path).
+   read must return an immutable span until release; release is called once per successful read. */
+typedef struct InlayVideoPolicy {
+ uint32_t struct_size;
+ const char* asset_root; /* copied at registration; may be null for in-memory hosts */
+ bool (*read)(EtchStr src,const char* root,const void** bytes,size_t* length,void* user);
+ void (*release)(const void* bytes,void* user);
+ void* user;
+ EtchNativeVideoTransfer transfer;
+ size_t max_animated_vram_bytes; /* 0: 64 MiB. A visible frame is never evicted while borrowed. */
+} InlayVideoPolicy;
 typedef bool (*InlayImageResolverFn)(EtchStr alt,EtchStr src,InlayImageResult* out_image,void* user_data);
 typedef void (*InlayTaskToggleFn)(uint32_t block_index,uint32_t item_index,bool checked,void* user_data);
 /* Return > 0 to claim a fenced code block (other than built-in mermaid) as a
@@ -332,6 +343,9 @@ INLAY_API uint32_t inlay_doc_view_find_all(const InlayDoc* doc,uint32_t view_id,
 INLAY_API void inlay_doc_diagram_cache_stats(const InlayDoc* doc,uint32_t* out_entries,uint64_t* out_hits,uint64_t* out_misses);
 
 typedef struct InlaySurface InlaySurface;
+/* Call between completed frames. Null detaches the policy and releases owned media.
+   user remains host-owned. Invalid policy/failed allocation leaves the previous policy intact. */
+INLAY_API bool inlay_surface_set_video_policy(InlaySurface*,const InlayVideoPolicy*);
 typedef struct InlayPortal InlayPortal;
 typedef struct InlaySurfaceDesc {
  uint32_t struct_size;
@@ -365,7 +379,7 @@ typedef enum InlayUiKind {
  INLAY_UI_SWIPEABLE, INLAY_UI_SELECTION_GROUP,
  INLAY_UI_SAFE_AREA, INLAY_UI_PULL_TO_REFRESH, INLAY_UI_BOTTOM_TAB_BAR, INLAY_UI_NAVIGATION_STACK,
  INLAY_UI_CALENDAR, INLAY_UI_DATE_PICKER, INLAY_UI_TIME_FIELD,
- INLAY_UI_SORTABLE, INLAY_UI_SORTABLE_ITEM
+ INLAY_UI_SORTABLE, INLAY_UI_SORTABLE_ITEM, INLAY_UI_VIDEO
 } InlayUiKind;
 typedef struct InlayUiNode {InlayUiKind kind;uint32_t id,first_child,next_sibling;EtchStr text;} InlayUiNode;
 typedef struct InlaySurfaceViewDesc {

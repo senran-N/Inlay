@@ -1,3 +1,15 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#undef near
+#include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_properties.h>
+#endif
 #include <inlay/inlay_c.h>
 #include "../src/inlay_bundle_format.h"
 #include <SDL3/SDL_timer.h>
@@ -5395,8 +5407,8 @@ function onEvent(name, val, s) {
 
     // Verify inlay_surface_export_dts ambient global declarations & buffer size discipline
     const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
-    ok &= check(dts_req > 1000u && dts_req < 40960u,
-                "export_dts length valid and under 40960B");
+    ok &= check(dts_req > 1000u && dts_req < 65536u,
+                "export_dts length valid and under 65536B");
     auto *dts = dts_req > 0u ? static_cast<char *>(std::malloc(size_t(dts_req) + 1u)) : nullptr;
     if (dts) {
         const uint32_t dts_len = inlay_surface_export_dts(s, dts, dts_req + 1u);
@@ -5866,7 +5878,7 @@ function render(st) {
     // ------------------------------------------------------------------------
     {
         const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
-        ok &= check(dts_req > 2000u && dts_req < 40960u, "export_dts length valid and under 40960B");
+        ok &= check(dts_req > 2000u && dts_req < 65536u, "export_dts length valid and under 65536B");
         auto *dts = dts_req > 0u ? static_cast<char *>(std::malloc(size_t(dts_req) + 1u)) : nullptr;
         if (dts) {
             const uint32_t dts_len = inlay_surface_export_dts(s, dts, dts_req + 1u);
@@ -6169,7 +6181,7 @@ function render() {
     // ------------------------------------------------------------------------
     {
         const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
-        ok &= check(dts_req > 2000u && dts_req < 40960u, "wave2 export_dts length valid and under 40960B");
+        ok &= check(dts_req > 2000u && dts_req < 65536u, "wave2 export_dts length valid and under 65536B");
         auto *dts = dts_req > 0u ? static_cast<char *>(std::malloc(size_t(dts_req) + 1u)) : nullptr;
         if (dts) {
             const uint32_t dts_len = inlay_surface_export_dts(s, dts, dts_req + 1u);
@@ -6868,9 +6880,9 @@ function render() {
             ok &= check(!inlay_surface_stats(s).has_error,
                         "SVG icon cache LRU eviction + etch_unregister_icon clean");
 
-            // .d.ts export covers SelectionGroup, fixed/sticky, VirtualList, CanvasPath and stays compact under 40 KiB
+            // .d.ts export covers SelectionGroup, fixed/sticky, VirtualList, CanvasPath and stays compact under 64 KiB
             const uint32_t dts_req = inlay_surface_export_dts(s, nullptr, 0u);
-            ok &= check(dts_req > 2000u && dts_req < 40960u, "export_dts length valid and under 40960B");
+            ok &= check(dts_req > 2000u && dts_req < 65536u, "export_dts length valid and under 65536B");
             auto *dts = dts_req > 0u ? static_cast<char *>(std::malloc(size_t(dts_req) + 1u)) : nullptr;
             if (dts) {
                 const uint32_t dts_len = inlay_surface_export_dts(s, dts, dts_req + 1u);
@@ -8213,9 +8225,9 @@ export function render(st) {
                     "T2B surface stays interactive after unhandled Promise rejection");
 
         // Strict .d.ts check
-        char dts_buf[40960] = {};
+        char dts_buf[65536] = {};
         const uint32_t dts_len = inlay_surface_export_dts(s, dts_buf, sizeof(dts_buf));
-        ok &= check(dts_len > 1000u && dts_len < 40960u &&
+        ok &= check(dts_len > 1000u && dts_len < 65536u &&
                     std::strstr(dts_buf, "[key: string]: unknown") == nullptr &&
                     std::strstr(dts_buf, "[elemName: string]: _C") == nullptr &&
                     std::strstr(dts_buf, "getRandomValues<T extends ArrayBufferView>") != nullptr &&
@@ -11227,12 +11239,308 @@ function render(st) {
     return ok;
 }
 
+struct MediaMemory {
+    uint64_t working, gpu;
+};
+MediaMemory media_memory(EtchContext *ctx) {
+    MediaMemory result{};
+#if defined(_WIN32)
+    auto *device = etch_gpu_device(ctx);
+    SDL_WaitForGPUIdle(device);
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        result.working = counters.WorkingSetSize;
+    auto *d3d = static_cast<ID3D12Device *>(
+        SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(device), "Etch.video.d3d12.device", nullptr));
+    IDXGIFactory4 *factory = nullptr;
+    IDXGIAdapter3 *adapter = nullptr;
+    if (d3d && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        if (SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+            if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+                SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)))
+                result.gpu = local.CurrentUsage + shared.CurrentUsage;
+            adapter->Release();
+        }
+        factory->Release();
+    }
+#else
+    (void)ctx;
+#endif
+    return result;
+}
+struct MediaFixture {
+    const char *filename;
+    const char *gif_path;
+    uint32_t allocations, releases;
+};
+bool fixture_media_read(EtchStr key, const char *, const void **bytes, size_t *size, void *user) {
+    auto &f = *static_cast<MediaFixture *>(user);
+    const char *filename = nullptr;
+    if (key.length == 9 && !std::memcmp(key.chars, "movie.mp4", 9))
+        filename = f.filename;
+    if ((key.length == 10 && !std::memcmp(key.chars, "motion.gif", 10)) ||
+        (key.length == 5 && (!std::memcmp(key.chars, "a.gif", 5) || !std::memcmp(key.chars, "b.gif", 5))))
+        filename = f.gif_path;
+    if (!filename)
+        return false;
+    *bytes = SDL_LoadFile(filename, size);
+    if (*bytes)
+        ++f.allocations;
+    return *bytes != nullptr;
+}
+void fixture_media_release(const void *bytes, void *user) {
+    ++static_cast<MediaFixture *>(user)->releases;
+    SDL_free(const_cast<void *>(bytes));
+}
+
+bool silent_media_types(EtchContext *ctx, const InlaySurfaceDesc &desc) {
+    auto *s = inlay_surface_create(ctx, &desc);
+    if (!s)
+        return false;
+    bool ok = check(
+        inlay_surface_set_script(s, ETCH_STR_LIT("function render(){return <Col><Image src='motion.gif' "
+                                                 "paused/><Video src='movie.mp4' controls/></Col>}")),
+        "TSX accepts Image.paused and native Video intrinsic");
+    uint32_t count = 0;
+    const auto *nodes = inlay_surface_nodes(s, &count);
+    ok &= check(count == 3 && nodes && nodes[1].kind == INLAY_UI_IMAGE && nodes[2].kind == INLAY_UI_VIDEO,
+                "Image and Video have distinct native node kinds");
+    ok &= check(!inlay_surface_set_script(
+                    s, ETCH_STR_LIT("function render(){return <Video src='movie.mp4' volume={0.5}/>}")),
+                "unsupported audio props are rejected rather than ignored");
+    inlay_surface_destroy(s);
+    return ok;
+}
+
+bool native_media_probe(EtchContext *ctx, const char *mp4, const char *gif, const char *out) {
+    MediaFixture fixture{mp4, gif, 0, 0};
+    InlayVideoPolicy policy = {};
+    policy.struct_size = sizeof(policy);
+    policy.read = fixture_media_read;
+    policy.release = fixture_media_release;
+    policy.user = &fixture;
+    policy.transfer = ETCH_VIDEO_GPU_IMPORT;
+    auto desc = inlay_surface_desc_default();
+    desc.max_tick_ms = 1000;
+    auto *s = inlay_surface_create(ctx, &desc);
+    if (!s)
+        return false;
+    bool ok = check(inlay_surface_set_video_policy(s, &policy), "host media policy accepted");
+    auto invalid_policy = policy;
+    invalid_policy.struct_size = 0;
+    ok &= check(!inlay_surface_set_video_policy(s, &invalid_policy),
+                "invalid policy leaves valid registration intact");
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+        function render(s) {
+           return <Col width={400} height={340}>
+             {s.hidden ? <Text>No video</Text> : <Video src="movie.mp4" controls={true}
+                 playing={!!s.play} loop={!!s.loop} currentTime={s.time || 0} width={320}/>}
+             {!s.hidden && <Image src="motion.gif" paused={!!s.paused} width={64} height={48}/>}
+           </Col>;
+        })JS")),
+                "load local silent media program");
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 400;
+    frame.viewport_h = 340;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("native-media-probe");
+    view.width_px = 400;
+    view.height_px = 340;
+    const auto draw = [&]() {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+        return !inlay_surface_stats(s).has_error;
+    };
+    auto pixels = etch_read_pixels_desc_default();
+    pixels.frame_width = 400;
+    pixels.frame_height = 340;
+    pixels.clear_color = etch_color_black(255);
+    struct PixelCount {
+        unsigned red, blue;
+        uint64_t digest;
+    } rgb{};
+    pixels.user_data = &rgb;
+    pixels.receive = [](const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, void *user) {
+        auto &seen = *static_cast<PixelCount *>(user);
+        seen = {};
+        seen.digest = 14695981039346656037ull;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const auto *p = rgba + size_t(y) * pitch + size_t(x) * 4;
+                seen.red += p[0] > 190 && p[1] < 80 && p[2] < 80;
+                seen.blue += p[2] > 180 && p[0] < 90 && p[1] < 90;
+                for (int ch = 0; ch < 3; ++ch)
+                    seen.digest = (seen.digest ^ p[ch]) * 1099511628211ull;
+            }
+        return true;
+    };
+    auto record = [&](const char *name) {
+        char path[1024];
+        const int n = std::snprintf(path, sizeof(path), "%s/%s.png", out, name);
+        return n > 0 && size_t(n) < sizeof(path) && etch_render_headless_pixels(ctx, &pixels) &&
+               etch_render_headless_png(ctx, 400, 340, path, pixels.clear_color);
+    };
+    const auto dark = etch_theme_dark();
+    etch_set_theme(&dark, ctx);
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"hidden\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    const auto before_media = media_memory(ctx);
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"paused\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= record("dark-first-frame");
+    std::printf("first frame red=%u blue=%u\n", rgb.red, rgb.blue);
+    ok &= check(rgb.red > 5000 && rgb.red > rgb.blue * 2, "native video first frame shows the red fixture");
+    const auto light = etch_theme_light();
+    etch_set_theme(&light, ctx);
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"time\":1,\"paused\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= record("light-seek");
+    std::printf("seek frame red=%u blue=%u\n", rgb.red, rgb.blue);
+    ok &= check(rgb.blue > 5000 && rgb.blue > rgb.red * 2, "absolute seek shows the blue fixture");
+    const auto t0 = inlay_surface_stats(s).js_ticks;
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"play\":true,\"loop\":true,\"time\":0}"));
+    ok &= draw();
+    const auto t1 = inlay_surface_stats(s).js_ticks;
+    const auto start = SDL_GetTicks();
+    unsigned frames = 0;
+    do {
+        ok &= draw();
+        ok &= etch_render_headless_pixels(ctx, &pixels);
+        ++frames;
+        SDL_Delay(16);
+    } while (SDL_GetTicks() - start < 3000u);
+    const auto idle = inlay_surface_stats(s).js_ticks - t1;
+    std::printf("nativeMedia play_ms=%llu frames=%u idle_js_ticks=%llu setup_ticks=%llu\n",
+                static_cast<unsigned long long>(SDL_GetTicks() - start), frames,
+                static_cast<unsigned long long>(idle), static_cast<unsigned long long>(t1 - t0));
+    ok &= check(idle == 0 && frames >= 4,
+                "three seconds of native playback with no JS callbacks add zero ticks");
+    const auto mounted_media = media_memory(ctx);
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"hidden\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= check(inlay_surface_next_timer_ms(s) == -1, "unmounted media schedules no frames");
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    SDL_Delay(300);
+    const auto after_media = media_memory(ctx);
+    std::printf(
+        "process memory bytes before/playing/unmounted: working_set=%llu/%llu/%llu dxgi=%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(before_media.working),
+        static_cast<unsigned long long>(mounted_media.working),
+        static_cast<unsigned long long>(after_media.working),
+        static_cast<unsigned long long>(before_media.gpu), static_cast<unsigned long long>(mounted_media.gpu),
+        static_cast<unsigned long long>(after_media.gpu));
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"paused\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= check(fixture.allocations == 4 && fixture.releases == 4, "remount reopens both released assets");
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+        function render(s) {
+         return <Col width={220} height={100}><Image src="motion.gif" paused={!!s.paused} width={72} height={48}/></Col>;
+        })JS")),
+                "mount isolated animated Image");
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"paused\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    const auto frozen = rgb.digest;
+    SDL_Delay(170);
+    ok &= draw();
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    ok &= check(rgb.digest == frozen && inlay_surface_next_timer_ms(s) == -1,
+                "paused GIF pixels stay fixed without a deadline");
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"paused\":false}"));
+    ok &= draw();
+    const uint64_t gif_start = SDL_GetTicks();
+    bool changed = false;
+    do {
+        SDL_Delay(17);
+        ok &= draw();
+        ok &= etch_render_headless_pixels(ctx, &pixels);
+        changed |= rgb.digest != frozen;
+    } while (!changed && SDL_GetTicks() - gif_start < 1000u);
+    ok &= check(changed, "playing GIF advances actual rendered pixels");
+    auto prefs = etch_system_preferences(ctx);
+    prefs.reduced_motion = true;
+    etch_set_system_preferences_override(ctx, &prefs);
+    ok &= draw();
+    ok &= draw();
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    ok &= check(rgb.digest == frozen && inlay_surface_next_timer_ms(s) == -1,
+                "reduced-motion GIF freezes on frame 0");
+    etch_set_system_preferences_override(ctx, nullptr);
+    policy.max_animated_vram_bytes = 12u * 8u * 4u; // exactly one GIF canvas
+    inlay_surface_set_video_policy(s, &policy);
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+        function render(s) {
+         return <Row width={220} height={80}>{s.secondOnly ? null : <Image id="first" src="a.gif" paused width={72} height={48}/>}
+                   <Image id="second" src="b.gif" paused width={72} height={48}/></Row>;
+        })JS")),
+                "mount two paused animations against one-canvas budget");
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{}"));
+    const unsigned before = fixture.allocations;
+    ok &= draw();
+    ok &= draw();
+    ok &= draw();
+    const unsigned pinned = fixture.allocations;
+    ok &= check(pinned == before + 2u, "visible animation pin and denied entry do not repeatedly decode");
+    ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"secondOnly\":true}"));
+    ok &= draw();
+    ok &= draw();
+    ok &= etch_render_headless_pixels(ctx, &pixels);
+    ok &= check(fixture.allocations == pinned + 1u && fixture.allocations == fixture.releases && rgb.red > 0,
+                "reclaiming the previous canvas lets the waiting image render without an asset leak");
+    struct EventCounts {
+        unsigned time, ended;
+        bool invalid;
+    } callbacks{};
+    ok &= inlay_surface_set_video_policy(s, &policy);
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(R"JS(
+      function render(){return <Video src="movie.mp4" playing playbackRate={2} onTimeUpdate="tick" onEnded="end"/>}
+      )JS")),
+                "load native playback event fixture");
+    ok &= inlay_surface_bind_action(
+        s, ETCH_STR_LIT("tick"),
+        [](InlaySurface *, EtchStr payload, void *data) {
+            auto &c = *static_cast<EventCounts *>(data);
+            ++c.time;
+            c.invalid |= !payload.length || payload.chars[0] < '0' || payload.chars[0] > '9';
+        },
+        &callbacks);
+    ok &= inlay_surface_bind_action(
+        s, ETCH_STR_LIT("end"),
+        [](InlaySurface *, EtchStr, void *data) { ++static_cast<EventCounts *>(data)->ended; }, &callbacks);
+    const auto event_start = SDL_GetTicks();
+    do {
+        ok &= draw();
+        ok &= etch_render_headless_pixels(ctx, &pixels);
+        SDL_Delay(15);
+    } while (SDL_GetTicks() - event_start < 1800u);
+    std::printf("throttled time updates=%u natural-end events=%u\n", callbacks.time, callbacks.ended);
+    ok &= check(!callbacks.invalid && callbacks.time > 0 && callbacks.time <= 6 && callbacks.ended == 1,
+                "native time updates are throttled and natural end is delivered exactly once");
+    std::printf("GIF frozenHash=%llu movement=%d LRU reads %u/%u/%u\n",
+                static_cast<unsigned long long>(frozen), int(changed), before, pinned, fixture.allocations);
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
     auto *context = etch_create_context(&config);
     if (!context)
         return 1;
+    if (argc == 5 && std::strcmp(argv[1],"--native-media")==0) {
+        const bool passed=native_media_probe(context,argv[2],argv[3],argv[4]);
+        etch_destroy_context(context);return passed?0:1;
+    }
     // Functional checks tolerate host scheduling; deadline checks use a separate default VM.
     auto functional_desc = inlay_surface_desc_default();
     functional_desc.max_tick_ms = 50;
@@ -11247,7 +11555,8 @@ int main(int argc, char **argv) {
         etch_destroy_context(context);
         return passed ? 0 : 1;
     }
-    bool ok = sortable_interactions(context, functional_desc, nullptr);
+    bool ok = silent_media_types(context, functional_desc);
+    ok &= sortable_interactions(context, functional_desc, nullptr);
     ok &= test_picker_semantics(context);
     ok &= reactive_controls(context, functional_desc);
     ok &= mapped_reload(context, functional_desc);

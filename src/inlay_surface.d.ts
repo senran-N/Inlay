@@ -30,7 +30,8 @@ export interface ProgressProps extends CommonProps { value?:_N0;min?:_N0;max?:_N
 export interface SliderProps extends CommonProps { value?:_N0;defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
 export interface TextProps extends CommonProps { bindText?:ReadSignal<SignalText>|(()=>SignalText); }
 export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
-export interface ImageProps extends CommonProps { src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }
+export interface VideoProps extends CommonProps { src:_S;playing?:boolean;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>; }
+export interface ImageProps extends CommonProps { paused?:boolean;src?:_S;alt?:_S;spriteId?:_N0;iconId?:_N0;secondaryColor?:_S;fit?:'contain'|'cover'|'fill'; }
 export interface PopoverProps extends CommonProps { open?:_B;onClose?:Ev<_B>; }
 export interface TooltipProps extends CommonProps { tip?:_S; }
 export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onChange?:Ev<_N0>;onRatioChange?:Ev<_N0>; }
@@ -143,7 +144,7 @@ declare namespace ui {
   function text(p?:_S|_C,...c:_N[]):_N;function button(p?:_S|ButtonProps,...c:_N[]):_N;function input(p?:InputProps):_N;
   function toggle(p?:ToggleProps):_N;function checkbox(p?:CheckboxProps):_N;function tabs(p?:TabsProps,...c:_N[]):_N;function combobox(p?:SelectProps,...c:_N[]):_N;
   function scroll(p?:ScrollProps|_N,...c:_N[]):_N;function progress(p?:ProgressProps):_N;function slider(p?:SliderProps):_N;function badge(p?:_S|BadgeProps,...c:_N[]):_N;
-  function divider(p?:_C):_N;function image(p?:ImageProps):_N;function modal(p?:ModalProps|_N,...c:_N[]):_N;function popover(p?:PopoverProps|_N,...c:_N[]):_N;
+  function divider(p?:_C):_N;function image(p?:ImageProps):_N;function video(p:VideoProps):_N;function modal(p?:ModalProps|_N,...c:_N[]):_N;function popover(p?:PopoverProps|_N,...c:_N[]):_N;
   function tooltip(p?:TooltipProps|_N,...c:_N[]):_N;function split(p?:SplitProps|_N,...c:_N[]):_N;function math(p?:_S|MathProps):_N;function diagram(p?:_S|DiagramProps):_N;
   function slot(p?:SlotName|SlotProps):_N;function portal(p?:PortalName|PortalProps):_N;function doc(p?:_S|DocProps):_N;
   function codeEditor(p?:BufferName|CodeEditorProps,...c:_N[]):_N;function terminal(p?:_S|TerminalProps):_N;
@@ -201,7 +202,7 @@ declare namespace JSX {
   interface IntrinsicElements {
     Box: _C; Row: _C; Col: _C; Card: _C; Form: FormProps; Text: TextProps; Button: ButtonProps; Input: InputProps; InputGroup: _C;
     Toggle: ToggleProps; Switch: ToggleProps; Checkbox: CheckboxProps; Tabs: TabsProps; Tab: TabProps; Combobox: SelectProps; Select: SelectProps; SelectTrigger: _C; Option: OptionProps;
-    Scroll: ScrollProps; Progress: ProgressProps; Slider: SliderProps; Badge: BadgeProps; Divider: _C; Image: ImageProps; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;
+    Scroll: ScrollProps; Progress: ProgressProps; Slider: SliderProps; Badge: BadgeProps; Divider: _C; Image: ImageProps; Video: VideoProps; Icon: IconProps; Svg: SvgProps; Kbd: KbdProps; Presence: PresenceProps;
     Span: SpanProps; Link: LinkProps; Modal: ModalProps; Dialog: ModalProps; Popover: PopoverProps; Tooltip: TooltipProps; Split: SplitProps; Spacer: _C; Math: MathProps; Diagram: DiagramProps;
     Slot: SlotProps; Portal: PortalProps; Doc: DocProps; CodeEditor: CodeEditorProps; Terminal: TerminalProps; VirtualList: VirtualListProps;
     Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: TreeItemProps;

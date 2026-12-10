@@ -34,6 +34,7 @@ const char* node_tag_name(InlayUiKind kind, const NodeStyle& st) noexcept {
         case INLAY_UI_BADGE:        return "Badge";
         case INLAY_UI_DIVIDER:      return "Divider";
         case INLAY_UI_IMAGE:        return "Image";
+        case INLAY_UI_VIDEO:        return "Video";
         case INLAY_UI_CARD:         return "Card";
         case INLAY_UI_SPACER:       return "Spacer";
         case INLAY_UI_CHECKBOX:     return "Checkbox";
@@ -126,6 +127,7 @@ const char* node_kind_enum_name(InlayUiKind kind) noexcept {
         case INLAY_UI_BADGE:        return "BADGE";
         case INLAY_UI_DIVIDER:      return "DIVIDER";
         case INLAY_UI_IMAGE:        return "IMAGE";
+        case INLAY_UI_VIDEO:        return "VIDEO";
         case INLAY_UI_CARD:         return "CARD";
         case INLAY_UI_SPACER:       return "SPACER";
         case INLAY_UI_CHECKBOX:     return "CHECKBOX";

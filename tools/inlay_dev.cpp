@@ -2901,6 +2901,7 @@ bool handle_host_sdl_event(DevHost* host, const SDL_Event& ev, bool* out_running
 
 bool dev_resolve_safe_image_path(const char* root, EtchStr src, char* out, size_t cap) noexcept;
 bool dev_image_resolver(EtchStr alt, EtchStr src, InlayImageResult* out, void* user_data);
+void dev_set_local_media(InlaySurface* surface, const char* root);
 
 struct HostOptions {
     const char* target_arg;
@@ -2991,6 +2992,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     bind_default_host_surface_api(host->surface, host->doc, host->editor_buf, host);
     inlay_surface_set_console_callback(host->surface, on_surface_console, host);
     inlay_surface_set_image_resolver(host->surface, dev_image_resolver, host);
+    dev_set_local_media(host->surface, host->watcher.project_root);
 
     // Wire localStorage: disk-backed for interactive local projects, in-memory for --demo / --headless.
     if (host->watch_disk && !host->headless) {
@@ -3245,6 +3247,21 @@ bool dev_read_safe_image_bytes(const char* root, EtchStr src, uint8_t** out_byte
     *out_size = total;
     return true;
 #endif
+}
+
+void dev_set_local_media(InlaySurface* surface, const char* root) {
+    InlayVideoPolicy policy = {};
+    policy.struct_size = sizeof(policy);
+    policy.asset_root = root;
+    policy.read = [](EtchStr src, const char* dir, const void** bytes, size_t* size, void*) -> bool {
+        uint8_t* owned = nullptr;
+        const bool ok = dev_read_safe_image_bytes(dir, src, &owned, size);
+        *bytes = owned;
+        return ok;
+    };
+    policy.release = [](const void* bytes, void*) { SDL_free(const_cast<void*>(bytes)); };
+    policy.transfer = ETCH_VIDEO_GPU_IMPORT;
+    inlay_surface_set_video_policy(surface, &policy);
 }
 
 bool dev_image_resolver(EtchStr, EtchStr src, InlayImageResult* out, void* user_data) {
@@ -4036,6 +4053,7 @@ bool dev_register_test_entry(InlaySurface* surface, const char* path) noexcept {
     char label[160] = {};
     bool disk = false;
     if (!resolve_project_entry(path, false, &watcher, label, sizeof(label), &disk) || !disk) return false;
+    dev_set_local_media(surface, watcher.project_root);
 #if defined(INLAY_ENABLE_NET)
     if (!load_net_permissions(surface, watcher.project_root)) { watcher_free(&watcher); return false; }
 #endif

@@ -109,6 +109,29 @@ bool managed(const char* dir) {
     return matches;
 }
 
+bool rename_dir(const char* src, const char* dst) noexcept {
+#ifdef _WIN32
+    wchar_t* wsrc = wide(src);
+    wchar_t* wdst = wide(dst);
+    bool moved = false;
+    if (wsrc && wdst) {
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            if (MoveFileExW(wsrc, wdst, 0)) {
+                moved = true;
+                break;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+            SDL_Delay(20);
+        }
+    }
+    SDL_free(wsrc);
+    SDL_free(wdst);
+    if (moved) return true;
+#endif
+    return SDL_RenamePath(src, dst);
+}
+
 // The previous directory is retained until the complete replacement has its final name.
 bool publish(const char* out, const char* dest, const char* stage) {
     char* previous = nullptr;
@@ -129,16 +152,16 @@ bool publish(const char* out, const char* dest, const char* stage) {
 #endif
     bool exists = SDL_GetPathInfo(dest, nullptr) || directory_link(dest);
     if (ok && (SDL_GetPathInfo(previous, nullptr) || directory_link(previous))) {
-        ok = managed(previous) && (exists ? managed(dest) && remove_tree(previous) : SDL_RenamePath(previous, dest));
+        ok = managed(previous) && (exists ? managed(dest) && remove_tree(previous) : rename_dir(previous, dest));
         if (ok) exists = true;
     }
     if (ok && exists) {
         if (!managed(dest)) ok = SDL_SetError("Output already contains an unmanaged package directory: %s", dest);
-        else ok = SDL_RenamePath(dest, previous);
+        else ok = rename_dir(dest, previous);
     }
     if (ok) {
-        ok = SDL_RenamePath(stage, dest);
-        if (!ok && exists) (void)SDL_RenamePath(previous, dest);
+        ok = rename_dir(stage, dest);
+        if (!ok && exists) (void)rename_dir(previous, dest);
         if (ok && exists && !remove_tree(previous))
             std::fprintf(stderr, "inlay-dev: previous package remains at %s\n", previous);
     }

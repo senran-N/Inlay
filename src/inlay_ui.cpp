@@ -2925,7 +2925,10 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     } else if (kind == INLAY_UI_IMAGE) {
         const TextSlice src_sl = inlay_ui_string_slice_prop(s, props, "src");
         if (src_sl.len > 0u) {
-            if (auto* c = inlay_ui_ensure_cold(s, st)) c->src = src_sl;
+            if (auto* c = inlay_ui_ensure_cold(s, st)) {
+                c->src = src_sl;
+                c->media_paused = inlay_ui_bool_prop(s, props, "paused");
+            }
         }
         uint32_t sp = 0u;
         if (inlay_ui_opt_uint_prop(s, props, "spriteId", UINT32_MAX, &sp)) {
@@ -4716,6 +4719,7 @@ INLAY_API bool inlay_surface_dispatch(InlaySurface*, EtchStr, EtchStr) { return 
 INLAY_API bool inlay_surface_enable_hmr(InlaySurface*, const char*) { return false; }
 INLAY_API bool inlay_surface_poll_hmr(InlaySurface*) { return false; }
 INLAY_API void inlay_surface_view(InlaySurface*, const InlaySurfaceViewDesc*) {}
+INLAY_API bool inlay_surface_set_video_policy(InlaySurface*, const InlayVideoPolicy*) { return false; }
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface*) { return -1; }
 INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface*) { return {}; }
 INLAY_API EtchStr inlay_surface_error(const InlaySurface*) { return {}; }
