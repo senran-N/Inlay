@@ -61,7 +61,47 @@ flowchart TB
 
 ---
 
-## Build & Verify
+## Quickstart (Zero C++ Toolchain Required for TSX Apps)
+
+Install the prebuilt `inlay-dev` CLI (includes native packaging runtimes):
+
+```bash
+# macOS (Apple Silicon) / Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x64 PowerShell)
+irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex
+```
+
+Create, run with live HMR, test headlessly, and package a native desktop binary in four commands:
+
+```bash
+inlay-dev init my-app --template todo   # templates: palette (default), counter, todo, workbench
+inlay-dev run my-app                    # native GPU window with live TSX HMR
+inlay-dev test my-app                   # headless GPU interaction & a11y test runner
+inlay-dev package my-app --target windows --out dist   # or --target macos / linux
+```
+
+### AI Agent & IDE Support
+
+- **`llms.txt`** — concise, zero-hallucination API & authoring contract for coding agents (`llms.txt`).
+- **Agent Skill** — drop-in skill file at `skills/inlay/SKILL.md` for Claude Code, Codex, Cursor, and Pi.
+- **Typed IntelliSense** — `inlay-dev init` and `inlay-dev types` generate `.inlay/inlay-env.d.ts` + `tsconfig.json`; run `inlay-dev check <dir>` to type-check with TypeScript.
+- **API Reference** — full TSX reference at `docs/API_REFERENCE.md`.
+
+### Runnable Examples
+
+| Example | Demonstrates | Run |
+|---|---|---|
+| `examples/counter` | Fine-grained Signals & reactive leaf `<Text>` (0 idle JS ticks) | `inlay-dev run examples/counter` |
+| `examples/todo` | Stateful tasks, keyboard `Enter` submit, filters & `inlay:test` | `inlay-dev run examples/todo` |
+| `examples/palette` | Multi-file TSX + search filter + `inlay:test` (default `init` template) | `inlay-dev run examples/palette` |
+| `examples/workbench` | Multi-panel native workspace with custom subcomponents | `inlay-dev run examples/workbench` |
+| `examples/sensor-monitor` | Reactive telemetry stream & headless assertions | `inlay-dev test examples/sensor-monitor` |
+
+## Build From Source & Verify
 
 Inlay builds with **CMake 3.24+** and **Ninja**, automatically using a sibling `../Etch` checkout when `Etch 0.2` is not pre-installed.
 

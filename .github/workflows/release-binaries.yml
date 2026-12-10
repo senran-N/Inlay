@@ -1,0 +1,405 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing GitHub Release tag to attach binaries to (leave empty for build+verify only)"
+        required: false
+        default: ""
+      etch_ref:
+        description: "Etch git ref to build against"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-binaries-${{ github.ref }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-latest
+            archive: inlay-windows-x64.zip
+          - target: macos-arm64
+            runner: macos-15
+            archive: inlay-macos-arm64.tar.gz
+          - target: linux-x64
+            runner: ubuntu-24.04
+            archive: inlay-linux-x64.tar.gz
+    env:
+      SDL_RELEASE: release-3.4.20
+    steps:
+      - name: Checkout Inlay
+        uses: actions/checkout@v4
+        with:
+          path: Inlay
+
+      - name: Checkout Etch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Etch
+          ref: ${{ inputs.etch_ref || 'main' }}
+          path: Etch
+
+      - name: Setup MSVC x64
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg packages (Windows)
+        if: runner.os == 'Windows'
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg_installed
+          key: vcpkg-win-x64-sdl3-harfbuzz-v1
+
+      - name: Install SDL3 and HarfBuzz via vcpkg (Windows)
+        if: runner.os == 'Windows' && steps.cache-vcpkg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3 harfbuzz `
+            --vcpkg-root "$env:VCPKG_INSTALLATION_ROOT" `
+            --triplet x64-windows `
+            --x-install-root=C:\vcpkg_installed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja sdl3 harfbuzz
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config patchelf \
+            libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
+            fonts-dejavu-core fonts-noto-core \
+            libvulkan-dev mesa-vulkan-drivers xvfb xauth \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
+            libxkbcommon-dev libdbus-1-dev libudev-dev \
+            libasound2-dev libpulse-dev libdrm-dev libgbm-dev
+
+      - name: Cache SDL3 install (Linux)
+        if: runner.os == 'Linux'
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sdl3-install
+          key: sdl3-ubuntu-24.04-${{ env.SDL_RELEASE }}-v1
+
+      - name: Build SDL3 from release source (Linux)
+        if: runner.os == 'Linux' && steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SDL_RELEASE" https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/sdl3-install" \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
+          cmake --build "${{ runner.temp }}/sdl3-build" --parallel
+          cmake --install "${{ runner.temp }}/sdl3-build"
+
+      - name: Configure & Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkgRoot = ($env:VCPKG_INSTALLATION_ROOT -replace '\\', '/')
+          cmake -S Inlay -B build-inlay -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_INSTALLED_DIR="C:/vcpkg_installed" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DINLAY_BUILD_TESTS=OFF `
+            -DINLAY_BUILD_EXAMPLES=OFF `
+            -DINLAY_BUILD_TOOLS=ON `
+            -DINLAY_INSTALL=ON `
+            -DETCH_COMPILE_SHADERS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-inlay --parallel --target inlay_dev
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install build-inlay --prefix "$env:RUNNER_TEMP\stage-raw"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure & Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          cmake -S Inlay -B build-inlay -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DINLAY_ENABLE_PORTAL_MACOS=ON \
+            -DINLAY_BUILD_TESTS=OFF \
+            -DINLAY_BUILD_EXAMPLES=OFF \
+            -DINLAY_BUILD_TOOLS=ON \
+            -DINLAY_INSTALL=ON \
+            -DETCH_COMPILE_SHADERS=OFF
+          cmake --build build-inlay --parallel --target inlay_dev
+          cmake --install build-inlay --prefix "${RUNNER_TEMP}/stage-raw"
+
+      - name: Configure & Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cmake -S Inlay -B build-inlay -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/sdl3-install" \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+            -DINLAY_BUILD_TESTS=OFF \
+            -DINLAY_BUILD_EXAMPLES=OFF \
+            -DINLAY_BUILD_TOOLS=ON \
+            -DINLAY_INSTALL=ON \
+            -DETCH_COMPILE_SHADERS=OFF
+          cmake --build build-inlay --parallel --target inlay_dev
+          cmake --install build-inlay --prefix "${RUNNER_TEMP}/stage-raw"
+
+      - name: Package & Verify Portable Bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "$env:RUNNER_TEMP\inlay-dist"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\share\doc" | Out-Null
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP\stage-raw\bin\*" "$stage\bin\"
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP\stage-raw\share\doc\inlay" "$stage\share\doc\inlay"
+          Copy-Item -Force "Inlay\LICENSE", "Inlay\THIRD_PARTY_NOTICES.md", "Inlay\llms.txt" "$stage\"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = (Resolve-Path dist).Path + "\${{ matrix.archive }}"
+          Compress-Archive -Path "$stage\*" -DestinationPath $archive -Force
+
+          # Verify extracted archive from an isolated directory without build/vcpkg on PATH.
+          $verify = "$env:RUNNER_TEMP\verify-clean"
+          if (Test-Path $verify) { Remove-Item -Recurse -Force $verify }
+          Expand-Archive -Path $archive -DestinationPath $verify -Force
+          $cli = "$verify\bin\inlay-dev.exe"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = "$env:RUNNER_TEMP\verify-app"
+          if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+          & $cli init $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SDL_GPU_DRIVER = "direct3d12"
+          & $cli test $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cli package $app --target windows --out "$env:RUNNER_TEMP\verify-pkg"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:RUNNER_TEMP\verify-pkg\verify-app\App.exe")) {
+            throw "Packaged App.exe missing"
+          }
+
+      - name: Package & Verify Portable Bundle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/inlay-dist"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/doc"
+          cp -R "${RUNNER_TEMP}/stage-raw/bin/"* "$STAGE/bin/"
+          cp -R "${RUNNER_TEMP}/stage-raw/share/doc/inlay" "$STAGE/share/doc/inlay"
+          cp Inlay/LICENSE Inlay/THIRD_PARTY_NOTICES.md Inlay/llms.txt "$STAGE/"
+
+          python3 - "$STAGE/bin/inlay-dev" "$STAGE/lib" <<'PY'
+          import os, pathlib, shutil, subprocess, sys
+
+          cli = pathlib.Path(sys.argv[1]).resolve()
+          libdir = pathlib.Path(sys.argv[2]).resolve()
+
+          def deps_of(bin_path):
+              out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True)
+              res = []
+              for line in out.splitlines()[1:]:
+                  dep = line.strip().split(" (", 1)[0]
+                  if dep.startswith("/System/") or dep.startswith("/usr/lib/") or dep.startswith("@"):
+                      continue
+                  if pathlib.Path(dep).resolve() == bin_path:
+                      continue
+                  res.append(dep)
+              return res
+
+          seen = {}
+          queue = [cli]
+          while queue:
+              cur = queue.pop(0)
+              for dep in deps_of(cur):
+                  real = pathlib.Path(dep).resolve()
+                  name = pathlib.Path(dep).name
+                  dest = libdir / name
+                  if name not in seen:
+                      shutil.copy2(real, dest)
+                      os.chmod(dest, 0o755)
+                      seen[name] = dest
+                      queue.append(dest)
+                  target_ref = f"@executable_path/../lib/{name}" if cur == cli else f"@loader_path/{name}"
+                  subprocess.check_call(["install_name_tool", "-change", dep, target_ref, str(cur)])
+
+          for name, dest in seen.items():
+              subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{name}", str(dest)])
+              subprocess.check_call(["codesign", "--force", "--sign", "-", str(dest)])
+          subprocess.check_call(["codesign", "--force", "--sign", "-", str(cli)])
+
+          # Assert zero external Homebrew / usr/local references remain.
+          for p in [cli, *seen.values()]:
+              bad = deps_of(p)
+              if bad:
+                  raise SystemExit(f"Unbundled non-system deps in {p}: {bad}")
+          print(f"Bundled {len(seen)} macOS dylibs cleanly.")
+          PY
+
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.archive }}" -C "$STAGE" .
+
+          VERIFY="${RUNNER_TEMP}/verify-clean"
+          rm -rf "$VERIFY"
+          mkdir -p "$VERIFY"
+          tar -xzf "dist/${{ matrix.archive }}" -C "$VERIFY"
+          "$VERIFY/bin/inlay-dev" --version
+          APP="${RUNNER_TEMP}/verify-app"
+          rm -rf "$APP"
+          "$VERIFY/bin/inlay-dev" init "$APP"
+          SDL_GPU_DRIVER=metal "$VERIFY/bin/inlay-dev" test "$APP"
+          "$VERIFY/bin/inlay-dev" package "$APP" --target macos --out "${RUNNER_TEMP}/verify-pkg"
+          test -x "${RUNNER_TEMP}/verify-pkg/verify-app.app/Contents/MacOS/App"
+
+      - name: Package & Verify Portable Bundle (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/inlay-dist"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/doc"
+          cp -R "${RUNNER_TEMP}/stage-raw/bin/"* "$STAGE/bin/"
+          cp -R "${RUNNER_TEMP}/stage-raw/share/doc/inlay" "$STAGE/share/doc/inlay"
+          cp Inlay/LICENSE Inlay/THIRD_PARTY_NOTICES.md Inlay/llms.txt "$STAGE/"
+
+          # Copy non-base shared libraries resolved for inlay-dev into lib/.
+          LD_LIBRARY_PATH="${RUNNER_TEMP}/sdl3-install/lib" python3 - "$STAGE/bin/inlay-dev" "$STAGE/lib" <<'PY'
+          import os, pathlib, re, shutil, subprocess, sys
+
+          cli = pathlib.Path(sys.argv[1]).resolve()
+          libdir = pathlib.Path(sys.argv[2]).resolve()
+          exclude = re.compile(
+              r"^(linux-vdso|ld-linux|lib(c|dl|m|pthread|rt|resolv|util|stdc\+\+|gcc_s|GL|EGL|vulkan|X11|Xext|Xcursor|Xi|Xfixes|Xrandr|Xss|Xtst|wayland-|xkbcommon|dbus-1|asound|pulse|drm|gbm|udev)\.)"
+          )
+
+          out = subprocess.check_output(["ldd", str(cli)], text=True)
+          copied = 0
+          for line in out.splitlines():
+              if "=>" not in line:
+                  continue
+              left, right = line.split("=>", 1)
+              soname = left.strip()
+              path_str = right.strip().split(" ", 1)[0]
+              if not path_str or path_str == "not" or exclude.match(soname):
+                  continue
+              real = pathlib.Path(path_str).resolve()
+              dest = libdir / soname
+              if not dest.exists():
+                  shutil.copy2(real, dest)
+                  os.chmod(dest, 0o755)
+                  copied += 1
+          print(f"Bundled {copied} Linux shared libraries into {libdir}")
+          PY
+          patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN/inlay-runtime/linux/usr/lib' "$STAGE/bin/inlay-dev"
+          for so in "$STAGE"/lib/*.so*; do
+            [ -f "$so" ] && patchelf --set-rpath '$ORIGIN' "$so" || true
+          done
+
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.archive }}" -C "$STAGE" .
+
+          VERIFY="${RUNNER_TEMP}/verify-clean"
+          rm -rf "$VERIFY"
+          mkdir -p "$VERIFY"
+          tar -xzf "dist/${{ matrix.archive }}" -C "$VERIFY"
+          env -i PATH=/usr/bin:/bin ldd "$VERIFY/bin/inlay-dev" | tee "${RUNNER_TEMP}/ldd.txt"
+          if grep -F 'not found' "${RUNNER_TEMP}/ldd.txt"; then exit 1; fi
+          grep -E 'libSDL3\.so' "${RUNNER_TEMP}/ldd.txt" | grep -F "$VERIFY/bin/../lib"
+
+          "$VERIFY/bin/inlay-dev" --version
+          APP="${RUNNER_TEMP}/verify-app"
+          rm -rf "$APP"
+          "$VERIFY/bin/inlay-dev" init "$APP"
+          LVP_ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' | head -n 1)"
+          SDL_VIDEO_DRIVER=x11 SDL_GPU_DRIVER=vulkan VK_DRIVER_FILES="$LVP_ICD" \
+            xvfb-run -a "$VERIFY/bin/inlay-dev" test "$APP"
+          "$VERIFY/bin/inlay-dev" package "$APP" --target linux --out "${RUNNER_TEMP}/verify-pkg"
+          test -x "${RUNNER_TEMP}/verify-pkg/verify-app.AppDir/AppRun"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/${{ matrix.archive }}
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release Upload
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum inlay-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksummed release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inlay-release-assets
+          path: release-assets/
+          retention-days: 14
+
+      - name: Determine target release tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload binaries to GitHub Release
+        if: steps.tag.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Inlay $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" release-assets/inlay-* release-assets/SHA256SUMS.txt --clobber

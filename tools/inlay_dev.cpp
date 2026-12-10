@@ -1787,7 +1787,42 @@ bool load_builtin_playground(DevHost* host) noexcept {
 // Subcommands: `init` & `types`
 // ============================================================================
 
-int cmd_init(const char* dir_arg, bool force) noexcept {
+struct StarterTemplateSpec {
+    const char* name;
+    const char* summary;
+    const StarterAsset* assets;
+    size_t count;
+    bool has_test;
+};
+
+static constexpr StarterTemplateSpec kStarterTemplates[] = {
+    {"palette", "app.tsx owns the search. ResultList.tsx draws the matching colors.",
+     starter_palette_sources, sizeof(starter_palette_sources) / sizeof(starter_palette_sources[0]), true},
+    {"counter", "app.tsx demonstrates fine-grained Signals with zero idle JS ticks.",
+     starter_counter_sources, sizeof(starter_counter_sources) / sizeof(starter_counter_sources[0]), true},
+    {"todo", "app.tsx demonstrates stateful task filtering, input submission, and checkboxes.",
+     starter_todo_sources, sizeof(starter_todo_sources) / sizeof(starter_todo_sources[0]), true},
+    {"workbench", "app.tsx and components/MetricCard.tsx demonstrate a multi-panel native workbench.",
+     starter_workbench_sources, sizeof(starter_workbench_sources) / sizeof(starter_workbench_sources[0]), false},
+};
+
+const StarterTemplateSpec* find_starter_template(const char* name) noexcept {
+    if (!name || !name[0]) return &kStarterTemplates[0];
+    for (const auto& t : kStarterTemplates) {
+        if (str_ieq(t.name, name)) return &t;
+    }
+    return nullptr;
+}
+
+int cmd_init(const char* dir_arg, bool force, const char* template_name = "palette") noexcept {
+    const StarterTemplateSpec* tpl = find_starter_template(template_name);
+    if (!tpl) {
+        std::fprintf(stderr,
+                     "inlay-dev init: unknown template '%s' (choose palette, counter, todo, or workbench)\n",
+                     template_name ? template_name : "");
+        return 1;
+    }
+
     char root[kPathCap] = {};
     if (!normalize_dir_path(dir_arg ? dir_arg : ".", root, sizeof(root))) {
         std::fprintf(stderr, "inlay-dev init: invalid directory path\n");
@@ -1805,19 +1840,21 @@ int cmd_init(const char* dir_arg, bool force) noexcept {
     const bool skipped_app = path_exists_file(app_path) && !force;
     if (!skipped_app) {
         // Check all destinations before writing any source in an existing directory.
-        for (const auto& asset : starter_sources) {
+        for (size_t i = 0; i < tpl->count; ++i) {
             char path[kPathCap];
-            if (!join_path(root, asset.file, path, sizeof(path))) return 1;
+            if (!join_path(root, tpl->assets[i].file, path, sizeof(path))) return 1;
             if (!force && path_exists_file(path)) {
                 std::fprintf(stderr, "inlay-dev init: '%s' exists. Use a new directory or --force.\n", path);
                 return 1;
             }
         }
-        for (const auto& asset : starter_sources) {
-            char path[kPathCap];
-            if (!join_path(root, asset.file, path, sizeof(path)) ||
-                !save_file_if_changed(path, asset.source, std::strlen(asset.source))) {
-                std::fprintf(stderr, "inlay-dev init: could not write '%s' in '%s'\n", asset.file, root);
+        for (size_t i = 0; i < tpl->count; ++i) {
+            char path[kPathCap], parent[kPathCap];
+            if (!join_path(root, tpl->assets[i].file, path, sizeof(path))) return 1;
+            path_parent_dir(path, parent, sizeof(parent));
+            if ((parent[0] && !SDL_CreateDirectory(parent)) ||
+                !save_file_if_changed(path, tpl->assets[i].source, std::strlen(tpl->assets[i].source))) {
+                std::fprintf(stderr, "inlay-dev init: could not write '%s' in '%s'\n", tpl->assets[i].file, root);
                 return 1;
             }
         }
@@ -1840,9 +1877,10 @@ int cmd_init(const char* dir_arg, bool force) noexcept {
     if (skipped_app) {
         std::printf("  refreshed %s (%u bytes)\n", dts_path, dts_bytes);
     } else {
-        std::printf("Initialized Inlay TSX project in %s\n", root);
-        std::printf("  app.tsx owns the search. ResultList.tsx draws the matching colors.\n");
-        std::printf("  Preview: inlay-dev \"%s\"\n  Test:    inlay-dev test \"%s\"\n", root, test_path);
+        std::printf("Initialized Inlay TSX project (%s) in %s\n", tpl->name, root);
+        std::printf("  %s\n", tpl->summary);
+        std::printf("  Preview: inlay-dev run \"%s\"\n", root);
+        if (tpl->has_test) std::printf("  Test:    inlay-dev test \"%s\"\n", test_path);
         std::printf("  Check:   inlay-dev check \"%s\" (requires Node.js and TypeScript)\n", root);
     }
     return 0;
@@ -3998,8 +4036,8 @@ void print_usage() noexcept {
         "inlay-dev " INLAY_VERSION_STRING " (Etch " ETCH_VERSION_STRING ") — Zero-Node Native TSX HMR Host\n"
         "\n"
         "Usage:\n"
-        "  inlay-dev [dir-or-entry.tsx] [options]   Launch live native HMR desktop host\n"
-        "  inlay-dev init [dir] [--force]           Scaffold a typed multi-file TSX project\n"
+        "  inlay-dev [run] [dir-or-entry.tsx] [options]  Launch live native HMR desktop host\n"
+        "  inlay-dev init [dir] [--template palette|counter|todo|workbench] [--force]\n"
         "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
         "  inlay-dev package <dir> --target windows|macos|linux --out <dist> [--key <private-key>] [--app-id <id>] [--version <n>]\n"
         "  inlay-dev keygen <new-private-key-file>\n"
@@ -4116,10 +4154,17 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[1], "serve") == 0) return cmd_mobile_bundle(argc, argv, true);
         if (std::strcmp(argv[1], "init") == 0) {
             const char* dir = ".";
+            const char* tpl = "palette";
             bool force = false;
             for (int i = 2; i < argc; ++i) {
                 if (std::strcmp(argv[i], "--force") == 0 || std::strcmp(argv[i], "-f") == 0) {
                     force = true;
+                } else if (std::strcmp(argv[i], "--template") == 0 || std::strcmp(argv[i], "-t") == 0) {
+                    if (i + 1 >= argc) {
+                        std::fprintf(stderr, "inlay-dev init: --template requires a name (palette|counter|todo|workbench)\n");
+                        return 1;
+                    }
+                    tpl = argv[++i];
                 } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
                     print_usage();
                     return 0;
@@ -4130,7 +4175,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            return cmd_init(dir, force);
+            return cmd_init(dir, force, tpl);
         }
         if (std::strcmp(argv[1], "types") == 0 || std::strcmp(argv[1], "check") == 0) {
             const char* target = nullptr;
@@ -4155,7 +4200,8 @@ int main(int argc, char** argv) {
     opts.height = 800u;
     const char* self_test_dir = nullptr;
 
-    for (int i = 1; i < argc; ++i) {
+    const int first_opt = (argc >= 2 && std::strcmp(argv[1], "run") == 0) ? 2 : 1;
+    for (int i = first_opt; i < argc; ++i) {
         const char* a = argv[i];
         if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
             print_usage();

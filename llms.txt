@@ -1,0 +1,81 @@
+# Inlay — Native GPU TSX UI Runtime
+
+> Inlay runs TypeScript/TSX directly on a pure C++20/GPU engine (Etch + SDL3 GPU + QuickJS-NG) with zero Node.js runtime, zero browser/WebView chrome, fine-grained Signals, and 0 idle JS ticks.
+
+## Install & CLI (Zero-Node, Zero-Build-Tools for TSX Apps)
+
+Install prebuilt `inlay-dev` CLI (includes native packaging templates):
+- macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex`
+
+Core workflow:
+- `inlay-dev init [dir] [--template palette|counter|todo|workbench] [--force]` — scaffold a typed TSX project with `app.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts`
+- `inlay-dev run [dir]` (or `inlay-dev [dir]`) — native GPU window with live TSX HMR
+- `inlay-dev test [dir-or-test-file]` — headless GPU accessibility + interaction tests (`inlay:test`)
+- `inlay-dev check [dir]` — full TypeScript type check against generated `.inlay/inlay-env.d.ts` (uses local `tsc`)
+- `inlay-dev types [dir]` — regenerate exact `.inlay/inlay-env.d.ts` & `tsconfig.json` for the installed binary
+- `inlay-dev package [dir] --target windows|macos|linux --out <dir>` — package a standalone native app
+- `inlay-dev bundle [dir] -o app.inlaybundle` / `keygen` / `sign` / `serve` — Ed25519 signed OTA bundles
+
+## Entry Point & Runtime Contract
+
+Every Inlay TSX entry module (`app.tsx`) exports a `render(state)` function returning an `InlayElement` tree (no DOM, no `ReactDOM.render`, no HTML tags):
+
+```tsx
+export function render() {
+  const count = useSignal(0);
+  return (
+    <Col cls="w-full h-full bg-canvas p-6 gap-4 items-start">
+      <Text cls="text-xl font-semibold text-fg">Counter</Text>
+      <Row cls="gap-2 items-center">
+        <Button id="dec" variant="ghost" onClick={() => batchSignals(() => count.set(count.peek() - 1))}>-</Button>
+        <Text id="val" cls="text-lg font-mono">{count.map(v => String(v))}</Text>
+        <Button id="inc" variant="primary" onClick={() => batchSignals(() => count.set(count.peek() + 1))}>+</Button>
+      </Row>
+    </Col>
+  );
+}
+```
+
+Globals (`useState`, `useReducer`, `useRef`, `useMemo`, `useCallback`, `useEffect`, `createContext`, `useContext`, `createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, `batchSignals`, `Show`, `For`, `Router`, `Route`, `Outlet`, `useRouter`, `useParams`, `ErrorBoundary`, `Canvas`, `action`, `request`, `ui`, `etch`) are injected directly into the JS runtime and declared in `inlay.d.ts`.
+
+## Strict Rules (Avoid Web-React Mistakes)
+
+- DO NOT use HTML elements (`<div>`, `<span>`, `<p>`, `<input>`, `<button>`, `<a>`, `<img>`). Use Inlay primitives: `<Box>`, `<Row>`, `<Col>`, `<Grid>`, `<Stack>`, `<Wrap>`, `<Scroll>`, `<Text>`, `<RichText>`, `<Input>`, `<Button>`, `<Link>`, `<Image>`.
+- DO NOT call `document.*`, `window.*`, `setInterval` animation loops, or `npm install` React DOM libraries.
+- DO use `cls="..."` utility classes (`w-full`, `h-full`, `flex-1`, `p-4`, `px-3`, `py-2`, `gap-2`, `bg-canvas`, `bg-surface`, `bg-subtle`, `bg-accent`, `text-fg`, `text-muted`, `text-sm`, `text-xl`, `font-semibold`, `font-mono`, `rounded-md`, `border`, `border-subtle`, `hover:*`, `active:*`, `focus:*`, `group`, `group-hover:*`).
+- DO use `Signal<T>` (`useSignal` / `createSignal`, `.get()`, `.peek()`, `.set(v)`, `.map(fn)`) with `<Text>{sig.map(v => String(v))}</Text>` and `batchSignals(...)` for high-frequency updates so only changed leaf text/style patches without rebuilding the tree.
+- DO give interactive controls stable `id="..."` props for deterministic focus, state preservation across HMR, and `inlay:test` selectors.
+- DO put `cls="w-full"` on `<Row>` / `<Col>` containers that use `justify-between` or `flex-1` children (`<Row>` sizes to content by default).
+- DO put long lists (>100 rows) in `<VirtualList items={...} rowHeight={...} renderRow={...} />` (or `itemCount` + `renderItem`).
+
+## Primitives & Widgets Inventory
+
+- Layout: `Box`, `Row`, `Col`, `Stack`, `Grid`, `Wrap`, `Scroll`, `Spacer`, `Divider`, `Split`, `Dock`, `VirtualList`, `Overlay`, `Portal`, `Popover`, `Tooltip`, `Dialog`, `Sheet`, `Toast`, `ContextMenu`, `MenuBar`, `Menu`, `MenuItem`
+- Text & Rich Content: `Text`, `RichText`, `Markdown`, `Code`, `Editor`, `Badge`, `Kbd`, `Icon`, `Link`, `Image`, `Video`, `Canvas`, `List`, `Table`, `Tree`
+- Inputs & Forms: `Button`, `Input`, `Toggle`, `Checkbox`, `Radio`, `Slider`, `Progress`, `Select`, `SelectTrigger`, `SelectContent`, `Option`, `ComboBox`, `DatePicker`, `ColorPicker`, `NumberInput`, `Stepper`, `Segmented`, `Tabs`, `Tab`, `Accordion`, `Card`, `SectionHeader`, `Avatar`, `Spinner`, `Skeleton`, `EmptyState`
+- Motion & Presence: `Animated` (spring/tween on native C++ layer, 0 JS frames during animation), `Presence`
+- Built-in Helpers: `Show`, `For`, `Router`, `Route`, `Outlet`, `ErrorBoundary`
+
+## Headless Testing (`app.test.js`)
+
+```js
+import { test, expect } from "inlay:test";
+export { render } from "./app.tsx";
+
+test("increment updates value", async t => {
+  await t.click({ id: "inc" });
+  expect((await t.find({ id: "val", text: "1" })).found).toBeTruthy();
+});
+```
+
+Run with `inlay-dev test app.test.js` (or `inlay-dev test .`).
+
+## Documentation & Deep References
+
+- [Full TSX API Reference](docs/API_REFERENCE.md)
+- [Authoritative TypeScript Declarations](src/inlay_surface.d.ts)
+- [Consumer UI Authoring Spec](docs/CONSUMER_UI_AUTHORING_SPEC.md)
+- [Quickstart & Examples](README.md)
+- [Agent Skill](skills/inlay/SKILL.md)
+- [C99 Host Embed Headers](include/inlay/inlay_c.h)

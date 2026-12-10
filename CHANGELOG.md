@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add one-line prebuilt CLI installers (`scripts/install.sh`, `scripts/install.ps1`) and cross-platform portable binary release workflow (`.github/workflows/release-binaries.yml` for Windows x64, macOS arm64, and Linux x64 with `SHA256SUMS.txt` verification and fresh-host smoke checks).
+- Add AI-agent and developer onboarding guides (`llms.txt`, `skills/inlay/SKILL.md`, `docs/API_REFERENCE.md`) synchronized with `src/inlay_surface.d.ts`.
+- Add `inlay-dev init --template palette|counter|todo|workbench` multi-template scaffolding, `inlay-dev run` command alias, and runnable `examples/counter` + `examples/todo` starter projects with headless `inlay:test` suites.
 - Add opt-in reproducible TSX/QuickJS benchmark harness (`benchmarks/inlay_bench.cpp`, `-DINLAY_BUILD_BENCHMARKS=ON`) covering resting idle, 100K/1M `InlayModel` and TSX `renderItem` virtual lists, 600-cell live dashboard (VDOM, closure Signal, and direct `.map` Signal projection), 20K-word resize, and cold-startup waterfall profiling (`--profile-startup`).
 - Optimize reactive signal & UI draw hot paths: zero-slice array batching in `publish_bindings`, stack ASCII conversion for `JS_TAG_INT` text bindings, fast `#RRGGBB`/`#RRGGBBAA` parsing, plain `<Box>` fast draw path (`try_draw_plain_box` preserving `@container` path IDs), and cold-style-gated hover/press/focus queries.
 - Eliminate eager throwaway QuickJS runtime creation in `inlay_surface_create()`, start node pools at 64 entries, and share immutable compiled QuickJS bootstrap bytecode across surfaces/cards/HMR reloads (`SharedBootstrapBc`) to cut cold surface creation and idle memory.
