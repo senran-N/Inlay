@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Add signed Ed25519 application bundles (`inlay-dev keygen`, `inlay-dev sign [--delta-from]`, `inlay-dev package --key/--app-id/--version`) backed by vendored Monocypher 4.0.3, crash-recoverable 3-slot atomic update store with monotonic high-water verification, native-floor migration, Staged→Staged unavailable-file supersession (`<inlay/inlay_updater_c.h>`), bounded host-owned loopback `/update.delta` receipt (`--update-port`), and durable private JS `localStorage` (`--app-data`) confirmed only after first rendered frame.
+
 - Add optional, default-off `Inlay::inlay_extra` host-authorized device extension (`-DINLAY_ENABLE_EXTRA=ON`, `<inlay/inlay_extra_c.h>`, `inlay:extra` ESM module) providing capability-gated share sheet (with explicit `presentation_requested`/`target_selected`/`completed` outcomes), leased photo/file picking (`releasePick`), validated deep-link/push-token handoff, local notifications, and biometric authentication without touching core `inlay` binary/memory footprint when disabled, plus opt-in stock mobile host wiring (`-DINLAY_MOBILE_EXTRA_HOST=ON` + explicit `INLAY_MOBILE_EXTRA_CAPABILITIES`).
 
 - Add surface-owned declarative routing (`<Router>`, `<Route>`, `<Outlet>`, `<Link to>`, `useRouter`, `useParams`), nested route guards with cycle protection, C99 deep-link/history APIs (`inlay_surface_set_route_callback`, `inlay_surface_push_deep_link`, `inlay_surface_replace_deep_link`, `inlay_surface_move_history`), transactional HMR history preservation, focus restoration, native `NavigationStack` transitions, and Web hash-history synchronization.

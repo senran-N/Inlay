@@ -1,4 +1,5 @@
 #include <inlay/inlay_c.h>
+#include <inlay/inlay_updater_c.h>
 #include <string.h>
 static bool decorate(InlayInlineKind kind,EtchStr text,EtchStr url,EtchTextSpan* span,void* user) {
  bool* called=(bool*)user;
@@ -72,6 +73,20 @@ int main(void) {
   (void)inlay_portal_android_backend();
   (void)inlay_portal_native_backend();
   if (inlay_surface_load_bundle(NULL,NULL,0u) || inlay_surface_load_bundle_file(NULL,NULL)) return 1;
+  {
+   InlayUpdateTrust trust={0};
+   InlayVerifiedBundle verified={0};
+   InlayUpdateOpenStatus open_status=INLAY_UPDATE_OPEN_READY;
+   trust.struct_size=(uint32_t)sizeof(InlayUpdateTrust);
+   trust.application_id=ETCH_STR_LIT("c99.app");
+   if(inlay_update_verify(&trust,NULL,0u,&verified))return 1;
+   if(inlay_update_store_open_ex(NULL,&trust,NULL,0u,&open_status)!=NULL ||
+      open_status!=INLAY_UPDATE_OPEN_FAILED)return 1;
+   if(inlay_update_begin_ex(NULL,&verified)!=INLAY_UPDATE_SELECTION_FAILED)return 1;
+   if(inlay_update_stage(NULL,NULL,0u) || inlay_update_stage_delta(NULL,0u,NULL,NULL) ||
+      inlay_update_confirm(NULL))return 1;
+   inlay_update_store_close(NULL);
+  }
   inlay_surface_trim_memory(NULL,true);
   inlay_image_loader_trim_memory(NULL,0u);
   {

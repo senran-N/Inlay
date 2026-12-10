@@ -72,7 +72,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 Useful binaries built in `build/`:
-- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), mobile `.inlaybundle` packer (`bundle`), wireless mobile HMR server (`serve`), and showcase (`--demo`).
+- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), signed desktop app packager (`package`, `keygen`, `sign [--delta-from]`), mobile `.inlaybundle` packer (`bundle`), wireless mobile HMR server (`serve`), and showcase (`--demo`).
+- `inlay-release`: Authenticated desktop release runner supporting crash-recoverable 3-slot updates (`--update-store`, `--stage-update`, `--update-port`) and durable private JS `localStorage` (`--app-data`).
 - `cromma_workbench_demo`: Integrated C++ workbench combining streaming docs, math, diagrams, terminal, shader surface, and portal.
 - `inlay_document`: Standalone headless Markdown, TeX math, and Mermaid renderer.
 
@@ -113,4 +114,4 @@ target_link_libraries(my_app PRIVATE Inlay::inlay)
 
 ## License
 
-Inlay is released under the [MIT License](LICENSE). Bundled dependencies (`md4c`, `quickjs-ng`) and attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Inlay is released under the [MIT License](LICENSE). Bundled dependencies (`md4c`, `quickjs-ng`, `monocypher`) and attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

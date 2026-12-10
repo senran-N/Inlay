@@ -3993,7 +3993,9 @@ void print_usage() noexcept {
         "  inlay-dev [dir-or-entry.tsx] [options]   Launch live native HMR desktop host\n"
         "  inlay-dev init [dir] [--force]           Scaffold a typed multi-file TSX project\n"
         "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
-        "  inlay-dev package <dir> --target windows|macos|linux --out <dist>\n"
+        "  inlay-dev package <dir> --target windows|macos|linux --out <dist> [--key <private-key>] [--app-id <id>] [--version <n>]\n"
+        "  inlay-dev keygen <new-private-key-file>\n"
+        "  inlay-dev sign <bundle> --key <private-key> --app-id <id> --version <number> --out <output> [--delta-from <signed-base>]\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
         "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
@@ -4043,6 +4045,7 @@ const char* normalize_renderer_arg(const char* name) noexcept {
 
 int cmd_test(int argc, char** argv) noexcept;
 int cmd_package(int argc, char** argv) noexcept;
+int cmd_signed_bundle(int argc, char** argv) noexcept;
 
 bool dev_write_release_bundle(const char* entry, const char* output, const char* permissions) noexcept {
     return write_bundle(entry, output, true, permissions);
@@ -4099,6 +4102,8 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[1], "test") == 0) return cmd_test(argc, argv);
         if (std::strcmp(argv[1], "package") == 0) return cmd_package(argc, argv);
+        if (std::strcmp(argv[1], "keygen") == 0 || std::strcmp(argv[1], "sign") == 0)
+            return cmd_signed_bundle(argc, argv);
         if (std::strcmp(argv[1], "bundle") == 0) return cmd_mobile_bundle(argc, argv, false);
         if (std::strcmp(argv[1], "serve") == 0) return cmd_mobile_bundle(argc, argv, true);
         if (std::strcmp(argv[1], "init") == 0) {

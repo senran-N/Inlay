@@ -1,4 +1,7 @@
+#include "inlay_release_services.h"
 #include <inlay/inlay_c.h>
+#include <inlay/inlay_updater_c.h>
+#include "../src/inlay_bundle_format.h"
 #if defined(INLAY_ENABLE_NET)
 #include <inlay/inlay_net_c.h>
 #endif
@@ -9,6 +12,84 @@
 #include <cstring>
 
 namespace {
+// The packager provisions this field in the staged native executable before
+// platform code signing. Volatile reads observe that installed identity.
+constinit const volatile inlay_bundle::ReleaseIdentity release_identity{"InlayReleaseTrust1", {}, {}, 0, {}};
+
+void* read_release_file(const char* path, size_t* count) {
+    *count = 0;
+    SDL_IOStream* file = SDL_IOFromFile(path, "rb");
+    if (!file) return nullptr;
+    const Sint64 n = SDL_GetIOSize(file);
+    constexpr auto limit = inlay_bundle::max_bundle_bytes + inlay_bundle::signature_trailer_bytes;
+    void* data = n > 0 && n <= Sint64(limit) ? SDL_malloc(size_t(n)) : nullptr;
+    bool ok = data && SDL_ReadIO(file, data, size_t(n)) == size_t(n);
+    ok = SDL_CloseIO(file) && ok;
+    if (!ok) { SDL_free(data); return nullptr; }
+    *count = size_t(n);
+    return data;
+}
+
+bool load_authenticated_release(InlaySurface* surface, const char* path, const char* directory,
+                                const char* candidate, uint16_t port, const char* data_dir,
+                                release_services::AppState& storage, InlayUpdateStore** store) {
+    constexpr char marker[sizeof release_identity.marker] = "InlayReleaseTrust1";
+    for (size_t i = 0; i < sizeof marker; ++i) {
+        if (release_identity.marker[i] != marker[i])
+            return SDL_SetError("Invalid release host signing identity at tag byte %u", unsigned(i));
+    }
+    if (!release_identity.id_size || release_identity.id_size > inlay_bundle::max_name_bytes)
+        return SDL_SetError("Release host has no signing identity");
+    char id[inlay_bundle::max_name_bytes];
+    InlayUpdateTrust trust = {};
+    trust.struct_size = sizeof(trust);
+    for (size_t i = 0; i < sizeof trust.public_key; ++i) trust.public_key[i] = release_identity.public_key[i];
+    for (unsigned i = 0; i < 8; ++i) trust.minimum_version |= uint64_t(release_identity.version_le[i]) << (8u * i);
+    for (size_t i = 0; i < release_identity.id_size; ++i) id[i] = release_identity.application_id[i];
+    trust.application_id = {id, release_identity.id_size, false};
+    if (data_dir) {
+        if (!storage.open(data_dir, trust))
+            return SDL_SetError("Cannot open private application state");
+        inlay_surface_set_storage_hooks_ex(surface, storage.get, storage.set, storage.remove, storage.keys,
+                                           &storage);
+    }
+    size_t n = 0;
+    void* factory = nullptr;
+    InlayVerifiedBundle value{};
+    bool ok = false;
+    if (directory) {
+        InlayUpdateOpenStatus status{};
+        *store = inlay_update_store_open_ex(directory, &trust, nullptr, 0, &status);
+        if (status == INLAY_UPDATE_OPEN_NEED_FACTORY) {
+            factory = read_release_file(path, &n);
+            if (!factory) return SDL_SetError("Cannot read installed factory bundle");
+            *store = inlay_update_store_open(directory, &trust, factory, n);
+            SDL_free(factory); factory = nullptr;
+        }
+        if (*store && candidate) {
+            size_t length = 0;
+            void* bytes = read_release_file(candidate, &length);
+            if (!bytes || !inlay_update_stage(*store, bytes, length))
+                std::fputs("Local update not accepted; keeping previously trusted release.\n", stderr);
+            SDL_free(bytes);
+        }
+        if (*store && port && !release_services::receive(*store, port))
+            std::fputs("Loopback update unavailable or not accepted; keeping trusted release.\n", stderr);
+        const auto selection = *store ? inlay_update_begin_ex(*store, &value) : INLAY_UPDATE_SELECTION_FAILED;
+        if (selection == INLAY_UPDATE_SELECTION_DEFERRED)
+            std::fputs("Update temporarily unavailable; running confirmed release and retrying on next launch.\n", stderr);
+        if (selection == INLAY_UPDATE_SELECTION_REJECTED)
+            std::fputs("Staged update rejected; restored confirmed release.\n", stderr);
+        ok = selection != INLAY_UPDATE_SELECTION_FAILED;
+    } else {
+        factory = read_release_file(path, &n);
+        ok = inlay_update_verify(&trust, factory, n, &value);
+    }
+    if (ok) ok = inlay_surface_load_bundle(surface, value.payload, value.payload_size);
+    else SDL_SetError("Application signature, release identity or update state is invalid");
+    SDL_free(factory);
+    return ok;
+}
 struct Capture {
     const char* png;
     Uint64 start;
@@ -25,7 +106,21 @@ bool capture_frame(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t pitch
     return ok;
 }
 
-bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& capture) {
+bool confirm_startup(InlayUpdateStore*& store, release_services::AppState* storage) {
+    // Both acknowledgements occur only after a successfully rendered frame.
+    // A storage failure must not confirm a trial. Application data is separate:
+    // the updater never rewinds successful application-defined writes.
+    if (storage && !storage->ack())
+        return SDL_SetError("Failed to persist application state");
+    if (!store) return true;
+    const bool ok = inlay_update_confirm(store);
+    inlay_update_store_close(store);
+    store = nullptr;
+    return ok || SDL_SetError("Could not confirm rendered release");
+}
+
+bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& capture, InlayUpdateStore*& store,
+         release_services::AppState* storage) {
     auto view = inlay_surface_view_desc_default();
     view.id = etch_id("app");
     view.width_px = 0;
@@ -46,6 +141,8 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
         pixels.user_data = &capture;
         pixels.clear_color = theme.bg_canvas;
         if (!etch_render_headless_pixels(ctx, &pixels) || inlay_surface_stats(surface).has_error) return false;
+        if (!confirm_startup(store, storage))
+            return false;
         EtchFrameTraceSample sample{};
         etch_trace_get_sample(ctx, 0u, &sample);
         std::printf("{\"cold_start_ms\":%.3f,\"working_set_bytes\":%llu,\"node_count\":%u,\"renderer\":\"%s\"}\n",
@@ -67,7 +164,9 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
             etch_end_window_frame(ctx);
             if (inlay_surface_stats(surface).has_error || !etch_render_window(ctx, theme.bg_canvas, window)) return false;
             if (first) {
-                SDL_ShowWindow(window);
+                if (!SDL_ShowWindow(window)) return false;
+                if (!confirm_startup(store, storage))
+                    return false;
                 etch_request_redraw(ctx);
                 first = false;
             }
@@ -88,15 +187,31 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
 
 int main(int argc, char** argv) {
     Capture capture{nullptr, SDL_GetTicksNS(), 0.0};
-    const char* driver = nullptr;
+    const char *driver = nullptr, *directory = nullptr, *candidate = nullptr, *data_dir = nullptr;
+    uint16_t port = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--headless") && i + 1 < argc) capture.png = argv[++i];
+        else if (!std::strcmp(argv[i], "--update-store") && i + 1 < argc) directory = argv[++i];
+        else if (!std::strcmp(argv[i], "--stage-update") && i + 1 < argc) candidate = argv[++i];
+        else if (!std::strcmp(argv[i], "--update-port") && i + 1 < argc && !port) {
+            port = release_services::port_number(argv[++i]);
+            if (!port)
+                return 1;
+        } else if (!std::strcmp(argv[i], "--app-data") && i + 1 < argc && !data_dir)
+            data_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) driver = argv[++i];
         else {
-            std::fprintf(stderr, "usage: %s [--headless <out.png>] [--renderer <name>]\n", argv[0]);
+            std::fprintf(stderr,
+                         "usage: %s [--headless <out.png>] [--renderer <name>] [--update-store "
+                         "<private-directory> [--stage-update <signed-bundle> | --update-port <loopback-port>]] "
+                         "[--app-data <private-directory>]\n",
+                         argv[0]);
             return 1;
         }
     }
+    if ((port && (!directory || candidate)) || (data_dir && !*data_dir))
+        return 1;
+    if (candidate && !directory) { std::fputs("--stage-update requires --update-store\n", stderr); return 1; }
     if (!inlay_select_cli_renderer(driver)) return 1;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "Cannot initialize SDL: %s\n", SDL_GetError());
@@ -130,8 +245,11 @@ int main(int argc, char** argv) {
     }
     SDL_free(permissions);
 #endif
-    const bool loaded = ready && inlay_surface_load_bundle_file(surface, bundle);
-    const bool ok = loaded && run(ctx, surface, window, capture);
+    InlayUpdateStore* store = nullptr;
+    release_services::AppState storage;
+    const bool loaded = ready && load_authenticated_release(surface, bundle, directory, candidate, port, data_dir,
+                                                            storage, &store);
+    const bool ok = loaded && run(ctx, surface, window, capture, store, data_dir ? &storage : nullptr);
     if (!ok) {
         const EtchStr detail = surface ? inlay_surface_error(surface) : EtchStr{};
         char* message = nullptr;
@@ -143,6 +261,7 @@ int main(int argc, char** argv) {
         SDL_free(message);
     }
     if (surface) inlay_surface_destroy(surface);
+    inlay_update_store_close(store);
     if (ctx) etch_destroy_context(ctx);
     SDL_DestroyWindow(window);
     SDL_free(title);

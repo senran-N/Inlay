@@ -49,14 +49,22 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     publish_dir = Path(tmp) / "dist"
     def package(status=0):
         return run("package", root, "--target", platform, "--out", publish_dir, status=status)
+    def assert_signed_matches(published_path, unsigned_path):
+        raw = published_path.read_bytes()
+        expected = unsigned_path.read_bytes()
+        assert len(raw) == len(expected) + 160, (len(raw), len(expected))
+        assert raw[:-160] == expected
+        assert raw[-160:-144] == b"INLAY-SIGNATURE1"
+
     package()
     published = publish_dir / packaged
-    # The single stock command must select exactly the same bytes as a transpiled release bundle.
-    assert published.read_bytes() == out.read_bytes()
+    # The single stock command must select exactly the same bytes as a transpiled release bundle,
+    # followed by the 160-byte Ed25519 signature trailer.
+    assert_signed_matches(published, out)
 
     # The same portable directory must carry the license texts its notices reference.
     licenses = published.parent / "licenses"
-    required = {"Inlay": ["LICENSE", "third_party/md4c/LICENSE.md", "third_party/quickjs-ng/LICENSE"],
+    required = {"Inlay": ["LICENSE", "third_party/md4c/LICENSE.md", "third_party/quickjs-ng/LICENSE", "third_party/monocypher/LICENCE.md"],
                 "Etch": ["LICENSE", "third_party/slug/NOTICE", "third_party/stb_image.h"]}
     missing = []
     for project, declared in required.items():
@@ -98,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
         assert records["art/marker.svg"][1] == (root/"art/marker.svg").read_bytes()
 
     package()
-    assert published.read_bytes() == out.read_bytes()
+    assert_signed_matches(published, out)
     # The longest legal module name can still be resolved with an inferred suffix.
     stem = "m" * 124
     write(stem + ".ts", "export const edge = 'edge';")
@@ -106,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="inlay release ") as tmp:
     run("bundle", root, "-o", out, "--transpile")
     assert stem + ".ts" in read_bundle(out)[2]
     package()
-    assert published.read_bytes() == out.read_bytes()
+    assert_signed_matches(published, out)
 
 
     def package_files():

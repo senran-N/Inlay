@@ -1,10 +1,17 @@
 #include <SDL3/SDL.h>
+#include <inlay/inlay_updater_c.h>
+#include "../src/inlay_bundle_format.h"
+#include "../third_party/monocypher/monocypher-ed25519.h"
+#include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <bcrypt.h>
+#include <sddl.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -15,6 +22,8 @@
 bool dev_write_release_bundle(const char* entry, const char* output, const char* permissions) noexcept;
 
 namespace {
+bool provision_release(const char* binary, const char* bundle, const char* app_id,
+                       uint64_t version, const char* key_file) noexcept;
 #if defined(_WIN32)
 constexpr char target[] = "windows", suffix[] = "", template_suffix[] = "", assets[] = "", launcher[] = "App.exe";
 #elif defined(__APPLE__)
@@ -176,10 +185,22 @@ bool publish(const char* out, const char* dest, const char* stage) {
 }
 
 int cmd_package(int argc, char** argv) noexcept {
+    const char* key_file = nullptr;
+    const char* identity = nullptr;
+    uint64_t release_version = 1;
     const char *entry = nullptr, *out = nullptr, *requested = target;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--target") == 0 && i + 1 < argc) requested = argv[++i];
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
+        else if (std::strcmp(argv[i], "--key") == 0 && i + 1 < argc) key_file = argv[++i];
+        else if (std::strcmp(argv[i], "--app-id") == 0 && i + 1 < argc) identity = argv[++i];
+        else if (std::strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
+            const char* text = argv[++i];
+            errno = 0;
+            if (!*text || std::strspn(text, "0123456789") != std::strlen(text)) return 2;
+            release_version = std::strtoull(text, nullptr, 10);
+            if (!release_version || errno == ERANGE) return 2;
+        }
         else if (argv[i][0] != '-' && !entry) entry = argv[i];
         else {
             std::fprintf(stderr, "inlay-dev package: unexpected argument %s\n", argv[i]);
@@ -244,10 +265,14 @@ int cmd_package(int argc, char** argv) noexcept {
              copy_template(shell, stage);
     }
     if (ok) {
+#if defined(__APPLE__) || defined(_WIN32)
         char* binary = path(stage, launcher);
-        ok = binary && regular(binary);
+#else
+        char* binary = path(stage, "usr/bin/App");
+#endif
+        ok = binary && regular(binary) && provision_release(binary, bundle, identity ? identity : app, release_version, key_file);
         SDL_free(binary);
-        if (!ok) SDL_SetError("Native release host is missing from %s", shell);
+        if (!ok) SDL_SetError("Cannot sign the staged application or provision its native release host");
     }
     constexpr char id[] = "Inlay desktop package\n";
     if (ok) ok = SDL_SaveFile(label, app, std::strlen(app)) &&
@@ -272,5 +297,220 @@ int cmd_package(int argc, char** argv) noexcept {
     }
     SDL_free(payload_dir); SDL_free(permissions); SDL_free(marker); SDL_free(label); SDL_free(bundle); SDL_free(shell);
     SDL_free(stage); SDL_free(dest); SDL_free(name);
+    return ok ? 0 : 1;
+}
+
+namespace {
+bool fresh_signing_seed(uint8_t seed[32]) noexcept {
+#ifdef _WIN32
+    return BCryptGenRandom(nullptr, seed, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    SDL_IOStream* entropy = SDL_IOFromFile("/dev/urandom", "rb");
+    if (!entropy) return false;
+    const bool ok = SDL_ReadIO(entropy, seed, 32) == 32;
+    return SDL_CloseIO(entropy) && ok;
+#endif
+}
+
+bool write_new_seed(const char* name, const uint8_t seed[32]) noexcept {
+#ifdef _WIN32
+    wchar_t* native = wide(name);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!native || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        SDL_free(native);
+        return false;
+    }
+    SECURITY_ATTRIBUTES attributes = {sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    HANDLE file = CreateFileW(native, GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LocalFree(descriptor);
+    bool ok = false;
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        ok = WriteFile(file, seed, 32, &written, nullptr) && written == 32 && FlushFileBuffers(file);
+        ok = CloseHandle(file) && ok;
+        if (!ok) DeleteFileW(native);
+    }
+    SDL_free(native);
+    return ok;
+#else
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < 32) {
+        const ssize_t n = write(fd, seed + done, 32 - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += size_t(n);
+    }
+    bool ok = done == 32 && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    if (!ok) unlink(name);
+    return ok;
+#endif
+}
+
+bool read_signing_seed(const char* name, uint8_t seed[32]) noexcept {
+    SDL_IOStream* file = SDL_IOFromFile(name, "rb");
+    if (!file) return false;
+    const bool ok = SDL_GetIOSize(file) == 32 && SDL_ReadIO(file, seed, 32) == 32;
+    return SDL_CloseIO(file) && ok;
+}
+
+bool signed_release_file(const char* input, const char* output, const char* application_id, uint64_t version,
+                         const uint8_t secret[64], const char* delta_from = nullptr,
+                         const uint8_t* public_key = nullptr) noexcept {
+    using namespace inlay_bundle;
+    SDL_IOStream* file = SDL_IOFromFile(input, "rb");
+    if (!file) return false;
+    const Sint64 length = SDL_GetIOSize(file);
+    auto* bytes = length >= Sint64(header_bytes) && length <= Sint64(max_bundle_bytes)
+        ? static_cast<uint8_t*>(SDL_malloc(size_t(length) + signature_trailer_bytes)) : nullptr;
+    bool ok = bytes && SDL_ReadIO(file, bytes, size_t(length)) == size_t(length);
+    ok = SDL_CloseIO(file) && ok;
+    if (ok) {
+        uint8_t digest[32];
+        compute_bundle_digest(bytes, size_t(length), digest);
+        ok = sha256_equal_ct(digest, bytes + digest_offset) &&
+             sign_release(bytes, size_t(length), application_id, std::strlen(application_id),
+                          version, secret, bytes + length);
+    }
+    size_t output_size = bytes ? size_t(length) + signature_trailer_bytes : 0;
+    if (ok && delta_from) {
+        InlayUpdateTrust trust{};
+        trust.struct_size = sizeof(trust);
+        std::memcpy(trust.public_key, public_key, 32);
+        trust.application_id = {application_id, uint32_t(std::strlen(application_id)), false};
+        SDL_IOStream* src = SDL_IOFromFile(delta_from, "rb");
+        const Sint64 n = src ? SDL_GetIOSize(src) : 0;
+        auto* base = n >= Sint64(header_bytes + signature_trailer_bytes) &&
+                             n <= Sint64(max_bundle_bytes + signature_trailer_bytes)
+                         ? static_cast<uint8_t*>(SDL_malloc(size_t(n)))
+                         : nullptr;
+        ok = base && SDL_ReadIO(src, base, size_t(n)) == size_t(n);
+        if (src)
+            ok = SDL_CloseIO(src) && ok;
+        InlayVerifiedBundle prior{};
+        void* wire = nullptr;
+        size_t wire_size = 0;
+        ok = ok && inlay_update_verify(&trust, base, size_t(n), &prior) && prior.version < version &&
+             make_release_delta(base, prior.payload_size, bytes, size_t(length), &wire, &wire_size);
+        SDL_free(base);
+        SDL_free(bytes);
+        bytes = static_cast<uint8_t*>(wire);
+        output_size = wire_size;
+    }
+    if (ok) {
+        // A private, exclusively created staging directory keeps concurrent sign
+        // commands from sharing temporary bytes or truncating the output file.
+        char* stage = nullptr;
+        SDL_asprintf(&stage, "%s.sign-%llu-%u", output, static_cast<unsigned long long>(SDL_GetPerformanceCounter()),
+#ifdef _WIN32
+                     unsigned(GetCurrentProcessId()));
+        wchar_t* native = stage ? wide(stage) : nullptr;
+        ok = native && CreateDirectoryW(native, nullptr);
+        SDL_free(native);
+#else
+                     unsigned(getpid()));
+        ok = stage && mkdir(stage, 0700) == 0;
+#endif
+        if (ok) {
+            char* temp = path(stage, "signed");
+            ok = temp && SDL_SaveFile(temp, bytes, output_size) && SDL_RenamePath(temp, output);
+            if (temp) SDL_RemovePath(temp);
+            SDL_free(temp);
+            SDL_RemovePath(stage);
+        }
+        SDL_free(stage);
+    }
+    SDL_free(bytes);
+    return ok;
+}
+}
+
+namespace {
+bool provision_release(const char* binary, const char* bundle, const char* app_id,
+                       uint64_t version, const char* key_file) noexcept {
+    using namespace inlay_bundle;
+    const size_t id_length = std::strlen(app_id);
+    if (!id_length || id_length > max_name_bytes) return false;
+    uint8_t seed[32] = {}, secret[64] = {};
+    ReleaseIdentity identity;
+    bool ok = key_file ? read_signing_seed(key_file, seed) : fresh_signing_seed(seed);
+    if (ok) {
+        crypto_ed25519_key_pair(secret, identity.public_key, seed);
+        ok = signed_release_file(bundle, bundle, app_id, version, secret);
+    }
+    crypto_wipe(secret, sizeof secret);
+    crypto_wipe(seed, sizeof seed);
+    if (!ok) return false;
+    std::memcpy(identity.application_id, app_id, id_length);
+    identity.id_size = static_cast<uint8_t>(id_length);
+    for (unsigned i = 0; i < 8; ++i) identity.version_le[i] = uint8_t(version >> (8u * i));
+    size_t size = 0;
+    auto* bytes = static_cast<uint8_t*>(SDL_LoadFile(binary, &size));
+    if (!bytes) return false;
+    const ReleaseIdentity blank;
+    unsigned slots = 0;
+    // Universal binaries contain one compiled identity per architecture.
+    for (size_t i = 0; i + sizeof(blank) <= size; ++i) {
+        if (bytes[i] == uint8_t(blank.marker[0]) && !std::memcmp(bytes + i, &blank, sizeof(blank))) {
+            std::memcpy(bytes + i, &identity, sizeof(identity));
+            ++slots;
+            i += sizeof(identity) - 1;
+        }
+    }
+    ok = slots && SDL_SaveFile(binary, bytes, size);
+    SDL_free(bytes);
+    return ok;
+}
+}
+
+int cmd_signed_bundle(int argc, char** argv) noexcept {
+    uint8_t seed[32] = {}, public_key[32], secret[64] = {};
+    if (std::strcmp(argv[1], "keygen") == 0) {
+        if (argc != 3) { std::fputs("usage: inlay-dev keygen <new-private-key-file>\n", stderr); return 2; }
+        const bool ok = fresh_signing_seed(seed) && write_new_seed(argv[2], seed);
+        if (ok) {
+            crypto_ed25519_key_pair(secret, public_key, seed);
+            for (uint8_t byte : public_key) std::printf("%02x", unsigned(byte));
+            std::putchar('\n');
+        } else std::fputs("Could not create a new private signing key.\n", stderr);
+        crypto_wipe(seed, sizeof seed);
+        crypto_wipe(secret, sizeof secret);
+        return ok ? 0 : 1;
+    }
+    const char* key = nullptr;
+    const char* app_id = nullptr;
+    const char *output = nullptr, *delta_from = nullptr;
+    uint64_t version = 0;
+    for (int i = 3; i + 1 < argc; i += 2) {
+        const char* arg = argv[i + 1];
+        if (std::strcmp(argv[i], "--key") == 0) key = arg;
+        else if (std::strcmp(argv[i], "--app-id") == 0) app_id = arg;
+        else if (std::strcmp(argv[i], "--out") == 0) output = arg;
+        else if (std::strcmp(argv[i], "--delta-from") == 0 && !delta_from)
+            delta_from = arg;
+        else if (std::strcmp(argv[i], "--version") == 0) {
+            if (!*arg || std::strspn(arg, "0123456789") != std::strlen(arg)) return 2;
+            errno = 0;
+            version = std::strtoull(arg, nullptr, 10);
+            if (errno == ERANGE) return 2;
+        } else return 2;
+    }
+    if (argc != (delta_from ? 13 : 11) || !key || !app_id || !output || !version) {
+        std::fputs("usage: inlay-dev sign <bundle> --key <private-key> --app-id <id> --version <number> --out "
+                   "<output> [--delta-from <signed-base>]\n",
+                   stderr);
+        return 2;
+    }
+    bool ok = read_signing_seed(key, seed);
+    if (ok) {
+        crypto_ed25519_key_pair(secret, public_key, seed);
+        ok = signed_release_file(argv[2], output, app_id, version, secret, delta_from, public_key);
+    }
+    crypto_wipe(seed, sizeof seed);
+    crypto_wipe(secret, sizeof secret);
+    if (!ok) std::fputs("Could not sign the application bundle.\n", stderr);
     return ok ? 0 : 1;
 }

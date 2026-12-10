@@ -2,6 +2,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#include <immintrin.h>
+#endif
 
 namespace inlay_bundle {
 
@@ -18,6 +21,37 @@ inline constexpr size_t digest_offset = 20u;
 inline constexpr size_t digest_bytes = 32u;
 inline constexpr size_t header_bytes = 52u;
 inline constexpr size_t record_bytes = 12u;
+
+// An authenticated release appends metadata and an Ed25519 signature to a v2
+// developer bundle. The signature covers every byte of the metadata.
+inline constexpr uint8_t signature_domain[] = {
+    'I','N','L','A','Y','-','S','I','G','N','A','T','U','R','E','1'
+};
+inline constexpr size_t signed_metadata_bytes = 96u;
+inline constexpr size_t signature_trailer_bytes = signed_metadata_bytes + 64u;
+struct ReleaseIdentity {
+    char marker[20] = "InlayReleaseTrust1";
+    uint8_t public_key[32] = {};
+    uint8_t version_le[8] = {};
+    uint8_t id_size = 0;
+    char application_id[max_name_bytes] = {};
+};
+static_assert(sizeof(ReleaseIdentity) == 188);
+bool sign_release(const uint8_t* payload, size_t size, const char* id, size_t id_bytes,
+                  uint64_t version, const uint8_t secret[64], uint8_t trailer[signature_trailer_bytes]) noexcept;
+
+// A transfer is not an executable format. It carries the ordinary signed target
+// descriptor, the identity of the confirmed base, and changed positional 4 KiB
+// blocks. The updater reconstructs AND verifies the exact ordinary release.
+inline constexpr uint8_t delta_domain[8] = {'I', 'N', 'L', 'D', 'L', 'T', 1, 0};
+inline constexpr size_t delta_block = 4096;
+inline constexpr size_t delta_prefix = sizeof(delta_domain) + 8 + digest_bytes + signature_trailer_bytes;
+inline constexpr size_t delta_max_map = (max_bundle_bytes / delta_block + 7) / 8;
+inline constexpr size_t delta_max_wire = delta_prefix + delta_max_map + max_bundle_bytes;
+// Inputs must have been authenticated by the authoring tool with the same key
+// and app identity. Writes into SDL-allocated memory; caller releases it.
+bool make_release_delta(const uint8_t* base, size_t base_size, const uint8_t* target, size_t target_size,
+                        void** wire, size_t* wire_size) noexcept;
 
 enum RecordKind : uint32_t {
     RecordModule = 0u,
@@ -36,6 +70,32 @@ struct Sha256Ctx {
 inline uint32_t sha256_rotr(uint32_t x, uint32_t n) noexcept {
     return (x >> n) | (x << (32u - n));
 }
+
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+// SHA-NI computes the same FIPS 180-4 rounds as the portable loop. Keep the
+// byte decoding, schedule, padding and digest encoding common to both paths.
+__attribute__((target("sha,ssse3,sse4.1"))) inline void sha256_x86_rounds(
+    uint32_t state[8], const uint32_t w[64], const uint32_t k[64]) noexcept {
+    __m128i low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state));
+    __m128i high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state + 4));
+    const __m128i tmp = _mm_shuffle_epi32(low, 0xb1);
+    high = _mm_shuffle_epi32(high, 0x1b);
+    low = _mm_alignr_epi8(tmp, high, 8);
+    high = _mm_blend_epi16(high, tmp, 0xf0);
+    const __m128i save_low = low, save_high = high;
+    for (unsigned i = 0; i < 64; i += 4) {
+        __m128i wk = _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)),
+                                   _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + i)));
+        high = _mm_sha256rnds2_epu32(high, low, wk);
+        wk = _mm_shuffle_epi32(wk, 0x0e);
+        low = _mm_sha256rnds2_epu32(low, high, wk);
+    }
+    low = _mm_shuffle_epi32(_mm_add_epi32(low, save_low), 0x1b);
+    high = _mm_shuffle_epi32(_mm_add_epi32(high, save_high), 0xb1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state), _mm_blend_epi16(low, high, 0xf0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), _mm_alignr_epi8(high, low, 8));
+}
+#endif
 
 inline void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcept {
     static constexpr uint32_t kRound[64] = {
@@ -60,6 +120,12 @@ inline void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcep
         const uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
         w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
     }
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+    if (__builtin_cpu_supports("sha") && __builtin_cpu_supports("ssse3") && __builtin_cpu_supports("sse4.1")) {
+        sha256_x86_rounds(state, w, kRound);
+        return;
+    }
+#endif
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
     for (uint32_t i = 0u; i < 64u; ++i) {
