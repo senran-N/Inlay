@@ -251,8 +251,8 @@ Concrete pool initial sizes, geometric growth limits, and timeout defaults live 
 ### 14.4 Opt-In Fine-Grained Signals & Leaf Patching
 - `createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, and `batchSignals` integrate with `bindText` (`<Text>`) and `bindValue` (`<Input>` / `<Slider>` / `<Progress>`) to patch native leaf text and values in place without rebuilding the JSX tree, preserving zero-JS idle frames.
 
-### 14.5 Native Silent `<Video>` & Animated GIF/WebP `<Image>`
-- `<Video src playing loop controls playbackRate currentTime onTimeUpdate onEnded />` plays project-authorized local MP4 assets through Etch's `VideoSurface` / opt-in native decoders with accessible controls (`ETCH_A11Y_SLIDER` seek range). Audio, mute, and volume are intentionally unimplemented in this silent-video slice.
+### 14.5 Native `<Video>` (Synchronized Audio Timeline) & Animated GIF/WebP `<Image>` (`src/inlay_ui_widgets_media.cpp`)
+- `<Video src playing loop muted volume controls playbackRate currentTime onTimeUpdate onEnded onError />` plays project-authorized local MP4 assets through Etch's `VideoSurface` / opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`) with accessible controls (`ETCH_A11Y_SLIDER` seek range) and synchronized native PCM audio (`etch_video_surface_audio`) applying mute, linear volume, seeking, and playback rate without JS timers; unsupported audio output surfaces an explicit error via `onError` instead of failing silently.
 - Animated GIF and WebP `<Image>` nodes schedule frames via Etch's native frame deadlines and respect reduced motion and hidden-surface suspension without starting JS timers.
 
 ### 14.6 Surface-Owned Declarative `<Router>` & Host History Integration
@@ -261,4 +261,8 @@ Concrete pool initial sizes, geometric growth limits, and timeout defaults live 
 ### 14.7 Opt-In Device Extension (`Inlay::inlay_extra` / `inlay:extra`)
 - Built only when `-DINLAY_ENABLE_EXTRA=ON` (default `OFF`, zero impact on core `inlay` binary or idle footprint). Hosts attach `inlay_extra_attach(surface, &host)` with explicit per-call `authorize` callbacks, route `inlay_surface_poll_async_action` events through `inlay_extra_handle` / `inlay_extra_drain`, and scripts import `share`, `pickPhotos`, `pickFile`, `releasePick`, `nextDeepLink`, `notify`, `pushToken`, and `authenticateBiometric` from `'inlay:extra'`.
 - Share resolves typed `{ outcome: "presentation_requested" | "target_selected" | "completed" }`; file/photo picking returns leased `{ locator, lease }` handles (`<= 16` retained picks per surface, automatically cleaned up on `releasePick` or shutdown); incoming deep-link and push-token deliveries require host `accept_incoming` validation and active waiters (never caching unsolicited events). Stock mobile wiring is separately gated by `-DINLAY_MOBILE_EXTRA_HOST=ON` and an explicit `INLAY_MOBILE_EXTRA_CAPABILITIES` allowlist.
+
+### 14.8 Signed Bundles, 3-Slot Atomic Updater & Durable App Data (`<inlay/inlay_updater_c.h>`)
+- `inlay-dev keygen`, `inlay-dev sign [--delta-from]`, and `inlay-dev package --key/--app-id/--version` sign release bundles with RFC 8032 Ed25519 via vendored Monocypher 4.0.3 (and optional bounded delta patches).
+- `<inlay/inlay_updater_c.h>` and `inlay-release` implement a crash-recoverable 3-slot update store (`--update-store`, `--stage-update`, `--update-port`) with monotonic high-water verification, native-floor migration, Staged→Staged unavailable-file supersession, first-rendered-frame launch confirmation, and durable private JS `localStorage` (`--app-data`) without adding internet transport or JS filesystem access.
 

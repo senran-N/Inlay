@@ -176,7 +176,7 @@ Run the native SDK on the target platform. For a generated Palette on Windows:
 inlay-dev package ./Palette --target windows --out ./dist
 ```
 
-Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This command uses the same release payload as `bundle --transpile` and stages a standalone runner, its libraries and notices. It never requires a second call to replace the payload. If packaging fails, the last complete managed package remains intact. This produces a portable directory, not a system installer or signed distribution.
+Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This command uses the same release payload as `bundle --transpile` and stages a standalone runner, its libraries and notices. It never requires a second call to replace the payload. If packaging fails, the last complete managed package remains intact. This produces a portable directory, not a system installer; to produce Ed25519-signed bundles and crash-recoverable 3-slot updates, generate a keypair with `inlay-dev keygen`, pass `--key`/`--app-id`/`--version` to `inlay-dev package` (or sign full/delta payloads with `inlay-dev sign [--delta-from]`), and run `inlay-release` with `--update-store` and `--app-data`.
 
 The package keeps its notice files under `licenses/Inlay` and `licenses/Etch` next to the payload. When building the tools against an installed Etch SDK, use one that exports its notice manifest. Older SDKs still support development; the package command explains the missing dependency without writing an output.
 
