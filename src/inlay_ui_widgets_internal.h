@@ -364,6 +364,9 @@ bool inlay_ui_parse_canvas_child_widget(InlaySurface* s, InlayUiKind kind, JSVal
                                         bool has_props, NodeStyle& st);
 void inlay_ui_draw_canvas_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
                                  uint32_t id, const EtchTheme& theme, bool use_layer, WidgetEvents* events);
+bool inlay_ui_parse_sortable(InlaySurface* s, InlayUiKind kind, JSValueConst props, bool has_props, NodeStyle& st);
+void inlay_ui_draw_sortable(InlaySurface* s, uint32_t index, uint32_t id,
+                            const EtchTheme& theme, bool use_layer, WidgetEvents* events);
 bool inlay_ui_parse_swipeable_widget(InlaySurface* s, JSValueConst props, bool has_props, NodeStyle& st);
 void inlay_ui_draw_swipeable_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
                                     uint32_t id, const EtchTheme& theme, bool use_layer, WidgetEvents* events);

@@ -96,6 +96,8 @@ bool is_container_kind(InlayUiKind kind) noexcept {
         case INLAY_UI_TABLE_CELL:
         case INLAY_UI_INPUT_GROUP:
         case INLAY_UI_CANVAS:
+        case INLAY_UI_SORTABLE:
+        case INLAY_UI_SORTABLE_ITEM:
         case INLAY_UI_SWIPEABLE:
         case INLAY_UI_SAFE_AREA:
         case INLAY_UI_PULL_TO_REFRESH:

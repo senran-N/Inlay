@@ -193,9 +193,9 @@ if(INLAY_ENABLE_SCRIPT)
       CONTENT "inline constexpr const char* inlay_surface_declarations[] = {R\"DTS(@_declaration_lines@)DTS\"};\n" @ONLY)
  target_include_directories(inlay PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
  target_sources(inlay PRIVATE src/inlay_dts.cpp src/inlay_sourcemap.cpp)
- target_sources(inlay PRIVATE src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_canvas.cpp)
+ target_sources(inlay PRIVATE src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_widgets_sortable.cpp src/inlay_ui_canvas.cpp)
  set_source_files_properties(
-  src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_canvas.cpp
+  src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_widgets_sortable.cpp src/inlay_ui_canvas.cpp
   PROPERTIES OBJECT_DEPENDS "${_inlay_ui_header_deps}")
  add_library(inlay_quickjs OBJECT third_party/quickjs-ng/quickjs.c third_party/quickjs-ng/libregexp.c third_party/quickjs-ng/libunicode.c third_party/quickjs-ng/dtoa.c)
  set_source_files_properties(third_party/quickjs-ng/quickjs.c PROPERTIES OBJECT_DEPENDS

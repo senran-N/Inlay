@@ -1955,6 +1955,8 @@ bool inlay_ui_is_ext_widget(InlayUiKind kind) noexcept {
         case INLAY_UI_CANVAS_CIRCLE:
         case INLAY_UI_CANVAS_TEXT:
         case INLAY_UI_CANVAS_ICON:
+        case INLAY_UI_SORTABLE:
+        case INLAY_UI_SORTABLE_ITEM:
         case INLAY_UI_SWIPEABLE:
             return true;
         default:
@@ -2035,6 +2037,8 @@ bool inlay_ui_parse_ext_widget(InlaySurface* s, JSValueConst props,
         case INLAY_UI_CANVAS_CIRCLE:
         case INLAY_UI_CANVAS_TEXT:
         case INLAY_UI_CANVAS_ICON:  return inlay_ui_parse_canvas_child_widget(s, kind, props, has_props, st);
+        case INLAY_UI_SORTABLE:
+        case INLAY_UI_SORTABLE_ITEM: return inlay_ui_parse_sortable(s, kind, props, has_props, st);
         case INLAY_UI_SWIPEABLE:    return inlay_ui_parse_swipeable_widget(s, props, has_props, st);
         default:                    return true;
     }
@@ -2143,6 +2147,11 @@ void inlay_ui_draw_ext_widget(InlaySurface* s, uint32_t index, uint32_t id, uint
         case INLAY_UI_CANVAS_CIRCLE:
         case INLAY_UI_CANVAS_TEXT:
         case INLAY_UI_CANVAS_ICON:
+            break;
+        case INLAY_UI_SORTABLE:
+        case INLAY_UI_SORTABLE_ITEM:
+            inlay_ui_stamp_drawn(s, index, id);
+            inlay_ui_draw_sortable(s, index, id, theme, use_layer, events);
             break;
         case INLAY_UI_SWIPEABLE:
             inlay_ui_stamp_drawn(s, index, id);

@@ -102,6 +102,8 @@ const char* node_tag_name(InlayUiKind kind, const NodeStyle& st) noexcept {
         case INLAY_UI_CANVAS_TEXT:     return "CanvasText";
         case INLAY_UI_CANVAS_ICON:     return "CanvasIcon";
         case INLAY_UI_SWIPEABLE:       return "Swipeable";
+        case INLAY_UI_SORTABLE:        return "Sortable";
+        case INLAY_UI_SORTABLE_ITEM:   return "SortableItem";
         case INLAY_UI_SAFE_AREA: return "SafeArea";
         case INLAY_UI_PULL_TO_REFRESH: return "PullToRefresh";
         case INLAY_UI_BOTTOM_TAB_BAR: return "BottomTabBar";
@@ -192,6 +194,8 @@ const char* node_kind_enum_name(InlayUiKind kind) noexcept {
         case INLAY_UI_CANVAS_TEXT:     return "CANVAS_TEXT";
         case INLAY_UI_CANVAS_ICON:     return "CANVAS_ICON";
         case INLAY_UI_SWIPEABLE:       return "SWIPEABLE";
+        case INLAY_UI_SORTABLE:        return "SORTABLE";
+        case INLAY_UI_SORTABLE_ITEM:   return "SORTABLE_ITEM";
         case INLAY_UI_SAFE_AREA: return "SAFE_AREA";
         case INLAY_UI_PULL_TO_REFRESH: return "PULL_TO_REFRESH";
         case INLAY_UI_BOTTOM_TAB_BAR: return "BOTTOM_TAB_BAR";

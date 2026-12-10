@@ -3835,6 +3835,7 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     inlay_ui_free_svg_icon_cache(s);
     inlay_ui_free_presence_snapshots(s);
     inlay_ui_free_widget_caches(s);
+    SDL_free(s->sort_slots); s->sort_slots = nullptr; s->sort_slot_cap = 0u; s->sort_drag = {}; s->sort_handoff = {};
     inlay_ui_destroy_rebuild_pools(s->tree);
     SDL_free(s->timers);
     s->timers = nullptr;

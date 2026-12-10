@@ -162,7 +162,7 @@ declare namespace ui {
   function span(p?:_S|SpanProps,...c:_N[]):_N;function link(p?:_S|LinkProps,...c:_N[]):_N;
   function safeArea(p?:SafeAreaProps,...c:_N[]):_N;function pullToRefresh(p?:PullToRefreshProps,...c:_N[]):_N;
   function bottomTabBar(p?:BottomTabBarProps,...c:_N[]):_N;function navigationStack(p?:NavigationStackProps,...c:_N[]):_N;
-  function canvas(p?:CanvasProps|_N,...c:_N[]):_N;function swipeable(p?:SwipeableProps|_N,...c:_N[]):_N;function selectionGroup(p?:_C|_N,...c:_N[]):_N;
+  function canvas(p?:CanvasProps|_N,...c:_N[]):_N;function swipeable(p?:SwipeableProps|_N,...c:_N[]):_N;function selectionGroup(p?:_C|_N,...c:_N[]):_N;function sortable(p?:SortableProps|_N,...c:_N[]):_N;function sortableItem(p?:SortableItemProps|_N,...c:_N[]):_N;
   function errorBoundary(p:{key?:_SN;resetKey?:unknown;render?:()=>_N;children?:_N|(()=>_N);fallback?:(err:unknown,retry:()=>void)=>_N},...c:_N[]):_N;
   function h(t:_S|((p:Record<_S,unknown>)=>_N),p?:Record<_S,unknown>|null,...c:unknown[]):_N;
   function fragment(...c:_N[]):_N[];
@@ -190,6 +190,9 @@ export interface SafeAreaProps extends CommonProps { edges?:_S;keyboard?:_B; }
 export interface PullToRefreshProps extends CommonProps { refreshing?:_B;threshold?:_N0;onRefresh?:Ev<null>; }
 export interface BottomTabBarProps extends CommonProps { value?:_SN;onChange?:Ev<_SN>; }
 export interface NavigationStackProps extends CommonProps { activeIndex?:_N0;title?:_S;showBack?:_B;actions?:InlayNode;onBack?:Ev<null>; }
+/** Controlled: apply onReorder to the model to commit. Without a handler the source is read-only. In a scrolling view, hold before dragging. Alt+arrow reorders within the focused list. */
+export interface SortableProps extends Omit<CommonProps, "axis"> { listId?:_S;group?:_S;axis?:'x'|'y'|'grid';onReorder?:Ev<{from:_N0;to:_N0;fromList:_S;toList:_S;item:_S}>; }
+export interface SortableItemProps extends CommonProps { itemId?:_S; }
 export interface SwipeableProps extends Omit<CommonProps, "axis"> { axis?:'x'|'y'|'both';threshold?:_N0;velocityThreshold?:_N0;maxLeft?:_N0;maxRight?:_N0;minX?:_N0;maxX?:_N0;minY?:_N0;maxY?:_N0;snapPoints?:_N0[];snapIndex?:_N0;snapBack?:_B;dismissOnSwipe?:_B;handoffLayout?:_B;leftBg?:_S;rightBg?:_S;leftLabel?:_S;rightLabel?:_S;leftIcon?:IconName;rightIcon?:IconName;onSwipeLeft?:Ev<_S>;onSwipeRight?:Ev<_S>;onSwipe?:Ev<_S>;onSnapChange?:Ev<_N0>;onDragEnd?:Ev<{x:_N0;y:_N0;vx:_N0;vy:_N0;snapIndex:_N0;direction?:_S}>; }
 
 declare namespace JSX {
@@ -204,7 +207,7 @@ declare namespace JSX {
     Table: TableProps; TableHeader: _C; TableRow: TableRowProps; TableCell: TableCellProps; Tree: TreeProps; TreeItem: TreeItemProps;
     Menu: MenuProps; DropdownMenu: MenuProps; MenuItem: MenuItemProps; MenuSeparator: _C; ContextMenu: MenuProps; Avatar: AvatarProps; Toast: ToastProps; Accordion: AccordionProps; Skeleton: SkeletonProps;
     SafeArea: SafeAreaProps; PullToRefresh: PullToRefreshProps; BottomTabBar: BottomTabBarProps; NavigationStack: NavigationStackProps;
-    DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; Calendar: CalendarProps; DatePicker: DatePickerProps; TimeField: TimeFieldProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;
+    DockSpace: DockSpaceProps; DockPane: DockPaneProps; Sheet: SheetProps; Swipeable: SwipeableProps; Sortable: SortableProps; SortableItem: SortableItemProps; SelectionGroup: _C; HoverCard: HoverCardProps; RadioGroup: RadioGroupProps; ToggleGroup: ToggleGroupProps; Calendar: CalendarProps; DatePicker: DatePickerProps; TimeField: TimeFieldProps; ColorPicker: ColorPickerProps; ViewZone: { zoneId?: number; children?: _N }; DiffView: DiffViewProps;
     Canvas: CanvasProps; CanvasLine: CanvasLineProps; CanvasPolyline: CanvasPolylineProps; CanvasArea: CanvasAreaProps; CanvasBezier: CanvasBezierProps;
     CanvasPath: CanvasPathProps; CanvasPolygon: CanvasPolygonProps; CanvasRing: CanvasRingProps; CanvasRect: CanvasRectProps; CanvasCircle: CanvasCircleProps; CanvasText: CanvasTextProps; CanvasIcon: CanvasIconProps;
     b: SpanProps; strong: SpanProps; i: SpanProps; em: SpanProps; u: SpanProps; s: SpanProps; del: SpanProps; code: SpanProps; span: SpanProps; a: LinkProps; kbd: KbdProps;

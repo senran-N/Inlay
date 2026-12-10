@@ -80,6 +80,8 @@
     TAG(Calendar, "calendar", CALENDAR, Plain, Factory) \
     TAG(DatePicker, "datePicker", DATE_PICKER, Plain, Factory) \
     TAG(TimeField, "timeField", TIME_FIELD, Plain, Factory) \
+    TAG(Sortable, "sortable", SORTABLE, Plain, Factory) \
+    TAG(SortableItem, "sortableItem", SORTABLE_ITEM, Plain, Factory) \
     TAG(ViewZone, "viewZone", VIEW_ZONE, Plain, Factory) \
     TAG(DiffView, "diffView", DIFF_VIEW, Plain, Factory) \
     TAG(Icon, "icon", ICON, Plain, Other) \

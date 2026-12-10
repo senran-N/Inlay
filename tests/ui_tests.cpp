@@ -535,6 +535,201 @@ bool str_eq(EtchStr s, const char *lit) {
     return s.chars && s.length == n && !std::memcmp(s.chars, lit, n);
 }
 
+bool sortable_interactions(EtchContext* ctx, const InlaySurfaceDesc& desc, const char* image_dir) {
+    InlaySurface* s = inlay_surface_create(ctx, &desc);
+    if (!s) return false;
+    bool ok = true;
+    constexpr char app[] = R"JS(
+function render(st) {
+  const lists = st.lists || [Array.from({length:50},(_,i)=>'r'+i),[],['other']];
+  const event = e => {
+    const next = lists.map(l=>l.slice());
+    const row = next[Number(e.fromList)].splice(e.from,1)[0];
+    next[Number(e.toList)].splice(e.to,0,row);
+    state.lists = next; state.last = e; state.count = (state.count || 0) + 1;
+  };
+  return <Row id="board" width={600} height={840} gap={8}>
+    {lists.map((rows,n)=><Sortable key={String(n)} id={'lane'+n} listId={String(n)}
+        group={n===2?'other':'work'} width={180} height={820} bg="#182233" onReorder={event}>
+      {rows.map(k=><SortableItem id={k} key={k} itemId={k} height={16} width={175} bg={k==='r0'?'#13bc62':'#455d78'}>
+        <Text size={10}>{k}</Text></SortableItem>)}
+    </Sortable>)}
+  </Row>;
+}
+)JS";
+    ok &= check(inlay_surface_set_script(s, {app, uint32_t(sizeof(app)-1), true}), "sortable: TSX mounts");
+    auto frame = etch_frame_desc_default(); frame.viewport_w = 600; frame.viewport_h = 840; frame.dt_seconds=1.f/60.f;
+    auto view = inlay_surface_view_desc_default(); view.id = etch_id("sortable-review"); view.width_px=600; view.height_px=840;
+    const auto step = [&](float x=-2.f,float y=-2.f,bool down=false) {
+        frame.pointer_pos = {x,y}; frame.pointer_down=down;
+        etch_begin_frame(ctx,&frame); inlay_surface_view(s,&view); etch_end_frame(ctx);
+    };
+    const auto eid = [&](const char* name) {
+        uint32_t n=0; const auto* nodes=inlay_surface_nodes(s,&n); return find_surface_eid(nodes,n,view.id,name);
+    };
+    const auto rect = [&](const char* name) {return etch_element_bounds(eid(name));};
+    const auto state_has = [&](const char* key) {
+        const auto value = inlay_surface_state_json(s); return value.chars && std::strstr(value.chars,key) != nullptr;
+    };
+    const auto image = [&](const char* name) {
+        if (image_dir) {
+            char path[1024]; std::snprintf(path,sizeof(path),"%s/%s.png",image_dir,name);
+            ok &= check(etch_render_headless_png(ctx,600,840,path,etch_color_black(255)),"sortable: capture PNG");
+        }
+    };
+    step(); step(); step();
+    const auto a=rect("r0"), b=rect("r3"), empty=rect("lane1"), reject=rect("lane2");
+    ok &= check(a.w>=170 && a.h>=15 && b.y>a.y+35 && empty.x>a.x+100,"sortable: original slots and empty lane are visible");
+    const float x=a.x+4, start=a.y+a.h*.5f, end=b.y+b.h*.85f;
+    step(x,start,false); step(x,start,true);
+    const auto js0=inlay_surface_stats(s).js_ticks;
+    double samples[60]{};
+    for (int f=0;f<60;++f) {
+        step(x,start+(end-start)*float(f+1)/60.f,true);
+        samples[f]=1000.0*etch_frame_stats(ctx).layout_ms;
+    }
+    std::qsort(samples,60,sizeof(double),[](const void* lhs,const void* rhs) {
+        const double va=*static_cast<const double*>(lhs), vb=*static_cast<const double*>(rhs);
+        return va<vb?-1:va>vb?1:0;
+    });
+    const auto drag_ticks=inlay_surface_stats(s).js_ticks-js0;
+    std::printf("SORTABLE_TRACE items=50 drag_frames=60 js_ticks=%llu layout_p95_us=%.3f\n",
+        static_cast<unsigned long long>(drag_ticks),samples[56]);
+    ok &= check(drag_ticks==0 && samples[56]<=1500.0,"sortable: 60-frame drag runs no JS and stays within layout budget");
+    const auto picked_pixel = [&]() {
+        bool green=false;
+        auto capture=etch_read_pixels_desc_default();capture.frame_width=600;capture.frame_height=840;
+        capture.x=static_cast<uint32_t>(a.x+150);capture.y=static_cast<uint32_t>(end);capture.width=capture.height=1;
+        capture.user_data=&green;
+        capture.receive=[](const uint8_t* rgba,uint32_t w,uint32_t h,uint32_t,void* data) {
+            *static_cast<bool*>(data)=w==1 && h==1 && rgba[1]>2*rgba[0] && 4*rgba[1]>5*rgba[2]; return true;
+        };
+        return etch_render_headless_pixels(ctx,&capture) && green;
+    };
+    ok &= check(picked_pixel(),"sortable: held card is painted at the pointer");
+    image("dragging");
+    step(x,end);
+    ok &= check(picked_pixel(),"sortable: release frame retains exactly the picked card at the pointer");
+    for(int i=0;i<55;i++) step();
+    ok &= check(state_has("\"count\":1") && state_has("\"from\":0") && state_has("\"to\":3") &&
+                state_has("\"item\":\"r0\""),"sortable: release after crossing three siblings sends exactly one reorder");
+    ok &= check(rect("r1").y < rect("r0").y && rect("r0").x<a.x+2,"sortable: final slot has no floating offset");
+    image("settled");
+    auto card=rect("r0"); step(card.x+4,card.y+4); step(card.x+4,card.y+4,true);
+    step(empty.x+12,empty.y+16,true);step(empty.x+12,empty.y+16);for(int i=0;i<55;i++) step();
+    ok &= check(state_has("\"count\":2") && state_has("\"toList\":\"1\"") && state_has("\"to\":0") &&
+                rect("r0").x>=empty.x-1,"sortable: cross-container drop into an empty lane");
+    card=rect("r0");step(card.x+4,card.y+4);step(card.x+4,card.y+4,true);
+    step(reject.x+10,reject.y+20,true);step(reject.x+10,reject.y+20);for(int i=0;i<40;i++) step();
+    ok &= check(state_has("\"count\":2") && std::fabs(rect("r0").x-empty.x)<2,"sortable: foreign group refused");
+    card=rect("r1"); step(card.x+4,card.y+4);step(card.x+4,card.y+4,true);
+    step(card.x+4,card.y+47,true);
+    SDL_Event key{};key.type=SDL_EVENT_KEY_DOWN;key.key.key=SDLK_ESCAPE;etch_process_event(ctx,&key);
+    step(card.x+4,card.y+47,true);step(card.x+4,card.y+47);for(int i=0;i<40;i++) step();
+    ok &= check(state_has("\"count\":2") && std::fabs(rect("r1").y-card.y)<2,"sortable: Escape restores the original slot without a callback");
+    etch_request_focus(eid("r1")); step();
+    key={};key.type=SDL_EVENT_KEY_DOWN;key.key.key=SDLK_DOWN;key.key.mod=SDL_KMOD_ALT;etch_process_event(ctx,&key);
+    frame.key_mods=ETCH_MOD_ALT;step();frame.key_mods=0;for(int i=0;i<40;i++) step();
+    ok &= check(state_has("\"count\":3") && state_has("\"item\":\"r1\"") && state_has("\"to\":1"),"sortable: Alt+Down moves focused item");
+    auto prefs=etch_system_preferences(ctx); const auto saved=prefs; prefs.reduced_motion=true;
+    etch_set_system_preferences_override(ctx,&prefs);step();step();card=rect("r1");
+    step(card.x+4,card.y+4,true);step(card.x+4,card.y+29,true);step(card.x+4,card.y+29);step();
+    ok &= check(state_has("\"count\":4") && rect("r1").y>card.y+5,"sortable: reduced-motion drop settles without a spring");
+    etch_set_system_preferences_override(ctx,&saved);
+    if (!ok) std::printf("SORTABLE_DEBUG state=%s rect=%.1f,%.1f:%.1fx%.1f dest=%.1f,%.1f\n",
+        inlay_surface_state_json(s).chars,a.x,a.y,a.w,a.h,empty.x,empty.y);
+    constexpr char grid[] = R"JS(
+function render(st) {
+ const cells=st.swapped?['b','a','c','d','e']:['a','b','c','d','e'];
+ return <Sortable axis={st.axis||'grid'} id="nav" disabled={st.block==='lane'} width={st.axis==='x'?300:112} height={200}
+     onReorder={st.mode==='readonly'?undefined:(e=>{if(st.mode!=='ignore')state.lastMove=e.from+':'+e.to;})}>
+   {cells.map(k=><SortableItem key={k} id={k} itemId={k} disabled={st.block===k} width={54} height={32} bg="#59718d"><Text>{k}</Text></SortableItem>)}
+ </Sortable>;
+}
+)JS";
+    ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{}")) &&
+                inlay_surface_set_script(s,{grid,uint32_t(sizeof(grid)-1),true}),"sortable: grid TSX mounts");
+    for(int i=0;i<4;++i) step();
+    const auto ra=rect("a"), rc=rect("c");
+    ok &= check(rc.y>ra.y+20.f,"sortable: grid wraps at the lane width");
+    etch_request_focus(eid("a")); step();
+    key={};key.type=SDL_EVENT_KEY_DOWN;key.key.key=SDLK_DOWN;key.key.mod=SDL_KMOD_ALT;etch_process_event(ctx,&key);
+    frame.key_mods=ETCH_MOD_ALT;step();frame.key_mods=0;step();
+    ok &= check(state_has("\"lastMove\":\"0:2\""),"sortable: grid Alt+Down finds the next row in the same column");
+    ok &= check(inlay_surface_set_state_json(s,ETCH_STR_LIT("{\"axis\":\"x\"}")),"sortable: horizontal lane state");
+    for(int i=0;i<5;++i) step();
+    const auto ha=rect("a"), hc=rect("c");
+    step(ha.x+4,ha.y+10); step(ha.x+4,ha.y+10,true);step(hc.x+hc.w-4,hc.y+10,true);step(hc.x+hc.w-4,hc.y+10);step();
+    ok &= check(state_has("\"lastMove\":\"0:2\""),"sortable: horizontal insertion uses card x centre");
+
+    const auto check_host_change = [&](EtchStr change, const char* label) {
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"axis\":\"x\"}")), "sortable: reset host state");
+        for (int n=0;n<4;++n) step();
+        const auto first=rect("a"), last=rect("c");
+        const float sy=first.y+10, ex=last.x+last.w-4;
+        step(first.x+4,sy); step(first.x+4,sy,true); step(ex,sy,true);
+        ok &= check(inlay_surface_set_state_json(s, change), "sortable: host edits model during capture");
+        step(ex,sy,true); step(ex,sy); step();
+        ok &= check(!state_has("\"lastMove\""),label);
+    };
+    check_host_change(ETCH_STR_LIT("{\"axis\":\"x\",\"block\":\"a\"}"),"sortable: disabling a captured card cancels the drop");
+    check_host_change(ETCH_STR_LIT("{\"axis\":\"x\",\"block\":\"lane\"}"),"sortable: disabling the source lane cancels the drop");
+    check_host_change(ETCH_STR_LIT("{\"axis\":\"x\",\"swapped\":true}"),"sortable: reordered host model invalidates the old capture");
+    const auto check_controlled = [&](EtchStr model, const char* label) {
+        ok &= check(inlay_surface_set_state_json(s, model), "sortable: set controlled model");
+        for(int n=0;n<5;++n) step();
+        const auto first=rect("a"), last=rect("c");
+        const float sy=first.y+10, ex=last.x+last.w-4;
+        step(first.x+4,sy); step(first.x+4,sy,true); step(ex,sy,true); step(ex,sy);
+        for(int n=0;n<50;++n) step();
+        const bool stayed=rect("a").x < rect("b").x;
+        ok &= check(inlay_surface_set_state_json(s, model),"sortable: explicit model rebuild");
+        for(int n=0;n<5;++n) step();
+        ok &= check(stayed && rect("a").x < rect("b").x && !state_has("\"lastMove\""),label);
+    };
+    check_controlled(ETCH_STR_LIT("{\"axis\":\"x\",\"mode\":\"readonly\"}"),"sortable: callback-free source is read-only across rebuilds");
+    check_controlled(ETCH_STR_LIT("{\"axis\":\"x\",\"mode\":\"ignore\"}"),"sortable: ignored reorder request never mutates the model");
+    constexpr char scroll_lane[] = R"JS(
+function render(st) {
+ const rows=st.rows||Array.from({length:20},(_,i)=>'c'+i);
+ return <Scroll id="scrollLane" width={360} height={250}><Col height={920} width={340}>
+  <Sortable id="cards" height={910} width={265} onReorder={e=>{
+      const next=rows.slice();next.splice(e.to,0,next.splice(e.from,1)[0]);
+      state.rows=next;state.drops=(state.drops||0)+1;}}>
+  {rows.map(k=><SortableItem key={k} id={k} itemId={k} width={255} height={45}><Text>{k}</Text></SortableItem>)}
+  </Sortable></Col></Scroll>;
+}
+)JS";
+    ok &= check(inlay_surface_set_state_json(s,ETCH_STR_LIT("{}")) &&
+                inlay_surface_set_script(s,{scroll_lane,uint32_t(sizeof(scroll_lane)-1),true}),"sortable: touch-scroll board mounts");
+    auto touch_frame=etch_frame_desc_default();
+    touch_frame.viewport_w=600;touch_frame.viewport_h=840;touch_frame.dt_seconds=1.f/60.f;
+    uint64_t ns=SDL_GetTicksNS();
+    const auto touch_step=[&]() {ns+=16666667;etch_begin_frame(ctx,&touch_frame);inlay_surface_view(s,&view);etch_end_frame(ctx);};
+    const auto finger=[&](SDL_EventType type,float px,float py) {
+        SDL_Event ev{};ev.type=type;ev.tfinger.timestamp=ns;ev.tfinger.touchID=41;ev.tfinger.fingerID=17;
+        ev.tfinger.x=px/600.f;ev.tfinger.y=py/840.f;ev.tfinger.pressure=type==SDL_EVENT_FINGER_UP?0.f:.75f;
+        etch_process_event(ctx,&ev);touch_step();
+    };
+    for(int i=0;i<5;++i) touch_step();
+    const auto start_card=rect("c4");const float px=start_card.x+40,py=start_card.y+14;
+    finger(SDL_EVENT_FINGER_DOWN,px,py);
+    for(int i=0;i<44;++i)touch_step();
+    for(int k=1;k<=18;++k)finger(SDL_EVENT_FINGER_MOTION,px,py-90.f*k/18.f);
+    finger(SDL_EVENT_FINGER_UP,px,py-90);for(int i=0;i<20;++i)touch_step();
+    ok &= check(state_has("\"drops\":1") && std::fabs(etch_scroll_offset(eid("scrollLane")).y)<1.f &&
+                rect("c4").y<start_card.y-70.f,"sortable: native long-press moves the card without scrolling");
+    finger(SDL_EVENT_FINGER_DOWN,px,py);
+    for(int k=1;k<=5;++k)finger(SDL_EVENT_FINGER_MOTION,px,py-90.f*k/5.f);
+    ok &= check(etch_scroll_offset(eid("scrollLane")).y>60.f,"sortable: fast touch swipe scrolls the ancestor");
+    finger(SDL_EVENT_FINGER_UP,px,py-90);for(int i=0;i<5;++i)touch_step();
+    ok &= check(state_has("\"drops\":1"),"sortable: scroll takeover never dispatches a reorder");
+    SDL_Event mouse{};mouse.type=SDL_EVENT_MOUSE_MOTION;mouse.motion.timestamp=ns;
+    mouse.motion.x=-2.f;mouse.motion.y=-2.f;etch_process_event(ctx,&mouse);touch_step();
+    inlay_surface_destroy(s);
+    return ok;
+}
+
 bool test_mobile_bundle(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     // 1. Verify built-in FIPS 180-4 SHA-256 against NIST test vectors ("", "abc", 56-byte message).
     bool ok = true;
@@ -11046,7 +11241,14 @@ int main(int argc, char **argv) {
         etch_destroy_context(context);
         return 1;
     }
-    bool ok = test_picker_semantics(context);
+    if (argc > 1 && !std::strcmp(argv[1], "--sortable")) {
+        const bool passed = sortable_interactions(context, functional_desc, argc > 2 ? argv[2] : nullptr);
+        inlay_surface_destroy(surface);
+        etch_destroy_context(context);
+        return passed ? 0 : 1;
+    }
+    bool ok = sortable_interactions(context, functional_desc, nullptr);
+    ok &= test_picker_semantics(context);
     ok &= reactive_controls(context, functional_desc);
     ok &= mapped_reload(context, functional_desc);
     ok &= test_mobile_bundle(context, functional_desc);

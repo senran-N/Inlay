@@ -1044,6 +1044,34 @@ struct CanvasHoverSlot {
     uint64_t last_used_frame;
 };
 
+enum class SortAxis : uint8_t { Y, X, Grid };
+struct SortableSpec {
+    TextSlice group, name, action;
+    uint32_t handler, element, node;
+    EtchRect frozen;
+    SortAxis axis;
+    bool container;
+};
+struct SortableSlot {
+    uint32_t index, local, element, first, next;
+    uint64_t drawn;
+    EtchRect frozen;
+    SortAxis axis;
+    bool present, container;
+};
+struct SortableDrag {
+    uint64_t revision, updated;
+    uint32_t item, source, target, from, to, captured, frozen_count;
+    EtchVec2 origin, visual;
+    bool armed, moving, touch_owned;
+};
+struct SortableHandoff {
+    uint64_t release_frame;
+    uint32_t item, source, target, from, to;
+    EtchRect origin, slot;
+    EtchVec2 visual, velocity;
+};
+
 struct SwipeableSpec {
     uint8_t axis; // 0=x, 1=y, 2=both
     float threshold_px;
@@ -1733,6 +1761,7 @@ struct SignalBinding {
     X(CanvasSpec,           canvas_specs,        canvas_spec_count,        canvas_spec_cap) \
     X(CanvasCmd,            canvas_cmds,         canvas_cmd_count,         canvas_cmd_cap) \
     X(EtchVec2,             canvas_points,       canvas_point_count,       canvas_point_cap) \
+    X(SortableSpec,         sortable_specs,      sortable_spec_count,      sortable_spec_cap) \
     X(SwipeableSpec,        swipeable_specs,     swipeable_spec_count,     swipeable_spec_cap)
 
 // Single-ownership per-rebuild tree & widget spec pools (atomically swapped on HMR commit).
@@ -1764,6 +1793,11 @@ struct InlaySurface {
     JSRuntime* runtime;
     JSContext* js;
     RebuildTreePools tree;
+    SortableDrag sort_drag;
+    SortableHandoff sort_handoff;
+    SortableSlot* sort_slots;
+    uint32_t sort_slot_cap;
+    bool sort_reduced_motion;
     MobileWidgetState* mobile_states;
     uint32_t mobile_state_count, mobile_state_cap;
     EtchSafeAreaInsets last_safe_area, last_keyboard_inset;
