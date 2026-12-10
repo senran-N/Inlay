@@ -47,7 +47,7 @@ add_library(Inlay::inlay ALIAS inlay)
 inlay_cpp(inlay)
 if(WIN32)
  target_sources(inlay PRIVATE src/inlay_terminal_win32.cpp)
-elseif(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+elseif(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS" OR EMSCRIPTEN)
  target_sources(inlay PRIVATE src/inlay_terminal_stub.cpp)
 else()
  target_sources(inlay PRIVATE src/inlay_terminal_posix.cpp)
@@ -217,6 +217,8 @@ if(INLAY_ENABLE_SCRIPT)
       CONTENT "inline constexpr const char* inlay_surface_declarations[] = {R\"DTS(@_declaration_lines@)DTS\"};\n" @ONLY)
  target_include_directories(inlay PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
  target_sources(inlay PRIVATE src/inlay_dts.cpp src/inlay_sourcemap.cpp)
+ set_source_files_properties(src/inlay_dts.cpp PROPERTIES OBJECT_DEPENDS
+  "${_inlay_header_deps};${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_dts.h;${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_ui_builtins.h;${CMAKE_CURRENT_BINARY_DIR}/generated/inlay_declarations.h")
  target_sources(inlay PRIVATE src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_widgets_sortable.cpp src/inlay_ui_widgets_media.cpp src/inlay_ui_canvas.cpp)
  set_source_files_properties(
   src/inlay_ui_bridge.cpp src/inlay_ui_hmr.cpp src/inlay_ui_reactive.cpp src/inlay_ui_draw.cpp src/inlay_ui_jsx.cpp src/inlay_ui_style.cpp src/inlay_ui_widgets_data.cpp src/inlay_ui_widgets_overlays.cpp src/inlay_ui_widgets_content.cpp src/inlay_ui_widgets_forms.cpp src/inlay_ui_widgets_pickers.cpp src/inlay_ui_widgets_sortable.cpp src/inlay_ui_widgets_media.cpp src/inlay_ui_canvas.cpp
@@ -532,7 +534,8 @@ endif()
   target_compile_definitions(inlay_dev PRIVATE INLAY_ENABLE_NET=1)
  endif()
  target_link_libraries(inlay_dev PRIVATE Inlay::inlay)
- set_source_files_properties(tools/inlay_dev.cpp PROPERTIES OBJECT_DEPENDS "${_inlay_header_deps}")
+ set_source_files_properties(tools/inlay_dev.cpp PROPERTIES OBJECT_DEPENDS
+  "${_inlay_header_deps};${CMAKE_CURRENT_BINARY_DIR}/generated/inlay_starter.h;${CMAKE_CURRENT_BINARY_DIR}/generated/inlay_check_program.h")
  if(INLAY_ENABLE_NET)
   set_property(SOURCE tools/inlay_dev.cpp tools/inlay_dev_test.cpp tools/inlay_release_runner.cpp APPEND PROPERTY OBJECT_DEPENDS
    "${CMAKE_CURRENT_SOURCE_DIR}/include/inlay/inlay_net_c.h")

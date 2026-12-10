@@ -276,8 +276,12 @@ type _InlayTextEncoder = TextEncoder; type _InlayTextEncoderCtor = typeof TextEn
 type _InlayTextDecoder = TextDecoder; type _InlayTextDecoderCtor = typeof TextDecoder;
 type _InlayURLSearchParams = URLSearchParams; type _InlayURLSearchParamsCtor = typeof URLSearchParams;
 type _InlayURL = URL; type _InlayURLCtor = typeof URL;
+type _InlayAbortSignal = AbortSignal;
 type _InlayAbortController = AbortController; type _InlayAbortControllerCtor = typeof AbortController;
 type _InlayHeaders = Headers; type _InlayHeadersCtor = typeof Headers;
+type _InlayResponseBodyReader = ResponseBodyReader;
+type _InlayResponse = Response;
+type _InlayRequestInit = RequestInit;
 type _InlayWebSocket = WebSocket; type _InlayWebSocketCtor = typeof WebSocket;
 
 declare global {
@@ -296,7 +300,7 @@ declare global {
   function getKeyboardInset():MobileInsets;function useKeyboardInset():MobileInsets;
   function isMobile():_B;function isTouchDensity():_B;
   function useBackHandler(h:()=>_B|void):void;
-  function Router(p:RouterProps):InlayNode;function Route(p:RouteProps):InlayNode;function Outlet():InlayNode;function Link(p:LinkProps):InlayNode;function useRouter():RouterState;function useParams():Readonly<Record<_S,_S>>;
+  function Router(p:RouterProps):InlayNode;function Route(p:RouteProps):InlayNode;function Outlet():InlayNode;function useRouter():RouterState;function useParams():Readonly<Record<_S,_S>>;
   interface SystemPreferences {darkMode:_B;reducedMotion:_B;highContrast:_B;textScale:_N0;layoutDirection:'ltr'|'rtl';locale:_S;}
   interface NumberFormatOptions {locale?:_S;style?:'decimal'|'currency'|'percent';currency?:_S;minimumFractionDigits?:_N0;maximumFractionDigits?:_N0;useGrouping?:_B;}
   interface DateFormatOptions {locale?:_S;dateStyle?:'none'|'short'|'medium'|'long';timeStyle?:'none'|'short'|'medium'|'long';utc?:_B;timeZone?:'UTC'|'GMT'|'local';}
@@ -335,8 +339,12 @@ declare global {
   type TextDecoder = _InlayTextDecoder;const TextDecoder:_InlayTextDecoderCtor;
   type URLSearchParams = _InlayURLSearchParams;const URLSearchParams:_InlayURLSearchParamsCtor;
   type URL = _InlayURL;const URL:_InlayURLCtor;
+  type AbortSignal = _InlayAbortSignal;
   type AbortController = _InlayAbortController;const AbortController:_InlayAbortControllerCtor;
   type Headers = _InlayHeaders;const Headers:_InlayHeadersCtor;
+  type ResponseBodyReader = _InlayResponseBodyReader;
+  type Response = _InlayResponse;
+  type RequestInit = _InlayRequestInit;
   type WebSocket = _InlayWebSocket;const WebSocket:_InlayWebSocketCtor;
   function fetch(url:_S|URL,init?:RequestInit):Promise<Response>;
   const crypto:{randomUUID():_S;getRandomValues<T extends ArrayBufferView>(array:T):T};const performance:{now():_N0};
