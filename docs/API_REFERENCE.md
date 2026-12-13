@@ -62,7 +62,7 @@ Common props include `id`, `key`, `cls`, `style`, `ariaLabel`, `role`, and layou
 | `<Scroll>` | Native GPU clipped scroll region with momentum & scrollbars |
 | `<Split>` | Resizable split pane |
 | `<DockSpace>` | Dockable workspace layout |
-| `<VirtualList>` | Windowed rows (`count`, `itemHeight`, `renderItem`, `overscan`). For uneven JSX rows set `variableHeight` and `estimatedItemHeight`; Etch measures each row root and uses measured offsets for scroll-to-row. |
+| `<VirtualList>` | Windowed rows (`count`, `itemHeight`, `renderItem`, `overscan`). Scrolling within the prefetched window is native. Crossing it runs `renderItem` for new rows. For uneven JSX rows set `variableHeight` and `estimatedItemHeight`; Etch measures each row root and uses measured offsets for scroll-to-row. |
 | `<Spacer>` / `<Divider>` | Flexible space / hairline separator |
 
 ### Semantic `cls` Utility Tokens

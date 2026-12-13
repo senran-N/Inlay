@@ -27,7 +27,7 @@ the [workbench example](examples/workbench/README.md).
 
 ## Architecture Overview
 
-Inlay compiles TSX/JSX into flat native POD trees once on state change, then hands every idle, hover, scroll, and animation frame directly to Etch in C++ at **zero QuickJS execution**:
+Inlay turns TSX/JSX into native trees. Etch handles idle frames, hover effects, scrolling and animations in C++ with **zero idle QuickJS ticks**. A `<VirtualList>` calls `renderItem` when scrolling exposes rows outside the prefetched window.
 
 ```mermaid
 flowchart TB
@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph InlayCore["Inlay Native Core (Orthodox C++20 / C99 ABI)"]
-        VM["Sandboxed QuickJS-NG<br/>(Runs Only on Events & Staged HMR)"]
+        VM["Sandboxed QuickJS-NG<br/>(Events, Row Creation & Staged HMR)"]
         Pools["Cached Native POD Tree<br/>(NodeStyle + CanvasCmd + Cascades)"]
         Rich["Rich Content Engines<br/>(Markdown / TeX Math / Mermaid / Portal)"]
     end
@@ -56,7 +56,7 @@ flowchart TB
    - Typed C/C++ interop via synchronous `action(name, payload)`, cancellable async `request(name, payload)`, million-row `InlayModel` bindings, `EtchTextBuffer` `<CodeEditor>`, zero-copy `<Terminal>` backed by the built-in VT100/xterm + native ConPTY/POSIX PTY engine (`<inlay/inlay_terminal_c.h>`), and custom native `<Slot>` views.
 2. **Zero-Browser Rich Content (`inlay_doc`, `inlay_math`, `inlay_diagram`, `inlay_portal`)**:
    - **Streaming Markdown & GFM (`InlayDoc`)**: Incremental CommonMark/GFM parser (`md4c`) with UTF-8 boundary carry, prefix freezing, sticky-bottom LLM streaming, virtualized long documents, cross-block selection, and HTML5 clipboard/export.
-   - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline).
+   - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline). Gantt schedules support `YYYY-MM-DD`, `after` references to earlier tasks, and `excludes` for weekends, weekdays or specific dates. Exclusions extend durations, but explicit end dates stay fixed.
    - **Windowless Portals (`InlayPortal`)**: C99 backend vtable with native underlay support on Windows (WebView2), macOS (`WKWebView`), iOS/iPadOS (`WKWebView`), Android (`android.webkit.WebView`), and Linux (`WebKitGTK`).
 
 ---
