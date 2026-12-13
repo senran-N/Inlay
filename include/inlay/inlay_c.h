@@ -869,6 +869,8 @@ INLAY_API bool inlay_i18n_set_locale(InlayI18n* i18n, EtchStr locale);
 INLAY_API EtchStr inlay_i18n_locale(const InlayI18n* i18n);
 INLAY_API bool inlay_i18n_set_fallback_locale(InlayI18n* i18n, EtchStr locale);
 INLAY_API EtchStr inlay_i18n_fallback_locale(const InlayI18n* i18n);
+/* Cardinal category for the absolute count. Doubles do not preserve trailing zeros.
+   Unknown languages use one for 1 and other otherwise. */
 INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double count);
 /* Translates key with optional pluralization and {var} interpolation.
    Writes NUL-terminated UTF-8 when cap > 0 and returns required length excluding NUL. */

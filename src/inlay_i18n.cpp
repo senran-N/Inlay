@@ -52,16 +52,29 @@ inline bool ascii_eq_lit(const char* s, uint32_t len, const char* lit) noexcept 
 }
 
 enum class PluralRuleKind : uint8_t {
-    None = 0,
+    None,
     OneI1,
     One01,
-    RomanceOneI1,
+    OneWhole01,
+    ZeroOrOne,
     RomanceOne01,
+    RomanceOneI1,
+    Danish,
+    Hebrew,
+    Filipino,
     EastSlavic,
     SouthSlavic,
     Polish,
     WestSlavic,
-    Arabic
+    Arabic,
+    Welsh,
+    Irish,
+    LastOne,
+    Slovenian,
+    Romanian,
+    Latvian,
+    Lithuanian,
+    Maltese
 };
 
 struct PluralLangRule {
@@ -74,28 +87,64 @@ inline constexpr PluralLangRule kPluralRules[] = {
     {"vi", PluralRuleKind::None}, {"th", PluralRuleKind::None}, {"id", PluralRuleKind::None},
     {"ms", PluralRuleKind::None}, {"my", PluralRuleKind::None}, {"lo", PluralRuleKind::None},
     {"km", PluralRuleKind::None}, {"bo", PluralRuleKind::None}, {"dz", PluralRuleKind::None},
-    {"ka", PluralRuleKind::None}, {"yo", PluralRuleKind::None}, {"ig", PluralRuleKind::None},
-    {"fr", PluralRuleKind::RomanceOne01}, {"pt", PluralRuleKind::RomanceOne01}, {"hi", PluralRuleKind::One01},
-    {"bn", PluralRuleKind::One01}, {"fa", PluralRuleKind::One01}, {"gu", PluralRuleKind::One01},
-    {"pa", PluralRuleKind::One01}, {"am", PluralRuleKind::One01}, {"zu", PluralRuleKind::One01},
-    {"hy", PluralRuleKind::One01}, {"fil", PluralRuleKind::One01}, {"tl", PluralRuleKind::One01},
+    {"yo", PluralRuleKind::None}, {"ig", PluralRuleKind::None},
+    {"ka", PluralRuleKind::OneI1}, {"nb", PluralRuleKind::OneI1}, {"nn", PluralRuleKind::OneI1},
+    {"no", PluralRuleKind::OneI1}, {"el", PluralRuleKind::OneI1}, {"hu", PluralRuleKind::OneI1},
+    {"tr", PluralRuleKind::OneI1}, {"bg", PluralRuleKind::OneI1}, {"eu", PluralRuleKind::OneI1},
+    {"af", PluralRuleKind::OneI1}, {"ta", PluralRuleKind::OneI1}, {"te", PluralRuleKind::OneI1},
+    {"ml", PluralRuleKind::OneI1}, {"mr", PluralRuleKind::OneI1}, {"en", PluralRuleKind::OneI1},
+    {"de", PluralRuleKind::OneI1}, {"nl", PluralRuleKind::OneI1}, {"sv", PluralRuleKind::OneI1},
+    {"fi", PluralRuleKind::OneI1}, {"et", PluralRuleKind::OneI1}, {"gl", PluralRuleKind::OneI1},
+    {"sw", PluralRuleKind::OneI1}, {"ur", PluralRuleKind::OneI1},
+    {"hi", PluralRuleKind::One01}, {"bn", PluralRuleKind::One01}, {"fa", PluralRuleKind::One01},
+    {"gu", PluralRuleKind::One01}, {"am", PluralRuleKind::One01}, {"zu", PluralRuleKind::One01},
+    {"kn", PluralRuleKind::One01},
+    {"hy", PluralRuleKind::OneWhole01},
+    {"pa", PluralRuleKind::ZeroOrOne},
+    {"fr", PluralRuleKind::RomanceOne01},
+    {"it", PluralRuleKind::RomanceOneI1}, {"es", PluralRuleKind::RomanceOneI1}, {"ca", PluralRuleKind::RomanceOneI1},
+    {"da", PluralRuleKind::Danish},
+    {"he", PluralRuleKind::Hebrew},
+    {"fil", PluralRuleKind::Filipino}, {"tl", PluralRuleKind::Filipino},
     {"ru", PluralRuleKind::EastSlavic}, {"uk", PluralRuleKind::EastSlavic}, {"be", PluralRuleKind::EastSlavic},
     {"sr", PluralRuleKind::SouthSlavic}, {"hr", PluralRuleKind::SouthSlavic}, {"bs", PluralRuleKind::SouthSlavic},
     {"pl", PluralRuleKind::Polish},
     {"cs", PluralRuleKind::WestSlavic}, {"sk", PluralRuleKind::WestSlavic},
     {"ar", PluralRuleKind::Arabic},
-    {"it", PluralRuleKind::RomanceOneI1}, {"es", PluralRuleKind::RomanceOneI1}, {"ca", PluralRuleKind::RomanceOneI1},
-    {"en", PluralRuleKind::OneI1}, {"de", PluralRuleKind::OneI1}, {"nl", PluralRuleKind::OneI1},
-    {"sv", PluralRuleKind::OneI1}, {"da", PluralRuleKind::OneI1}, {"nb", PluralRuleKind::OneI1},
-    {"nn", PluralRuleKind::OneI1}, {"no", PluralRuleKind::OneI1},
-    {"fi", PluralRuleKind::OneI1}, {"et", PluralRuleKind::OneI1},
-    {"el", PluralRuleKind::OneI1}, {"he", PluralRuleKind::OneI1}, {"hu", PluralRuleKind::OneI1},
-    {"tr", PluralRuleKind::OneI1}, {"bg", PluralRuleKind::OneI1}, {"eu", PluralRuleKind::OneI1},
-    {"gl", PluralRuleKind::OneI1}, {"af", PluralRuleKind::OneI1},
-    {"sw", PluralRuleKind::OneI1}, {"ta", PluralRuleKind::OneI1}, {"te", PluralRuleKind::OneI1},
-    {"ur", PluralRuleKind::OneI1}, {"kn", PluralRuleKind::OneI1}, {"ml", PluralRuleKind::OneI1},
-    {"mr", PluralRuleKind::OneI1}
+    {"cy", PluralRuleKind::Welsh},
+    {"ga", PluralRuleKind::Irish},
+    {"is", PluralRuleKind::LastOne}, {"mk", PluralRuleKind::LastOne},
+    {"sl", PluralRuleKind::Slovenian},
+    {"ro", PluralRuleKind::Romanian},
+    {"lv", PluralRuleKind::Latvian},
+    {"lt", PluralRuleKind::Lithuanian},
+    {"mt", PluralRuleKind::Maltese},
 };
+
+// CLDR uses the fractional digits, not the last digits of the integer part.
+struct FractionSuffix {
+    uint32_t last_two;
+    bool two_places;
+};
+
+FractionSuffix fraction_suffix(double n) noexcept {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.15g", n);
+    const char* end = std::strchr(text, 'e');
+    const bool scientific = end != nullptr;
+    if (!end) end = text + std::strlen(text);
+    const char* digits = text;
+    if (!scientific) {
+        while (digits < end && is_ascii_digit(*digits)) ++digits;
+        if (digits == end) return {};
+        ++digits;
+    }
+    uint32_t suffix = 0;
+    for (const char* p = digits; p < end; ++p) {
+        if (is_ascii_digit(*p)) suffix = (suffix * 10u + uint32_t(*p - '0')) % 100u;
+    }
+    return {suffix, !scientific && end - digits == 2};
+}
 
 PluralRuleKind find_plural_rule(EtchStr locale) noexcept {
     if (!locale.chars || locale.length == 0u) return PluralRuleKind::OneI1;
@@ -1489,47 +1538,75 @@ INLAY_API InlayPluralCategory inlay_i18n_plural_category(EtchStr locale, double 
             if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
             return INLAY_PLURAL_MANY;
 
-        case PluralRuleKind::SouthSlavic: {
+        case PluralRuleKind::OneWhole01:
+            return fl <= 1 ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::ZeroOrOne:
+            return is_int && n <= 1 ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Danish:
+            return n == 1 || (!is_int && fl <= 1) ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Hebrew:
+            if (n == 1 || (!is_int && fl == 0)) return INLAY_PLURAL_ONE;
+            return n == 2 ? INLAY_PLURAL_TWO : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Filipino: {
+            const auto last = is_int ? mod10 : fraction_suffix(n).last_two % 10u;
+            return last == 4 || last == 6 || last == 9 ? INLAY_PLURAL_OTHER : INLAY_PLURAL_ONE;
+        }
+
+        case PluralRuleKind::Welsh:
+            if (n == 0) return INLAY_PLURAL_ZERO;
+            if (n == 1) return INLAY_PLURAL_ONE;
+            if (n == 2) return INLAY_PLURAL_TWO;
+            if (n == 3) return INLAY_PLURAL_FEW;
+            return n == 6 ? INLAY_PLURAL_MANY : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Irish:
+            if (!is_int || n == 0 || n > 10) return INLAY_PLURAL_OTHER;
+            if (n == 1) return INLAY_PLURAL_ONE;
+            if (n == 2) return INLAY_PLURAL_TWO;
+            return n <= 6 ? INLAY_PLURAL_FEW : INLAY_PLURAL_MANY;
+
+        case PluralRuleKind::Slovenian:
+            if (!is_int || mod100 == 3 || mod100 == 4) return INLAY_PLURAL_FEW;
+            if (mod100 == 1) return INLAY_PLURAL_ONE;
+            return mod100 == 2 ? INLAY_PLURAL_TWO : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Romanian:
+            if (n == 1) return INLAY_PLURAL_ONE;
+            return !is_int || n == 0 || (mod100 >= 1 && mod100 <= 19) ? INLAY_PLURAL_FEW : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::Latvian: {
             if (is_int) {
-                if (mod10 == 1ull && mod100 != 11ull) return INLAY_PLURAL_ONE;
-                if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
-                return INLAY_PLURAL_OTHER;
+                if (mod10 == 0 || (mod100 >= 11 && mod100 <= 19)) return INLAY_PLURAL_ZERO;
+                return mod10 == 1 ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
             }
-            char fbuf[64] = {};
-            const int fn = std::snprintf(fbuf, sizeof(fbuf), "%.15g", n);
-            if (fn <= 0) return INLAY_PLURAL_OTHER;
-            const uint32_t flen = static_cast<uint32_t>(fn < 63 ? fn : 63);
-            uint32_t exp_pos = flen;
-            for (uint32_t k = 0u; k < flen; ++k) {
-                if (fbuf[k] == 'e' || fbuf[k] == 'E') { exp_pos = k; break; }
-            }
-            uint32_t start = 0u;
-            if (exp_pos == flen) {
-                uint32_t dot = flen;
-                for (uint32_t k = 0u; k < flen; ++k) {
-                    if (fbuf[k] == '.' || fbuf[k] == ',') { dot = k; break; }
-                }
-                if (dot >= flen) {
-                    if (mod10 == 1ull && mod100 != 11ull) return INLAY_PLURAL_ONE;
-                    if (mod10 >= 2ull && mod10 <= 4ull && (mod100 < 12ull || mod100 > 14ull)) return INLAY_PLURAL_FEW;
-                    return INLAY_PLURAL_OTHER;
-                }
-                start = dot + 1u;
-            }
-            uint32_t end = exp_pos;
-            while (end > start && fbuf[end - 1u] == '0') --end;
-            uint32_t d1 = 0u, d2 = 0u, digits = 0u;
-            for (uint32_t k = start; k < end; ++k) {
-                if (fbuf[k] >= '0' && fbuf[k] <= '9') {
-                    d2 = d1;
-                    d1 = static_cast<uint32_t>(fbuf[k] - '0');
-                    ++digits;
-                }
-            }
-            if (digits == 0u) return INLAY_PLURAL_OTHER;
-            const uint32_t f_mod100 = (digits >= 2u ? d2 * 10u : 0u) + d1;
-            if (d1 == 1u && f_mod100 != 11u) return INLAY_PLURAL_ONE;
-            if (d1 >= 2u && d1 <= 4u && (f_mod100 < 12u || f_mod100 > 14u)) return INLAY_PLURAL_FEW;
+            const auto f = fraction_suffix(n);
+            if (f.two_places && f.last_two >= 11 && f.last_two <= 19) return INLAY_PLURAL_ZERO;
+            return f.last_two % 10 == 1 ? INLAY_PLURAL_ONE : INLAY_PLURAL_OTHER;
+        }
+
+        case PluralRuleKind::Lithuanian:
+            if (!is_int) return INLAY_PLURAL_MANY;
+            if (mod10 == 0 || (mod100 >= 11 && mod100 <= 19)) return INLAY_PLURAL_OTHER;
+            return mod10 == 1 ? INLAY_PLURAL_ONE : INLAY_PLURAL_FEW;
+
+        case PluralRuleKind::Maltese:
+            if (!is_int) return INLAY_PLURAL_OTHER;
+            if (n == 1) return INLAY_PLURAL_ONE;
+            if (n == 2) return INLAY_PLURAL_TWO;
+            if (n == 0 || (mod100 >= 3 && mod100 <= 10)) return INLAY_PLURAL_FEW;
+            return mod100 >= 11 && mod100 <= 19 ? INLAY_PLURAL_MANY : INLAY_PLURAL_OTHER;
+
+        case PluralRuleKind::LastOne:
+        case PluralRuleKind::SouthSlavic: {
+            const auto suffix = is_int ? mod100 : fraction_suffix(n).last_two;
+            const auto last = suffix % 10;
+            if (last == 1 && suffix != 11) return INLAY_PLURAL_ONE;
+            if (rule == PluralRuleKind::SouthSlavic && last >= 2 && last <= 4 && (suffix < 12 || suffix > 14))
+                return INLAY_PLURAL_FEW;
             return INLAY_PLURAL_OTHER;
         }
 
