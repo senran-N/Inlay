@@ -80,6 +80,7 @@ jobs:
             -DINLAY_BUILD_EXAMPLES=ON `
             -DINLAY_BUILD_TOOLS=ON `
             -DINLAY_INSTALL=ON `
+            -DETCH_ENABLE_NATIVE_VIDEO=ON `
             -DETCH_COMPILE_SHADERS=OFF
 
       - name: Build
@@ -92,6 +93,14 @@ jobs:
           PATH: C:\vcpkg_installed\x64-windows\bin;${{ env.PATH }}
           SDL_GPU_DRIVER: direct3d12
         run: ctest --test-dir build-inlay --output-on-failure
+
+      - name: Exercise native video controls and animated images
+        shell: pwsh
+        env:
+          SDL_GPU_DRIVER: direct3d12
+        run: |
+          $env:PATH = "C:\vcpkg_installed\x64-windows\bin;$env:PATH"
+          ./build-inlay/inlay_ui_tests.exe --native-media Etch/tests/fixtures/media-colors.mp4 Inlay/tests/fixtures/motion.gif build-inlay
 
   linux:
     name: Linux (Ubuntu 24.04 + WebKitGTK Portal + Lavapipe Vulkan)
@@ -158,8 +167,12 @@ jobs:
       - name: Build
         run: cmake --build build-inlay --parallel
 
+      - name: Install TypeScript for inlay-dev check
+        run: npm install --prefix "$RUNNER_TEMP/check" --no-audit --no-fund --ignore-scripts typescript@5.9.3
+
       - name: Run CTest (Lavapipe Vulkan)
         env:
+          INLAY_TYPESCRIPT: ${{ runner.temp }}/check/node_modules/typescript
           LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
           SDL_VIDEO_DRIVER: x11
           SDL_GPU_DRIVER: vulkan
