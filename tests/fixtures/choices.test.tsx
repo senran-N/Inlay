@@ -10,8 +10,8 @@ export function render() {
   const [mode, setMode] = useState("List");
   return (
     <Col cls="w-full h-full p-5 gap-3 bg-surface">
-      <Text cls="type-heading text-fg">偏好设置</Text>
-      <Select id="language" ariaLabel="显示语言" size="sm" cls="w-full" defaultValue="system">
+      <Text id="section" cls="type-heading text-fg">偏好设置</Text>
+      <Select id="language" ariaLabel="显示语言" aria-describedby="section" size="sm" cls="w-full" defaultValue="system">
         <Option id="system" value="system" label={longName} />
         <Option id="locked" value="locked" label="暂不可用" disabled />
         <Option id="english" value="en" label="English" />
@@ -36,7 +36,7 @@ test("keyboard, pointer and accessibility agree on the current choice", async t 
   const small = await t.expectInViewport({ id: "language", role: "ComboBox" });
   const large = await t.expectInViewport({ id: "city" });
   expect((await t.get({ id: "language" })).value).toBe(longName);
-  expect((await t.get({ id: "language" })).label).toBe("显示语言");
+  expect((await t.get({ id: "language" })).label).toBe("显示语言 - 偏好设置");
   expect((await t.expectInViewport({ id: "check" })).h).toBe(small.h);
   expect((await t.expectInViewport({ id: "apply" })).h).toBe(small.h);
   expect((await t.expectInViewport({ id: "sync" })).h).toBe(large.h);

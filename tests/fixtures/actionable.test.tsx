@@ -2,6 +2,8 @@ import { test, expect } from 'inlay:test';
 export function render() {
   const [open, setOpen] = useState(false);
   return <Col cls="w-full h-full items-center justify-center">
+    <Box focusable={false} onClick={() => setOpen(true)}><Text>Preview</Text></Box>
+    <Row id="summary" role="group" ariaLabel="Summary" focusable><Text>Review changes</Text></Row>
     <Button id="open" onClick={() => setOpen(true)}>Continue</Button>
     <Modal headless open={open} onClose={() => setOpen(false)} cls="flex-col p-4 gap-3">
       <Text cls="type-heading">Confirm</Text>
@@ -10,6 +12,8 @@ export function render() {
   </Col>;
 }
 test('a dialog obscures a still-in-viewport action', async t => {
+  await t.key('Tab');
+  expect((await t.get({id: 'summary'})).focused).toBeTruthy();
   await t.expectActionable({id: 'open'});
   await t.click({id: 'open'});
   const opened = await t.settle();
