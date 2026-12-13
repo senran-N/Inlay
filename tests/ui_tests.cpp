@@ -12277,6 +12277,8 @@ bool native_media_probe(EtchContext *ctx, const char *mp4, const char *gif, cons
     ok &= inlay_surface_bind_action(
         s, ETCH_STR_LIT("end"),
         [](InlaySurface *, EtchStr, void *data) { ++static_cast<EventCounts *>(data)->ended; }, &callbacks);
+    // The playback clock starts after decoder setup, which may take longer than the clip.
+    ok &= draw();
     const auto event_start = SDL_GetTicks();
     do {
         ok &= draw();
