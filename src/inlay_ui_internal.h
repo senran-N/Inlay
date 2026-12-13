@@ -1676,7 +1676,8 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2NotSearchable  = 1u << 9,
     Cef2SliderHideValue = 1u << 10,
     Cef2Focusable      = 1u << 11,
-    Cef2NotFocusable   = 1u << 12
+    Cef2NotFocusable   = 1u << 12,
+    Cef2DescribedBy    = 1u << 13
 };
 
 struct MobileInputProps {

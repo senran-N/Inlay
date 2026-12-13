@@ -302,6 +302,74 @@ uint32_t hash_str_bytes(EtchStr s) noexcept {
     return h ? h : 1u;
 }
 
+bool description_visible(const InlayUiNode& n, const NodeStyle& st) noexcept {
+    if (st.flags3 & (Nf3Hidden | Nf3ClassHidden)) return false;
+    if (n.kind == INLAY_UI_MODAL || n.kind == INLAY_UI_POPOVER ||
+        (n.kind == INLAY_UI_PRESENCE && (st.flags2 & Nf2HasOpen))) return (st.flags & NfOpen) != 0u;
+    return true;
+}
+
+uint32_t find_description_target(const RebuildTreePools& tree, uint32_t index, uint32_t id) noexcept {
+    const auto& n = tree.nodes[index];
+    if (!description_visible(n, tree.styles[index])) return INLAY_UI_NONE;
+    if (n.id == id) return index;
+    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = tree.nodes[at].next_sibling) {
+        const uint32_t found = find_description_target(tree, at, id);
+        if (found != INLAY_UI_NONE) return found;
+    }
+    return INLAY_UI_NONE;
+}
+
+struct DescriptionText {
+    char* data;
+    uint32_t length;
+    bool separate;
+};
+
+void append_description_text(const RebuildTreePools& tree, uint32_t index, DescriptionText& out) noexcept {
+    const auto& n = tree.nodes[index];
+    const auto& st = tree.styles[index];
+    if (!description_visible(n, st)) return;
+    if (n.text.length && (n.kind == INLAY_UI_TEXT || n.kind == INLAY_UI_SPAN || n.kind == INLAY_UI_LINK ||
+                          n.kind == INLAY_UI_KBD || n.kind == INLAY_UI_BADGE || n.kind == INLAY_UI_BUTTON)) {
+        if (out.length && out.separate) {
+            if (out.data) out.data[out.length] = ' ';
+            ++out.length;
+        }
+        if (out.data) std::memcpy(out.data + out.length, n.text.chars, n.text.length);
+        out.length += n.text.length;
+        out.separate = false;
+    }
+    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = tree.nodes[at].next_sibling) {
+        if (!(st.flags2 & Nf2RichInline)) out.separate = true;
+        append_description_text(tree, at, out);
+    }
+}
+
+EtchStr resolve_description(InlaySurface* s, EtchStr ids) noexcept {
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    const auto collect = [&](char* data) {
+        DescriptionText out = {data, 0u, false};
+        for (uint32_t i = 0u; i < ids.length;) {
+            while (i < ids.length && space(ids.chars[i])) ++i;
+            const uint32_t start = i;
+            while (i < ids.length && !space(ids.chars[i])) ++i;
+            if (i == start) break;
+            const uint32_t hash = hash_str_bytes({ids.chars + start, i - start, false});
+            const uint32_t target = find_description_target(s->tree, 0u, hash);
+            if (target == INLAY_UI_NONE) continue;
+            out.separate = true;
+            append_description_text(s->tree, target, out);
+            if (out.length > s->desc.max_text_bytes) return 0u;
+        }
+        return out.length;
+    };
+    const uint32_t len = collect(nullptr);
+    if (!len) return {};
+    auto* data = static_cast<char*>(etch_frame_arena_alloc(s->etch, len, 1u));
+    return data ? EtchStr{data, collect(data), false} : EtchStr{};
+}
+
 void dispatch_box_interaction(InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
                               const CoreNodeExtra* extra, uint32_t id, WidgetEvents* events,
                               uint8_t descendants_consumed = 0u, uint8_t descendants_bubbled = 0u) {
@@ -4046,7 +4114,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             aov.has_role = true;
         }
         const EtchStr albl = inlay_ui_slice(s, extra->a11y_label);
-        const EtchStr adesc = inlay_ui_slice(s, extra->a11y_description);
+        const EtchStr desc = inlay_ui_slice(s, extra->a11y_description);
+        const EtchStr adesc = (extra->flags2 & Cef2DescribedBy) ? resolve_description(s, desc) : desc;
         if (albl.length > 0u) {
             aov.label = inlay_ui_frame_text(s, albl);
             aov.has_label = true;
@@ -4055,7 +4124,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const bool has_live_value =
                 n.kind == INLAY_UI_INPUT || n.kind == INLAY_UI_SLIDER || n.kind == INLAY_UI_PROGRESS ||
                 n.kind == INLAY_UI_CODE_EDITOR || n.kind == INLAY_UI_COMBOBOX || n.kind == INLAY_UI_SELECT ||
-                n.kind == INLAY_UI_TOGGLE || n.kind == INLAY_UI_CHECKBOX;
+                n.kind == INLAY_UI_TOGGLE || n.kind == INLAY_UI_CHECKBOX || n.kind == INLAY_UI_DATE_PICKER;
             if (!has_live_value) {
                 aov.value_text = inlay_ui_frame_text(s, adesc);
                 aov.has_value_text = true;
