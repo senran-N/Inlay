@@ -12134,6 +12134,21 @@ bool native_media_probe(EtchContext *ctx, const char *mp4, const char *gif, cons
     ok &= record("dark-first-frame");
     std::printf("first frame red=%u blue=%u\n", rgb.red, rgb.blue);
     ok &= check(rgb.red > 5000 && rgb.red > rgb.blue * 2, "native video first frame shows the red fixture");
+    EtchA11yNode seek{};
+    for (uint32_t i = 0; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+        if (etch_get_a11y_node(i, &seek, ctx, nullptr) && seek.role == ETCH_A11Y_SLIDER) break;
+    }
+    const auto track = seek.bounds;
+    ok &= check(seek.role == ETCH_A11Y_SLIDER && str_eq(seek.label, "Seek") && track.w > 0 &&
+                    track.x >= 0 && track.x + track.w <= 320 && track.y + track.h <= view.height_px,
+                "the seek control fits inside the video");
+    frame.pointer_pos = {track.x + track.w * .6f, track.y + track.h * .5f};
+    ok &= draw();
+    frame.pointer_down = true;
+    ok &= draw();
+    frame.pointer_down = false;
+    ok &= draw() && etch_render_headless_pixels(ctx, &pixels);
+    ok &= check(rgb.blue > 5000 && rgb.blue > rgb.red * 2, "clicking the track seeks to the blue frame");
     const auto light = etch_theme_light();
     etch_set_theme(&light, ctx);
     ok &= inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"time\":1,\"paused\":true}"));
