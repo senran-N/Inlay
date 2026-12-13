@@ -1,6 +1,7 @@
 #include "inlay_terminal_internal.h"
 #include "inlay_internal.h"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@ constexpr uint32_t kMaxRows = 512u;
 constexpr uint32_t kMaxScrollback = 100000u;
 constexpr uint32_t kMaxHyperlinksHard = 4096u;
 constexpr uint32_t kMaxOscBytes = 8192u;
+constexpr uint32_t kMaxGraphemeBytes = 1024u;
 constexpr uint32_t kMaxTitleBytes = 4096u;
 constexpr uint32_t kMaxCsiParams = 16u;
 constexpr uint32_t kMaxSubParams = 6u;
@@ -75,10 +77,23 @@ struct HyperlinkEntry {
     uint32_t len;
 };
 
+struct ViewportBuffer {
+    EtchTerminalCell* cells;
+    size_t capacity;
+};
+
 struct ByteStr {
     char* data;
     uint32_t len;
     uint32_t cap;
+};
+
+struct LastGraphic {
+    uint32_t codepoint;
+    uint32_t last_cp;
+    uint32_t col;
+    uint8_t width;
+    ByteStr text;
 };
 
 inline void byte_str_free(ByteStr* s) noexcept {
@@ -233,6 +248,47 @@ uint32_t encode_utf8(uint32_t cp, char out[4]) noexcept {
     return 4u;
 }
 
+EtchStr cell_text(const EtchTerminalCell& cell, char scalar[4]) noexcept {
+    if (cell.grapheme_len) return {cell.grapheme_utf8, cell.grapheme_len, false};
+    return {scalar, encode_utf8(cell.codepoint, scalar), false};
+}
+
+bool append_grapheme(LastGraphic& graphic, uint32_t cp) noexcept {
+    ByteStr& text = graphic.text;
+    char suffix[4];
+    const uint32_t n = encode_utf8(cp, suffix);
+    char base[4];
+    const uint32_t prefix = text.len ? text.len : encode_utf8(graphic.codepoint, base);
+    if (!inlay_grow_pod(text.data, text.cap, prefix + n, 16u, kMaxGraphemeBytes)) return false;
+    if (!text.len) std::memcpy(text.data, base, prefix);
+    std::memcpy(text.data + prefix, suffix, n);
+    text.len = prefix + n;
+    graphic.last_cp = cp;
+    return true;
+}
+
+void update_grapheme(EtchTerminalCell& cell, const ByteStr& text) noexcept {
+    char* bytes = const_cast<char*>(cell.grapheme_utf8);
+    uint32_t cap = bytes ? std::bit_ceil(uint32_t(cell.grapheme_len)) : 0u;
+    if (!inlay_grow_pod(bytes, cap, text.len, 4u, kMaxGraphemeBytes)) return;
+    std::memcpy(bytes + cell.grapheme_len, text.data + cell.grapheme_len, text.len - cell.grapheme_len);
+    cell.grapheme_utf8 = bytes;
+    cell.grapheme_len = uint16_t(text.len);
+}
+
+void replace_cell(EtchTerminalCell& dst, const EtchTerminalCell& cell) noexcept {
+    if (dst.grapheme_utf8) SDL_free(const_cast<char*>(dst.grapheme_utf8));
+    dst = cell;
+}
+
+void free_grid(EtchTerminalCell* cells, size_t count) noexcept {
+    if (!cells) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (cells[i].grapheme_utf8) SDL_free(const_cast<char*>(cells[i].grapheme_utf8));
+    }
+    SDL_free(cells);
+}
+
 inline int hex_val(char c) noexcept {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -264,16 +320,12 @@ struct InlayTerminal {
     bool alt_screen;
 
     // Contiguous linear viewport mirror (lazy-allocated only when ring wraps across ring_rows)
-    EtchTerminalCell* view_cells;
-    uint32_t view_cols;
-    uint32_t view_rows;
+    ViewportBuffer view;
     uint64_t view_revision;
     uint32_t view_first_row;
 
     // Synchronized output (DEC 2026) freeze buffer (lazy-allocated)
-    EtchTerminalCell* sync_cells;
-    uint32_t sync_cols;
-    uint32_t sync_rows;
+    ViewportBuffer sync;
     int32_t sync_cursor_col;
     int32_t sync_cursor_row;
     EtchTerminalCursorShape sync_cursor_shape;
@@ -289,7 +341,7 @@ struct InlayTerminal {
     uint32_t scroll_bottom;
     uint8_t* tab_stops;
     PenAttr pen;
-    uint32_t last_graphic_cp;
+    LastGraphic graphic;
     uint8_t g0_charset; // 0 = ASCII, 1 = DEC Special Graphics
     uint8_t g1_charset;
     uint8_t gl_active;  // 0 = G0, 1 = G1
@@ -379,15 +431,12 @@ inline uint8_t* active_wrap_ptr(InlayTerminal* t, uint32_t screen_row) noexcept 
 
 inline void clear_row_cells(EtchTerminalCell* row, uint32_t start_col, uint32_t end_col, EtchTerminalColor bg) noexcept {
     const EtchTerminalCell b = blank_cell(bg);
-    for (uint32_t c = start_col; c < end_col; ++c) row[c] = b;
+    for (uint32_t c = start_col; c < end_col; ++c) replace_cell(row[c], b);
 }
 
-inline void repair_wide_at(EtchTerminalCell* row, uint32_t cols, uint32_t col, EtchTerminalColor bg) noexcept {
-    if (col >= cols) return;
-    if (row[col].width == 2u && col + 1u < cols && row[col + 1u].width == 0u) {
-        row[col + 1u] = blank_cell(bg);
-    } else if (row[col].width == 0u && col > 0u) {
-        row[col - 1u] = blank_cell(bg);
+inline void clear_split_wide(EtchTerminalCell* row, uint32_t boundary, EtchTerminalColor bg) noexcept {
+    if (boundary > 0u && row[boundary - 1u].width == 2u) {
+        clear_row_cells(row, boundary - 1u, boundary + 1u, bg);
     }
 }
 
@@ -429,7 +478,8 @@ void scroll_region_up(InlayTerminal* t, uint32_t top, uint32_t bottom, uint32_t 
     if (count < region_h) {
         const uint32_t copy_end = bottom - count;
         for (uint32_t r = top; r <= copy_end; ++r) {
-            std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r + count), size_t(t->cols) * sizeof(EtchTerminalCell));
+            auto* dst = active_row_ptr(t, r);
+            std::swap_ranges(dst, dst + t->cols, active_row_ptr(t, r + count));
             *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r + count);
         }
     }
@@ -448,7 +498,8 @@ void scroll_region_down(InlayTerminal* t, uint32_t top, uint32_t bottom, uint32_
     if (count < region_h) {
         const uint32_t stop = top + count;
         for (uint32_t r = bottom; ; --r) {
-            std::memcpy(active_row_ptr(t, r), active_row_ptr(t, r - count), size_t(t->cols) * sizeof(EtchTerminalCell));
+            auto* dst = active_row_ptr(t, r);
+            std::swap_ranges(dst, dst + t->cols, active_row_ptr(t, r - count));
             *active_wrap_ptr(t, r) = *active_wrap_ptr(t, r - count);
             if (r == stop) break;
         }
@@ -548,19 +599,38 @@ void emit_response(InlayTerminal* t, const char* data, size_t len) noexcept {
     }
 }
 
-void capture_sync_snapshot(InlayTerminal* t) noexcept {
-    const size_t total = size_t(t->cols) * size_t(t->rows);
-    if (!t->sync_cells || t->sync_cols != t->cols || t->sync_rows != t->rows) {
-        auto* buf = static_cast<EtchTerminalCell*>(SDL_realloc(t->sync_cells, total * sizeof(EtchTerminalCell)));
-        if (!buf) return;
-        t->sync_cells = buf;
-        t->sync_cols = t->cols;
-        t->sync_rows = t->rows;
-    }
+bool copy_viewport(const InlayTerminal* t, ViewportBuffer& buffer) noexcept {
+    const size_t cell_bytes = size_t(t->rows) * t->cols * sizeof(EtchTerminalCell);
+    size_t text_bytes = 0u;
     for (uint32_t r = 0u; r < t->rows; ++r) {
-        const EtchTerminalCell* src = viewport_row_ptr(t, r, nullptr);
-        std::memcpy(t->sync_cells + size_t(r) * t->cols, src, size_t(t->cols) * sizeof(EtchTerminalCell));
+        const auto* row = viewport_row_ptr(t, r, nullptr);
+        for (uint32_t c = 0u; c < t->cols; ++c) text_bytes += row[c].grapheme_len;
     }
+    if (cell_bytes + text_bytes > buffer.capacity) {
+        const size_t capacity = cell_bytes + std::bit_ceil(text_bytes);
+        auto* cells = static_cast<EtchTerminalCell*>(SDL_realloc(buffer.cells, capacity));
+        if (!cells) return false;
+        buffer.cells = cells;
+        buffer.capacity = capacity;
+    }
+    char* text = reinterpret_cast<char*>(buffer.cells) + cell_bytes;
+    for (uint32_t r = 0u; r < t->rows; ++r) {
+        auto* row = buffer.cells + size_t(r) * t->cols;
+        std::memcpy(row, viewport_row_ptr(t, r, nullptr), size_t(t->cols) * sizeof(EtchTerminalCell));
+        if (!text_bytes) continue;
+        for (uint32_t c = 0u; c < t->cols; ++c) {
+            auto& cell = row[c];
+            if (!cell.grapheme_len) continue;
+            std::memcpy(text, cell.grapheme_utf8, cell.grapheme_len);
+            cell.grapheme_utf8 = text;
+            text += cell.grapheme_len;
+        }
+    }
+    return true;
+}
+
+void capture_sync_snapshot(InlayTerminal* t) noexcept {
+    if (!copy_viewport(t, t->sync)) return;
     if (t->alt_screen) {
         t->sync_cursor_col = int32_t(t->cursor_col);
         t->sync_cursor_row = int32_t(t->cursor_row);
@@ -610,14 +680,14 @@ uint32_t intern_hyperlink(InlayTerminal* t, const char* uri, uint32_t len) noexc
     return t->hyperlinks[slot].id;
 }
 
-void write_codepoint(InlayTerminal* t, uint32_t cp) noexcept {
-    const uint8_t active_cs = (t->gl_active == 0u) ? t->g0_charset : t->g1_charset;
-    if (active_cs == 1u) cp = dec_special_graphics(cp);
+void advance_past_graphic(InlayTerminal* t) noexcept {
+    const uint32_t end = t->graphic.col + t->graphic.width;
+    t->cursor_col = std::min(end, t->cols - 1u);
+    t->pending_wrap = t->mode_auto_wrap && end == t->cols;
+}
 
-    const uint8_t w = unicode_cell_width(cp);
-    if (w == 0u) return; // Combining / zero-width codepoints do not advance cursor column.
-
-    t->last_graphic_cp = cp;
+void write_graphic(InlayTerminal* t) noexcept {
+    const uint8_t w = t->graphic.width;
     if (t->pending_wrap) {
         if (t->mode_auto_wrap) {
             *active_wrap_ptr(t, t->cursor_row) = 1u;
@@ -629,27 +699,24 @@ void write_codepoint(InlayTerminal* t, uint32_t cp) noexcept {
     }
 
     if (w == 2u && t->cursor_col + 1u >= t->cols) {
-        if (t->mode_auto_wrap && t->cols >= 2u) {
+        if (t->mode_auto_wrap) {
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-            repair_wide_at(rptr, t->cols, t->cursor_col, t->pen.bg);
-            rptr[t->cursor_col] = blank_cell(t->pen.bg);
+            clear_split_wide(rptr, t->cursor_col, t->pen.bg);
+            replace_cell(rptr[t->cursor_col], blank_cell(t->pen.bg));
             *active_wrap_ptr(t, t->cursor_row) = 1u;
             t->cursor_col = 0u;
             linefeed(t);
         } else {
-            if (t->cols < 2u) return;
             t->cursor_col = t->cols - 2u;
         }
     }
 
     EtchTerminalCell* row = active_row_ptr(t, t->cursor_row);
-    repair_wide_at(row, t->cols, t->cursor_col, t->pen.bg);
-    if (w == 2u && t->cursor_col + 1u < t->cols) {
-        repair_wide_at(row, t->cols, t->cursor_col + 1u, t->pen.bg);
-    }
+    clear_split_wide(row, t->cursor_col, t->pen.bg);
+    clear_split_wide(row, t->cursor_col + w, t->pen.bg);
 
     EtchTerminalCell cell = etch_terminal_cell_default();
-    cell.codepoint = cp;
+    cell.codepoint = t->graphic.codepoint;
     cell.foreground = t->pen.fg;
     cell.background = t->pen.bg;
     cell.width = w;
@@ -662,21 +729,75 @@ void write_codepoint(InlayTerminal* t, uint32_t cp) noexcept {
     cell.underline_style = t->pen.ul_style;
     cell.underline_color = t->pen.ul_color;
     cell.hyperlink_id = t->pen.hyperlink_id;
-    row[t->cursor_col] = cell;
+    t->graphic.col = t->cursor_col;
+    replace_cell(row[t->cursor_col], cell);
+    if (t->graphic.text.len) update_grapheme(row[t->cursor_col], t->graphic.text);
 
-    if (w == 2u && t->cursor_col + 1u < t->cols) {
+    if (w == 2u) {
         EtchTerminalCell cont = cell;
         cont.codepoint = 0u;
         cont.width = 0u;
-        row[t->cursor_col + 1u] = cont;
+        replace_cell(row[t->cursor_col + 1u], cont);
     }
 
-    if (t->cursor_col + w >= t->cols) {
-        t->cursor_col = t->cols - 1u;
-        t->pending_wrap = t->mode_auto_wrap;
-    } else {
-        t->cursor_col += w;
+    advance_past_graphic(t);
+}
+
+bool emoji_base(uint32_t cp) noexcept {
+    return (cp >= 0x1F300u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu) ||
+           cp == 0x2194u || cp == 0x2195u || cp == 0x2B1Bu;
+}
+
+bool extends_grapheme(const LastGraphic& graphic, uint32_t cp) noexcept {
+    if (cp < 0x093Cu) return false;
+    const uint32_t last = graphic.last_cp;
+    if (cp >= 0x1161u && cp <= 0x1175u) return last >= 0x1100u && last <= 0x1112u;
+    if (cp >= 0x11A8u && cp <= 0x11C2u) return last >= 0x1161u && last <= 0x1175u;
+    if (cp == 0x16D67u) return last == 0x16D63u || last == 0x16D67u;
+    if (emoji_base(graphic.codepoint) &&
+        ((cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (last == 0x200Du && emoji_base(cp)))) return true;
+
+    // Unicode 17 UnicodeData.txt: trailing marks in canonical decompositions not covered by unicode_cell_width.
+    static constexpr uint32_t nfd_marks[] = {
+        0x093Cu, 0x09BCu, 0x09BEu, 0x09D7u, 0x0A3Cu, 0x0B3Cu, 0x0B3Eu, 0x0B56u,
+        0x0B57u, 0x0BBEu, 0x0BD7u, 0x0C56u, 0x0CC2u, 0x0CD5u, 0x0CD6u, 0x0D3Eu,
+        0x0D57u, 0x0DCAu, 0x0DCFu, 0x0DDFu, 0x0F72u, 0x0F74u, 0x0F80u, 0x0FB5u,
+        0x0FB7u, 0x102Eu, 0x1B35u, 0x3099u, 0x309Au, 0x110BAu, 0x11127u, 0x1133Eu,
+        0x11357u, 0x113B8u, 0x113BBu, 0x113C2u, 0x113C9u, 0x114B0u, 0x114BAu, 0x114BDu,
+        0x115AFu, 0x11930u, 0x1611Eu, 0x1611Fu, 0x16120u, 0x16129u, 0x1D165u, 0x1D16Eu,
+        0x1D16Fu, 0x1D170u, 0x1D171u, 0x1D172u
+    };
+    return std::ranges::binary_search(nfd_marks, cp);
+}
+
+void write_codepoint(InlayTerminal* t, uint32_t cp) noexcept {
+    const uint8_t active_cs = (t->gl_active == 0u) ? t->g0_charset : t->g1_charset;
+    if (active_cs == 1u) cp = dec_special_graphics(cp);
+
+    const uint8_t w = unicode_cell_width(cp);
+    LastGraphic& graphic = t->graphic;
+    if (w == 0u && (cp < 0x0300u || cp == 0x200Bu || cp == 0xFEFFu)) {
+        graphic.col = kMaxCols;
+        return;
     }
+    if (graphic.col < t->cols && (w == 0u || extends_grapheme(graphic, cp))) {
+        if (!append_grapheme(graphic, cp)) return;
+        if (graphic.width == 1u && emoji_base(graphic.codepoint) && (w == 2u || cp == 0xFE0Fu)) {
+            t->cursor_col = graphic.col;
+            t->pending_wrap = false;
+            graphic.width = 2u;
+            write_graphic(t);
+        } else {
+            update_grapheme(active_row_ptr(t, t->cursor_row)[graphic.col], graphic.text);
+        }
+        return;
+    }
+    if (cp == 0x200Cu || cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+        (cp >= 0xE0100u && cp <= 0xE01EFu)) return;
+    graphic.codepoint = graphic.last_cp = cp;
+    graphic.width = w ? w : 1u;
+    graphic.text.len = 0u;
+    write_graphic(t);
 }
 
 void decode_osc7_cwd(InlayTerminal* t, const char* payload, uint32_t len) noexcept {
@@ -1016,7 +1137,7 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             const uint32_t mode = csi_param_raw(t, 0u, 0u);
             if (mode == 0u) {
                 EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-                repair_wide_at(rptr, t->cols, t->cursor_col, bce);
+                clear_split_wide(rptr, t->cursor_col, bce);
                 clear_row_cells(rptr, t->cursor_col, t->cols, bce);
                 *active_wrap_ptr(t, t->cursor_row) = 0u;
                 for (uint32_t r = t->cursor_row + 1u; r < t->rows; ++r) {
@@ -1029,11 +1150,15 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
                     *active_wrap_ptr(t, r) = 0u;
                 }
                 EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-                repair_wide_at(rptr, t->cols, t->cursor_col, bce);
+                clear_split_wide(rptr, t->cursor_col + 1u, bce);
                 clear_row_cells(rptr, 0u, t->cursor_col + 1u, bce);
             } else if (mode == 2u) {
                 clear_active_screen(t, bce);
             } else if (mode == 3u) {
+                for (uint32_t i = 1u; i <= t->scrollback_count; ++i) {
+                    const uint32_t r = (t->main_top + t->ring_rows - i) % t->ring_rows;
+                    clear_row_cells(t->main_cells + size_t(r) * t->cols, 0u, t->cols, bce);
+                }
                 t->scrollback_count = 0u;
                 t->viewport_offset = 0u;
             }
@@ -1043,11 +1168,11 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             const uint32_t mode = csi_param_raw(t, 0u, 0u);
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
             if (mode == 0u) {
-                repair_wide_at(rptr, t->cols, t->cursor_col, bce);
+                clear_split_wide(rptr, t->cursor_col, bce);
                 clear_row_cells(rptr, t->cursor_col, t->cols, bce);
                 *active_wrap_ptr(t, t->cursor_row) = 0u;
             } else if (mode == 1u) {
-                repair_wide_at(rptr, t->cols, t->cursor_col, bce);
+                clear_split_wide(rptr, t->cursor_col + 1u, bce);
                 clear_row_cells(rptr, 0u, t->cursor_col + 1u, bce);
             } else if (mode == 2u) {
                 clear_row_cells(rptr, 0u, t->cols, bce);
@@ -1060,12 +1185,8 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
             const uint32_t end = t->cursor_col + n;
-            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
-                rptr[t->cursor_col - 1u] = blank_cell(bce);
-            }
-            if (end < t->cols && rptr[end].width == 0u) {
-                rptr[end] = blank_cell(bce);
-            }
+            clear_split_wide(rptr, t->cursor_col, bce);
+            clear_split_wide(rptr, end, bce);
             clear_row_cells(rptr, t->cursor_col, end, bce);
             break;
         }
@@ -1073,16 +1194,10 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             uint32_t n = csi_param_or(t, 0u, 1u);
             if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
-            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
-                rptr[t->cursor_col - 1u] = blank_cell(bce);
-                rptr[t->cursor_col] = blank_cell(bce);
-            }
-            const uint32_t move = t->cols - t->cursor_col - n;
-            if (move > 0u) {
-                std::memmove(rptr + t->cursor_col + n, rptr + t->cursor_col, size_t(move) * sizeof(EtchTerminalCell));
-            }
+            clear_split_wide(rptr, t->cursor_col, bce);
+            clear_split_wide(rptr, t->cols - n, bce);
+            std::rotate(rptr + t->cursor_col, rptr + t->cols - n, rptr + t->cols);
             clear_row_cells(rptr, t->cursor_col, t->cursor_col + n, bce);
-            if (rptr[t->cols - 1u].width == 2u) rptr[t->cols - 1u] = blank_cell(bce);
             break;
         }
         case 'P': { // DCH
@@ -1090,16 +1205,9 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             if (n > t->cols - t->cursor_col) n = t->cols - t->cursor_col;
             EtchTerminalCell* rptr = active_row_ptr(t, t->cursor_row);
             const uint32_t end = t->cursor_col + n;
-            if (t->cursor_col > 0u && rptr[t->cursor_col].width == 0u) {
-                rptr[t->cursor_col - 1u] = blank_cell(bce);
-            }
-            if (end < t->cols && rptr[end].width == 0u) {
-                rptr[end] = blank_cell(bce);
-            }
-            const uint32_t move = t->cols - end;
-            if (move > 0u) {
-                std::memmove(rptr + t->cursor_col, rptr + end, size_t(move) * sizeof(EtchTerminalCell));
-            }
+            clear_split_wide(rptr, t->cursor_col, bce);
+            clear_split_wide(rptr, end, bce);
+            std::rotate(rptr + t->cursor_col, rptr + end, rptr + t->cols);
             clear_row_cells(rptr, t->cols - n, t->cols, bce);
             *active_wrap_ptr(t, t->cursor_row) = 0u;
             break;
@@ -1133,11 +1241,11 @@ void dispatch_csi(InlayTerminal* t, char final_ch) noexcept {
             break;
         }
         case 'b': { // REP
-            if (t->last_graphic_cp != 0u) {
+            if (t->graphic.codepoint != 0u) {
                 uint32_t n = csi_param_or(t, 0u, 1u);
                 const uint32_t max_rep = t->cols * t->rows;
                 if (n > max_rep) n = max_rep;
-                for (uint32_t k = 0u; k < n; ++k) write_codepoint(t, t->last_graphic_cp);
+                for (uint32_t k = 0u; k < n; ++k) write_graphic(t);
             }
             break;
         }
@@ -1303,7 +1411,9 @@ void soft_reset_state(InlayTerminal* t) noexcept {
     t->scroll_top = 0u;
     t->scroll_bottom = t->rows - 1u;
     t->pen = default_pen();
-    t->last_graphic_cp = 0u;
+    byte_str_free(&t->graphic.text);
+    t->graphic = {};
+    t->graphic.col = kMaxCols;
     t->g0_charset = 0u;
     t->g1_charset = 0u;
     t->gl_active = 0u;
@@ -1341,6 +1451,7 @@ void soft_reset_state(InlayTerminal* t) noexcept {
 }
 
 void feed_byte(InlayTerminal* t, uint8_t b) noexcept {
+    if (b < 0x20u || b == 0x7Fu) t->graphic.col = kMaxCols;
     // CAN / SUB abort any escape sequence immediately.
     if (b == 0x18u || b == 0x1Au) {
         t->parse_state = ParseState::Ground;
@@ -1594,9 +1705,9 @@ INLAY_API InlayTerminal* inlay_terminal_create(const InlayTerminalDesc* desc) {
     t->write_fn = cfg.write_fn;
     t->write_user = cfg.write_user_data;
 
-    t->main_cells = static_cast<EtchTerminalCell*>(SDL_malloc(size_t(ring_rows) * cols * sizeof(EtchTerminalCell)));
+    t->main_cells = static_cast<EtchTerminalCell*>(SDL_calloc(size_t(ring_rows) * cols, sizeof(EtchTerminalCell)));
     t->main_wrapped = static_cast<uint8_t*>(SDL_calloc(ring_rows, 1u));
-    t->alt_cells = static_cast<EtchTerminalCell*>(SDL_malloc(size_t(rows) * cols * sizeof(EtchTerminalCell)));
+    t->alt_cells = static_cast<EtchTerminalCell*>(SDL_calloc(size_t(rows) * cols, sizeof(EtchTerminalCell)));
     t->alt_wrapped = static_cast<uint8_t*>(SDL_calloc(rows, 1u));
     t->tab_stops = static_cast<uint8_t*>(SDL_calloc(cols, 1u));
 
@@ -1622,12 +1733,13 @@ INLAY_API void inlay_terminal_destroy(InlayTerminal* term) {
     byte_str_free(&term->title);
     byte_str_free(&term->cwd);
     byte_str_free(&term->osc_buf);
-    SDL_free(term->main_cells);
+    byte_str_free(&term->graphic.text);
+    free_grid(term->main_cells, size_t(term->ring_rows) * term->cols);
     SDL_free(term->main_wrapped);
-    SDL_free(term->alt_cells);
+    free_grid(term->alt_cells, size_t(term->rows) * term->cols);
     SDL_free(term->alt_wrapped);
-    SDL_free(term->view_cells);
-    SDL_free(term->sync_cells);
+    SDL_free(term->view.cells);
+    SDL_free(term->sync.cells);
     SDL_free(term->tab_stops);
     SDL_free(term);
 }
@@ -1785,12 +1897,8 @@ INLAY_API bool inlay_terminal_resize(InlayTerminal* term, uint32_t columns, uint
     }
 
     const EtchTerminalColor def = {ETCH_TERMINAL_DEFAULT, 0u};
-    for (uint32_t r = 0u; r < new_ring; ++r) {
-        clear_row_cells(new_main + size_t(r) * new_cols, 0u, new_cols, def);
-    }
-    for (uint32_t r = 0u; r < new_rows; ++r) {
-        clear_row_cells(new_alt + size_t(r) * new_cols, 0u, new_cols, def);
-    }
+    std::fill_n(new_main, size_t(new_ring) * new_cols, blank_cell(def));
+    std::fill_n(new_alt, size_t(new_rows) * new_cols, blank_cell(def));
 
     const uint32_t copy_cols = term->cols < new_cols ? term->cols : new_cols;
     // Preserve scrollback + active rows cleanly: on vertical shrink trim trailing rows
@@ -1807,9 +1915,9 @@ INLAY_API bool inlay_terminal_resize(InlayTerminal* term, uint32_t columns, uint
     for (uint32_t i = 0u; i < keep_total; ++i) {
         const uint32_t src_r = (old_oldest + skip + i) % term->ring_rows;
         EtchTerminalCell* dst_row = new_main + size_t(i) * new_cols;
-        std::memcpy(dst_row, term->main_cells + size_t(src_r) * term->cols, size_t(copy_cols) * sizeof(EtchTerminalCell));
-        if (copy_cols > 0u && dst_row[copy_cols - 1u].width == 2u) {
-            dst_row[copy_cols - 1u] = blank_cell(def);
+        std::swap_ranges(dst_row, dst_row + copy_cols, term->main_cells + size_t(src_r) * term->cols);
+        if (dst_row[copy_cols - 1u].width == 2u) {
+            replace_cell(dst_row[copy_cols - 1u], blank_cell(def));
         }
         new_main_wrap[i] = term->main_wrapped[src_r];
     }
@@ -1832,35 +1940,34 @@ INLAY_API bool inlay_terminal_resize(InlayTerminal* term, uint32_t columns, uint
     const uint32_t copy_alt_rows = term->rows < new_rows ? term->rows : new_rows;
     for (uint32_t r = 0u; r < copy_alt_rows; ++r) {
         EtchTerminalCell* dst_row = new_alt + size_t(r) * new_cols;
-        std::memcpy(dst_row, term->alt_cells + size_t(r) * term->cols, size_t(copy_cols) * sizeof(EtchTerminalCell));
-        if (copy_cols > 0u && dst_row[copy_cols - 1u].width == 2u) {
-            dst_row[copy_cols - 1u] = blank_cell(def);
+        std::swap_ranges(dst_row, dst_row + copy_cols, term->alt_cells + size_t(r) * term->cols);
+        if (dst_row[copy_cols - 1u].width == 2u) {
+            replace_cell(dst_row[copy_cols - 1u], blank_cell(def));
         }
         new_alt_wrap[r] = term->alt_wrapped[r];
     }
 
-    SDL_free(term->main_cells);
+    free_grid(term->main_cells, size_t(term->ring_rows) * term->cols);
     SDL_free(term->main_wrapped);
-    SDL_free(term->alt_cells);
+    free_grid(term->alt_cells, size_t(term->rows) * term->cols);
     SDL_free(term->alt_wrapped);
     SDL_free(term->tab_stops);
-    SDL_free(term->view_cells);
-    SDL_free(term->sync_cells);
+    SDL_free(term->view.cells);
+    SDL_free(term->sync.cells);
 
     term->main_cells = new_main;
     term->main_wrapped = new_main_wrap;
     term->alt_cells = new_alt;
     term->alt_wrapped = new_alt_wrap;
     term->tab_stops = new_tabs;
-    term->view_cells = nullptr;
-    term->view_cols = 0u;
-    term->view_rows = 0u;
+    term->view = {};
     term->view_revision = 0u;
-    term->sync_cells = nullptr;
-    term->sync_cols = 0u;
-    term->sync_rows = 0u;
+    term->sync = {};
     term->sync_active = false;
 
+    if (term->graphic.col + term->graphic.width > new_cols || (term->alt_screen && term->cursor_row >= new_rows)) {
+        term->graphic.col = kMaxCols;
+    }
     term->cols = new_cols;
     term->rows = new_rows;
     term->ring_rows = new_ring;
@@ -1872,6 +1979,7 @@ INLAY_API bool inlay_terminal_resize(InlayTerminal* term, uint32_t columns, uint
     if (term->cursor_col >= new_cols) term->cursor_col = new_cols - 1u;
     term->cursor_row = new_cursor_row;
     term->pending_wrap = false;
+    if (term->graphic.col < new_cols) advance_past_graphic(term);
     term->has_selection = false;
     reset_tab_stops(term);
     ++term->revision;
@@ -1984,11 +2092,11 @@ INLAY_API size_t inlay_terminal_copy_selection(const InlayTerminal* term,
     }
     normalize_selection(start_col, start_row, end_col, end_row, block, term->cols, term->rows);
     size_t written = 0u;
+    size_t copied = 0u;
     const auto emit = [&](const char* s, size_t n) noexcept {
-        if (out_buf && out_cap > 1u && written < out_cap - 1u) {
-            const size_t avail = (out_cap - 1u) - written;
-            const size_t copy = n < avail ? n : avail;
-            std::memcpy(out_buf + written, s, copy);
+        if (out_buf && written + n < out_cap) {
+            std::memcpy(out_buf + written, s, n);
+            copied = written + n;
         }
         written += n;
     };
@@ -2006,26 +2114,23 @@ INLAY_API size_t inlay_terminal_copy_selection(const InlayTerminal* term,
         if (!join_next) {
             while (effective_end >= c0) {
                 const EtchTerminalCell& cell = row[effective_end];
-                if (cell.width != 0u && cell.codepoint != ' ' && cell.codepoint != 0u) break;
+                if (cell.grapheme_len || (cell.width != 0u && cell.codepoint != ' ' && cell.codepoint != 0u)) break;
                 --effective_end;
             }
         }
         for (int32_t c = c0; c <= effective_end; ++c) {
             const EtchTerminalCell& cell = row[c];
             if (cell.width == 0u) continue;
-            char utf8[4];
-            const uint32_t n = encode_utf8(cell.codepoint, utf8);
-            emit(utf8, n);
+            char scalar[4];
+            const EtchStr text = cell_text(cell, scalar);
+            emit(text.chars, text.length);
         }
         if (r < end_row && !join_next) {
             const char nl = '\n';
             emit(&nl, 1u);
         }
     }
-    if (out_buf && out_cap > 0u) {
-        const size_t term_pos = written < (out_cap - 1u) ? written : (out_cap - 1u);
-        out_buf[term_pos] = '\0';
-    }
+    if (out_buf && out_cap > 0u) out_buf[copied] = '\0';
     return written;
 }
 
@@ -2034,7 +2139,13 @@ INLAY_API uint32_t inlay_terminal_search_viewport(const InlayTerminal* term,
     EtchTerminalSearchMatch* out_matches, uint32_t max_matches) {
     if (!term || !needle.chars || needle.length == 0u || term->cols == 0u || term->rows == 0u) return 0u;
 
-    const size_t row_cap = size_t(term->cols) * 4u;
+    size_t row_cap = 0u;
+    for (uint32_t r = 0u; r < term->rows; ++r) {
+        const auto* row = viewport_row_ptr(term, r, nullptr);
+        size_t bytes = 0u;
+        for (uint32_t c = 0u; c < term->cols; ++c) bytes += row[c].grapheme_len ? row[c].grapheme_len : 4u;
+        row_cap = std::max(row_cap, bytes);
+    }
     auto* row_utf8 = static_cast<char*>(SDL_malloc(row_cap));
     auto* byte_col = static_cast<uint32_t*>(SDL_malloc(row_cap * sizeof(uint32_t)));
     if (!row_utf8 || !byte_col) {
@@ -2049,10 +2160,10 @@ INLAY_API uint32_t inlay_terminal_search_viewport(const InlayTerminal* term,
         uint32_t rlen = 0u;
         for (uint32_t c = 0u; c < term->cols; ++c) {
             if (row[c].width == 0u) continue;
-            char utf8[4];
-            const uint32_t n = encode_utf8(row[c].codepoint, utf8);
-            for (uint32_t b = 0u; b < n; ++b) {
-                row_utf8[rlen] = utf8[b];
+            char scalar[4];
+            const EtchStr text = cell_text(row[c], scalar);
+            for (uint32_t b = 0u; b < text.length; ++b) {
+                row_utf8[rlen] = text.chars[b];
                 byte_col[rlen] = c;
                 ++rlen;
             }
@@ -2089,15 +2200,13 @@ INLAY_API bool inlay_terminal_snapshot(const InlayTerminal* term, InlayTerminalS
     if (!term || !out_snapshot) return false;
     *out_snapshot = inlay_terminal_snapshot_default();
 
-    const bool use_sync = term->sync_active && term->sync_cells &&
-                          term->sync_cols == term->cols && term->sync_rows == term->rows &&
-                          (SDL_GetTicks() - term->sync_start_ms) < kSyncWatchdogMs;
+    const bool use_sync = term->sync_active && (SDL_GetTicks() - term->sync_start_ms) < kSyncWatchdogMs;
 
     if (use_sync) {
-        out_snapshot->cells = term->sync_cells;
-        out_snapshot->cell_count = size_t(term->sync_cols) * size_t(term->sync_rows);
-        out_snapshot->columns = term->sync_cols;
-        out_snapshot->rows = term->sync_rows;
+        out_snapshot->cells = term->sync.cells;
+        out_snapshot->cell_count = size_t(term->cols) * term->rows;
+        out_snapshot->columns = term->cols;
+        out_snapshot->rows = term->rows;
         out_snapshot->first_row = 0u;
         out_snapshot->cursor_column = term->sync_cursor_col;
         out_snapshot->cursor_row = term->sync_cursor_row;
@@ -2120,32 +2229,12 @@ INLAY_API bool inlay_terminal_snapshot(const InlayTerminal* term, InlayTerminalS
             out_snapshot->cells = term->main_cells + size_t(start_row) * size_t(term->cols);
         } else {
             auto* mt = const_cast<InlayTerminal*>(term);
-            if (!mt->view_cells || mt->view_cols != term->cols || mt->view_rows != term->rows) {
-                auto* buf = static_cast<EtchTerminalCell*>(SDL_realloc(mt->view_cells, total_cells * sizeof(EtchTerminalCell)));
-                if (buf) {
-                    mt->view_cells = buf;
-                    mt->view_cols = term->cols;
-                    mt->view_rows = term->rows;
-                    mt->view_revision = UINT64_MAX;
-                }
+            if (!mt->view.cells || mt->view_revision != term->revision || mt->view_first_row != start_row) {
+                if (!copy_viewport(term, mt->view)) return false;
+                mt->view_revision = term->revision;
+                mt->view_first_row = start_row;
             }
-            if (mt->view_cells) {
-                if (mt->view_revision != term->revision || mt->view_first_row != start_row) {
-                    const uint32_t head_rows = term->ring_rows - start_row;
-                    const uint32_t tail_rows = term->rows - head_rows;
-                    std::memcpy(mt->view_cells,
-                                term->main_cells + size_t(start_row) * size_t(term->cols),
-                                size_t(head_rows) * size_t(term->cols) * sizeof(EtchTerminalCell));
-                    std::memcpy(mt->view_cells + size_t(head_rows) * size_t(term->cols),
-                                term->main_cells,
-                                size_t(tail_rows) * size_t(term->cols) * sizeof(EtchTerminalCell));
-                    mt->view_revision = term->revision;
-                    mt->view_first_row = start_row;
-                }
-                out_snapshot->cells = mt->view_cells;
-            } else {
-                out_snapshot->cells = term->main_cells;
-            }
+            out_snapshot->cells = mt->view.cells;
         }
         out_snapshot->cell_count = total_cells;
         out_snapshot->columns = term->cols;
