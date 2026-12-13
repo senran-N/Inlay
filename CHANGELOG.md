@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-13
+
+Patch release for Etch 0.2.3. `INLAY_ABI_VERSION` remains `1`.
+
+- Preserve decomposed accents and joined emoji across terminal feed chunks, grid edits, snapshots, selection and search. A joined emoji uses a single wide cell.
+- Respect explicit `focusable` on custom containers. Resolve `aria-describedby` IDs to visible text without replacing a field’s current value.
+- Lay out video controls beneath the frame, keep the seek track clickable, and report unavailable media or audio through `onError` once per continuous failure. Enable native MP4 preview in the Windows and macOS CLI downloads.
+- Apply Mermaid Gantt weekend, weekday and date exclusions to task durations and dependent start times. Keep explicit end dates fixed and diagnose unsupported date formats.
+- Correct cardinal forms for Hebrew, Georgian, Filipino, Danish, Kannada, Armenian and Punjabi. Add Welsh, Irish, Icelandic, Slovenian, Romanian, Latvian, Lithuanian, Maltese and Macedonian rules.
+- Exercise native video controls in desktop CI and run the TypeScript semantic fixtures with a pinned compiler on Linux.
+
 ## [0.2.2] - 2026-12-13
 
 Patch release (`INLAY_ABI_VERSION = 1`), built against the Etch 0.2.2 C99 API.
