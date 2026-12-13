@@ -107,7 +107,8 @@ For Select and Combobox, `items` accepts strings or `{label, disabled?}` entries
 - `<Doc markdown={md} />` — native CommonMark/GFM + TeX math + Mermaid diagrams
 - `<CodeEditor buffer="editor" language="typescript" />` with a host-registered buffer
 - `<Table>`, `<Tree>`, `<Card>`, `<Avatar>`, `<Skeleton>`
-- `<Image src="..." fit="cover|contain" />`, `<Video src="..." />`
+- `<Image src="..." fit="cover|contain" />`
+- `<Video src="movie.mp4" controls onError={setPlaybackError} />` uses host-authorized media. The native bar supports play and pause. It adds a seek slider when the duration is known. A fixed height includes the controls. `onError` receives `video-unavailable` if the source cannot open or `audio-unavailable` if audio output fails. A persistent failure emits once, not on every frame.
 - `<Canvas width={...} height={...} onPaint={(ctx, view) => ...} />` — immediate GPU 2D vector drawing
 
 ### Overlays & Motion

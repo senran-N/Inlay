@@ -90,8 +90,8 @@ char *snapshot_mp4(const void *bytes, size_t size) noexcept {
 }
 
 InlayMediaSlot *mount(InlaySurface *s, uint32_t id, EtchStr src, bool video, double now) {
-    if (!s->media_policy.read || !src.length)
-        return nullptr;
+    if (!video && (!s->media_policy.read || !src.length)) return nullptr;
+    if (!src.length) src = ETCH_STR_LIT("");
     InlayMediaSlot *slot = nullptr;
     for (uint32_t i = 0; i < s->media_count; ++i)
         if (s->media_slots[i].id == id) {
@@ -130,7 +130,8 @@ InlayMediaSlot *mount(InlaySurface *s, uint32_t id, EtchStr src, bool video, dou
     slot->duration = UINT64_MAX;
     const void *bytes = nullptr;
     size_t size = 0;
-    if (!s->media_policy.read(src, s->media_policy.asset_root, &bytes, &size, s->media_policy.user))
+    if (!src.length || !s->media_policy.read ||
+        !s->media_policy.read(src, s->media_policy.asset_root, &bytes, &size, s->media_policy.user))
         return slot;
     if (bytes && size && size <= 268435456u) {
         if (video) {
@@ -298,10 +299,10 @@ bool inlay_ui_parse_video(InlaySurface *s, JSValueConst props, NodeStyle &style)
     c->media_has_seek = inlay_ui_opt_number_prop(s, props, "currentTime", &c->media_seek, false, 0., 864000.);
     c->media_time_handler = INLAY_UI_NONE;
     c->media_end_handler = INLAY_UI_NONE;
-    c->media_time_event =
-        inlay_ui_parse_event_prop(s, props, "onTimeUpdate", &c->media_time_action, &c->media_time_handler);
-    c->media_end_event =
-        inlay_ui_parse_event_prop(s, props, "onEnded", &c->media_end_action, &c->media_end_handler);
+    c->media_error_handler = INLAY_UI_NONE;
+    inlay_ui_parse_event_prop(s, props, "onTimeUpdate", &c->media_time_action, &c->media_time_handler);
+    inlay_ui_parse_event_prop(s, props, "onEnded", &c->media_end_action, &c->media_end_handler);
+    inlay_ui_parse_event_prop(s, props, "onError", &c->media_error_action, &c->media_error_handler);
     s->tree.video_specs[at] = parsed;
     return true;
 }
@@ -370,6 +371,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
     box.height = inlay_ui_resolve_sizing(s, style, cold, true, etch_sizing_fit(0.f, 0.f));
     etch_begin_box(&box);
     etch_emit_a11y_node(id, ETCH_A11Y_GROUP, ETCH_STR_LIT("Video"), {}, 0u, 0u, 0.f, etch_element_bounds(id));
+    EtchStr error{};
     if (m && m->movie) {
         const bool was_playing = m->playing;
         advance(*m, now, c->media_play, c->media_rate);
@@ -397,9 +399,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
                 m->playing = false;
                 if (m->duration != UINT64_MAX)
                     m->position = double(m->duration);
-                if (c->media_end_event)
-                    queue_slice_event(s, events, c->media_end_action, c->media_end_handler,
-                                      ETCH_STR_LIT("null"));
+                queue_slice_event(s, events, c->media_end_action, c->media_end_handler, ETCH_STR_LIT("null"));
             }
         }
         EtchVideoAudioControl sound{sizeof(EtchVideoAudioControl),
@@ -425,6 +425,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
         if (audio == ETCH_VIDEO_AUDIO_ERROR || audio == ETCH_VIDEO_AUDIO_UNSUPPORTED) {
             auto label = etch_text_desc_default();
             etch_text(ETCH_STR_LIT("Audio unavailable"), &label);
+            error = ETCH_STR_LIT("\"audio-unavailable\"");
         }
         if (f.texture) {
             auto image = etch_image_desc_default();
@@ -442,7 +443,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
             image.fit = ETCH_IMAGE_FIT_CONTAIN;
             etch_image(&image);
         }
-        if (m->playing && c->media_time_event && now - m->last_event >= 250.) {
+        if (m->playing && now - m->last_event >= 250. && has_event(c->media_time_action, c->media_time_handler)) {
             m->last_event = now;
             char payload[64];
             const int n = std::snprintf(payload, sizeof(payload), "%.3f", m->position / 1000.);
@@ -456,6 +457,12 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
     } else {
         auto label = etch_text_desc_default();
         etch_text(ETCH_STR_LIT("Video unavailable"), &label);
+        error = ETCH_STR_LIT("\"video-unavailable\"");
+    }
+    if (m) {
+        if (error.length && !m->error_reported)
+            queue_slice_event(s, events, c->media_error_action, c->media_error_handler, error);
+        m->error_reported = error.length != 0;
     }
     etch_end_box();
 }

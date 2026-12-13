@@ -419,10 +419,10 @@ enum class InlayDirOverride : uint8_t { Inherit = 0u, Ltr = 1u, Rtl = 2u };
 // Only Video nodes consume an entry in the rebuild-owned extension pool. Event
 // handler indices and text slices have exactly the same lifetime as this tree.
 struct InlayVideoSpec {
-    TextSlice src, media_time_action, media_end_action;
-    uint32_t media_time_handler, media_end_handler;
+    TextSlice src, media_time_action, media_end_action, media_error_action;
+    uint32_t media_time_handler, media_end_handler, media_error_handler;
     float media_rate, media_seek, media_volume;
-    bool media_play, media_loop, media_controls, media_has_seek, media_time_event, media_end_event, media_muted;
+    bool media_play, media_loop, media_controls, media_has_seek, media_muted;
 };
 
 struct ColdVisualStyle {

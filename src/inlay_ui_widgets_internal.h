@@ -17,7 +17,7 @@ struct InlayMediaSlot {
     double position, anchor, last_event;
     uint64_t seen, duration;
     size_t animated_vram;
-    bool budget_retry, recognized_animation;
+    bool budget_retry, recognized_animation, error_reported;
     uint64_t blocked_epoch;
     char* key;
     char* snapshot;
