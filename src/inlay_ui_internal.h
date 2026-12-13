@@ -1674,7 +1674,9 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2DefaultChecked = 1u << 7,
     Cef2Searchable     = 1u << 8,
     Cef2NotSearchable  = 1u << 9,
-    Cef2SliderHideValue = 1u << 10
+    Cef2SliderHideValue = 1u << 10,
+    Cef2Focusable      = 1u << 11,
+    Cef2NotFocusable   = 1u << 12
 };
 
 struct MobileInputProps {
@@ -2657,6 +2659,12 @@ inline float inlay_ui_line_height(const NodeStyle& st, const ColdVisualStyle* co
 
 inline void inlay_ui_wake_at(InlaySurface* s, double when) noexcept {
     if (s->native_wake_ms <= 0. || when < s->native_wake_ms) s->native_wake_ms = when;
+}
+
+inline bool inlay_ui_box_container(InlayUiKind kind) noexcept {
+    return kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL || kind == INLAY_UI_CARD ||
+           kind == INLAY_UI_POPOVER || kind == INLAY_UI_FORM || kind == INLAY_UI_INPUT_GROUP ||
+           kind == INLAY_UI_SELECTION_GROUP || kind == INLAY_UI_SAFE_AREA;
 }
 
 inline bool inlay_ui_has_control_size(InlayUiKind kind) noexcept {

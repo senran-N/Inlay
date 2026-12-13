@@ -1331,7 +1331,8 @@ enum StylePropMask : uint32_t {
     PmClick       = 1u << 12,
     PmDndKeys     = 1u << 13,
     PmA11y        = 1u << 14,
-    PmAll         = 0x7FFFu
+    PmFocusable   = 1u << 15,
+    PmAll         = 0xFFFFu
 };
 
 struct PropsSummary {
@@ -1415,6 +1416,7 @@ PropsSummary scan_props_summary(InlaySurface* s, JSValueConst props) {
                          std::strcmp(k, "fontFamily") == 0) mask |= PmFont | PmTextExtras;
                 else if (std::strcmp(k, "flexGrow") == 0) mask |= PmSizing | PmVisualCraft | PmTextExtras;
                 else if (std::strcmp(k, "flexShrink") == 0) mask |= PmSizing | PmVisualCraft;
+                else if (std::strcmp(k, "focusable") == 0) mask |= PmFocusable;
                 else if (sw(k, "focus") || std::strcmp(k, "flipOnOverflow") == 0) mask |= PmVisualCraft;
                 break;
             case 'g':
@@ -1545,7 +1547,19 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         inlay_ui_parse_a11y_props(s, props, node_index);
         if (JS_HasException(s->js)) return;
     }
-    if ((kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX) && (pm & ~(PmAxis | PmCls | PmA11y)) == 0u) return;
+    const bool box_focus = inlay_ui_box_container(kind) || kind == INLAY_UI_BADGE || kind == INLAY_UI_KBD ||
+        kind == INLAY_UI_ICON || kind == INLAY_UI_SVG || kind == INLAY_UI_TEXT ||
+        kind == INLAY_UI_SPAN || kind == INLAY_UI_LINK;
+    if ((pm & PmFocusable) && box_focus) {
+        bool focusable = false;
+        if (inlay_ui_opt_bool_prop(s, props, "focusable", &focusable)) {
+            if (auto* cx = ensure_core_extra(s, node_index)) {
+                cx->flags2 |= focusable ? Cef2Focusable : Cef2NotFocusable;
+            }
+        }
+        if (JS_HasException(s->js)) return;
+    }
+    if ((kind == INLAY_UI_TEXT || kind == INLAY_UI_BOX) && (pm & ~(PmAxis | PmCls | PmA11y | PmFocusable)) == 0u) return;
 
     // 2. Shared opacity, visibility, transforms, compositing, transitions & event scoping
     if (pm & PmOpacity) {
@@ -2251,10 +2265,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     }
 
     if ((pm & PmDisabled) &&
-        (inlay_ui_has_control_size(kind) ||
-         kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_MENU ||
-         kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION ||
-         kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_LINK || kind == INLAY_UI_SPAN)) {
+        (box_focus || inlay_ui_has_control_size(kind) || kind == INLAY_UI_MENU ||
+         kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION || kind == INLAY_UI_MENU_ITEM)) {
         if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
     }
 
