@@ -6,6 +6,7 @@
 #include <inlay/inlay_net_c.h>
 #endif
 #include "inlay_cli_renderer.h"
+#include "inlay_desktop_chrome.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <cstdio>
@@ -120,19 +121,32 @@ bool confirm_startup(InlayUpdateStore*& store, release_services::AppState* stora
 }
 
 bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& capture, InlayUpdateStore*& store,
-         release_services::AppState* storage) {
+         release_services::AppState* storage, const char* title, bool borderless) {
     auto view = inlay_surface_view_desc_default();
     view.id = etch_id("app");
-    view.width_px = 0;
     view.height_px = 0;
     auto theme = etch_get_theme(ctx);
+    const auto draw = [&](uint32_t offscreen_width) {
+        view.width_px = inlay_chrome::viewport_width(ctx, window, offscreen_width);
+        if (!borderless || etch_is_window_fullscreen(ctx, window)) {
+            inlay_surface_view(surface, &view);
+            return;
+        }
+        auto root = etch_box_desc_default();
+        root.axis = ETCH_AXIS_COL;
+        root.width = root.height = etch_sizing_grow(0, 0);
+        etch_begin_box(&root);
+        if (inlay_chrome::begin(window, title)) inlay_chrome::end(window);
+        inlay_surface_view(surface, &view);
+        etch_end_box();
+    };
     if (capture.png) {
         etch_set_trace_enabled(ctx, true);
         auto frame = etch_frame_desc_default();
         frame.viewport_w = 1280;
         frame.viewport_h = 800;
         etch_begin_frame(ctx, &frame);
-        inlay_surface_view(surface, &view);
+        draw(frame.viewport_w);
         etch_end_frame(ctx);
         auto pixels = etch_read_pixels_desc_default();
         pixels.frame_width = frame.viewport_w;
@@ -160,7 +174,7 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
             frame.dt = SDL_min(0.1f, float(double(now - last) / 1.0e9));
             last = now;
             etch_begin_window_frame(ctx, window, &frame);
-            inlay_surface_view(surface, &view);
+            draw(0);
             etch_end_window_frame(ctx);
             if (inlay_surface_stats(surface).has_error || !etch_render_window(ctx, theme.bg_canvas, window)) return false;
             if (first) {
@@ -188,9 +202,12 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
 int main(int argc, char** argv) {
     Capture capture{nullptr, SDL_GetTicksNS(), 0.0};
     const char *driver = nullptr, *directory = nullptr, *candidate = nullptr, *data_dir = nullptr;
+    inlay_chrome::Mode frame_mode{};
     uint16_t port = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--headless") && i + 1 < argc) capture.png = argv[++i];
+        else if (!std::strcmp(argv[i], "--borderless")) frame_mode = inlay_chrome::Mode::Borderless;
+        else if (!std::strcmp(argv[i], "--system-frame")) frame_mode = inlay_chrome::Mode::System;
         else if (!std::strcmp(argv[i], "--update-store") && i + 1 < argc) directory = argv[++i];
         else if (!std::strcmp(argv[i], "--stage-update") && i + 1 < argc) candidate = argv[++i];
         else if (!std::strcmp(argv[i], "--update-port") && i + 1 < argc && !port) {
@@ -202,7 +219,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) driver = argv[++i];
         else {
             std::fprintf(stderr,
-                         "usage: %s [--headless <out.png>] [--renderer <name>] [--update-store "
+                         "usage: %s [--borderless | --system-frame] [--headless <out.png>] [--renderer <name>] [--update-store "
                          "<private-directory> [--stage-update <signed-bundle> | --update-port <loopback-port>]] "
                          "[--app-data <private-directory>]\n",
                          argv[0]);
@@ -212,6 +229,7 @@ int main(int argc, char** argv) {
     if ((port && (!directory || candidate)) || (data_dir && !*data_dir))
         return 1;
     if (candidate && !directory) { std::fputs("--stage-update requires --update-store\n", stderr); return 1; }
+    if (driver && !std::strcmp(driver, "d3d12")) driver = "direct3d12";
     if (!inlay_select_cli_renderer(driver)) return 1;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "Cannot initialize SDL: %s\n", SDL_GetError());
@@ -223,14 +241,16 @@ int main(int argc, char** argv) {
     const bool paths = base && SDL_asprintf(&bundle, "%sapp.inlaybundle", base) >= 0 &&
                        SDL_asprintf(&name_file, "%sapp.name", base) >= 0;
     char* title = paths ? static_cast<char*>(SDL_LoadFile(name_file, nullptr)) : nullptr;
+    const bool borderless = inlay_chrome::enabled(frame_mode, capture.png != nullptr);
     SDL_Window* window = nullptr;
     if (title && !capture.png)
-        window = SDL_CreateWindow(title, 1280, 800, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        window = etch_create_desktop_window(title, 1280, 800, inlay_chrome::flags(borderless));
     auto desc = etch_context_desc_default();
     desc.window = window;
     desc.headless = capture.png != nullptr;
     desc.gpu_driver = driver;
     EtchContext* ctx = title && (window || capture.png) ? etch_create_context(&desc) : nullptr;
+    if (ctx && borderless) inlay_chrome::install(window);
     InlaySurface* surface = ctx ? inlay_surface_create(ctx, nullptr) : nullptr;
     bool ready = surface != nullptr;
 #if defined(INLAY_ENABLE_NET)
@@ -249,7 +269,7 @@ int main(int argc, char** argv) {
     release_services::AppState storage;
     const bool loaded = ready && load_authenticated_release(surface, bundle, directory, candidate, port, data_dir,
                                                             storage, &store);
-    const bool ok = loaded && run(ctx, surface, window, capture, store, data_dir ? &storage : nullptr);
+    const bool ok = loaded && run(ctx, surface, window, capture, store, data_dir ? &storage : nullptr, title, borderless);
     if (!ok) {
         const EtchStr detail = surface ? inlay_surface_error(surface) : EtchStr{};
         char* message = nullptr;

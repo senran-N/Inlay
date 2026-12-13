@@ -58,10 +58,11 @@ int main(int argc, char** argv) {
     const char* make[] = {argv[1], "package", "Release Sample", "--target", target, "--out", "dist", nullptr};
     const char* foreign[] = {argv[1], "package", "Release Sample", "--target", "unsupported", "--out", "dist", nullptr};
     const char* render[] = {run, "--headless", "result.png", nullptr};
+    const char* framed[] = {run, "--headless", "framed.png", "--borderless", nullptr};
     ok = ok && SDL_CreateDirectory("Release Sample") && invoke(make, false) &&
          write_text("Release Sample/app.tsx",
                     "export function render(){ if(typeof fetch!=='undefined')throw Error('unexpected network access');"
-                    "return <Box width={-1} height={-1} bg=\"#208040\">"
+                    "return <Box cls=\"w-full h-full bg-[#802040] lg:bg-[#208040]\">"
                     "<Text>Packaged application</Text></Box>; }") &&
          write_text("Release Sample/inlay.json","{\"bundler\":false}") && invoke(make, false) &&
          write_text("Release Sample/inlay.json","{\"bundler\":\"builtin\",\"privateDev\":\"development-only-marker\",\"permissions\":{\"net\":[]}}") &&
@@ -70,7 +71,16 @@ int main(int argc, char** argv) {
          SDL_RenamePath("Release Sample", "source-offline") && SDL_RenamePath(app, moved) && invoke(render, true);
     SDL_Surface* image = ok ? SDL_LoadPNG("result.png") : nullptr;
     Uint8 r = 0, g = 0, b = 0, a = 0;
-    ok = ok && image && SDL_ReadSurfacePixel(image, image->w - 30, image->h - 30, &r, &g, &b, &a) && g > r + 20 && g > b + 20;
+    // A capture is the first rendered frame. The wide rule must already be active,
+    // and the integrated title bar must reserve space only when requested.
+    const auto green = [&](int y) {
+        return image && SDL_ReadSurfacePixel(image, image->w / 2, y, &r, &g, &b, &a) &&
+               g > r + 20 && g > b + 20;
+    };
+    ok = ok && green(8) && green(image->h - 30);
+    SDL_DestroySurface(image);
+    image = ok && invoke(framed, true) ? SDL_LoadPNG("framed.png") : nullptr;
+    ok = ok && image && !green(8) && green(image->h - 30);
     SDL_DestroySurface(image);
 
     size_t bytes = 0;

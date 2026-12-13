@@ -11,7 +11,8 @@ type Ev<T = unknown> = ActionName | ((v: T, state: unknown) => void);
 type _S = string; type _N0 = number; type _B = boolean; type _SN = string|number; type _Side = 'top'|'bottom'|'left'|'right';
 type _Al = 'left'|'right'|'top'|'bottom'|'start'|'center'|'end'|'stretch'|'baseline';
 type _Jst = 'start'|'center'|'end'|'between'|'around'|'evenly'|'space-between'|'space-around'|'space-evenly';
-type _Ch = _S|{value?:_S;label?:_S;disabled?:_B};
+type _Ch<T = {}> = _S|({value?:_S;label?:_S;disabled?:_B} & T);
+type _IndexedChoice = _S|{label:_S;disabled?:_B};
 export interface CommonProps {
   id?:_S;key?:_SN;cls?:Reactive<_S>;className?:Reactive<_S>;style?:Reactive<DynamicStylePatch|null|undefined>;
   children?:InlayNode;text?:Reactive<SignalText>;label?:Reactive<SignalText>;title?:Reactive<SignalText>;
@@ -19,10 +20,11 @@ export interface CommonProps {
   gap?:_N0;padding?:_N0|[_N0,_N0]|[_N0,_N0,_N0,_N0];paddingX?:_N0;paddingY?:_N0;margin?:_N0;axis?:'row'|'col'|'column'|'horizontal'|'vertical';
   justify?:_Jst;align?:_Al;alignItems?:_Al;alignSelf?:'auto'|'start'|'center'|'end'|'stretch'|'baseline';wrap?:_B;clip?:_B;clipChildren?:_B;
   position?:'relative'|'absolute'|'fixed'|'sticky'|'static'|'flow';scrollWithParent?: boolean;selectionGroup?: boolean|string|number;
-  inset?:_N0;top?:_N0;right?:_N0;bottom?:_N0;left?:_N0;zIndex?:_N0;
+  offsetX?:_N0;offsetY?:_N0;inset?:_N0;top?:_N0;right?:_N0;bottom?:_N0;left?:_N0;zIndex?:_N0;
+  material?:Material;motion?:MotionRole;revealKey?:_SN;
   heroId?:_SN;animateLayout?: boolean;animateChildren?: boolean;group?:_B|_S;gridCols?:_SN;gridRows?:_SN;colSpan?:_N0;rowSpan?:_N0;
   bg?:Reactive<_S|null|undefined>;background?:Reactive<_S|null|undefined>;hoverBg?:_S;activeBg?:_S;pressBg?:_S;color?:Reactive<_S|null|undefined>;borderColor?:Reactive<_S|null|undefined>;borderWidth?:_N0;focusRingColor?:_S;
-  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;shadow?:_S|_B;opacity?:Reactive<_N0>;
+  radius?:_N0|[_N0,_N0,_N0,_N0];cornerRadius?:_N0;continuousCorners?:_B;shadow?:_S|_B;opacity?:Reactive<_N0>;
   fontSize?:_N0;fontWeight?:_SN;fontFamily?: string;bold?:_B;italic?:_B;lineHeight?:_N0;letterSpacing?:_N0;ellipsis?:_B;selectable?:_B;cursor?:_S;
   transition?:_S;scale?:_N0;rotate?:_N0;translateX?:_N0;translateY?:_N0;disabled?:Reactive<_B>;visible?:Reactive<_B>;show?:Reactive<_B>;hidden?:Reactive<_B>;stopPropagation?:_B;focusable?:_B;
   bindText?:ReadSignal<SignalText>|(()=>SignalText);bindCls?:ReadSignal<_S>|(()=>_S);bindStyle?:ReadSignal<DynamicStylePatch|null|undefined>|(()=>DynamicStylePatch|null|undefined);
@@ -35,11 +37,12 @@ export interface CommonProps {
   onKeyDown?:Ev<{key:_S;keyCode:_N0;ctrl:_B;shift:_B;alt:_B;meta:_B;repeat:_B}>;onTextInput?:Ev<_S>;
   dir?:'ltr'|'rtl'|'auto';ariaLabel?: string;'aria-label'?:_S;ariaDescribedBy?:_S;'aria-describedby'?:_S;ariaDescription?:_S;'aria-description'?:_S;role?:_S;
 }
-export interface ButtonProps extends CommonProps { variant?:'default'|'primary'|'ghost'|'danger';type?:'button'|'submit';icon?:IconName;iconId?:_N0; }
-export interface ToggleProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;name?:_S;required?:_B;size?:'sm'|'md'|'lg';onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }
-export interface CheckboxProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
+// ControlSize and ButtonVariant are emitted from inlay_builtin alongside the host binding names.
+export interface ButtonProps extends CommonProps { size?:ControlSize;variant?:ButtonVariant;tooltip?:_S;type?:'button'|'submit';icon?:IconName;iconId?:_N0; }
+export interface ToggleProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;name?:_S;required?:_B;size?:ControlSize;onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }
+export interface CheckboxProps extends CommonProps { size?:ControlSize;checked?:Reactive<_B>;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
 export interface ProgressProps extends CommonProps { value?:Reactive<_N0>;progress?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);bindProgress?:ReadSignal<_N0>|(()=>_N0);min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
-export interface SliderProps extends CommonProps { value?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
+export interface SliderProps extends CommonProps { size?:ControlSize;showValue?:_B;value?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
 export interface TextProps extends CommonProps {}
 export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
 export interface VideoProps extends CommonProps { src:_S;playing?:boolean;muted?:boolean;volume?:number;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>; }
@@ -49,11 +52,11 @@ export interface TooltipProps extends CommonProps { tip?:_S; }
 export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onChange?:Ev<_N0>;onRatioChange?:Ev<_N0>; }
 export interface ScrollProps extends CommonProps { scrollX?:_B;scrollY?:_B; }
 export interface MenuProps extends CommonProps { open?:_B;items?:(_S|{value?:_S;label?:_S;shortcut?:_S;disabled?:_B;danger?:_B;separator?:_B})[];onSelect?:Ev<{index:_N0;value:_S;label:_S}>;onClose?:Ev<_B>; }
-export interface ToastProps extends Omit<CommonProps, "position"> { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }
+export interface ToastProps extends Omit<CommonProps, "position"> { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;stackIndex?:_N0;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }
 export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;onToggle?:Ev<_B>; }
 export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }
-export interface RadioGroupProps extends CommonProps { items?:_Ch[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }
-export interface ToggleGroupProps extends CommonProps { items?:_Ch[];value?:_SN|_S[];multiple?:_B;onChange?:Ev<any>; }
+export interface RadioGroupProps extends CommonProps { size?:ControlSize;items?:_Ch<{description?:_S}>[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }
+export interface ToggleGroupProps extends CommonProps { size?:ControlSize;variant?:'outline';items?:_Ch<{iconId?:_N0}>[];value?:_S;values?:_S[];multiple?:_B;onChange?:Ev<any>; }
 export interface DateRange { start:string;end:string|null; }
 export type DatePickerProps = CommonProps & { defaultMonth?:string;min?:string;max?:string;disabledDates?:string[];firstDayOfWeek?:number; } & ({ mode?:'single';value?:string|null;defaultValue?:string;onChange?:Ev<string>; } | { mode:'range';value?:DateRange|null;defaultValue?:DateRange;onChange?:Ev<DateRange>; });
 export type CalendarProps = DatePickerProps & { headless?:boolean; };
@@ -69,9 +72,9 @@ export interface IconProps extends CommonProps { name?:IconName;iconId?:_N0;path
 export interface SvgProps extends IconProps {}
 export interface KbdProps extends CommonProps {}
 export interface PresenceProps extends CommonProps { open?:_B;show?:_B;mounted?:_B;exitScale?:_N0;exitY?:_N0; }
-export interface TabsProps extends CommonProps { variant?:'pill'|'underline';value?:_SN;active?:_SN;selected?:_SN;items?:_Ch[];onChange?:Ev<any>; }
+export interface TabsProps extends CommonProps { size?:ControlSize;variant?:'pill'|'underline';value?:_SN;active?:_SN;selected?:_SN;items?:_IndexedChoice[];onChange?:Ev<any>; }
 export interface TabProps extends CommonProps { value?:_SN;icon?:IconName;iconId?:_N0;badge?:_SN; }
-export interface SelectProps extends CommonProps { value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;name?:_S;required?:_B;items?:_S[];onChange?:Ev<any>;onOpenChange?:Ev<_B>; }
+export interface SelectProps extends CommonProps { size?:ControlSize;value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;name?:_S;required?:_B;items?:_IndexedChoice[];onChange?:Ev<any>;onOpenChange?:Ev<_B>; }
 export interface OptionProps extends CommonProps { value?:_SN; }
 export interface MenuItemProps extends CommonProps { value?:_S;shortcut?:_S;icon?:IconName;iconId?:_N0;checked?:_B;danger?:_B;destructive?:_B;onSelect?:Ev<{index:_N0;value:_S;label:_S}>; }
 export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;stickyHeader?:_B;striped?:_B;onRowClick?:Ev<{row:_N0}>; }
@@ -84,6 +87,7 @@ export interface LinkProps extends Omit<SpanProps, "onClick"> { href?:_S;to?:_S;
 export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0>>;onInvalid?:Ev<_S[]>; }
 export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';
 export interface InputProps extends CommonProps {
+  size?:ControlSize;
   bindValue?:ReadSignal<string>|(()=>string);
   type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;
   name?:_S;value?:Reactive<_S>;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;

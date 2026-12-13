@@ -169,14 +169,10 @@ void advance(InlayMediaSlot &m, double now, bool desired, float rate) noexcept {
     }
 }
 
-void schedule(InlaySurface *s, double at) noexcept {
-    if (s->media_wake_ms <= 0. || at < s->media_wake_ms)
-        s->media_wake_ms = at;
-}
 uint64_t position_ms(double v) noexcept { return static_cast<uint64_t>(SDL_clamp(v, 0., 9.0e15)); }
 void frame_wake(InlaySurface *s, const InlayMediaSlot &m, EtchMediaFrame f, double now) noexcept {
     if (m.playing && f.next_ms != UINT64_MAX)
-        schedule(s, now + SDL_max(1., (double(f.next_ms) - m.position) / double(m.rate)));
+        inlay_ui_wake_at(s, now + SDL_max(1., (double(f.next_ms) - m.position) / double(m.rate)));
 }
 } // namespace
 
@@ -261,7 +257,7 @@ void inlay_ui_sweep_media(InlaySurface *s, bool all) noexcept {
         SDL_free(s->media_slots);
         s->media_slots = nullptr;
         s->media_capacity = 0u;
-        s->media_wake_ms = 0.;
+        s->native_wake_ms = 0.;
     }
 }
 
@@ -319,7 +315,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
             if (c->media_loop) {
                 m->position = 0.;
                 m->audio_seek = true;
-                schedule(s, now + 1.);
+                inlay_ui_wake_at(s, now + 1.);
             } else {
                 m->ended = true;
                 m->playing = false;
@@ -349,7 +345,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
         }
         m->audio_buffering = audio == ETCH_VIDEO_AUDIO_BUFFERING;
         if (audio == ETCH_VIDEO_AUDIO_ACTIVE || m->audio_buffering)
-            schedule(s, now + 20.);
+            inlay_ui_wake_at(s, now + 20.);
         if (audio == ETCH_VIDEO_AUDIO_ERROR || audio == ETCH_VIDEO_AUDIO_UNSUPPORTED) {
             auto label = etch_text_desc_default();
             etch_text(ETCH_STR_LIT("Audio unavailable"), &label);

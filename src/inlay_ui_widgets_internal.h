@@ -35,6 +35,35 @@ constexpr uint32_t kTableColHardCap = 16384u;
 constexpr uint32_t kMenuItemHardCap = 16384u;
 constexpr uint32_t kMaxEventJsonBytes = 65536u;
 
+inline void inlay_ui_apply_surface(EtchBoxDesc& box, const EtchTheme& theme, EtchMaterial material) noexcept {
+    const auto surface = etch_surface_style(&theme, material);
+    box.background = surface.fill;
+    box.border_color = surface.border;
+    box.border_width = 1.f;
+    box.radius = etch_corners_all(surface.radius);
+    box.elevation = surface.elevation;
+    box.top_rim_alpha = surface.rim;
+    box.continuous_corners = true;
+}
+
+inline EtchMotionRole inlay_ui_motion_role(const ColdVisualStyle* cold, EtchMotionRole fallback) noexcept {
+    return cold && cold->motion ? static_cast<EtchMotionRole>(cold->motion - 1u) : fallback;
+}
+
+inline EtchMotionRecipe inlay_ui_motion(const ColdVisualStyle* cold, EtchMotionRole fallback) noexcept {
+    return etch_motion_recipe(inlay_ui_motion_role(cold, fallback));
+}
+
+inline void inlay_ui_push_motion(EtchMotionRecipe motion, float opacity, float direction = 1.f) noexcept {
+    auto layer = etch_layer_desc_default();
+    layer.opacity = opacity;
+    const float scale = motion.scale + (1.f - motion.scale) * opacity;
+    layer.scale = {scale, scale};
+    layer.translate = {0.f, (1.f - opacity) * motion.offset_y * direction};
+    layer.animating = true;
+    etch_push_layer(&layer);
+}
+
 inline bool allows_hover(const InlaySurface* s) noexcept {
     return etch_pointer_state(s->etch).kind != ETCH_POINTER_TOUCH;
 }
@@ -59,6 +88,7 @@ inline uint64_t hash_u64_mix(uint64_t h, uint64_t v) noexcept {
 
 inline EtchStr find_subtree_label(const InlaySurface* s, uint32_t first_child) noexcept {
     for (uint32_t at = first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        if (s->tree.styles[at].flags3 & (Nf3Hidden | Nf3ClassHidden)) continue;
         if (s->tree.nodes[at].text.length > 0u) return s->tree.nodes[at].text;
     }
     return {};
@@ -77,6 +107,21 @@ inline void queue_slice_event(InlaySurface* s, WidgetEvents* events,
 
 inline EtchColor resolve_ref(ColorRef ref, const EtchTheme& theme, EtchColor fallback) noexcept {
     return ref.set ? inlay_ui_resolve_color(ref, theme, fallback) : fallback;
+}
+
+// A declared zero width cancels a less-specific ring. Keep the native
+// control's own border independent of this optional visual treatment.
+struct InlayRing { EtchColor color; float width; };
+inline InlayRing inlay_ui_ring(const ColdVisualStyle& style, const EtchTheme& theme,
+                               bool focused, bool within) noexcept {
+    const auto resolve = [&](ColorRef color, float width) noexcept -> InlayRing {
+        return {resolve_ref(color, theme, theme.focus_ring), width < 0.f ? 2.f : width};
+    };
+    if (focused && style.focus_ring_color.set) return resolve(style.focus_ring_color, style.focus_ring_width);
+    if (within && (style.cflags2 & Cf2FwRing)) return resolve(style.fw_ring, style.fw_ring_width);
+    if ((style.cflags2 & Cf2StaticRing) && style.static_ring_color.set)
+        return resolve(style.static_ring_color, style.static_ring_width);
+    return {};
 }
 
 inline bool has_explicit_w(const InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold) noexcept {
@@ -294,9 +339,11 @@ inline EtchStr frame_json_finish(const FrameJsonBuf& b) noexcept {
 EtchStr inlay_ui_input_json(EtchContext* ctx, const char* text, uint32_t length);
 void inlay_ui_dispatch_dnd_and_keys(InlaySurface* s, const ColdVisualStyle* cold, uint32_t id, WidgetEvents* events);
 EtchColor inlay_ui_resolve_live_text_color(InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
-                                  uint32_t id, const EtchTheme& theme, EtchColor fallback) noexcept;
+                                  uint32_t id, const EtchTheme& theme, EtchColor fallback, bool inherit = true) noexcept;
 
 // Form widgets (src/inlay_ui_widgets_forms.cpp)
+void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
+                                 const EtchTheme& theme, WidgetEvents* events);
 void inlay_ui_draw_code_editor_widget(InlaySurface* s, uint32_t index, uint32_t id,
                                       const EtchTheme& theme, WidgetEvents* events);
 void inlay_ui_draw_input_widget(InlaySurface* s, uint32_t index, uint32_t id,

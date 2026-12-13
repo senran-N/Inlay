@@ -1,4 +1,6 @@
 #include "inlay_ui_internal.h"
+#include "inlay_utility.h"
+#include "inlay_ui_builtins.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 
 #include <cmath>
@@ -346,6 +348,17 @@ bool match_semantic_token(const char* key, size_t len, ThemeToken* out) noexcept
         {"subtlebody",         TokSurfaceSubtleBody},
         {"surfaceselected",    TokSurfaceSelected},
         {"selected",           TokSurfaceSelected},
+        {"washneutral", TokWashNeutral},
+        {"inkneutral", TokInkNeutral},
+        {"washaccent", TokWashAccent},
+        {"inkaccent", TokInkAccent},
+        {"washsuccess", TokWashSuccess},
+        {"inksuccess", TokInkSuccess},
+        {"washwarning", TokWashWarning},
+        {"inkwarning", TokInkWarning},
+        {"washdanger", TokWashDanger},
+        {"inkdanger", TokInkDanger},
+        {"fg",                 TokTextPrimary},
         {"textprimary",        TokTextPrimary},
         {"primary",            TokTextPrimary},
         {"textsecondary",      TokTextSecondary},
@@ -376,6 +389,7 @@ bool match_semantic_token(const char* key, size_t len, ThemeToken* out) noexcept
         {"line",               TokBorderLine},
         {"borderinput",        TokBorderInput},
         {"bordernode",         TokBorderNode},
+        {"borderstrong",       TokBorderControl},
         {"bordercontrol",      TokBorderControl},
         {"bordertooltip",      TokBorderTooltip},
         {"selection",          TokSelection},
@@ -385,6 +399,7 @@ bool match_semantic_token(const char* key, size_t len, ThemeToken* out) noexcept
         {"activeline",         TokActiveLine},
         {"backdrop",           TokBackdrop},
         {"shadow",             TokShadow},
+        {"onaccent",           TokOnAccent},
         {"onprimary",          TokOnPrimary},
         {"onerror",            TokOnError},
         {"ondanger",           TokOnError},
@@ -948,8 +963,7 @@ bool parse_cls_border_side_width(const char* rest, size_t len, float* out_w) noe
     return true;
 }
 
-ColdVisualStyle* ensure_transition_cold(InlaySurface* s, NodeStyle& st) {
-    ColdVisualStyle* c = inlay_ui_ensure_cold(s, st);
+ColdVisualStyle* ensure_transition_cold(ColdVisualStyle* c) {
     if (!c) return nullptr;
     if (!(c->cflags & CfHasTransition)) {
         c->transition = {};
@@ -1120,14 +1134,20 @@ EtchColor inlay_ui_resolve_color(ColorRef ref, const EtchTheme& theme, EtchColor
         case TokFocusRing:          c = theme.focus_ring; break;
         case TokDanger:             c = theme.danger; break;
         case TokWarning:            c = theme.warning; break;
-        case TokSuccess: {
-            const bool dark = inlay_is_dark_theme(theme);
-            c = dark ? etch_rgb_hex(0x34C77Bu, 255u) : etch_rgb_hex(0x1E7E4Cu, 255u);
-            break;
-        }
+        case TokSuccess: c = etch_tone_colors(&theme, ETCH_TONE_SUCCESS).ink; break;
         case TokInfo:
             c = theme.accent;
             break;
+        case TokWashNeutral: c = etch_tone_colors(&theme, ETCH_TONE_NEUTRAL).surface; break;
+        case TokInkNeutral: c = etch_tone_colors(&theme, ETCH_TONE_NEUTRAL).ink; break;
+        case TokWashAccent: c = etch_tone_colors(&theme, ETCH_TONE_ACCENT).surface; break;
+        case TokInkAccent: c = etch_tone_colors(&theme, ETCH_TONE_ACCENT).ink; break;
+        case TokWashSuccess: c = etch_tone_colors(&theme, ETCH_TONE_SUCCESS).surface; break;
+        case TokInkSuccess: c = etch_tone_colors(&theme, ETCH_TONE_SUCCESS).ink; break;
+        case TokWashWarning: c = etch_tone_colors(&theme, ETCH_TONE_WARNING).surface; break;
+        case TokInkWarning: c = etch_tone_colors(&theme, ETCH_TONE_WARNING).ink; break;
+        case TokWashDanger: c = etch_tone_colors(&theme, ETCH_TONE_DANGER).surface; break;
+        case TokInkDanger: c = etch_tone_colors(&theme, ETCH_TONE_DANGER).ink; break;
         case TokBorderSubtle:       c = theme.border_subtle; break;
         case TokBorderLine:         c = theme.border_line; break;
         case TokBorderInput:        c = theme.border_input; break;
@@ -1141,6 +1161,7 @@ EtchColor inlay_ui_resolve_color(ColorRef ref, const EtchTheme& theme, EtchColor
         case TokBackdrop:           c = theme.backdrop; break;
         case TokShadow:             c = theme.shadow; break;
         case TokOnPrimary:          c = theme.on_primary; break;
+        case TokOnAccent:           c = etch_color_readable_on(theme.accent); break;
         case TokOnError:            c = theme.on_error; break;
         case TokSyntaxComment:      c = theme.syntax_comment; break;
         case TokSyntaxString:       c = theme.syntax_string; break;
@@ -1617,7 +1638,7 @@ bool inlay_ui_parse_grid_auto_repeat(const char* chars, size_t len,
 
 bool inlay_ui_parse_grid_tracks(InlaySurface* s, const char* chars, size_t len,
                                 uint32_t* out_off, uint16_t* out_cnt) noexcept {
-    if (!s || !chars || len == 0u || !out_off || !out_cnt) return false;
+    if (!chars || len == 0u || !out_off || !out_cnt) return false;
     constexpr uint32_t kMaxTracks = 32u;
     EtchGridTrack parsed[kMaxTracks] = {};
     uint32_t count = 0u;
@@ -1680,6 +1701,7 @@ bool inlay_ui_parse_grid_tracks(InlaySurface* s, const char* chars, size_t len,
     }
 
     if (count == 0u) return false;
+    if (!s) return true; // Check syntax without committing tracks to a tree.
     const uint32_t hard_cap = (s->desc.max_nodes > 0u ? s->desc.max_nodes : 4096u) * 8u;
     const uint32_t off = inlay_ui_alloc_pool(s, s->tree.grid_tracks, s->tree.grid_track_count,
                                              s->tree.grid_track_cap, count, hard_cap);
@@ -1711,16 +1733,25 @@ uint64_t cls_hash64(const char* chars, size_t len) noexcept {
     return h;
 }
 
-void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
+static void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                               InlayUiKind kind, NodeStyle& st, bool is_rtl,
-                              bool* out_saw_responsive, bool* out_saw_dir) {
+                              bool* out_saw_responsive, bool* out_saw_dir,
+                              ColdVisualStyle* probe = nullptr, bool* accepted_reset = nullptr) {
+    const auto cold_style = [&]() -> ColdVisualStyle* {
+        if (!probe) return inlay_ui_ensure_cold(s, st);
+        if (st.cold_idx == INLAY_UI_NONE) {
+            inlay_ui_init_cold_visual(*probe);
+            st.cold_idx = 0;
+        }
+        return probe;
+    };
     int8_t axis_override = -1; // -1 = unchanged, 0 = row, 1 = col
     int8_t pending_items = -1; // -1 = none, 0 = start, 1 = center, 2 = end
     bool saw_gap_x = false;
     bool saw_gap_y = false;
 
-    const float vp_w = (s->last_view_width_px > 0.0f) ? s->last_view_width_px : s->current_container_width_px;
-    const float ct_w = (s->current_container_width_px > 0.0f) ? s->current_container_width_px : s->last_view_width_px;
+    const float vp_w = probe ? 0.f : (s->last_view_width_px > 0.0f) ? s->last_view_width_px : s->current_container_width_px;
+    const float ct_w = probe ? 0.f : (s->current_container_width_px > 0.0f) ? s->current_container_width_px : s->last_view_width_px;
 
     size_t pos = 0u;
     while (pos < cls_len) {
@@ -1737,55 +1768,28 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             continue;
         }
 
-        // Parse optional responsive / container-query prefix (`sm:`, `md:`, `lg:`, `xl:`, `@sm:`, `@md:`, `@lg:`).
-        float min_req_w = -1.0f;
-        bool is_container_bp = false;
-        if (starts_with(tok, len, "sm:")) {
-            min_req_w = 480.0f;
-            tok += 3u;
-            len -= 3u;
-        } else if (starts_with(tok, len, "md:")) {
-            min_req_w = 768.0f;
-            tok += 3u;
-            len -= 3u;
-        } else if (starts_with(tok, len, "lg:")) {
-            min_req_w = 1024.0f;
-            tok += 3u;
-            len -= 3u;
-        } else if (starts_with(tok, len, "xl:")) {
-            min_req_w = 1280.0f;
-            tok += 3u;
-            len -= 3u;
-        } else if (starts_with(tok, len, "@sm:")) {
-            min_req_w = 360.0f;
-            is_container_bp = true;
-            tok += 4u;
-            len -= 4u;
-        } else if (starts_with(tok, len, "@md:")) {
-            min_req_w = 560.0f;
-            is_container_bp = true;
-            tok += 4u;
-            len -= 4u;
-        } else if (starts_with(tok, len, "@lg:")) {
-            min_req_w = 840.0f;
-            is_container_bp = true;
-            tok += 4u;
-            len -= 4u;
-        }
-        if (min_req_w > 0.0f) {
-            if (out_saw_responsive) *out_saw_responsive = true;
-            const float eff_w = is_container_bp ? ct_w : vp_w;
-            if (eff_w < min_req_w || len == 0u) continue;
+        // Viewport and container modifiers share their thresholds with cache invalidation.
+        if (len >= 3u && (tok[0] == '@' ? (len >= 4u && tok[3] == ':') : tok[2] == ':')) {
+            const size_t prefix_len = tok[0] == '@' ? 4u : 3u;
+            for (const auto& bp : kInlayBreakpoints) {
+                if (!inlay_ui_str_eq(tok, prefix_len, bp.prefix)) continue;
+                if (out_saw_responsive) *out_saw_responsive = true;
+                const float width = tok[0] == '@' ? ct_w : vp_w;
+                tok += prefix_len;
+                len = (!probe && width < bp.width) ? 0u : len - prefix_len;
+                break;
+            }
+            if (len == 0u) continue;
         }
 
         if (starts_with(tok, len, "rtl:")) {
             if (out_saw_dir) *out_saw_dir = true;
-            if (!is_rtl || len <= 4u) continue;
+            if ((!probe && !is_rtl) || len <= 4u) continue;
             tok += 4u;
             len -= 4u;
         } else if (starts_with(tok, len, "ltr:")) {
             if (out_saw_dir) *out_saw_dir = true;
-            if (is_rtl || len <= 4u) continue;
+            if ((!probe && is_rtl) || len <= 4u) continue;
             tok += 4u;
             len -= 4u;
         }
@@ -1805,7 +1809,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             }
         }
         if (mobile_flags) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags3 |= mobile_flags;
             continue;
@@ -1819,21 +1823,21 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             if (starts_with(tok, len, "bg-")) {
                 const ColorRef c = parse_cls_color(tok, len, tok + 3u, len - 3u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->dark_bg = c;
                 }
             } else if (starts_with(tok, len, "border-")) {
                 const ColorRef c = parse_cls_color(tok, len, tok + 7u, len - 7u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->dark_border_color = c;
                 }
             } else if (starts_with(tok, len, "text-")) {
                 const ColorRef c = parse_cls_color(tok, len, tok + 5u, len - 5u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->dark_text_color = c;
                 }
@@ -1843,7 +1847,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
 
         // Parse optional `group` / `group/<name>` marker token.
         if (inlay_ui_str_eq(tok, len, "group") || starts_with(tok, len, "group/")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags2 |= Cf2Group;
             cold->group_name_hash = (len > 6u) ? inlay_fnv1a_32(tok + 6u, len - 6u) : 0u;
@@ -1917,7 +1921,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (starts_with(tok, len, "bg-")) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 3u, len - 3u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag;
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1926,7 +1930,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "border-")) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 7u, len - 7u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag;
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1935,7 +1939,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "text-")) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 5u, len - 5u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag;
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1944,7 +1948,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "opacity-")) {
                     float op = 1.0f;
                     if (parse_cls_opacity_val(tok + 8u, len - 8u, &op)) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag | (is_gh ? Cf2GhOpacity : Cf2GaOpacity);
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1953,7 +1957,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "scale-")) {
                     float sc = 1.0f;
                     if (parse_cls_scale_val(tok + 6u, len - 6u, &sc)) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag | (is_gh ? Cf2GhScale : Cf2GaScale);
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1967,7 +1971,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                     float px = 0.0f;
                     if (parse_spacing_px(tok + off, len - off, &px)) {
                         if (neg) px = -px;
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= group_flag | (is_gh ? Cf2GhTranslate : Cf2GaTranslate);
                         if (target_group_hash) cold->target_group_hash = target_group_hash;
@@ -1984,27 +1988,27 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (starts_with(tok, len, "bg-")) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 3u, len - 3u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= Cf2HasFocusWithin;
                         cold->fw_bg = c;
                     }
                 } else if (inlay_ui_str_eq(tok, len, "border")) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->cflags2 |= Cf2HasFocusWithin | Cf2FwBorderWidth;
                     cold->fw_border_width = 1.0f;
                 } else if (starts_with(tok, len, "border-")) {
                     uint32_t bw = 0u;
                     if (parse_uint_slice(tok + 7u, len - 7u, 64u, &bw)) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= Cf2HasFocusWithin | Cf2FwBorderWidth;
                         cold->fw_border_width = float(bw);
                     } else {
                         const ColorRef c = parse_cls_color(tok, len, tok + 7u, len - 7u);
                         if (c.set) {
-                            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                            ColdVisualStyle* cold = cold_style();
                             if (!cold) return;
                             cold->cflags2 |= Cf2HasFocusWithin;
                             cold->fw_border = c;
@@ -2013,13 +2017,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "text-")) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 5u, len - 5u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= Cf2HasFocusWithin;
                         cold->fw_text = c;
                     }
                 } else if (inlay_ui_str_eq(tok, len, "ring")) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->cflags2 |= Cf2HasFocusWithin | Cf2FwRing;
                     cold->fw_ring = inlay_color_ref_token(TokFocusRing);
@@ -2027,7 +2031,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 } else if (starts_with(tok, len, "ring-")) {
                     uint32_t rw = 0u;
                     if (parse_uint_slice(tok + 5u, len - 5u, 16u, &rw)) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->cflags2 |= Cf2HasFocusWithin | Cf2FwRing;
                         if (!cold->fw_ring.set) cold->fw_ring = inlay_color_ref_token(TokFocusRing);
@@ -2035,7 +2039,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                     } else {
                         const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
                         if (c.set) {
-                            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                            ColdVisualStyle* cold = cold_style();
                             if (!cold) return;
                             cold->cflags2 |= Cf2HasFocusWithin | Cf2FwRing;
                             cold->fw_ring = c;
@@ -2044,10 +2048,10 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 }
                 continue;
             }
-            if (starts_with(tok, len, "bg-")) {
+            if (state != ClsFocus && starts_with(tok, len, "bg-")) {
                 const ColorRef c = parse_cls_color(tok, len, tok + 3u, len - 3u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (state == ClsHover) cold->hover_bg = c;
                     else if (state == ClsActive) cold->press_bg = c;
@@ -2055,7 +2059,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else if (starts_with(tok, len, "border-")) {
                 const ColorRef c = parse_cls_color(tok, len, tok + 7u, len - 7u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (state == ClsHover) cold->hover_border_color = c;
                     else if (state == ClsActive) cold->press_border_color = c;
@@ -2065,13 +2069,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (state == ClsHover) {
                     const ColorRef c = parse_cls_color(tok, len, tok + 5u, len - 5u);
                     if (c.set) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         cold->hover_text_color = c;
                     }
                 }
             } else if (state == ClsFocus && inlay_ui_str_eq(tok, len, "ring")) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->focus_ring_color = inlay_color_ref_token(TokFocusRing);
                 cold->focus_ring_width = 2.0f;
@@ -2079,14 +2083,14 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (state == ClsFocus) {
                     uint32_t rw = 0u;
                     if (parse_uint_slice(tok + 5u, len - 5u, 16u, &rw)) {
-                        ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                        ColdVisualStyle* cold = cold_style();
                         if (!cold) return;
                         if (!cold->focus_ring_color.set) cold->focus_ring_color = inlay_color_ref_token(TokFocusRing);
                         cold->focus_ring_width = float(rw);
                     } else {
                         const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
                         if (c.set) {
-                            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                            ColdVisualStyle* cold = cold_style();
                             if (!cold) return;
                             cold->focus_ring_color = c;
                         }
@@ -2094,8 +2098,8 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 }
             } else if (starts_with(tok, len, "scale-")) {
                 float sc = 1.0f;
-                if (parse_cls_scale_val(tok + 6u, len - 6u, &sc)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                if (state != ClsFocus && parse_cls_scale_val(tok + 6u, len - 6u, &sc)) {
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (state == ClsHover) {
                         cold->hover_scale = sc;
@@ -2108,7 +2112,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else if (starts_with(tok, len, "opacity-")) {
                 float op = 1.0f;
                 if (state == ClsHover && parse_cls_opacity_val(tok + 8u, len - 8u, &op)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->hover_opacity = op;
                     cold->cflags |= CfHasHoverOpacity;
@@ -2119,41 +2123,41 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
 
         // ---- Positioning & Insets (`relative`, `absolute`, `fixed`, `sticky`, `static`, `scroll-with-parent`, `inset-*`, `top/right/bottom/left-*`) ----
         if (inlay_ui_str_eq(tok, len, "relative") || inlay_ui_str_eq(tok, len, "static")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->position_mode = uint8_t(ETCH_POSITION_FLOW);
             cold->cflags3 |= Cf3HasPositionMode;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "absolute")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->position_mode = uint8_t(ETCH_POSITION_ABSOLUTE);
             cold->cflags3 |= Cf3HasPositionMode;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "fixed")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->position_mode = uint8_t(ETCH_POSITION_FIXED);
             cold->cflags3 |= Cf3HasPositionMode;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "sticky")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->position_mode = uint8_t(ETCH_POSITION_STICKY);
             cold->cflags3 |= Cf3HasPositionMode;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "scroll-with-parent")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags3 |= Cf3ScrollWithParent;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "select-text-group")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags3 |= Cf3SelectionGroup;
             continue;
@@ -2191,7 +2195,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 }
                 if (ok_ins) {
                     if (neg) px = -px;
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (inset_mask & ETCH_INSET_LEFT)   cold->insets.left = px;
                     if (inset_mask & ETCH_INSET_TOP)    cold->insets.top = px;
@@ -2205,11 +2209,18 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         }
 
         // ---- Layout & Flex ----
+        if (inlay_ui_str_eq(tok, len, "hidden")) {
+            st.flags3 |= Nf3ClassHidden;
+            continue;
+        }
         if (inlay_ui_str_eq(tok, len, "flex") || inlay_ui_str_eq(tok, len, "grid")) {
+            st.flags3 &= ~Nf3ClassHidden;
+            if (accepted_reset) *accepted_reset = true;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "row") || inlay_ui_str_eq(tok, len, "flex-row")) {
             st.flags &= ~NfColumn;
+            if (accepted_reset) *accepted_reset = true;
             axis_override = 0;
             continue;
         }
@@ -2291,13 +2302,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "min-w-")) {
             if (inlay_ui_str_eq(tok + 6u, len - 6u, "0")) {
                 st.flags |= NfShrinkWidth;
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->w_min = 0.0f;
             } else {
                 float px = 0.0f;
                 if (parse_cls_limit_px(tok + 6u, len - 6u, &px)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->w_min = px;
                 }
@@ -2307,7 +2318,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "max-w-")) {
             float px = 0.0f;
             if (parse_cls_limit_px(tok + 6u, len - 6u, &px)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->w_max = px;
             }
@@ -2316,13 +2327,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "min-h-")) {
             if (inlay_ui_str_eq(tok + 6u, len - 6u, "0")) {
                 st.flags |= NfShrinkHeight;
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->h_min = 0.0f;
             } else {
                 float px = 0.0f;
                 if (parse_cls_limit_px(tok + 6u, len - 6u, &px)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->h_min = px;
                 }
@@ -2332,7 +2343,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "max-h-")) {
             float px = 0.0f;
             if (parse_cls_limit_px(tok + 6u, len - 6u, &px)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->h_max = px;
             }
@@ -2347,13 +2358,13 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 uint32_t off = 0u;
                 uint16_t cnt = 0u;
                 if (inlay_ui_parse_grid_auto_repeat(r + 1u, rl - 2u, &auto_mode, &auto_track)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->grid_auto_mode = auto_mode;
                     cold->grid_auto_track = auto_track;
                     cold->cflags2 &= ~Cf2HasGridColTracks;
                 } else if (inlay_ui_parse_grid_tracks(s, r + 1u, rl - 2u, &off, &cnt)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->grid_col_track_off = off;
                     cold->grid_col_track_cnt = cnt;
@@ -2364,7 +2375,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else {
                 uint32_t cols = 0u;
                 if (parse_uint_slice(r, rl, 128u, &cols) && cols >= 1u) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->grid_cols = uint16_t(cols);
                     cold->grid_auto_mode = GridAutoNone;
@@ -2380,7 +2391,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 uint32_t off = 0u;
                 uint16_t cnt = 0u;
                 if (inlay_ui_parse_grid_tracks(s, r + 1u, rl - 2u, &off, &cnt)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->grid_row_track_off = off;
                     cold->grid_row_track_cnt = cnt;
@@ -2390,7 +2401,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else {
                 uint32_t rows = 0u;
                 if (parse_uint_slice(r, rl, 128u, &rows) && rows >= 1u) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->grid_rows = uint16_t(rows);
                     cold->cflags2 &= ~Cf2HasGridRowTracks;
@@ -2399,7 +2410,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "grid-flow-dense")) {
-            if (auto* cold = inlay_ui_ensure_cold(s, st)) cold->grid_auto_dense = true;
+            if (auto* cold = cold_style()) cold->grid_auto_dense = true;
             continue;
         }
         const size_t sign = tok[0] == '-' ? 1u : 0u;
@@ -2409,7 +2420,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const size_t size = len - sign - 10u;
             if ((!sign && inlay_ui_str_eq(value, size, "auto")) ||
                 (parse_uint_slice(value, size, 32767u + uint32_t(sign), &line) && line)) {
-                auto* cold = inlay_ui_ensure_cold(s, st);
+                auto* cold = cold_style();
                 if (!cold) return;
                 const auto track_start = static_cast<int16_t>(sign ? -int(line) : int(line));
                 if (tok[sign] == 'c') cold->grid_col_start = track_start;
@@ -2420,7 +2431,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "col-span-")) {
             uint32_t span = 0u;
             if (parse_uint_slice(tok + 9u, len - 9u, 128u, &span) && span >= 1u) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->col_span = uint16_t(span);
             }
@@ -2429,14 +2440,14 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "row-span-")) {
             uint32_t span = 0u;
             if (parse_uint_slice(tok + 9u, len - 9u, 128u, &span) && span >= 1u) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->row_span = uint16_t(span);
             }
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "aspect-square") || inlay_ui_str_eq(tok, len, "aspect-video")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->aspect_ratio = (tok[7] == 's') ? 1.0f : (16.0f / 9.0f);
             cold->cflags |= CfHasAspectRatio;
@@ -2526,7 +2537,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 }
                 if (ok_m) {
                     if (neg) px = -px;
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (side == 'a')      cold->margin = {px, px, px, px};
                     else if (side == 'x') cold->margin.left = cold->margin.right = px;
@@ -2561,7 +2572,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "gap-y-")) {
             float px = 0.0f;
             if (parse_spacing_px(tok + 6u, len - 6u, &px)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->row_gap = px;
                 cold->cflags |= CfHasRowGap;
@@ -2583,6 +2594,19 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "bg-")) {
             const ColorRef c = parse_cls_color(tok, len, tok + 3u, len - 3u);
             if (c.set) st.bg = c;
+            continue;
+        }
+
+        if (starts_with(tok, len, "type-")) {
+            for (const auto& role : inlay_builtin::text_roles) {
+                if (!inlay_ui_str_eq(tok + 5u, len - 5u, role.name)) continue;
+                const auto m = etch_type_metrics(static_cast<EtchTypeRole>(role.value));
+                st.type_role = uint8_t(role.value + 1u);
+                st.font_size = m.size;
+                st.font_id = m.face;
+                st.flags |= NfHasSize | NfHasFontId;
+                break;
+            }
             continue;
         }
 
@@ -2650,7 +2674,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                              r[0] == 's' || r[0] == 'e' || r[0] == 'x' || r[0] == 'y')) {
                 float sw = 1.0f;
                 if (parse_cls_border_side_width(r + 1u, rl - 1u, &sw)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (r[0] == 't') cold->border_sides.top = sw;
                     else if (r[0] == 'r') cold->border_sides.right = sw;
@@ -2675,7 +2699,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         }
 
         if (inlay_ui_str_eq(tok, len, "ring")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags2 |= Cf2StaticRing;
             cold->static_ring_color = inlay_color_ref_token(TokFocusRing);
@@ -2685,7 +2709,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "ring-")) {
             uint32_t rw = 0u;
             if (parse_uint_slice(tok + 5u, len - 5u, 16u, &rw)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->cflags2 |= Cf2StaticRing;
                 if (!cold->static_ring_color.set) cold->static_ring_color = inlay_color_ref_token(TokFocusRing);
@@ -2693,7 +2717,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else {
                 const ColorRef c = parse_cls_color(nullptr, 0u, tok + 5u, len - 5u);
                 if (c.set) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->cflags2 |= Cf2StaticRing;
                     cold->static_ring_color = c;
@@ -2707,7 +2731,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             st.radius_tok = RadControl;
             st.radius_px = 6.0f;
             st.flags |= NfRadiusSet;
-            if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
+            if (!probe && st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
                 s->tree.cold_visuals[st.cold_idx].cflags &= ~CfPerCornerRadius;
             }
             continue;
@@ -2751,7 +2775,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 float rpx = 0.0f;
                 uint8_t rtok = RadPx;
                 if (parse_cls_radius_val(val_s, val_l, &rpx, &rtok)) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     if (!(cold->cflags & CfPerCornerRadius) && (st.flags & NfRadiusSet)) {
                         cold->radius_vals = etch_corners_all(st.radius_px);
@@ -2772,14 +2796,14 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 st.radius_px = rpx;
                 st.radius_tok = rtok;
                 st.flags |= NfRadiusSet;
-                if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
+                if (!probe && st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
                     s->tree.cold_visuals[st.cold_idx].cflags &= ~CfPerCornerRadius;
                 }
             }
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "squircle")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags |= (CfHasContinuousCorners | CfContinuousCorners);
             continue;
@@ -2787,7 +2811,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
 
         // ---- Shadows & Elevation (`shadow`, `shadow-*`) ----
         if (inlay_ui_str_eq(tok, len, "shadow")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->elevation = ETCH_ELEVATION_SM;
             cold->cflags |= CfHasElevation;
@@ -2797,7 +2821,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const char* r = tok + 7u;
             const size_t rl = len - 7u;
             if (inlay_ui_str_eq(r, rl, "inset") || inlay_ui_str_eq(r, rl, "inner")) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->cflags |= CfInsetShadowBool;
             } else {
@@ -2810,7 +2834,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 else if (inlay_ui_str_eq(r, rl, "xl"))   elev = ETCH_ELEVATION_XL;
                 else matched_e = false;
                 if (matched_e) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->elevation = elev;
                     cold->cflags |= CfHasElevation;
@@ -2839,7 +2863,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (parse_bracket_px(r, rl, &bp, false)) blur_px = clampf(bp, 0.0f, 128.0f);
             }
             if (blur_px >= 0.0f) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->backdrop_blur = blur_px;
             }
@@ -2848,7 +2872,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
 
         // ---- Specular Rim Highlight (`rim`, `rim-*`) ----
         if (inlay_ui_str_eq(tok, len, "rim")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->top_rim_alpha = 0.14f;
             cold->cflags |= CfHasTopRimAlpha;
@@ -2864,7 +2888,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 parse_cls_opacity_val(r, rl, &alpha);
             }
             if (alpha >= 0.0f) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->top_rim_alpha = alpha;
                 cold->cflags |= CfHasTopRimAlpha;
@@ -2907,13 +2931,14 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "pointer-events-none")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             cold->cflags |= CfPointerPassthrough;
             continue;
         }
         if (inlay_ui_str_eq(tok, len, "pointer-events-auto")) {
-            if (st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
+            if (accepted_reset) *accepted_reset = true;
+            if (!probe && st.cold_idx != INLAY_UI_NONE && st.cold_idx < s->tree.cold_visual_count) {
                 s->tree.cold_visuals[st.cold_idx].cflags &= ~CfPointerPassthrough;
             }
             continue;
@@ -2922,7 +2947,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const bool neg = (tok[0] == '-');
             uint32_t zv = 0u;
             if (parse_uint_slice(tok + (neg ? 3u : 2u), len - (neg ? 3u : 2u), 32767u, &zv)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->z_index = neg ? int16_t(-int32_t(zv)) : int16_t(zv);
                 cold->cflags |= CfHasZIndex;
@@ -2949,7 +2974,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             else if (inlay_ui_str_eq(r, rl, "nesw-resize")) cur = ETCH_CURSOR_RESIZE_NESW;
             else ok_cur = false;
             if (ok_cur) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->cursor = cur;
                 cold->cflags |= CfHasCursor;
@@ -2962,7 +2987,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const size_t off = tok[0] == 'm' ? 10u : 6u;
             EtchBlendMode bm = ETCH_BLEND_NORMAL;
             if (inlay_ui_parse_blend_mode(tok + off, len - off, &bm)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->blend_mode = bm;
                 cold->cflags |= CfHasBlendMode;
@@ -3000,7 +3025,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             inlay_ui_str_eq(tok, len, "oldstyle-nums") || inlay_ui_str_eq(tok, len, "onum") ||
             inlay_ui_str_eq(tok, len, "diagonal-fractions") || inlay_ui_str_eq(tok, len, "frac") ||
             inlay_ui_str_eq(tok, len, "ss01") || inlay_ui_str_eq(tok, len, "ss02")) {
-            ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+            ColdVisualStyle* cold = cold_style();
             if (!cold) return;
             if (inlay_ui_parse_opentype_flags(tok, len, &cold->opentype_flags)) {
                 cold->cflags |= CfHasOpenType;
@@ -3016,6 +3041,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const char* r = tok + 11u;
             const size_t rl = len - 11u;
             if (inlay_ui_str_eq(r, rl, "none")) {
+                if (accepted_reset) *accepted_reset = true;
                 st.flags &= ~NfEllipsis;
                 st.max_lines = 0u;
             } else {
@@ -3040,7 +3066,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             else if (inlay_ui_str_eq(r, rl, "widest"))  ls = 1.4f;
             else ok_ls = false;
             if (ok_ls) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->letter_spacing = ls;
                 cold->cflags |= CfHasLetterSpacing;
@@ -3052,7 +3078,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const size_t rl = len - 8u;
             float lh = 0.0f;
             if (parse_bracket_px(r, rl, &lh, false) && lh > 0.0f) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->line_height = lh;
                 cold->cflags |= CfHasLineHeight;
@@ -3066,7 +3092,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 else if (inlay_ui_str_eq(r, rl, "relaxed")) mult = 1.625f;
                 else if (inlay_ui_str_eq(r, rl, "loose"))   mult = 1.85f;
                 if (mult > 0.0f) {
-                    ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                    ColdVisualStyle* cold = cold_style();
                     if (!cold) return;
                     cold->line_height = base_fs * mult;
                     cold->cflags |= CfHasLineHeight;
@@ -3079,7 +3105,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "scale-x-")) {
             float sc = 1.0f;
             if (parse_cls_scale_val(tok + 8u, len - 8u, &sc)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->transform.sx = sc;
                 cold->cflags |= CfHasTransform;
@@ -3089,7 +3115,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "scale-y-")) {
             float sc = 1.0f;
             if (parse_cls_scale_val(tok + 8u, len - 8u, &sc)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->transform.sy = sc;
                 cold->cflags |= CfHasTransform;
@@ -3099,7 +3125,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
         if (starts_with(tok, len, "scale-")) {
             float sc = 1.0f;
             if (parse_cls_scale_val(tok + 6u, len - 6u, &sc)) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->transform.sx = sc;
                 cold->transform.sy = sc;
@@ -3120,7 +3146,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             }
             if (ok_rot) {
                 if (neg) deg = -deg;
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->transform.rotation_rad = deg * INLAY_UI_DEG_TO_RAD;
                 cold->cflags |= CfHasTransform;
@@ -3135,7 +3161,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             float px = 0.0f;
             if (parse_spacing_px(tok + off, len - off, &px)) {
                 if (neg) px = -px;
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 if (axis_c == 'x') cold->transform.tx = px;
                 else cold->transform.ty = px;
@@ -3146,7 +3172,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
 
         // ---- Motion & Transitions (`transition*`, `duration-*`, `delay-*`, `ease-*`, `animate-layout`) ----
         if (inlay_ui_str_eq(tok, len, "transition")) {
-            ColdVisualStyle* cold = ensure_transition_cold(s, st);
+            ColdVisualStyle* cold = ensure_transition_cold(cold_style());
             if (!cold) return;
             cold->transition.prop_mask = TransAll;
             continue;
@@ -3155,7 +3181,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const char* r = tok + 11u;
             const size_t rl = len - 11u;
             if (inlay_ui_str_eq(r, rl, "none")) {
-                ColdVisualStyle* cold = inlay_ui_ensure_cold(s, st);
+                ColdVisualStyle* cold = cold_style();
                 if (!cold) return;
                 cold->transition = {};
                 cold->transition.prop_mask = TransNone;
@@ -3163,7 +3189,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             } else {
                 uint16_t mask = 0u;
                 if (parse_transition_prop_word(r, rl, &mask)) {
-                    ColdVisualStyle* cold = ensure_transition_cold(s, st);
+                    ColdVisualStyle* cold = ensure_transition_cold(cold_style());
                     if (!cold) return;
                     cold->transition.prop_mask = mask;
                     if (mask & TransLayout) st.flags |= NfAnimateLayout;
@@ -3182,7 +3208,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (parse_uint_slice(r, rl, 60000u, &ms)) dur_sec = float(ms) * 0.001f;
             }
             if (dur_sec >= 0.0f) {
-                ColdVisualStyle* cold = ensure_transition_cold(s, st);
+                ColdVisualStyle* cold = ensure_transition_cold(cold_style());
                 if (!cold) return;
                 cold->transition.duration_sec = dur_sec;
             }
@@ -3199,7 +3225,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
                 if (parse_uint_slice(r, rl, 60000u, &ms)) del_sec = float(ms) * 0.001f;
             }
             if (del_sec >= 0.0f) {
-                ColdVisualStyle* cold = ensure_transition_cold(s, st);
+                ColdVisualStyle* cold = ensure_transition_cold(cold_style());
                 if (!cold) return;
                 cold->transition.delay_sec = del_sec;
             }
@@ -3210,7 +3236,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
             const size_t rl = len - 5u;
             TransitionSpec tmp_tr = {};
             if (parse_transition_easing_word(r, rl, &tmp_tr)) {
-                ColdVisualStyle* cold = ensure_transition_cold(s, st);
+                ColdVisualStyle* cold = ensure_transition_cold(cold_style());
                 if (!cold) return;
                 cold->transition.easing = tmp_tr.easing;
                 for (int bi = 0; bi < 4; ++bi) cold->transition.bezier[bi] = tmp_tr.bezier[bi];
@@ -3247,7 +3273,7 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
     }
 
     // If `gap-y-*` was specified alone on a non-grid column, propagate to main-axis `st.gap`.
-    if (saw_gap_y && !saw_gap_x && is_col) {
+    if (!probe && saw_gap_y && !saw_gap_x && is_col) {
         const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
         if (cold && cold->grid_cols == 0u) {
             st.gap = cold->row_gap;
@@ -3256,6 +3282,40 @@ void inlay_ui_apply_cls_parse(InlaySurface* s, const char* cls, size_t cls_len,
     }
 }
 
+// Check a single static utility against the same parser as a live node. No VM,
+// renderer, cache or surface: a probe can only write one hot and one cold style.
+bool inlay_utility_supported(const char* token, size_t length) noexcept {
+    NodeStyle node;
+    inlay_ui_init_node_style(node);
+    ColdVisualStyle scratch;
+    bool reset = false;
+    inlay_ui_apply_cls_parse(nullptr, token, length, INLAY_UI_BOX, node, false,
+                             nullptr, nullptr, &scratch, &reset);
+    return reset || node.flags || node.flags2 || node.flags3 || node.cold_idx != INLAY_UI_NONE ||
+           node.bg.set || node.color.set || node.border_color.set;
+}
+
+// The checker supplies only literal base / dark utilities and direct color props.
+// Reuse the runtime grammar, precedence, type scale and linear blend model. Skip
+// unknown backgrounds (including transparent fills) rather than making up a ratio.
+InlayContrast inlay_design_contrast(const char* cls, size_t length, const char* fg, size_t fg_len,
+                                    const char* bg, size_t bg_len, bool dark) noexcept {
+    NodeStyle st;
+    inlay_ui_init_node_style(st);
+    ColdVisualStyle scratch = {};
+    bool reset = false;
+    inlay_ui_apply_cls_parse(nullptr, cls, length, INLAY_UI_TEXT, st, false, nullptr, nullptr, &scratch, &reset);
+    if (fg_len) st.color = inlay_ui_parse_color(fg, fg_len);
+    if (bg_len) st.bg = inlay_ui_parse_color(bg, bg_len);
+    const auto ink = inlay_ui_eff_text(st, &scratch, dark);
+    const auto fill = inlay_ui_eff_bg(st, &scratch, dark);
+    if (!ink.set || !fill.set) return {};
+    const auto theme = dark ? etch_theme_dark() : etch_theme_light();
+    const auto surface = inlay_ui_resolve_color(fill, theme, {});
+    if (surface.a != 255) return {};
+    const auto text = inlay_ui_resolve_color(ink, theme, {});
+    return {etch_color_contrast(text, surface), st.font_size >= 24.f ? 3.f : 4.5f};
+}
 void inlay_ui_apply_cls(InlaySurface* s, const char* cls, size_t cls_len,
                         InlayUiKind kind, NodeStyle& st) {
     if (!s || !cls || cls_len == 0u) return;

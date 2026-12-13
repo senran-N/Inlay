@@ -163,6 +163,29 @@
     RAW("selectiongroup", SelectionGroup)
 
 namespace inlay_builtin {
+// These vocabularies are consumed both by the native parser and by the SDK writer.
+struct Choice { const char* name; uint8_t value; };
+inline constexpr Choice text_roles[] = {
+    {"display", ETCH_TYPE_DISPLAY}, {"title", ETCH_TYPE_TITLE}, {"heading", ETCH_TYPE_HEADING},
+    {"body", ETCH_TYPE_BODY}, {"label", ETCH_TYPE_LABEL}, {"caption", ETCH_TYPE_CAPTION},
+    {"detail", ETCH_TYPE_DETAIL}, {"code", ETCH_TYPE_CODE}, {"metric", ETCH_TYPE_METRIC}
+};
+inline constexpr Choice materials[] = {
+    {"inset", ETCH_MATERIAL_INSET}, {"panel", ETCH_MATERIAL_PANEL}, {"raised", ETCH_MATERIAL_RAISED},
+    {"floating", ETCH_MATERIAL_FLOATING}, {"dialog", ETCH_MATERIAL_DIALOG}
+};
+inline constexpr Choice motion_roles[] = {
+    {"feedback", ETCH_MOTION_FEEDBACK}, {"layout", ETCH_MOTION_LAYOUT}, {"view", ETCH_MOTION_VIEW},
+    {"overlay", ETCH_MOTION_OVERLAY}, {"notice", ETCH_MOTION_NOTICE}
+};
+inline constexpr Choice control_sizes[] = {
+    {"sm", ETCH_CONTROL_SMALL}, {"md", ETCH_CONTROL_REGULAR}, {"lg", ETCH_CONTROL_LARGE}
+};
+inline constexpr Choice button_variants[] = {
+    {"default", ETCH_BUTTON_DEFAULT}, {"secondary", ETCH_BUTTON_DEFAULT},
+    {"primary", ETCH_BUTTON_PRIMARY}, {"ghost", ETCH_BUTTON_GHOST}, {"danger", ETCH_BUTTON_DANGER}
+};
+
 struct Defaults { bool column; uint32_t inline_flags; };
 inline constexpr Defaults Plain{}, Column{true, 0}, Bold{false, Cf2InlineBold},
     Italic{false, Cf2InlineItalic}, Underline{false, Cf2InlineUnderline},

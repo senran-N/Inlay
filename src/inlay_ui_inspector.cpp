@@ -242,6 +242,16 @@ const char* theme_token_name(uint8_t tok) noexcept {
         case TokWarning:            return "TokWarning";
         case TokSuccess:            return "TokSuccess";
         case TokInfo:               return "TokInfo";
+        case TokWashNeutral: return "TokWashNeutral";
+        case TokInkNeutral: return "TokInkNeutral";
+        case TokWashAccent: return "TokWashAccent";
+        case TokInkAccent: return "TokInkAccent";
+        case TokWashSuccess: return "TokWashSuccess";
+        case TokInkSuccess: return "TokInkSuccess";
+        case TokWashWarning: return "TokWashWarning";
+        case TokInkWarning: return "TokInkWarning";
+        case TokWashDanger: return "TokWashDanger";
+        case TokInkDanger: return "TokInkDanger";
         case TokBorderSubtle:       return "TokBorderSubtle";
         case TokBorderLine:         return "TokBorderLine";
         case TokBorderInput:        return "TokBorderInput";
@@ -255,6 +265,7 @@ const char* theme_token_name(uint8_t tok) noexcept {
         case TokBackdrop:           return "TokBackdrop";
         case TokShadow:             return "TokShadow";
         case TokOnPrimary:          return "TokOnPrimary";
+        case TokOnAccent:           return "TokOnAccent";
         case TokOnError:            return "TokOnError";
         case TokSyntaxComment:      return "TokSyntaxComment";
         case TokSyntaxString:       return "TokSyntaxString";
@@ -276,12 +287,24 @@ const char* font_slot_name(uint16_t fid) noexcept {
     }
 }
 
-EtchPadding effective_padding(InlayUiKind kind, const NodeStyle& st) noexcept {
+bool bare_input(const InlaySurface* s, uint32_t index) noexcept {
+    if (s->tree.nodes[index].kind != INLAY_UI_INPUT) return false;
+    const auto* extra = inlay_ui_get_core_extra(s, index);
+    return extra && (extra->flags2 & Cef2InputBare);
+}
+
+EtchPadding effective_padding(const InlaySurface* s, uint32_t index) noexcept {
+    const auto& st = s->tree.styles[index];
+    const auto kind = s->tree.nodes[index].kind;
     if (st.flags & NfHasPadding) return st.padding;
+    if (bare_input(s, index)) return etch_padding_xy(2.f, 4.f);
     if (kind == INLAY_UI_CARD) return etch_padding_all(14.f);
     if (kind == INLAY_UI_POPOVER) return etch_padding_all(10.f);
     if (kind == INLAY_UI_BADGE) return etch_padding_xy(7.f, 2.5f);
-    if (kind == INLAY_UI_BUTTON) return etch_padding_xy(14.f, 0.f);
+    if (kind == INLAY_UI_BUTTON || kind == INLAY_UI_INPUT || kind == INLAY_UI_SELECT || kind == INLAY_UI_COMBOBOX) {
+        const auto m = inlay_ui_control_metrics(s, st);
+        return etch_padding_xy(m.inset_x, kind == INLAY_UI_INPUT ? m.inset_y : 0.f);
+    }
     return {};
 }
 
@@ -290,6 +313,7 @@ EtchPadding effective_margin(const ColdVisualStyle* cold) noexcept {
 }
 
 EtchPadding effective_border_sides(InlayUiKind kind, const NodeStyle& st, const ColdVisualStyle* cold) noexcept {
+    if (kind == INLAY_UI_BUTTON && (st.flags & NfDisabled)) return {};
     if (cold && (cold->cflags & CfHasBorderSides)) {
         const EtchPadding& bs = cold->border_sides;
         if (bs.left > 0.f || bs.right > 0.f || bs.top > 0.f || bs.bottom > 0.f) return bs;
@@ -299,10 +323,11 @@ EtchPadding effective_border_sides(InlayUiKind kind, const NodeStyle& st, const 
         return {w, w, w, w};
     }
     if (kind == INLAY_UI_CARD || kind == INLAY_UI_POPOVER || kind == INLAY_UI_INPUT ||
+        kind == INLAY_UI_SELECT || kind == INLAY_UI_COMBOBOX || kind == INLAY_UI_TOGGLE_GROUP ||
         kind == INLAY_UI_BADGE || kind == INLAY_UI_CODE_EDITOR) {
         return {1.f, 1.f, 1.f, 1.f};
     }
-    if (kind == INLAY_UI_BUTTON && st.button_variant != uint8_t(ETCH_BUTTON_GHOST)) {
+    if (kind == INLAY_UI_BUTTON && !(st.flags & NfDisabled) && st.button_variant != uint8_t(ETCH_BUTTON_GHOST)) {
         return {1.f, 1.f, 1.f, 1.f};
     }
     return {};
@@ -1002,7 +1027,7 @@ void format_sizing_axis(const NodeStyle& st, const ColdVisualStyle* cold, bool v
 }
 
 void format_color_label(ColorRef ref, EtchColor resolved, bool has_color, char* out, size_t cap) noexcept {
-    if (!has_color || (resolved.a == 0u && ref.token == uint8_t(TokTransparent))) {
+    if (!has_color || resolved.a == 0u) {
         std::snprintf(out, cap, "transparent");
         return;
     }
@@ -1026,6 +1051,37 @@ void format_color_label(ColorRef ref, EtchColor resolved, bool has_color, char* 
 // ============================================================================
 // Tab Content Builders
 // ============================================================================
+
+bool inspector_action(uint32_t id, EtchStr label, EtchButtonVariant variant = ETCH_BUTTON_DEFAULT,
+                      uint16_t icon = ETCH_INVALID_ICON, EtchStr tip = {}) noexcept {
+    auto b = etch_button_desc_default();
+    b.id = id;
+    b.label = label;
+    b.icon_id = icon;
+    b.variant = variant;
+    b.height = etch_sizing_fixed(22.f);
+    b.padding = etch_padding_xy(7.f, 0.f);
+    b.font_id = uint16_t(ETCH_FONT_MEDIUM);
+    b.font_size_px = 11.f;
+    b.radius = etch_corners_all(4.f);
+    if (!label.length) {
+        b.width = etch_sizing_fixed(22.f);
+        b.padding = {};
+        b.font_size_px = 13.f;
+    }
+    const bool clicked = etch_button(&b);
+    if (tip.length) {
+        etch_set_tooltip_text(id, tip);
+        if (!label.length) {
+            EtchA11yOverrideDesc a11y{};
+            a11y.element_id = id;
+            a11y.label = tip;
+            a11y.has_label = true;
+            etch_set_a11y_override(&a11y);
+        }
+    }
+    return clicked;
+}
 
 void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
                          const NodeTreeMeta& meta, uint32_t ins_base) {
@@ -1088,10 +1144,14 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
 
             ++emitted;
             const uint32_t eid = get_drawn_id(stg, cur.idx);
-            const bool mounted = eid != 0u;
+            const uint32_t parent = meta.parents ? meta.parents[cur.idx] : INLAY_UI_NONE;
+            const bool inline_label = !eid && parent != INLAY_UI_NONE && get_drawn_id(stg, parent) &&
+                (s->tree.nodes[parent].kind == INLAY_UI_BUTTON || s->tree.nodes[parent].kind == INLAY_UI_BADGE) &&
+                inlay_ui_plain_label(s, cur.idx);
+            const bool mounted = eid != 0u || inline_label;
             EtchRect nb = {};
-            const bool has_rect = mounted && resolve_node_rect(eid, &nb, nullptr);
-            if (!has_rect && mounted) nb = etch_element_bounds(eid);
+            const bool has_rect = eid && resolve_node_rect(eid, &nb, nullptr);
+            if (!has_rect && eid) nb = etch_element_bounds(eid);
 
             const uint32_t row_id = etch_id_index(ins_base, 0x30000u + cur.idx);
             const uint32_t tog_id = etch_id_index(ins_base, 0x50000u + cur.idx);
@@ -1116,8 +1176,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
                 row.background = sel_bg;
                 row.border_sides = {2.f, 0.f, 0.f, 0.f};
                 row.border_color = theme.accent;
-            } else if (hovered) {
-                row.background = theme.surface_subtle_hover;
+            } else {
+                row.hover_background = theme.surface_subtle_hover;
             }
             etch_begin_box(&row);
 
@@ -1142,10 +1202,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
                 tb.align_x = ETCH_ALIGN_X_CENTER;
                 tb.align_y = ETCH_ALIGN_Y_CENTER;
                 tb.radius = etch_corners_all(2.f);
-                if (etch_hovered(tog_id)) {
-                    tb.background = theme.surface_hover;
-                    etch_set_cursor(ETCH_CURSOR_HAND);
-                }
+                tb.hover_background = theme.surface_hover;
+                if (etch_hovered(tog_id)) etch_set_cursor(ETCH_CURSOR_HAND);
                 etch_begin_box(&tb);
                 auto gt = etch_text_desc_default();
                 gt.font_size_px = 10.f;
@@ -1198,6 +1256,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
             if (mounted && (nb.w > 0.f || nb.h > 0.f)) {
                 dn = std::snprintf(dim_buf, sizeof(dim_buf), "%.0f\xC3\x97%.0f",
                                    double(std::round(nb.w)), double(std::round(nb.h)));
+            } else if (inline_label) {
+                dn = std::snprintf(dim_buf, sizeof(dim_buf), "inline");
             } else if (!mounted) {
                 dn = std::snprintf(dim_buf, sizeof(dim_buf), "hidden");
             }
@@ -1221,7 +1281,7 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
 
             if (!tog_clicked && etch_clicked(row_id)) {
                 if (stg->inspector_selected_node != cur.idx) {
-                    stg->inspector_selected_node = cur.idx;
+                    stg->inspector_selected_node = inline_label ? parent : cur.idx;
                     etch_request_redraw(s->etch);
                 }
             }
@@ -1279,9 +1339,10 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         const uint32_t eid = get_drawn_id(stg, sel);
         EtchRect nb = {};
         const bool has_bounds = eid != 0u && (resolve_node_rect(eid, &nb, nullptr) || (nb.w > 0.f || nb.h > 0.f));
-        const EtchPadding pad = effective_padding(nd.kind, st);
+        const EtchPadding pad = effective_padding(s, sel);
         const EtchPadding mar = effective_margin(cold);
-        const EtchPadding brd = effective_border_sides(nd.kind, st, cold);
+        const EtchPadding brd = bare_input(s, sel) && !(st.flags & NfHasBorderWidth)
+            ? EtchPadding{} : effective_border_sides(nd.kind, st, cold);
 
         char hdr_meta[48] = {};
         const int hmn = std::snprintf(hdr_meta, sizeof(hdr_meta), "<%s> #%u",
@@ -1332,13 +1393,20 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         // 4. Sizing
         char sw_s[48] = {}, sh_s[48] = {};
         format_sizing_axis(st, cold, false, sw_s, sizeof(sw_s));
-        format_sizing_axis(st, cold, true, sh_s, sizeof(sh_s));
+        const bool control = inlay_ui_has_control_size(nd.kind);
+        const bool selector = nd.kind == INLAY_UI_SELECT || nd.kind == INLAY_UI_COMBOBOX;
+        const auto metrics = control ? inlay_ui_control_metrics(s, st) : EtchControlMetrics{};
+        if (control && !(st.flags2 & Nf2HExplicit))
+            std::snprintf(sh_s, sizeof(sh_s), "Row(%.0f)", double(metrics.height));
+        else format_sizing_axis(st, cold, true, sh_s, sizeof(sh_s));
         n = std::snprintf(buf, sizeof(buf), "W: %s  H: %s", sw_s, sh_s);
         draw_kv_row(ETCH_STR_LIT("Sizing"), fmt_arena(s->etch, buf, n), theme);
 
         // 5. Flex / Gap
         const char* axis_s = (st.flags & NfColumn) ? "col" : "row";
-        const float gap_v = (st.flags & NfHasGap) ? st.gap : (nd.kind == INLAY_UI_CARD ? 10.f : 0.f);
+        const float gap_v = (st.flags & NfHasGap) ? st.gap :
+            (nd.kind == INLAY_UI_BUTTON || selector || nd.kind == INLAY_UI_CHECKBOX || nd.kind == INLAY_UI_TOGGLE) ? metrics.gap :
+            nd.kind == INLAY_UI_CARD ? 10.f : 0.f;
         if (cold && cold->grid_cols > 0u) {
             n = std::snprintf(buf, sizeof(buf), "grid(%uc) \xC2\xB7 gap %.0f",
                               unsigned(cold->grid_cols), double(gap_v));
@@ -1352,11 +1420,29 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         draw_kv_row(ETCH_STR_LIT("Flex / Gap"), fmt_arena(s->etch, buf, n), theme);
 
         // 6. Background (with 10x10 swatch + token name or hex)
-        const ColorRef eff_bg = inlay_ui_eff_bg(st, cold, dark);
+        const bool disabled_button = nd.kind == INLAY_UI_BUTTON && (st.flags & NfDisabled);
+        const ColorRef eff_bg = disabled_button ? ColorRef{} : inlay_ui_eff_bg(st, cold, dark);
         EtchColor resolved_bg = etch_color_transparent();
         bool has_bg = false;
-        if (eff_bg.set) {
+        EtchBoxDesc button_shell{};
+        EtchColor ink = nd.kind == INLAY_UI_INPUT
+            ? ((st.flags & NfDisabled) ? theme.text_disabled : theme.text_body) : theme.text_primary;
+        if (nd.kind == INLAY_UI_BUTTON) {
+            auto button = etch_button_desc_default();
+            button.variant = static_cast<EtchButtonVariant>(st.button_variant);
+            button.disabled = (st.flags & NfDisabled) != 0u;
+            ink = etch_button_base_init(&button_shell, sizeof(button_shell), &button,
+                inlay_ui_resolve_color(eff_bg, theme, etch_color_theme_auto()));
+            resolved_bg = button_shell.background;
+            has_bg = true;
+        } else if (eff_bg.set) {
             resolved_bg = inlay_ui_resolve_color(eff_bg, theme, etch_color_transparent());
+            has_bg = true;
+        } else if (nd.kind == INLAY_UI_INPUT && !bare_input(s, sel)) {
+            resolved_bg = (st.flags & NfDisabled) ? theme.surface_disabled : theme.bg_input;
+            has_bg = true;
+        } else if (selector) {
+            resolved_bg = (st.flags & NfDisabled) ? theme.surface_disabled : theme.surface_control;
             has_bg = true;
         } else if (nd.kind == INLAY_UI_CARD) {
             resolved_bg = theme.bg_elevated;
@@ -1373,14 +1459,16 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         // 7. Border / Radius
         const EtchCorners rad = inlay_ui_resolve_corners(st, cold, theme,
             nd.kind == INLAY_UI_CARD ? theme.radius_panel_px :
-            nd.kind == INLAY_UI_BUTTON ? theme.radius_control_px : 0.f);
+            (nd.kind == INLAY_UI_BUTTON || selector) ? theme.radius_control_px :
+            nd.kind == INLAY_UI_INPUT ? theme.radius_input_px : 0.f);
         const ColorRef eff_bc = inlay_ui_eff_border(st, cold, dark);
         const bool default_subtle_border = !eff_bc.set &&
             (nd.kind == INLAY_UI_CARD || nd.kind == INLAY_UI_POPOVER || nd.kind == INLAY_UI_BADGE ||
              nd.kind == INLAY_UI_CODE_EDITOR);
         const EtchColor resolved_bc = eff_bc.set
             ? inlay_ui_resolve_color(eff_bc, theme, theme.border_subtle)
-            : (nd.kind == INLAY_UI_INPUT ? theme.border_input : theme.border_subtle);
+            : nd.kind == INLAY_UI_BUTTON ? button_shell.border_color
+            : selector ? theme.border_control : (nd.kind == INLAY_UI_INPUT ? theme.border_input : theme.border_subtle);
         const float max_bw = std::fmax(std::fmax(brd.left, brd.right), std::fmax(brd.top, brd.bottom));
         if (max_bw > 0.f) {
             const char* btok = eff_bc.set
@@ -1409,18 +1497,18 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         // 8. Typography
         const uint16_t fid = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
         const ColorRef eff_fg = inlay_ui_eff_text(st, cold, dark);
-        const EtchColor resolved_fg = eff_fg.set
-            ? inlay_ui_resolve_color(eff_fg, theme, theme.text_primary)
-            : theme.text_primary;
-        if (eff_fg.set) {
+        const bool custom_ink = eff_fg.set && !disabled_button;
+        const EtchColor resolved_fg = custom_ink ? inlay_ui_resolve_color(eff_fg, theme, ink) : ink;
+        const float font_px = control && !(st.flags & NfHasSize) ? metrics.font : st.font_size;
+        if (custom_ink || control) {
             char fg_s[64] = {};
-            format_color_label(eff_fg, resolved_fg, true, fg_s, sizeof(fg_s));
+            format_color_label(custom_ink ? eff_fg : ColorRef{}, resolved_fg, true, fg_s, sizeof(fg_s));
             n = std::snprintf(buf, sizeof(buf), "%.0fpx %s \xC2\xB7 %s",
-                              double(st.font_size), font_slot_name(fid), fg_s);
+                              double(font_px), font_slot_name(fid), fg_s);
         } else {
-            n = std::snprintf(buf, sizeof(buf), "%.0fpx %s", double(st.font_size), font_slot_name(fid));
+            n = std::snprintf(buf, sizeof(buf), "%.0fpx %s", double(font_px), font_slot_name(fid));
         }
-        draw_kv_row(ETCH_STR_LIT("Typography"), fmt_arena(s->etch, buf, n), theme, eff_fg.set, resolved_fg);
+        draw_kv_row(ETCH_STR_LIT("Typography"), fmt_arena(s->etch, buf, n), theme, custom_ink || control, resolved_fg);
 
         // 9. Flags
         buf[0] = '\0';
@@ -1437,6 +1525,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
                 buf[flen] = '\0';
             }
         };
+        if (st.flags3 & Nf3Hidden) add_flag("hidden");
+        if (st.flags3 & Nf3ClassHidden) add_flag("hidden (cls)");
         if (st.flags & NfClickable) add_flag("clickable");
         if (st.flags & NfDisabled) add_flag("disabled");
         if (st.flags & NfChecked) add_flag("checked");
@@ -1498,27 +1588,7 @@ void render_state_tab(InlaySurface* s, const EtchTheme& theme, uint32_t ins_base
     etch_box(&sp);
 
     const uint32_t copy_id = etch_id_index(ins_base, 0x4101u);
-    auto btn = etch_box_desc_default();
-    btn.id = copy_id;
-    btn.height = etch_sizing_fixed(21.f);
-    btn.padding = etch_padding_xy(8.f, 0.f);
-    btn.align_x = ETCH_ALIGN_X_CENTER;
-    btn.align_y = ETCH_ALIGN_Y_CENTER;
-    btn.background = etch_hovered(copy_id) ? theme.surface_hover : theme.surface_control;
-    btn.border_width = 1.f;
-    btn.border_color = theme.border_subtle;
-    btn.radius = etch_corners_all(4.f);
-    etch_begin_box(&btn);
-    auto bt = etch_text_desc_default();
-    bt.font_id = uint16_t(ETCH_FONT_MEDIUM);
-    bt.font_size_px = 10.5f;
-    bt.color = theme.text_primary;
-    bt.wrap = false;
-    etch_text(ETCH_STR_LIT("Copy JSON"), &bt);
-    etch_end_box();
-
-    if (etch_hovered(copy_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-    if (etch_clicked(copy_id)) {
+    if (inspector_action(copy_id, ETCH_STR_LIT("Copy JSON"))) {
         if (s->state && s->state_size > 0u) {
             etch_set_clipboard_text(s->state);
         } else {
@@ -1618,27 +1688,7 @@ void render_console_tab(InlaySurface* s, const EtchTheme& theme, bool dark, uint
     etch_box(&sp);
 
     const uint32_t clr_id = etch_id_index(ins_base, 0x4201u);
-    auto clr = etch_box_desc_default();
-    clr.id = clr_id;
-    clr.height = etch_sizing_fixed(21.f);
-    clr.padding = etch_padding_xy(8.f, 0.f);
-    clr.align_x = ETCH_ALIGN_X_CENTER;
-    clr.align_y = ETCH_ALIGN_Y_CENTER;
-    clr.background = etch_hovered(clr_id) ? theme.surface_hover : theme.surface_control;
-    clr.border_width = 1.f;
-    clr.border_color = theme.border_subtle;
-    clr.radius = etch_corners_all(4.f);
-    etch_begin_box(&clr);
-    auto clt = etch_text_desc_default();
-    clt.font_id = uint16_t(ETCH_FONT_MEDIUM);
-    clt.font_size_px = 10.5f;
-    clt.color = theme.text_primary;
-    clt.wrap = false;
-    etch_text(ETCH_STR_LIT("Clear"), &clt);
-    etch_end_box();
-
-    if (etch_hovered(clr_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-    if (etch_clicked(clr_id)) {
+    if (inspector_action(clr_id, ETCH_STR_LIT("Clear"))) {
         inlay_ui_inspector_clear_console(s);
         etch_request_redraw(s->etch);
     }
@@ -2035,7 +2085,7 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
             // Full-canvas transparent capture box (occludes app buttons; below drawer z=200)
             auto cap = etch_box_desc_default();
             cap.id = pick_capture_id;
-            cap.attach_to = ETCH_ATTACH_ROOT;
+            cap.attach_to = ETCH_ATTACH_PARENT;
             cap.anchor_parent = ETCH_ANCHOR_TOP_LEFT;
             cap.anchor_element = ETCH_ANCHOR_TOP_LEFT;
             cap.width = etch_sizing_grow(0.f, 0.f);
@@ -2087,7 +2137,7 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
     if (stg->inspector_open) {
         auto drawer = etch_box_desc_default();
         drawer.id = drawer_id;
-        drawer.attach_to = ETCH_ATTACH_ROOT;
+        drawer.attach_to = ETCH_ATTACH_PARENT;
         drawer.anchor_parent = ETCH_ANCHOR_TOP_RIGHT;
         drawer.anchor_element = ETCH_ANCHOR_TOP_RIGHT;
         drawer.z_index = 200;
@@ -2121,42 +2171,9 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
 
         // Pick toggle button (built-in crosshair icon + ghost styling)
         const uint32_t pick_btn_id = etch_id_index(ins_base, 0x1101u);
-        auto pbtn = etch_box_desc_default();
-        pbtn.id = pick_btn_id;
-        pbtn.axis = ETCH_AXIS_ROW;
-        pbtn.height = etch_sizing_fixed(22.f);
-        pbtn.padding = etch_padding_xy(7.f, 0.f);
-        pbtn.gap = 4.f;
-        pbtn.align_x = ETCH_ALIGN_X_CENTER;
-        pbtn.align_y = ETCH_ALIGN_Y_CENTER;
-        pbtn.radius = etch_corners_all(5.f);
-        pbtn.continuous_corners = true;
-        if (stg->inspector_pick_mode) {
-            pbtn.background = etch_rgba8(theme.accent.r, theme.accent.g, theme.accent.b, dark ? 44u : 28u);
-        } else {
-            pbtn.background = etch_hovered(pick_btn_id) ? theme.surface_hover : etch_color_transparent();
-        }
-        etch_begin_box(&pbtn);
-        const EtchColor pick_fg = stg->inspector_pick_mode
-            ? (dark ? etch_color_blend_over(theme.accent, etch_color_white(95u)) : theme.accent_primary)
-            : theme.text_secondary;
-        const uint16_t pick_ic = etch_builtin_icon(s->etch, ETCH_STR_LIT("crosshair"));
-        if (pick_ic != ETCH_INVALID_ICON) {
-            auto ic = etch_icon_desc_default();
-            ic.icon_id = pick_ic;
-            ic.size_px = 12.5f;
-            ic.color = pick_fg;
-            etch_icon(&ic);
-        }
-        auto pt = etch_text_desc_default();
-        pt.font_id = uint16_t(ETCH_FONT_SEMIBOLD);
-        pt.font_size_px = 11.f;
-        pt.color = pick_fg;
-        pt.wrap = false;
-        etch_text(ETCH_STR_LIT("Pick"), &pt);
-        etch_end_box();
-        if (etch_hovered(pick_btn_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-        if (etch_clicked(pick_btn_id)) {
+        if (inspector_action(pick_btn_id, ETCH_STR_LIT("Pick"),
+                stg->inspector_pick_mode ? ETCH_BUTTON_PRIMARY : ETCH_BUTTON_GHOST,
+                etch_builtin_icon(s->etch, ETCH_STR_LIT("crosshair")), ETCH_STR_LIT("Pick an element"))) {
             stg->inspector_pick_mode = !stg->inspector_pick_mode;
             stg->inspector_pick_armed = false;
             stg->inspector_pick_fallback_down = false;
@@ -2192,35 +2209,9 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
 
         // Close button (crisp built-in vector 'x' icon)
         const uint32_t close_btn_id = etch_id_index(ins_base, 0x1102u);
-        auto cbtn = etch_box_desc_default();
-        cbtn.id = close_btn_id;
-        cbtn.width = etch_sizing_fixed(22.f);
-        cbtn.height = etch_sizing_fixed(22.f);
-        cbtn.align_x = ETCH_ALIGN_X_CENTER;
-        cbtn.align_y = ETCH_ALIGN_Y_CENTER;
-        cbtn.radius = etch_corners_all(5.f);
-        cbtn.continuous_corners = true;
-        if (etch_hovered(close_btn_id)) {
-            cbtn.background = theme.surface_hover;
-            etch_set_cursor(ETCH_CURSOR_HAND);
-        }
-        etch_begin_box(&cbtn);
-        const uint16_t close_ic = etch_builtin_icon(s->etch, ETCH_STR_LIT("x"));
-        if (close_ic != ETCH_INVALID_ICON) {
-            auto ic = etch_icon_desc_default();
-            ic.icon_id = close_ic;
-            ic.size_px = 13.f;
-            ic.color = theme.text_secondary;
-            etch_icon(&ic);
-        } else {
-            auto xt = etch_text_desc_default();
-            xt.font_size_px = 14.f;
-            xt.color = theme.text_secondary;
-            xt.wrap = false;
-            etch_text(ETCH_STR_LIT("\xC3\x97"), &xt);
-        }
-        etch_end_box();
-        if (etch_clicked(close_btn_id)) {
+        const auto close_icon = etch_builtin_icon(s->etch, ETCH_STR_LIT("x"));
+        if (inspector_action(close_btn_id, close_icon == ETCH_INVALID_ICON ? ETCH_STR_LIT("×") : EtchStr{},
+                             ETCH_BUTTON_GHOST, close_icon, ETCH_STR_LIT("Close inspector"))) {
             stg->inspector_open = false;
             stg->inspector_pick_mode = false;
             stg->inspector_hovered_node = INLAY_UI_NONE;
@@ -2258,15 +2249,16 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
             if (active) {
                 tb.border_sides = {0.f, 0.f, 0.f, 2.f};
                 tb.border_color = theme.accent;
-            } else if (hov) {
-                tb.background = theme.surface_subtle_hover;
+            } else {
+                tb.hover_background = theme.surface_subtle_hover;
             }
             etch_begin_box(&tb);
 
             auto tl = etch_text_desc_default();
             tl.font_id = uint16_t(active ? ETCH_FONT_SEMIBOLD : ETCH_FONT_SANS);
             tl.font_size_px = 11.5f;
-            tl.color = active ? theme.text_primary : (hov ? theme.text_secondary : theme.text_muted);
+            tl.color = active ? theme.text_primary : etch_color_lerp_oklab(theme.text_muted, theme.text_secondary,
+                etch_interaction_feedback(tid, etch_spring_spec_snappy()).hover);
             tl.wrap = false;
             etch_text(etch_str_cstr(kTabs[t]), &tl);
 
@@ -2349,7 +2341,7 @@ INLAY_API void inlay_surface_inspector_overlay(InlaySurface* s, float panel_widt
                     eid,
                     bounds,
                     effective_margin(cold),
-                    effective_padding(nd.kind, st),
+                    effective_padding(s, hl_idx),
                     etch_str_n(tname, static_cast<uint32_t>(std::strlen(tname)), true),
                     panel_w,
                     stg->inspector_open

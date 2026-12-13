@@ -6,6 +6,9 @@ test("increment, change step, decrement, and reset", async t => {
   await t.click({ id: "inc" });
   expect((await t.find({ id: "count", text: "1" })).found).toBeTruthy();
   await t.click({ id: "step-5" });
+  await t.hover({ id: "inc" });
+  expect((await t.frame(32)).idleJsTicks).toBe(0);
+  await t.expectInViewport({ role: "Tooltip", text: "Add 5" });
   await t.click({ id: "inc" });
   expect((await t.find({ id: "count", text: "6" })).found).toBeTruthy();
   await t.click({ id: "dec" });

@@ -456,6 +456,10 @@ void overlay_static_style_overrides(NodeStyle& dst, const NodeStyle& src) noexce
     if (src.flags2 & Nf2HasSpacerSize) { dst.value = src.value; dst.flags2 |= Nf2HasSpacerSize; }
     if (src.flags2 & Nf2RichInline) dst.flags2 |= Nf2RichInline;
     if (src.button_variant != 0u) dst.button_variant = src.button_variant;
+    if (src.control_size != 0u) dst.control_size = src.control_size;
+    if (src.type_role != 0u) dst.type_role = src.type_role;
+    dst.flags |= src.flags & NfAnimateLayout;
+    dst.flags3 |= src.flags3 & Nf3AnimateChildren;
     if (src.image_fit != 0u) dst.image_fit = src.image_fit;
     if (src.max_lines != 0u) dst.max_lines = src.max_lines;
     if (src.flags3 & Nf3Hidden) dst.flags3 |= Nf3Hidden;
@@ -1151,6 +1155,7 @@ bool inlay_ui_bind_node_signals(InlaySurface* s, JSValueConst props, uint32_t no
         }
     } else if (kind == INLAY_UI_TOGGLE || kind == INLAY_UI_CHECKBOX ||
                kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION ||
+               kind == INLAY_UI_SELECT || kind == INLAY_UI_COMBOBOX ||
                kind == INLAY_UI_MENU_ITEM || kind == INLAY_UI_BUTTON ||
                kind == INLAY_UI_BADGE) {
         if (!add_prop("label", SigBindText, SigLiveNone, false)) {
@@ -1214,8 +1219,7 @@ bool inlay_ui_bind_node_signals(InlaySurface* s, JSValueConst props, uint32_t no
             kind == INLAY_UI_DOCK_PANE || kind == INLAY_UI_SHEET || kind == INLAY_UI_HOVER_CARD ||
             kind == INLAY_UI_RADIO_GROUP || kind == INLAY_UI_COLOR_PICKER ||
             kind == INLAY_UI_VIEW_ZONE || kind == INLAY_UI_DIFF_VIEW ||
-            kind == INLAY_UI_PRESENCE || kind == INLAY_UI_SELECT ||
-            kind == INLAY_UI_SWIPEABLE || kind == INLAY_UI_SELECTION_GROUP ||
+            kind == INLAY_UI_PRESENCE || kind == INLAY_UI_SWIPEABLE || kind == INLAY_UI_SELECTION_GROUP ||
             kind == INLAY_UI_SAFE_AREA || kind == INLAY_UI_PULL_TO_REFRESH || kind == INLAY_UI_NAVIGATION_STACK;
         style_base_idx = register_style_base(s, node, default_col, live_mask);
         if (style_base_idx == INLAY_UI_NONE) ok = false;

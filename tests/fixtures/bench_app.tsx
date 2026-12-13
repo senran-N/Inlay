@@ -49,8 +49,7 @@ test('create a record through the dialog', async t => {
 });
 
 test('scroll to different virtual rows', async t => {
-  const before = await t.find({text:'Row 0',role:'StaticText'});
-  expect(before.found).toBeTruthy();
+  const before = await t.get({text:'Row 0',role:'StaticText'});
   await t.scroll({id:'rows'}, 0, -2, 30);
   expect((await t.find({id:before.id})).found).toBeFalsy();
 });

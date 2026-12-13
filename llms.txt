@@ -9,24 +9,25 @@ Install prebuilt `inlay-dev` CLI (includes native packaging templates):
 - Windows (PowerShell): `irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | iex`
 
 Core workflow:
-- `inlay-dev init [dir] [--template palette|counter|todo|workbench] [--force]` — scaffold a typed TSX project with `app.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts`
+- `inlay-dev init [dir] [--template palette|counter|todo|workbench|settings|folio] [--force]` — scaffold a typed TSX project with `app.tsx`, `tsconfig.json`, and `.inlay/inlay-env.d.ts`
 - `inlay-dev run [dir]` (or `inlay-dev [dir]`) — native GPU window with live TSX HMR
-- `inlay-dev test [dir-or-test-file]` — headless GPU accessibility + interaction tests (`inlay:test`)
-- `inlay-dev check [dir]` — full TypeScript type check against generated `.inlay/inlay-env.d.ts` (uses local `tsc`)
+- `inlay-dev test . --matrix --json` runs six fresh views (compact through desktop). Run again with `--reduced-motion`. For a failing view, pass its width, height and theme separately with `--out-png failure.png`.
+- `inlay-dev test <dir-or-test-file>` — headless GPU accessibility + interaction tests (`inlay:test`)
+- `inlay-dev check [dir]` — type-check live SDK props and validate static utility classes (Node.js + TypeScript 5.1+)
 - `inlay-dev types [dir]` — regenerate exact `.inlay/inlay-env.d.ts` & `tsconfig.json` for the installed binary
 - `inlay-dev package [dir] --target windows|macos|linux --out <dir>` — package a standalone native app
 - `inlay-dev bundle [dir] -o app.inlaybundle` / `keygen` / `sign` / `serve` — Ed25519 signed OTA bundles
 
 ## Entry Point & Runtime Contract
 
-Every Inlay TSX entry module (`app.tsx`) exports a `render(state)` function returning an `InlayElement` tree (no DOM, no `ReactDOM.render`, no HTML tags):
+Every Inlay TSX entry module (`app.tsx`) exports a `render(state)` function returning a `JSX.Element` tree (no DOM, no `ReactDOM.render`, no HTML tags):
 
 ```tsx
 export function render() {
   const count = useSignal(0);
   return (
     <Col cls="w-full h-full bg-canvas p-6 gap-4 items-start">
-      <Text cls="text-xl font-semibold text-fg">Counter</Text>
+      <Text cls="type-title text-fg">Counter</Text>
       <Row cls="gap-2 items-center">
         <Button id="dec" variant="ghost" onClick={() => batchSignals(() => count.set(count.peek() - 1))}>-</Button>
         <Text id="val" cls="text-lg font-mono">{count.map(v => String(v))}</Text>
@@ -37,25 +38,41 @@ export function render() {
 }
 ```
 
-Globals (`useState`, `useReducer`, `useRef`, `useMemo`, `useCallback`, `useEffect`, `createContext`, `useContext`, `createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, `batchSignals`, `Show`, `For`, `Router`, `Route`, `Outlet`, `useRouter`, `useParams`, `ErrorBoundary`, `Canvas`, `action`, `request`, `ui`, `etch`) are injected directly into the JS runtime and declared in `inlay.d.ts`.
+Globals (`useState`, `useReducer`, `useRef`, `useMemo`, `useCallback`, `useEffect`, `createContext`, `useContext`, `createSignal`, `useSignal`, `createMemo`, `createEffect`, `useSignalEffect`, `batchSignals`, `Show`, `For`, `Router`, `Route`, `Outlet`, `useRouter`, `useParams`, `ErrorBoundary`, `Canvas`, `action`, `request`, `ui`) are injected directly into the JS runtime and declared in `.inlay/inlay-env.d.ts`.
 
 ## Strict Rules (Avoid Web-React Mistakes)
 
-- DO NOT use HTML elements (`<div>`, `<span>`, `<p>`, `<input>`, `<button>`, `<a>`, `<img>`). Use Inlay primitives: `<Box>`, `<Row>`, `<Col>`, `<Grid>`, `<Stack>`, `<Wrap>`, `<Scroll>`, `<Text>`, `<RichText>`, `<Input>`, `<Button>`, `<Link>`, `<Image>`.
+- DO NOT use HTML elements (`<div>`, `<span>`, `<p>`, `<input>`, `<button>`, `<a>`, `<img>`). Use Inlay primitives: `<Box>`, `<Row>`, `<Col>`, `<Scroll>`, `<Text>`, `<Input>`, `<Button>`, `<Link>`, `<Image>`.
 - DO NOT call `document.*`, `window.*`, `setInterval` animation loops, or `npm install` React DOM libraries.
 - DO use `cls="..."` utility classes (`w-full`, `h-full`, `flex-1`, `p-4`, `px-3`, `py-2`, `gap-2`, `bg-canvas`, `bg-surface`, `bg-subtle`, `bg-accent`, `text-fg`, `text-muted`, `text-sm`, `text-xl`, `font-semibold`, `font-mono`, `rounded-md`, `border`, `border-subtle`, `hover:*`, `active:*`, `focus:*`, `group`, `group-hover:*`).
 - DO use `Signal<T>` (`useSignal` / `createSignal`, `.get()`, `.peek()`, `.set(v)`, `.map(fn)`) with `<Text>{sig.map(v => String(v))}</Text>` and `batchSignals(...)` for high-frequency updates so only changed leaf text/style patches without rebuilding the tree.
 - DO give interactive controls stable `id="..."` props for deterministic focus, state preservation across HMR, and `inlay:test` selectors.
 - DO put `cls="w-full"` on `<Row>` / `<Col>` containers that use `justify-between` or `flex-1` children (`<Row>` sizes to content by default).
-- DO put long lists (>100 rows) in `<VirtualList items={...} rowHeight={...} renderRow={...} />` (or `itemCount` + `renderItem`).
+- DO put long lists (>100 rows) in `<VirtualList count={rows.length} itemHeight={32} renderItem={i => <Text>{rows[i].title}</Text>} />`.
 
-## Primitives & Widgets Inventory
+## Library, detail and command surfaces
 
-- Layout: `Box`, `Row`, `Col`, `Stack`, `Grid`, `Wrap`, `Scroll`, `Spacer`, `Divider`, `Split`, `Dock`, `VirtualList`, `Overlay`, `Portal`, `Popover`, `Tooltip`, `Dialog`, `Sheet`, `Toast`, `ContextMenu`, `MenuBar`, `Menu`, `MenuItem`
-- Text & Rich Content: `Text`, `RichText`, `Markdown`, `Code`, `Editor`, `Badge`, `Kbd`, `Icon`, `Link`, `Image`, `Video`, `Canvas`, `List`, `Table`, `Tree`
-- Inputs & Forms: `Button`, `Input`, `Toggle`, `Checkbox`, `Radio`, `Slider`, `Progress`, `Select`, `SelectTrigger`, `SelectContent`, `Option`, `ComboBox`, `DatePicker`, `ColorPicker`, `NumberInput`, `Stepper`, `Segmented`, `Tabs`, `Tab`, `Accordion`, `Card`, `SectionHeader`, `Avatar`, `Spinner`, `Skeleton`, `EmptyState`
-- Motion & Presence: `Animated` (spring/tween on native C++ layer, 0 JS frames during animation), `Presence`
-- Built-in Helpers: `Show`, `For`, `Router`, `Route`, `Outlet`, `ErrorBoundary`
+Start with `inlay-dev init reader --template folio` for a queue, collection or master/detail workspace. `ui/Library.tsx` contains editable `Sidebar`, `DataTable`, `Details`, `CommandPanel`, `EmptyState` and `Notice`. Change the content and the actions together. Keep one source of truth for selection and resolve the selected ID against the filtered rows. The sample uses small rich records; choose native `Table` or `VirtualList` for large collections.
+
+- Choose a reading order before adding panels. `type-title` identifies the current task; `type-heading` marks a section. `type-body` is for paragraphs, `type-detail` for rows, `type-label` for controls and `type-caption` for metadata. Use `type-code`, `type-metric` and `type-display` only when content needs them. Roles supply face, size and leading; `lineHeight` remains explicit.
+- Pair `bg-wash-success text-ink-success` (also neutral, accent, warning, danger). Start with one continuous surface. Use headings, aligned columns, space and sparse dividers. Keep rows and preview sections flat. Never nest cards or simulate them with layers of rounded panels (`INLAY107`). Use `material="floating"` for a menu and `dialog` for a modal. Draw a layered illustration inside one clipped Canvas so the renderer can composite its rounded silhouette once.
+- Preserve a stable slot: `<Col id="preview" revealKey={record.id}>…</Col>`. Use `animateChildren` for order-preserving insertion/removal. On wholesale sorting, reveal the new ordering as one unit; crossing text rows are unreadable. Native `motion` roles are feedback, layout, view, overlay and notice. Check the first frame, a mid-transition sample, a rapid reversal and rest. Leave native titlebar chrome enabled; include `--borderless` in the headless screenshot to inspect it.
+- In app tests use `await t.settle()` for finite motion, then check the visible result. Use `t.frame(count)` for a deliberate intermediate pose or timer.
+- Run `inlay-dev check . --design`. Fix the reported source locations. `--design --fix` writes narrow, mechanical edits (copy a literal icon tooltip into a missing accessible name; add `min-w-0` to an eligible flexible text column), then rechecks. Decide hierarchy, contrast and intent yourself. Static analysis skips computed colors and does not predict layout. Inspect both themes at a phone width, a breakpoint and a wide width.
+- For the main action, run `await t.expectActionable({id:"mark"})` before and during transient notifications. It moves the pointer to the center, checks a name, enabled state, viewport, clip and native hit testing. Then click and assert the actual change. Use `t.expectInViewport` for non-interactive content. Check `idleJsTicks` on `t.frame`, `animations` after settling and `nextTimerMs` for delayed work. Test Tab, Enter, Escape, no results, long text and focus return. Avoid replacing a hidden primary action with a keyboard-only shortcut.
+## Start from a tested composition
+
+- For preferences, run `inlay-dev init prefs --template settings`. Reuse `SettingsPage`, `Section`, `Field` and `Preference` in `ui/Settings.tsx`. The same fields stack or align based on the available column width. Preview the draft, keep Save/Cancel visible, and persist values independent of translated labels. Supply `ariaLabel` for separately drawn labels.
+- Use `Select items={labels}` with a numeric index or child `Option` elements with stable values. `Combobox` adds filtering. Assert `(await t.get({id: "start"})).value` and `.focused` after keyboard selection. Use `t.find` and check `.found` for optional content. CLI declarations include `inlay:test`.
+- For a list, `inlay-dev init tasks --template todo` provides editable `ui/ListPage.tsx` with a fixed header, a bounded scrolling column and flexible rows. For table/detail layouts use `--template workbench`. Keep the main action visible while the secondary pane moves behind a button. Check `hidden md:flex` against `md:hidden` at both widths.
+- Use `type-title`, `type-heading`, `type-body`, `type-label`, `type-caption` for hierarchy, and `size="md"` (or `sm`/`lg`) on buttons, inputs and choices in the same row. Use `trackWidth`/`trackHeight` for switch paint; let the native host size touch targets. Reserve primary for a decision; use alignment and space rather than a card per row.
+- Start with `Box`, `Row`, `Col`, `Scroll` and `Text`. Grid is a layout on `Box` (`cls="grid-cols-2 md:grid-cols-4"`); wrapping is `<Row wrap>`. Rich text uses `Text` and `Span`, documents use `Doc markdown={...}`, editors use `CodeEditor` with a registered buffer. Check the generated `.inlay/inlay-env.d.ts` before using a tag or prop.
+- Use `inlay-dev test . --width 390 --height 640` and a desktop width, then inspect `inlay-dev run . --chromeless --no-types --light --headless light.png` and a dark render. Assert first-screen actions with `await t.expectActionable({id: "inc"})`.
+
+## Desktop windows and feedback
+
+- The desktop preview and release runner provide the borderless, draggable frame. Keep OS controls out of TSX. `--borderless` includes the title bar in a PNG. `--system-frame` uses OS decoration. `--chromeless` hides dev tools.
+- Use `<Button id="export" variant="ghost" icon="download" tooltip="Export a copy" ariaLabel="Export" onClick={exportCopy} />`. Keep the ID, bounds and elevation stable. Prefer native hover colors to rebuilding in `onHover`. Use `await t.hover({id:"export"}); await t.frame(32); await t.expectInViewport({role:"Tooltip", text:"Export a copy"})`.
 
 ## Headless Testing (`app.test.js`)
 
@@ -64,6 +81,7 @@ import { test, expect } from "inlay:test";
 export { render } from "./app.tsx";
 
 test("increment updates value", async t => {
+  await t.expectActionable({ id: "inc" });
   await t.click({ id: "inc" });
   expect((await t.find({ id: "val", text: "1" })).found).toBeTruthy();
 });
@@ -74,7 +92,7 @@ Run with `inlay-dev test app.test.js` (or `inlay-dev test .`).
 ## Documentation & Deep References
 
 - [Full TSX API Reference](docs/API_REFERENCE.md)
-- [Authoritative TypeScript Declarations](src/inlay_surface.d.ts)
+- [Core TypeScript Declarations](src/inlay_surface.d.ts)
 - [Consumer UI Authoring Spec](docs/CONSUMER_UI_AUTHORING_SPEC.md)
 - [Quickstart & Examples](README.md)
 - [Agent Skill](skills/inlay/SKILL.md)

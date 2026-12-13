@@ -2083,6 +2083,8 @@ function render(s) {
     <Col id="tr_root" width={300} gap={12} padding={12}>
       <Box id="tbox" cls="w-32 h-12 bg-[#203040] hover:bg-[#cc4422] transition duration-150 ease-out" />
       <Box id="tfbox" width={64} height={32} bg="#336699" scale={s.big ? 1.25 : 1.0} transition="transform 150ms ease-out" />
+      <Button id="feedback" variant="ghost" width={124} borderWidth={2} bg="#102030" color="#ffffff" borderColor="#102030"
+        cls="hover:bg-[#204060] hover:border-[#204060] hover:text-[#ffee55] active:bg-[#558899] active:border-[#558899]">Sync</Button>
     </Col>
   );
 }
@@ -2143,6 +2145,38 @@ function onEvent(name, v, s) {
     for (int i = 0; i < 36; ++i)
         step();
 
+    // Native button feedback shares one motion sample across the fill, stroke and label.
+    // Equal fill and stroke endpoints make a single frame of drift visible in the paint stream.
+    const EtchRect action = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "feedback"));
+    frame.pointer_pos = {action.x + 12.f, action.y + 12.f};
+    const auto verify_paint = [&](uint32_t endpoint, bool settled) {
+        const uint32_t fill = find_rect_fill_rgba(ctx, action);
+        return fill && (settled ? fill == endpoint : fill != endpoint) &&
+               has_rect_prim(ctx, action, fill, fill, true);
+    };
+    const bool reduced = etch_system_preferences(ctx).reduced_motion;
+    frame.dt_seconds = .1f;
+    step();
+    frame.dt_seconds = 1.f / 60.f;
+    ok &= check(verify_paint(0xff604020u, reduced) &&
+                (reduced || (!has_text_prim(ctx, action, 0xffffffffu) && !has_text_prim(ctx, action, 0xff55eeffu))),
+                "first hover sample after idle interpolates the shell and text");
+    for (int i = 0; i < 32; ++i) step();
+    ok &= check(verify_paint(0xff604020u, true) && has_text_prim(ctx, action, 0xff55eeffu),
+                "hover reaches the declared border, fill and foreground");
+    frame.pointer_down = true;
+    step();
+    ok &= check(verify_paint(0xff998855u, reduced), "press stroke follows the fill without snapping");
+    for (int i = 0; i < 32; ++i) step();
+    ok &= check(verify_paint(0xff998855u, true), "press reaches the declared endpoint");
+    frame.pointer_down = false;
+    frame.pointer_pos = {330.f, 190.f};
+    step();
+    ok &= check(verify_paint(0xff302010u, reduced), "release outside interpolates back to rest");
+    for (int i = 0; i < 36; ++i) step();
+    ok &= check(verify_paint(0xff302010u, true) && !etch_needs_redraw(ctx) &&
+                inlay_surface_stats(s).js_ticks == ticks_before_hover, "feedback returns to sleep without a JS tick");
+
     // Transform state change and smooth return to identity (does not snap!).
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("setBig"), ETCH_STR_LIT("true")),
                 "dispatch scale up");
@@ -2194,6 +2228,15 @@ function render(s) {
         <Button id="prim_btn" variant="primary" bg="#10b981" color="#111111" width={90} height={32}>Prim</Button>
         <Button id="dang_btn" variant="danger" bg="#991b1b" color="#fef08a" width={90} height={32}>Dang</Button>
         <Button id="dis_btn" variant="primary" bg="#ff00ff" elevation="sm" disabled width={90} height={32} onClick={() => { state.disClicks = (state.disClicks || 0) + 1; }}>Off</Button>
+      </Row>
+      <Row gap={8}>
+        <Button id="ghost_simple" variant="ghost" size="sm" cls="bg-accent text-on-accent">Same</Button>
+        <Button id="ghost_cursor" variant="ghost" size="sm" cls="bg-accent text-on-accent cursor-pointer">Same</Button>
+        <Button id="ghost_off" variant="ghost" size="sm" cls="bg-accent cursor-pointer" disabled>Off</Button>
+        <Text id="sized_text" width={56} cls="w-4 type-label bg-wash-accent text-ink-accent">X</Text>
+        <Text id="hidden_text" cls="hidden md:flex">Hidden</Text>
+        <Text id="hidden_prop" hidden cls="flex">Hidden</Text>
+        <Box id="radius_alias" width={26} height={26} cornerRadius={9} cls="bg-accent border border-strong" />
       </Row>
       <Button id="mbtn" onClick={() => { state.mbtnClicks = (state.mbtnClicks || 0) + 1; }}>
         <Badge id="mbdg" variant="danger">3</Badge> Alerts
@@ -2276,6 +2319,36 @@ function onEvent(name, v, s) {
     ok &= check(has_rect_prim(ctx, dis_b, etch_color_pack_rgba8(theme.surface_disabled), 0, false) &&
                     !has_rect_prim(ctx, dis_b, etch_color_pack_rgba8(etch_rgba8(0xff, 0x00, 0xff, 255)), 0, false),
                 "disabled rich button uses surface_disabled instead of custom bg");
+
+    const auto bounds_for = [&](const char* name) {
+        return etch_element_bounds(find_surface_eid(nodes, cnt, view.id, name));
+    };
+    const auto simple = bounds_for("ghost_simple");
+    const auto cursor = bounds_for("ghost_cursor");
+    const auto ghost_off = bounds_for("ghost_off");
+    const auto accent = etch_color_pack_rgba8(theme.accent);
+    const auto on_accent = etch_color_pack_rgba8(etch_color_readable_on(theme.accent));
+    ok &= check(simple.w == cursor.w && simple.h == cursor.h &&
+                simple.h == etch_control_metrics(ETCH_CONTROL_SMALL, etch_is_touch_density(ctx)).height &&
+                has_rect_prim(ctx, simple, accent, 0, true) && has_rect_prim(ctx, cursor, accent, 0, true) &&
+                has_text_prim(ctx, simple, on_accent) && has_text_prim(ctx, cursor, on_accent),
+                "cursor changes neither the ghost fill, foreground nor size");
+    ok &= check(ghost_off.w > 0 && !has_rect_prim(ctx, ghost_off, accent, 0, false) &&
+                !has_rect_prim(ctx, ghost_off, etch_color_pack_rgba8(theme.surface_disabled), 0, false),
+                "disabled ghost stays clear even with explicit background and cursor");
+    // Text paints a glyph run inside a sizing box. Check the space actually
+    // reserved between its neighbors, including the two row gaps.
+    const float reserved = bounds_for("radius_alias").x - (ghost_off.x + ghost_off.w);
+    ok &= check(std::fabs(reserved - (56.f + 2.f * 8.f)) < .01f,
+                "Text width overrides cls; hidden nodes reserve no space and flex respects hidden props");
+    ok &= check(has_rect_prim(ctx, bounds_for("radius_alias"), accent, etch_color_pack_rgba8(theme.border_control), true),
+                "cornerRadius and border-strong reach the rendered primitive");
+
+    const auto wash = etch_tone_colors(&theme, ETCH_TONE_ACCENT);
+    const auto tone_box = etch_element_bounds(etch_id_index(find_surface_eid(nodes, cnt, view.id, "sized_text"), 0x7E01u));
+    ok &= check(has_rect_prim(ctx, tone_box, etch_color_pack_rgba8(wash.surface), 0, false) &&
+                has_text_prim(ctx, tone_box, etch_color_pack_rgba8(wash.ink)),
+                "literal tone foreground and background reach the actual text wrapper");
 
     // Bug 4: multi-child button renders child <Badge> inside button bounds.
     const auto mbtn_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "mbtn"));
@@ -3008,6 +3081,56 @@ function render() {
     step();
     ok &= check(inlay_surface_stats(s).js_ticks == vl_idle_ticks,
                 "P1 scrolling static-children VirtualList triggers 0 spurious JS rebuilds");
+
+    // A short list must leave the surface's node budget available to its siblings.
+    // Check the initial build as well as the tree after the native range is known.
+    static const char bounded_rows[] = R"JS(
+function render(state) {
+  return <Col>
+    <VirtualList id="bounded" width={320} height={40} itemHeight={20} overscan={2}
+      count={state.size ?? 10000} renderItem={i =>
+        <Row height={20}><Text>{'row:' + i}</Text><Text>{'value:' + i}</Text></Row>}/>
+    <Text>after-list</Text>
+  </Col>;
+}
+)JS";
+    InlaySurfaceDesc limited_desc = desc;
+    limited_desc.max_nodes = 64u;
+    auto *bounded = inlay_surface_create(ctx, &limited_desc);
+    ok &= check(bounded && inlay_surface_set_script(bounded, {bounded_rows, sizeof(bounded_rows) - 1u, true}),
+                "short list fits beside a sibling under a small node budget");
+    if (bounded) {
+        const auto draw = [&] {
+            etch_begin_frame(ctx, &frame);
+            inlay_surface_view(bounded, &view);
+            etch_end_frame(ctx);
+        };
+        const auto contains = [&](const char *label) {
+            uint32_t count = 0;
+            const auto *tree = inlay_surface_nodes(bounded, &count);
+            return has_text(tree, count, label);
+        };
+        const auto mounted = inlay_surface_stats(bounded).js_ticks;
+        ok &= check(contains("row:1") && contains("after-list"), "first build covers visible rows and trailing text");
+        draw();
+        draw();
+        ok &= check(inlay_surface_stats(bounded).js_ticks == mounted, "fixed viewport needs no mount refill");
+        nodes = inlay_surface_nodes(bounded, &cnt);
+        const auto list_id = find_surface_eid(nodes, cnt, view.id, "bounded");
+        etch_begin_frame(ctx, &frame);
+        etch_virtual_list_scroll_to_row(list_id, 9999u, 20.f, ETCH_ALIGN_Y_BOTTOM);
+        inlay_surface_view(bounded, &view);
+        etch_end_frame(ctx);
+        draw();
+        ok &= check(contains("row:9999") && contains("after-list"), "bounded refill reaches the last row");
+        ok &= check(inlay_surface_set_state_json(bounded, ETCH_STR_LIT("{\"size\":0}")), "empty a scrolled list");
+        draw();
+        ok &= check(!contains("row:9999") && contains("after-list"), "empty range drops stale rows");
+        ok &= check(inlay_surface_set_state_json(bounded, ETCH_STR_LIT("{\"size\":3}")), "repopulate an empty list");
+        draw();
+        ok &= check(contains("row:0") && contains("row:2") && !contains("row:3"), "refill clips to the new count");
+        inlay_surface_destroy(bounded);
+    }
 
     static const char many_lists[] = R"JS(
 function render() {
@@ -5825,15 +5948,13 @@ function render(st) {
         // 5b. Composable <Select> + <Option>: open with 0 JS ticks, pick Option Y -> dispatches "y"
         nodes = inlay_surface_nodes(s, &cnt);
         const uint32_t csel_eid = find_surface_eid(nodes, cnt, view.id, "csel");
-        const uint32_t csel_trig = etch_id_index(csel_eid, 0x5E01u);
-        const uint32_t csel_pop = etch_id_index(csel_eid, 0x5E02u);
-        const auto trig_b = etch_element_bounds(csel_trig);
+        const auto trig_b = etch_element_bounds(csel_eid);
         const uint64_t ticks_sel = inlay_surface_stats(s).js_ticks;
         click_pt(trig_b.x + trig_b.w * 0.5f, trig_b.y + trig_b.h * 0.5f);
         for (int i = 0; i < 6; ++i) step();
         ok &= check(inlay_surface_stats(s).js_ticks == ticks_sel,
                     "opening composable <Select> runs 0 JS ticks");
-        const uint32_t opt_y_eid = etch_id_index(csel_pop, etch_id("opt_y"));
+        const uint32_t opt_y_eid = etch_id_index(csel_eid, etch_id("opt_y"));
         const auto opt_y_b = etch_element_bounds(opt_y_eid);
         ok &= check(opt_y_b.w > 40.f && opt_y_b.h > 14.f, "composable <Option> opens inside floating popup");
         click_pt(opt_y_b.x + opt_y_b.w * 0.5f, opt_y_b.y + opt_y_b.h * 0.5f);
@@ -6696,7 +6817,15 @@ function render() {
                             r0.h >= 23.f && r0.h <= 25.f &&
                             r1.h >= 109.f && r1.h <= 111.f &&
                             (r2.y - r0.y) >= 132.f,
-                        "variableHeight VirtualList auto-measures uneven rows into Fenwick tree at 0 JS ticks");
+                        "variableHeight VirtualList lays out uneven rows at 0 JS ticks");
+            const auto list = find_surface_eid(nodes, cnt, view.id, "dyn_vl");
+            etch_virtual_list_scroll_to_row(list, 2u, 32.f, ETCH_ALIGN_Y_TOP);
+            step();
+            const auto top = etch_element_bounds(list);
+            const auto aligned = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "vl_row_2"));
+            ok &= check(std::fabs(etch_virtual_list_scroll_offset(list) - (r0.h + r1.h)) < .5 &&
+                            std::fabs(aligned.y - top.y) < .5f && inlay_surface_stats(s).js_ticks == ticks0,
+                        "variable list scroll position uses measured rows instead of the estimate");
             inlay_surface_destroy(s);
         }
     }
@@ -7231,6 +7360,40 @@ export function render(s) {
                 near(bounds("fixed").h, 28.f) && bounds("email").h >= 43.9f,
                 "touch target and Input minima preserve explicit fixed height");
     ok &= check(ticks() == before_insets, "native layout changes run zero JS ticks");
+
+    ok &= check(load(ETCH_STR_LIT(R"JS(
+export function render() {
+  return <Col cls="w-full">
+    <Row>
+      <Checkbox id="mark" size="sm" />
+      <Switch id="track" size="sm" />
+      <Switch id="compact" width={24} height={16} />
+      <Switch id="roomy" height={48} />
+    </Row>
+    <Select id="choose" ariaLabel="Language" size="lg" items={["One", {label:"Two",disabled:true}]} />
+    <Slider id="range" ariaLabel="Scale" size="lg" showValue={false} />
+  </Col>;
+}
+)JS")), "density-aware choice rows");
+    step();
+    const auto large_metrics = etch_control_metrics(ETCH_CONTROL_LARGE, true);
+    const auto small_metrics = etch_control_metrics(ETCH_CONTROL_SMALL, true);
+    ok &= check(near(bounds("mark").h, small_metrics.height) && near(bounds("mark").w, small_metrics.min_target) &&
+                near(bounds("track").h, small_metrics.height) && near(bounds("track").w, small_metrics.min_target) &&
+                near(bounds("choose").h, large_metrics.height) && near(bounds("range").h, large_metrics.height),
+                "touch density sizes control targets and leaves the slider track compact");
+    ok &= check(near(bounds("compact").w, 24.f) && near(bounds("compact").h, 16.f) && near(bounds("roomy").h, 48.f),
+                "explicit compact dimensions and tall switch rows stay visible");
+    const auto open_id = eid("choose");
+    ok &= check(etch_perform_a11y_action(open_id, ETCH_A11Y_ACT_EXPAND, 0, {}, ctx, nullptr), "open Select via public ID");
+    for (int i = 0; i < 24; ++i) step();
+    EtchA11yNode combo{};
+    ok &= check(etch_find_a11y_node(open_id, &combo, ctx, nullptr) && combo.role == ETCH_A11Y_COMBO_BOX &&
+                (combo.state_flags & ETCH_A11Y_STATE_EXPANDED), "Select reports expanded on the same ID");
+    ok &= check(etch_perform_a11y_action(open_id, ETCH_A11Y_ACT_COLLAPSE, 0, {}, ctx, nullptr), "close Select via public ID");
+    for (int i = 0; i < 24; ++i) step();
+    ok &= check(etch_find_a11y_node(open_id, &combo, ctx, nullptr) && !(combo.state_flags & ETCH_A11Y_STATE_EXPANDED) &&
+                (combo.state_flags & ETCH_A11Y_STATE_FOCUSED), "Select restores focus after accessible dismissal");
 
     ok &= check(load(ETCH_STR_LIT(R"JS(
 const Insets = memo(function Insets() {
@@ -10428,7 +10591,8 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
 
     // 7. ring-0, focus:ring-0, and focus-within:ring-0 suppress ring shadows while unset width still defaults to 2px
     {
-        auto measure_prims = [&](const char *tsx_src, const char *focus_id) -> uint32_t {
+        struct Stroke { uint32_t color = 0, width = 0, shadows = 0; };
+        auto measure_prims = [&](const char *tsx_src, const char *focus_id, Stroke* stroke = nullptr) -> uint32_t {
             auto *s = inlay_surface_create(ctx, &desc);
             if (!s) return UINT32_MAX;
             const bool loaded = inlay_surface_set_script(s, {tsx_src, uint32_t(std::strlen(tsx_src)), true});
@@ -10447,6 +10611,17 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
                 step(s);
             }
             const uint32_t prims = etch_frame_prim_count(ctx);
+            if (stroke) {
+                for (uint32_t i = 0; i < prims; ++i) {
+                    EtchPrim p{};
+                    if (!etch_get_frame_prim(ctx, i, &p)) continue;
+                    if ((p.style.x & 15u) == ETCH_PRIM_SHADOW) ++stroke->shadows;
+                    if ((p.style.x & 15u) == ETCH_PRIM_RECT && p.bounds.z == 140.f && p.bounds.w == 32.f) {
+                        stroke->color = p.style.z;
+                        stroke->width = p.style.w & 0xFFFFu;
+                    }
+                }
+            }
             etch_begin_frame(ctx, &frame);
             inlay_surface_view(s, &view);
             etch_request_focus(0u);
@@ -10487,9 +10662,10 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
         ok &= check(p_fw_def > p_fw_zero,
                     "W4B-7 focus-within:ring-0 suppresses ring relative to focus-within:ring-danger");
 
+        Stroke normal_stroke, override_stroke;
         const uint32_t p_inp_def = measure_prims(
             "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' width={140} height={32} /></Col>;}",
-            "inp");
+            "inp", &normal_stroke);
         const uint32_t p_inp_fring0 = measure_prims(
             "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='focus:ring-0' width={140} height={32} /></Col>;}",
             "inp");
@@ -10503,12 +10679,15 @@ bool test_wave4b_logic_audit_fixes(EtchContext *ctx, InlaySurfaceDesc desc) {
             "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='border-0 bg-transparent focus:ring-0' width={140} height={32} /></Col>;}",
             "inp");
         const uint32_t p_inp_override = measure_prims(
-            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='ring-0 focus:ring-2' width={140} height={32} /></Col>;}",
-            "inp");
-        ok &= check(p_inp_def != UINT32_MAX && p_inp_fring0 < p_inp_def && p_inp_ring0 == p_inp_fring0,
-                    "Input cls='focus:ring-0' and 'ring-0' suppress native focus glow");
-        ok &= check(p_inp_bare_cls == p_inp_bare && p_inp_override == p_inp_def,
-                    "Input cls='border-0 bg-transparent focus:ring-0' matches bare and focus:ring-2 overrides ring-0");
+            "export function render(){return <Col padding={12} width={220} height={80}><Input id='inp' value='hi' cls='ring-0 focus:ring-3 focus:ring-danger' width={140} height={32} /></Col>;}",
+            "inp", &override_stroke);
+        const auto palette = etch_get_theme(ctx);
+        ok &= check(p_inp_def != UINT32_MAX && p_inp_fring0 == p_inp_def && p_inp_ring0 == p_inp_fring0 &&
+                    !normal_stroke.shadows && normal_stroke.width && normal_stroke.color == etch_color_pack_rgba8(palette.accent),
+                    "Input defaults to a crisp accent border, also with ring-0");
+        ok &= check(p_inp_bare_cls == p_inp_bare && p_inp_override == p_inp_def && !override_stroke.shadows &&
+                    override_stroke.color == etch_color_pack_rgba8(palette.danger) && override_stroke.width > normal_stroke.width,
+                    "Bare inputs match explicit zero styles; a focus ring overrides ring-0 with its color and width");
     }
 
     // 8. Props-free native <Text> with object key that reallocates VNodePool during key coercion

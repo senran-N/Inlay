@@ -1,4 +1,4 @@
-import { MetricCard } from './components/MetricCard';
+import { QueueGuide } from './components/QueueGuide';
 
 interface TaskItem {
   id: string;
@@ -27,24 +27,10 @@ const COLUMNS = [
   { key: 'status',  title: 'Status',  width: 88, align: 'right' as const }
 ];
 
-const OVERVIEW_DOC = [
-  '## Quick Workflow',
-  '',
-  'Edit `app.tsx` or `components/MetricCard.tsx` and save. **`inlay-dev`** reloads changed modules transactionally while preserving live state.',
-  '',
-  '> [!NOTE]',
-  '> Press **F12** to toggle the Declarative Node Inspector, **Ctrl+Shift+C** to pick nodes, and **Ctrl+Shift+L** to switch themes.',
-  '',
-  '| Shortcut | Action |',
-  '| --- | --- |',
-  '| `F12` | Toggle Inspector overlay |',
-  '| `Ctrl+Shift+C` | Pick hovered node |',
-  '| `Ctrl+Shift+L` | Switch Dark / Light |',
-  '| `Ctrl+R` / `F5` | Force reload project |',
-  '| `F11` | Toggle 32 px dev bar |'
-].join('\n');
-
 const STATUS_ORDER = ['Queued', 'In Review', 'Ready'];
+function nextStatusOf(item: TaskItem) {
+  return STATUS_ORDER[(STATUS_ORDER.indexOf(item.status) + 1) % STATUS_ORDER.length];
+}
 
 function readStoredTab(): number {
   const raw = localStorage.getItem('inlay.starter.tab');
@@ -55,6 +41,7 @@ function readStoredTab(): number {
 export function render() {
   const [tab, setTab] = useState<number>(readStoredTab);
   const [query, setQuery] = useState<string>(() => localStorage.getItem('inlay.starter.filter') || '');
+  const [showGuide, setShowGuide] = useState(false);
   const [tasks, setTasks] = useState<TaskItem[]>(INITIAL_TASKS);
   const [selectedRow, setSelectedRow] = useState<number>(0);
   const [note, setNote] = useState<string>(() => localStorage.getItem('inlay.starter.note') || 'Verify Light & Dark parity before release.');
@@ -93,7 +80,8 @@ export function render() {
   };
 
   const addTask = () => {
-    const nextNum = 130 + tasks.length;
+    let nextNum = 130 + tasks.length;
+    while (tasks.some(task => task.id === 'INL-' + nextNum)) nextNum++;
     const item: TaskItem = {
       id: 'INL-' + String(nextNum),
       title: 'Prototype view #' + String(tasks.length + 1),
@@ -107,8 +95,7 @@ export function render() {
   const cycleStatus = () => {
     const target = filtered[selectedRow];
     if (!target) return;
-    const idx = STATUS_ORDER.indexOf(target.status);
-    const nextStatus = STATUS_ORDER[(idx + 1) % STATUS_ORDER.length];
+    const nextStatus = nextStatusOf(target);
     setTasks((prev: TaskItem[]) =>
       prev.map((t: TaskItem) => (t.id === target.id ? { ...t, status: nextStatus } : t))
     );
@@ -117,149 +104,81 @@ export function render() {
   const selected = filtered[selectedRow] || null;
 
   return (
-    <Col cls="w-full h-full bg-canvas">
+    <Col cls="w-full h-full bg-surface">
       <Row cls="w-full h-12 px-5 items-center justify-between bg-surface border-b border-line">
-        <Row cls="items-center gap-3">
+        <Row cls="hidden sm:flex items-center gap-3">
           <Text cls="text-sm font-semibold text-primary">Inlay Workspace</Text>
-          <Text cls="text-xs font-mono text-muted">app.tsx · native tsx</Text>
         </Row>
         <Tabs
           id="workspace-tabs"
           items={['Overview', 'Host Doc', 'Editor']}
           active={tab}
-          fontSize={12}
+          variant="underline"
+          fontSize={13}
           onChange={onTabChange}
         />
       </Row>
 
       {tab === 0 ? (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-4 overflow-hidden">
-          <Row cls="w-full gap-3">
-            <MetricCard label="RENDER ENGINE" value="Etch GPU" hint="Single-pass SDF + R8 atlas" />
-            <MetricCard label="RELOAD" value="On save" hint="Local TSX watcher" accent />
-            <MetricCard label="INSPECTOR" value="F12" hint="Inspect native nodes" />
-            <MetricCard
-              label="WORK ITEMS"
-              value={String(filtered.length) + ' / ' + String(tasks.length)}
-              hint={String(readyCount) + ' verified ready'}
-            />
+        <Col cls="w-full flex-1 min-h-0 px-4 md:px-6 pt-5 pb-4 gap-4">
+          <Row cls="w-full items-center gap-3">
+            <Col cls="flex-1 min-w-0 gap-1">
+              <Text cls="hidden lg:flex type-title text-fg">Work queue</Text>
+              <Text cls="lg:hidden type-title text-fg">{showGuide ? 'Developer guide' : 'Work queue'}</Text>
+              <Text cls="text-sm text-muted">{query ? `${filtered.length} of ${tasks.length} work items` : `${readyCount} ready · ${tasks.length} work items`}</Text>
+            </Col>
+            <Button id="guide-toggle" variant="ghost" cls="lg:hidden text-accent" onClick={() => setShowGuide(!showGuide)}>
+              {showGuide ? 'Back to queue' : 'Guide'}
+            </Button>
           </Row>
-
-          <Row cls="w-full flex-1 min-h-0 gap-4">
-            <Col cls="flex-1 min-w-0 h-full bg-surface border border-subtle rounded-lg overflow-hidden">
-              <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-                <Row cls="items-center gap-2">
-                  <Text cls="text-xs font-semibold text-primary">Work Queue</Text>
-                  <Text cls="text-2xs font-mono tabular-nums text-muted">
-                    {String(filtered.length) + ' rows'}
-                  </Text>
-                </Row>
-                <Row cls="items-center gap-2">
-                  <Input
-                    id="task-filter"
-                    value={query}
-                    placeholder="Filter tasks..."
-                    width={210}
-                    height={28}
-                    fontSize={12}
-                    onChange={onFilterChange}
-                  />
-                  <Button
-                    id="add-task-btn"
-                    variant="primary"
-                    cls="h-7 px-3 rounded-md text-xs"
-                    onClick={addTask}
-                  >
-                    + New Item
-                  </Button>
-                </Row>
+          <Row cls="w-full flex-1 min-h-0 gap-8">
+            <Col cls={showGuide ? 'hidden lg:flex @container flex-1 min-w-0 h-full gap-3' : '@container flex-1 min-w-0 h-full gap-3'}>
+              <Row cls="w-full gap-3 items-center">
+                <Input id="task-filter" ariaLabel="Filter tasks" leadingIcon="search" value={query}
+                  placeholder="Filter tasks..." cls="flex-1 min-w-0" onChange={onFilterChange} />
+                <Button id="add-task-btn" variant="primary" icon="plus" onClick={addTask}>New item</Button>
               </Row>
-
-              <Col cls="w-full flex-1 min-h-0 p-3">
-                <Table
-                  id="tasks-table"
-                  cls="w-full h-full"
-                  columns={COLUMNS}
-                  rows={filtered}
-                  headerHeight={32}
-                  rowHeight={32}
-                  cellPaddingX={12}
-                  fontSize={12.5}
-                  selectedRow={selectedRow}
-                  onRowClick={(e: { row: number }) => setSelectedRow(e.row)}
-                />
+              <Col cls="hidden @md:flex w-full flex-1 min-h-0">
+                <Table id="tasks-table" cls="w-full h-full" borderWidth={0} radius={0} columns={COLUMNS} rows={filtered}
+                  headerHeight={36} rowHeight={38} cellPaddingX={12} fontSize={13}
+                  selectedRow={selectedRow} onRowClick={(e: { row: number }) => setSelectedRow(e.row)} />
               </Col>
-
-              <Row cls="w-full px-4 py-2 items-center justify-between border-t border-line bg-elevated">
-                <Text cls="text-xs font-mono text-muted truncate">
-                  {selected
-                    ? selected.id + ' · ' + selected.title + ' [' + selected.status + ']'
-                    : 'No matching items'}
-                </Text>
-                <Button
-                  id="cycle-status-btn"
-                  variant="default"
-                  cls="h-6 px-2.5 rounded-sm text-xs"
-                  onClick={cycleStatus}
-                >
-                  Advance Status
+              <Scroll cls="@md:hidden w-full flex-1 min-h-0">
+                <Col cls="w-full gap-1">
+                  {filtered.map((item, i) => (
+                    <Button key={item.id} variant="ghost" id={`item-${item.id}`} onClick={() => setSelectedRow(i)}
+                      cls={i === selectedRow ? 'w-full h-fit px-2 py-3 bg-selected' : 'w-full h-fit px-2 py-3'}>
+                      <Col cls="w-full gap-1">
+                        <Text cls="type-label">{item.title}</Text>
+                        <Text cls="type-caption text-muted">{`${item.id} · ${item.owner} · ${item.status}`}</Text>
+                      </Col>
+                    </Button>
+                  ))}
+                </Col>
+              </Scroll>
+              <Row cls="w-full gap-3 pt-3 border-t border-line items-center">
+                <Box cls="flex-1 min-w-0">
+                  <Text cls="type-caption text-muted truncate">{selected ? `${selected.id} · ${selected.status}` : 'No matching items'}</Text>
+                </Box>
+                <Button id="cycle-status-btn" disabled={!selected} size="sm" onClick={cycleStatus}
+                  tooltip={selected ? 'Move ' + selected.id + ' to ' + nextStatusOf(selected) : 'Select a work item'}>
+                  Advance status
                 </Button>
               </Row>
             </Col>
-
-            <Col cls="w-[388px] shrink-0 h-full bg-surface border border-subtle rounded-lg overflow-hidden">
-              <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-                <Text cls="text-xs font-semibold text-primary">Developer Guide</Text>
-                <Text cls="text-2xs font-mono text-muted">inlay_doc · GFM</Text>
-              </Row>
-              <Col cls="w-full flex-1 min-h-0 px-4 py-3 scroll-y">
-                <Doc id="starter-doc" autoHeight fontSize={13} markdown={OVERVIEW_DOC} />
-              </Col>
-              <Row cls="w-full px-4 py-2.5 gap-2 items-center border-t border-line bg-elevated">
-                <Text cls="text-2xs font-mono text-muted shrink-0">NOTE</Text>
-                <Input
-                  id="persisted-note"
-                  value={note}
-                  placeholder="Saved in .inlay/storage.json"
-                  cls="flex-1"
-                  height={26}
-                  fontSize={12}
-                  onChange={onNoteChange}
-                />
-              </Row>
-            </Col>
+            <QueueGuide open={showGuide} note={note} change={onNoteChange} />
           </Row>
         </Col>
-      ) : tab === 1 ? (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-3">
-          <Col cls="w-full flex-1 min-h-0 bg-surface border border-subtle rounded-lg overflow-hidden">
-            <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-              <Text cls="text-xs font-semibold text-primary">Host-Bound Document</Text>
-              <Text cls="text-2xs font-mono text-muted">{'<Doc document="doc" />'}</Text>
-            </Row>
-            <Col cls="w-full flex-1 min-h-0 p-4">
-              <Doc id="host-doc-view" document="doc" cls="w-full h-full" fontSize={14} />
-            </Col>
-          </Col>
-        </Col>
       ) : (
-        <Col cls="w-full flex-1 min-h-0 p-5 gap-3">
-          <Col cls="w-full flex-1 min-h-0 bg-surface border border-subtle rounded-lg overflow-hidden">
-            <Row cls="w-full px-4 py-2.5 items-center justify-between border-b border-line">
-              <Text cls="text-xs font-semibold text-primary">Native Code Editor</Text>
-              <Text cls="text-2xs font-mono text-muted">{'<CodeEditor buffer="editor" />'}</Text>
-            </Row>
-            <Col cls="w-full flex-1 min-h-0 p-3">
-              <CodeEditor
-                id="host-code-editor"
-                buffer="editor"
-                language="typescript"
-                cls="w-full h-full"
-                fontSize={13}
-                lineNumbers
-              />
-            </Col>
-          </Col>
+        <Col cls="w-full flex-1 min-h-0 px-4 md:px-6 py-5 gap-4">
+          <Row cls="w-full items-center gap-4">
+            <Text cls="type-heading">{tab === 1 ? 'Host document' : 'Code editor'}</Text>
+            <Text cls="hidden md:flex type-code text-muted">{tab === 1 ? 'document="doc"' : 'buffer="editor"'}</Text>
+          </Row>
+          <Box cls="w-full flex-1 min-h-0">
+            {tab === 1 ? <Doc id="host-doc-view" document="doc" cls="w-full h-full" fontSize={14} /> :
+              <CodeEditor id="host-code-editor" buffer="editor" language="typescript" cls="w-full h-full" fontSize={13} lineNumbers />}
+          </Box>
         </Col>
       )}
     </Col>

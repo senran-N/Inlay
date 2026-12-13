@@ -106,6 +106,11 @@ enum ThemeToken : uint8_t {
     TokWarning,
     TokSuccess,
     TokInfo,
+    TokWashNeutral, TokInkNeutral,
+    TokWashAccent, TokInkAccent,
+    TokWashSuccess, TokInkSuccess,
+    TokWashWarning, TokInkWarning,
+    TokWashDanger, TokInkDanger,
     TokBorderSubtle,
     TokBorderLine,
     TokBorderInput,
@@ -119,6 +124,7 @@ enum ThemeToken : uint8_t {
     TokBackdrop,
     TokShadow,
     TokOnPrimary,
+    TokOnAccent,
     TokOnError,
     TokSyntaxComment,
     TokSyntaxString,
@@ -272,7 +278,8 @@ enum NodeFlags3 : uint8_t {
     Nf3StaticCacheHost = 1u << 2,
     Nf3BoundText       = 1u << 3,
     Nf3Hidden          = 1u << 4,
-    Nf3HasSignalBind   = 1u << 5
+    Nf3HasSignalBind   = 1u << 5,
+    Nf3ClassHidden     = 1u << 6 // Responsive display is independent of the visible/hidden bindings.
 };
 
 // Compact hot per-node style (128 B = 2 cache lines).
@@ -305,7 +312,8 @@ struct NodeStyle {
     uint8_t image_fit;   // EtchImageFit
     uint8_t flags3;      // NodeFlags3
     uint8_t boundary_slot; // One-based index into the live tree's boundary keys.
-    uint8_t pad_;
+    uint8_t control_size : 2; // EtchControlSize
+    uint8_t type_role : 6;    // One-based EtchTypeRole, zero inherits line height.
 };
 static_assert(sizeof(NodeStyle) == 128);
 static_assert(kMaxBoundaryRoots <= UINT8_MAX);
@@ -431,6 +439,8 @@ struct ColdVisualStyle {
     EtchPadding border_sides;
     EtchInsets insets;
     uint32_t hero_id;
+    uint32_t reveal_key;
+    uint8_t material, motion; // One-based Etch roles, zero preserves widget defaults.
     uint32_t grid_col_track_off;
     uint32_t grid_row_track_off;
     uint16_t grid_col_track_cnt;
@@ -758,11 +768,15 @@ enum VirtualListMode : uint8_t {
     VListModel      = 3
 };
 
+struct VirtualListRange {
+    uint32_t first, end; // Half-open, in source row indices.
+};
+
 struct VirtualListSpec {
     uint32_t path_id;
     uint32_t cache_slot;
     uint32_t total_count;
-    uint32_t window_start;
+    VirtualListRange window;
     float item_height_px;
     float row_gap_px;
     uint32_t overscan_rows;
@@ -1472,23 +1486,11 @@ struct TermCacheEntry {
     uint64_t last_used_frame;
 };
 
-struct VListMeasuredRow {
-    uint32_t row_plus1; // 0 = empty slot, else row_index + 1
-    float height_px;
-};
-
 struct VirtualListWinEntry {
     uint32_t element_id;
-    uint32_t first_index;
-    uint32_t end_index;
-    uint32_t total_count;
-    float item_height_px;
-    double scroll_y;
+    VirtualListRange requested;
+    bool at_bottom;
     uint64_t last_used_frame;
-    VListMeasuredRow* measured_rows;
-    uint32_t measured_row_count;
-    uint32_t measured_row_cap;
-    float last_width_px;
 };
 
 struct TableSortCache {
@@ -1671,7 +1673,8 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2HasDefaultVal  = 1u << 6,
     Cef2DefaultChecked = 1u << 7,
     Cef2Searchable     = 1u << 8,
-    Cef2NotSearchable  = 1u << 9
+    Cef2NotSearchable  = 1u << 9,
+    Cef2SliderHideValue = 1u << 10
 };
 
 struct MobileInputProps {
@@ -1942,7 +1945,7 @@ struct InlaySurface {
     struct InlayMediaSlot* media_slots;
     uint32_t media_count, media_capacity;
     uint64_t media_budget_epoch;
-    double media_wake_ms;
+    double native_wake_ms;
     InlayImageResolverFn image_resolver_fn;
     void* image_resolver_user_data;
     InlayRouteChangedFn route_changed;
@@ -2196,6 +2199,7 @@ struct SvgIconCacheSlot {
 struct SelectStateSlot {
     uint32_t element_id;
     bool open;
+    bool reveal_after_layout;
     int32_t highlight_idx;
     char filter[128];
     uint32_t filter_len;
@@ -2587,6 +2591,17 @@ inline const CoreNodeExtra* inlay_ui_get_core_extra(const InlaySurface* s, uint3
     return (idx != INLAY_UI_NONE && idx < s->tree.core_extra_count) ? &s->tree.core_extras[idx] : nullptr;
 }
 
+// Coalescing adjacent labels and eliding their draw nodes must agree on which
+// content is inert. In particular a hidden run must never leak into its sibling.
+inline bool inlay_ui_plain_label(const InlaySurface* s, uint32_t i) noexcept {
+    const auto& n = s->tree.nodes[i];
+    const auto& st = s->tree.styles[i];
+    return n.kind == INLAY_UI_TEXT && n.first_child == INLAY_UI_NONE &&
+           !(st.flags3 & (Nf3Hidden | Nf3ClassHidden | Nf3HasSignalBind | Nf3BoundText)) &&
+           st.flags == 0u && st.flags2 == 0u && !st.color.set &&
+           st.cold_idx == INLAY_UI_NONE && !inlay_ui_get_core_extra(s, i);
+}
+
 inline void inlay_ui_stamp_drawn(InlaySurface* s, uint32_t node_index, uint32_t etch_id) noexcept {
     auto* e = inlay_ui_ext(s);
     if (e->node_drawn_ids && node_index < e->node_drawn_cap) {
@@ -2628,6 +2643,37 @@ inline EtchStr inlay_ui_surface_str(const InlaySurface* s, InlayUiStringId id, E
 
 inline double inlay_ui_now_ms(const InlaySurface* s) noexcept {
     return double(SDL_GetPerformanceCounter()) * 1000.0 / s->frequency;
+}
+
+inline float inlay_ui_line_height(const NodeStyle& st, const ColdVisualStyle* cold, float font,
+                                  const InheritedTextStyle* inherited) noexcept {
+    if (cold && (cold->cflags & CfHasLineHeight)) return cold->line_height;
+    if (st.type_role) {
+        const auto m = etch_type_metrics(static_cast<EtchTypeRole>(st.type_role - 1u));
+        return font * (m.line_height / m.size);
+    }
+    return inherited && inherited->has_line_height ? inherited->line_height : 0.f;
+}
+
+inline void inlay_ui_wake_at(InlaySurface* s, double when) noexcept {
+    if (s->native_wake_ms <= 0. || when < s->native_wake_ms) s->native_wake_ms = when;
+}
+
+inline bool inlay_ui_has_control_size(InlayUiKind kind) noexcept {
+    switch (kind) {
+        case INLAY_UI_BUTTON: case INLAY_UI_INPUT: case INLAY_UI_CHECKBOX: case INLAY_UI_TOGGLE:
+        case INLAY_UI_TABS: case INLAY_UI_SELECT: case INLAY_UI_COMBOBOX:
+        case INLAY_UI_RADIO_GROUP: case INLAY_UI_TOGGLE_GROUP: case INLAY_UI_SLIDER: return true;
+        default: return false;
+    }
+}
+
+inline float inlay_ui_control_font(const NodeStyle& st, const EtchControlMetrics& m) noexcept {
+    return (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : m.font;
+}
+
+inline EtchControlMetrics inlay_ui_control_metrics(const InlaySurface* s, const NodeStyle& st) noexcept {
+    return etch_control_metrics(static_cast<EtchControlSize>(st.control_size), etch_is_touch_density(s->etch));
 }
 
 inline void inlay_ui_init_node_style(NodeStyle& st) noexcept {
@@ -2797,15 +2843,24 @@ void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const 
 void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,
                                   bool use_layer, WidgetEvents* events);
 
-inline uint8_t inlay_ui_responsive_width_bucket(float w) noexcept {
-    if (w >= 1280.f) return 7u;
-    if (w >= 1024.f) return 6u;
-    if (w >= 840.f)  return 5u;
-    if (w >= 768.f)  return 4u;
-    if (w >= 560.f)  return 3u;
-    if (w >= 480.f)  return 2u;
-    if (w >= 360.f)  return 1u;
-    return 0u;
+// Ordered union of viewport and container thresholds. Cls cache keys and memo
+// replay reserve three bits each; adding a threshold requires widening both.
+struct InlayBreakpoint {
+    const char* prefix;
+    float width;
+};
+inline constexpr InlayBreakpoint kInlayBreakpoints[] = {
+    {"@sm:", 360.f}, {"sm:", 480.f}, {"@md:", 560.f}, {"md:", 768.f},
+    {"@lg:", 840.f}, {"lg:", 1024.f}, {"xl:", 1280.f}
+};
+static_assert(sizeof(kInlayBreakpoints) / sizeof(InlayBreakpoint) < 8u);
+inline uint8_t inlay_ui_responsive_width_bucket(float w, bool containers_only = false) noexcept {
+    uint8_t bucket = 0u;
+    for (const auto& bp : kInlayBreakpoints) {
+        if (w < bp.width) break;
+        if (!containers_only || bp.prefix[0] == '@') ++bucket;
+    }
+    return bucket;
 }
 void inlay_ui_note_responsive_cls(InlaySurface* s) noexcept;
 inline void inlay_ui_note_dir_cls(InlaySurface* s) noexcept {
@@ -2986,7 +3041,7 @@ EtchSizing inlay_ui_resolve_sizing(const InlaySurface* s, const NodeStyle& st, c
 EtchCorners inlay_ui_resolve_corners(const NodeStyle& st, const ColdVisualStyle* cold,
                                      const EtchTheme& theme, float fallback) noexcept;
 void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const EtchTheme& theme,
-                                uint32_t id, EtchBoxDesc& box, bool use_layer) noexcept;
+                                uint32_t id, EtchBoxDesc& box, bool use_layer, bool button_shell = false) noexcept;
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events);
 void inlay_ui_draw_error_card(InlaySurface* s, const EtchTheme& theme, const char* error, bool reload);

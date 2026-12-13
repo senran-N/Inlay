@@ -595,17 +595,12 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             }
         }
 
-        const EtchPresenceResult mpres = etch_presence(etch_id_index(id, 0xE103u), is_open, etch_spring_spec_snappy());
+        const auto motion = inlay_ui_motion(cold, ETCH_MOTION_OVERLAY);
+        const EtchPresenceResult mpres = etch_presence(etch_id_index(id, 0xE103u), is_open, motion.spring);
         if (mpres.visible) {
             const bool anim = mpres.opacity < 0.999f || mpres.exiting;
             if (anim) {
-                auto ml = etch_layer_desc_default();
-                ml.opacity = mpres.opacity;
-                const float msc = 0.96f + 0.04f * mpres.opacity;
-                ml.scale = {msc, msc};
-                ml.translate = {0.f, (1.f - mpres.opacity) * 4.f};
-                ml.animating = true;
-                etch_push_layer(&ml);
+                inlay_ui_push_motion(motion, mpres.opacity);
             }
             auto pop = etch_box_desc_default();
             pop.id = popup_id;
@@ -614,13 +609,9 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             pop.height = etch_sizing_fit(0.f, 420.f);
             pop.padding = etch_padding_all(4.f);
             pop.gap = 2.f;
-            pop.background = st.bg.set ? inlay_ui_resolve_color(st.bg, theme, theme.bg_popup) : theme.bg_popup;
-            pop.border_width = 1.f;
-            pop.border_color = st.border_color.set ? inlay_ui_resolve_color(st.border_color, theme, theme.border_control)
-                                                   : (theme.border_control.a ? theme.border_control : theme.border_subtle);
-            pop.radius = etch_corners_all(theme.radius_panel_px);
-            pop.continuous_corners = true;
-            pop.elevation = ETCH_ELEVATION_LG;
+            inlay_ui_apply_surface(pop, theme, ETCH_MATERIAL_FLOATING);
+            pop.background = inlay_ui_resolve_color(st.bg, theme, pop.background);
+            pop.border_color = inlay_ui_resolve_color(st.border_color, theme, pop.border_color);
             pop.backdrop_blur = (cold && cold->backdrop_blur > 0.f) ? cold->backdrop_blur : 14.f;
             pop.attach_to = ETCH_ATTACH_ELEMENT;
             pop.attach_element_id = trigger_id;
@@ -955,7 +946,8 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             }
         }
     }
-    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x70A5u), spec.open, etch_spring_spec_snappy());
+    const auto motion = inlay_ui_motion(cold, ETCH_MOTION_NOTICE);
+    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x70A5u), spec.open, motion.spring);
     if (!pres.visible) return;
     inlay_ui_stamp_drawn(s, index, id);
 
@@ -978,7 +970,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
                     queue_slice_event(s, events, st.action, st.handler, ETCH_STR_LIT("false"), true);
                 }
             } else if (!tslot->fired) {
-                etch_request_redraw(s->etch);
+                inlay_ui_wake_at(s, tslot->opened_ms + double(spec.duration_ms));
             }
         }
     }
@@ -1037,7 +1029,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
     EtchColor accent_col = theme.accent;
     switch (spec.variant) {
         case ToastSuccess:
-            accent_col = dark ? etch_rgb_hex(0x34C77Bu, 255u) : etch_rgb_hex(0x1E7E4Cu, 255u);
+            accent_col = etch_tone_colors(&theme, ETCH_TONE_SUCCESS).ink;
             break;
         case ToastWarning: accent_col = theme.warning; break;
         case ToastDanger:  accent_col = theme.danger; break;
@@ -1049,11 +1041,7 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
 
     const bool anim = pres.opacity < 0.999f || pres.exiting;
     if (anim) {
-        auto layer = etch_layer_desc_default();
-        layer.opacity = pres.opacity;
-        layer.translate = {0.f, (1.f - pres.opacity) * 10.f * slide_dir};
-        layer.animating = true;
-        etch_push_layer(&layer);
+        inlay_ui_push_motion(motion, pres.opacity, slide_dir);
     }
 
     const EtchStr title_str = inlay_ui_slice(s, spec.title);
@@ -1062,19 +1050,14 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
 
     auto card = etch_box_desc_default();
     card.axis = ETCH_AXIS_ROW;
-    card.width = etch_sizing_fit(280.f, 420.f);
+    const float available = s->last_view_width_px > 0.f ? std::fmax(1.f, s->last_view_width_px - 2.f * kInset) : 420.f;
+    card.width = etch_sizing_fit(std::fmin(280.f, available), std::fmin(420.f, available));
     card.height = etch_sizing_fit(0.f, 0.f);
     card.padding = etch_padding_xy(14.f, 12.f);
     card.gap = 12.f;
     card.align_y = ETCH_ALIGN_Y_CENTER;
-    card.background = etch_rgba8(theme.bg_elevated.r, theme.bg_elevated.g, theme.bg_elevated.b, dark ? 242u : 248u);
-    card.border_color = theme.border_control.a ? theme.border_control : theme.border_subtle;
-    card.border_width = 1.f;
-    card.radius = etch_corners_all(theme.radius_panel_px);
-    card.continuous_corners = true;
-    card.elevation = ETCH_ELEVATION_LG;
-    card.backdrop_blur = (cold && cold->backdrop_blur > 0.f) ? cold->backdrop_blur : 14.f;
-    card.top_rim_alpha = dark ? 0.06f : 0.0f;
+    inlay_ui_apply_surface(card, theme, ETCH_MATERIAL_FLOATING);
+    card.backdrop_blur = cold ? cold->backdrop_blur : 0.f;
     card.attach_to = ETCH_ATTACH_ROOT;
     card.anchor_parent = anchor_parent;
     card.anchor_element = anchor_elem;
@@ -1106,16 +1089,20 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
 
     if (title_str.length > 0u) {
         auto td = etch_text_desc_default();
-        td.font_id = uint16_t(ETCH_FONT_SEMIBOLD);
-        td.font_size_px = 13.5f;
+        const auto label = etch_type_metrics(ETCH_TYPE_LABEL);
+        td.font_id = label.face;
+        td.font_size_px = label.size;
+        td.line_height_px = label.line_height;
         td.color = resolve_ref(st.color, theme, theme.text_primary);
         td.wrap = true;
         etch_text(inlay_ui_frame_text(s, title_str), &td);
     }
     if (desc_str.length > 0u) {
         auto dd = etch_text_desc_default();
-        dd.font_id = uint16_t(ETCH_FONT_SANS);
-        dd.font_size_px = 12.5f;
+        const auto caption = etch_type_metrics(ETCH_TYPE_CAPTION);
+        dd.font_id = caption.face;
+        dd.font_size_px = caption.size;
+        dd.line_height_px = caption.line_height;
         dd.color = title_str.length > 0u ? theme.text_secondary : resolve_ref(st.color, theme, theme.text_primary);
         dd.wrap = true;
         etch_text(inlay_ui_frame_text(s, desc_str), &dd);
@@ -1135,9 +1122,11 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         act_btn.id = etch_id_index(id, 0x70A1u);
         act_btn.label = inlay_ui_frame_text(s, inlay_ui_slice(s, spec.action_label));
         act_btn.variant = ETCH_BUTTON_DEFAULT;
-        act_btn.height = etch_sizing_fixed(26.f);
-        act_btn.padding = etch_padding_xy(10.f, 0.f);
-        act_btn.font_size_px = 12.f;
+        const auto m = etch_control_metrics(ETCH_CONTROL_SMALL, etch_is_touch_density(s->etch));
+        act_btn.height = etch_sizing_fixed(m.height);
+        act_btn.padding = etch_padding_xy(m.inset_x, 0.f);
+        act_btn.font_size_px = m.font;
+        act_btn.disabled = pres.exiting;
         if (etch_button(&act_btn) && !pres.exiting) {
             queue_slice_event(s, events, spec.action_name, spec.action_handler, ETCH_STR_LIT("true"), true);
         }
@@ -1148,8 +1137,8 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         const uint32_t close_id = etch_id_index(id, 0x70A2u);
         auto cb = etch_box_desc_default();
         cb.id = close_id;
-        cb.width = etch_sizing_fixed(22.f);
-        cb.height = etch_sizing_fixed(22.f);
+        const auto m = etch_control_metrics(ETCH_CONTROL_SMALL, etch_is_touch_density(s->etch));
+        cb.width = cb.height = etch_sizing_fixed(m.height);
         cb.radius = etch_corners_all(theme.radius_small_px);
         cb.hover_background = dark
             ? etch_rgba8(255u, 255u, 255u, 16u)
@@ -1168,17 +1157,19 @@ void inlay_ui_draw_toast_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         ov.has_actions_mask = true;
         etch_set_a11y_override(&ov);
 
-        const EtchColor x_col = (!pres.exiting && etch_hovered(close_id)) ? theme.text_primary : theme.text_muted;
+        const EtchColor x_col = etch_color_lerp_oklab(theme.text_muted, theme.text_primary,
+            etch_interaction_feedback(close_id, etch_spring_spec_snappy()).hover);
+        const float mid = m.height * .5f;
         auto l1 = etch_line_draw_desc_default();
-        l1.from = {7.f, 7.f};
-        l1.to = {15.f, 15.f};
+        l1.from = {mid - 4.f, mid - 4.f};
+        l1.to = {mid + 4.f, mid + 4.f};
         l1.color = x_col;
         l1.thickness = 1.5f;
         etch_draw_line(&l1);
 
         auto l2 = etch_line_draw_desc_default();
-        l2.from = {15.f, 7.f};
-        l2.to = {7.f, 15.f};
+        l2.from = {mid + 4.f, mid - 4.f};
+        l2.to = {mid - 4.f, mid + 4.f};
         l2.color = x_col;
         l2.thickness = 1.5f;
         etch_draw_line(&l2);
@@ -1895,7 +1886,7 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
                 if ((now - hslot->hover_enter_ms) >= double(spec.open_delay_ms)) {
                     hslot->open = true;
                 } else {
-                    etch_request_redraw(s->etch);
+                    inlay_ui_wake_at(s, hslot->hover_enter_ms + spec.open_delay_ms);
                 }
             }
         } else {
@@ -1905,7 +1896,7 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
                 if ((now - hslot->hover_leave_ms) >= double(spec.close_delay_ms)) {
                     hslot->open = false;
                 } else {
-                    etch_request_redraw(s->etch);
+                    inlay_ui_wake_at(s, hslot->hover_leave_ms + spec.close_delay_ms);
                 }
             }
         }
@@ -1914,17 +1905,12 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
 
     const uint32_t content_first = s->tree.nodes[trigger_node].next_sibling;
     if (content_first == INLAY_UI_NONE) return;
-    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x4C03u), open, etch_spring_spec_snappy());
+    const auto motion = inlay_ui_motion(inlay_ui_get_cold(s, st), ETCH_MOTION_OVERLAY);
+    const EtchPresenceResult pres = etch_presence(etch_id_index(id, 0x4C03u), open, motion.spring);
     if (!pres.visible) return;
 
     const bool anim = pres.opacity < 0.999f || pres.exiting;
-    if (anim) {
-        auto layer = etch_layer_desc_default();
-        layer.opacity = pres.opacity;
-        layer.translate = {0.f, (1.f - pres.opacity) * 4.f};
-        layer.animating = true;
-        etch_push_layer(&layer);
-    }
+    if (anim) inlay_ui_push_motion(motion, pres.opacity);
     auto card = etch_box_desc_default();
     card.id = card_id;
     card.axis = ETCH_AXIS_COL;
@@ -1932,11 +1918,9 @@ void inlay_ui_draw_hover_card_widget(InlaySurface* s, const InlayUiNode& node, c
     card.height = etch_sizing_fit(0.f, 0.f);
     card.padding = etch_padding_all(12.f);
     card.gap = 6.f;
-    card.background = resolve_ref(st.bg, theme, theme.bg_elevated);
-    card.border_color = resolve_ref(st.border_color, theme, theme.border_subtle);
-    card.border_width = 1.f;
-    card.radius = etch_corners_all(theme.radius_panel_px);
-    card.elevation = ETCH_ELEVATION_LG;
+    inlay_ui_apply_surface(card, theme, ETCH_MATERIAL_FLOATING);
+    card.background = resolve_ref(st.bg, theme, card.background);
+    card.border_color = resolve_ref(st.border_color, theme, card.border_color);
     card.attach_to = ETCH_ATTACH_ELEMENT;
     card.attach_element_id = trig_id;
     card.anchor_parent = ETCH_ANCHOR_BOTTOM_LEFT;

@@ -1,3 +1,5 @@
+import { ListPage, ListRow, FilterButton } from "./ui/ListPage";
+
 interface Task {
   id: number;
   title: string;
@@ -40,79 +42,43 @@ export function render() {
     filter === "active" ? !t.done : filter === "done" ? t.done : true
   );
 
+  const action = (
+    <Button id="clear-done" variant="ghost" cls="px-0 text-muted hover:text-fg"
+      disabled={remaining === tasks.length} onClick={clearDone}>Clear completed</Button>
+  );
+  const tools = (
+    <Row cls="w-full gap-2 items-center">
+      <Input id="new-task" ariaLabel="New task" placeholder="Add a task and press Enter..."
+        size="lg" cls="flex-1 min-w-0 rounded-lg bg-canvas" value={draft}
+        submitOnEnter onChange={setDraft} onSubmit={addTask} />
+      <Button id="add-task" variant="primary" icon="plus" size="lg" cls="rounded-lg"
+        disabled={!draft.trim()} onClick={addTask}>Add</Button>
+    </Row>
+  );
+  const filters = (
+    <Row cls="w-full items-center gap-6 border-b border-line">
+      <FilterButton id="filter-all" label="All" selected={filter === "all"} onClick={() => setFilter("all")} />
+      <FilterButton id="filter-active" label="Active" selected={filter === "active"} onClick={() => setFilter("active")} />
+      <FilterButton id="filter-done" label="Done" selected={filter === "done"} onClick={() => setFilter("done")} />
+    </Row>
+  );
+
   return (
-    <Col cls="w-full h-full bg-canvas p-8 items-start">
-      <Col width={560} cls="h-full gap-4">
-        <Row cls="w-full items-center justify-between">
-          <Col cls="gap-1">
-            <Text cls="text-2xl font-semibold text-fg">Tasks</Text>
-            <Text id="summary" cls="text-xs text-muted">{`${remaining} remaining · ${tasks.length} total`}</Text>
-          </Col>
-          <Button id="clear-done" variant="ghost" disabled={remaining === tasks.length} onClick={clearDone}>
-            Clear completed
-          </Button>
-        </Row>
-
-        <Row cls="w-full gap-2 items-center">
-          <Input
-            id="new-task"
-            ariaLabel="New task"
-            placeholder="Add a task and press Enter..."
-            cls="flex-1"
-            value={draft}
-            submitOnEnter
-            onChange={setDraft}
-            onSubmit={addTask}
-          />
-          <Button id="add-task" variant="primary" disabled={!draft.trim()} onClick={addTask}>
-            Add
-          </Button>
-        </Row>
-
-        <Row cls="gap-2 items-center">
-          <Button id="filter-all" variant={filter === "all" ? "primary" : "ghost"} onClick={() => setFilter("all")}>
-            All
-          </Button>
-          <Button id="filter-active" variant={filter === "active" ? "primary" : "ghost"} onClick={() => setFilter("active")}>
-            Active
-          </Button>
-          <Button id="filter-done" variant={filter === "done" ? "primary" : "ghost"} onClick={() => setFilter("done")}>
-            Done
-          </Button>
-        </Row>
-
-        <Scroll cls="w-full flex-1">
-          <Col cls="w-full gap-2">
-            {visible.length === 0 ? (
-              <Box cls="w-full p-6 rounded-lg bg-surface border border-subtle items-center">
-                <Text cls="text-sm text-muted">No tasks in this view.</Text>
-              </Box>
-            ) : (
-              visible.map(task => (
-                <Row
-                  key={task.id}
-                  cls="w-full p-3 rounded-lg bg-surface border border-subtle items-center justify-between gap-3"
-                >
-                  <Checkbox
-                    id={`task-${task.id}`}
-                    checked={task.done}
-                    onChange={() => toggleTask(task.id)}
-                  >
-                    {task.title}
-                  </Checkbox>
-                  <Button
-                    id={`del-${task.id}`}
-                    variant="ghost"
-                    onClick={() => removeTask(task.id)}
-                  >
-                    Remove
-                  </Button>
-                </Row>
-              ))
-            )}
-          </Col>
-        </Scroll>
-      </Col>
-    </Col>
+    <ListPage title="Tasks" detail={`${remaining} remaining · ${tasks.length} total`}
+      action={action} tools={tools} filters={filters}>
+      {visible.length === 0 && (
+        <Box cls="w-full py-8 items-center"><Text cls="text-muted">No tasks in this view.</Text></Box>
+      )}
+      {visible.map(task => (
+        <ListRow key={task.id}
+          leading={<Checkbox id={`task-${task.id}`} ariaLabel={task.title} checked={task.done}
+            onChange={() => toggleTask(task.id)} />}
+          trailing={<Button id={`del-${task.id}`} ariaLabel={`Remove ${task.title}`}
+            variant="ghost" icon="trash" tooltip="Remove task" cls="w-8 p-0 text-muted hover:text-danger transition-colors"
+            onClick={() => removeTask(task.id)} />}>
+          <Text cls={task.done ? "type-body text-muted" : "type-body text-fg"} onClick={() => toggleTask(task.id)}>{task.title}</Text>
+        </ListRow>
+      ))}
+    </ListPage>
   );
 }

@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+Patch release (`INLAY_ABI_VERSION = 1`), built against the Etch 0.2.2 C99 API.
+
+- Reuse one SDL GPU device across `inlay-dev test --matrix` views while keeping a fresh Etch context, surface, script VM and trace for each view.
+- Start the optional Rolldown build during preview startup so it can overlap GPU initialization. Install the result after host bindings and permissions are ready, and close the watcher on startup failure.
+- Windows preview and release apps built with the matching Etch SDK can share compatible D3D12 pipelines outside the bundle, including after relocation.
+- Windows releases use Etch’s pinned SDL build. Restage on runtime manifest or DLL changes and verify the SDK, extracted CLI, runtime template and packaged application share the same SDL binary.
+- Build virtual-list rows for the viewport plus scroll prefetch. Reuse Etch's latest slice without triggering script ticks just to trim the window. Delegate variable row measurement and scroll anchoring to Etch so a jump uses measured heights.
+
+- Resolve focus, focus-within and static rings through one precedence rule. Inputs paint an explicit ring as a sharp native stroke with the requested color and width.
+- Flatten the Workbench queue, guide, document and editor and the Settings preview. Detect nested framed groups (`INLAY107`) in design review, respecting controls and independent overlays.
+- Let GPU interaction tests wait for native animations with `t.settle(maxFrames?)`. Report frames advanced per driver operation; keep explicit time control for delays and intermediate frames.
+- Add `run --headless ... --dpi 1.5` to verify physical-pixel sharpness at the same logical layout size as the desktop app. Paint literal Text backgrounds through the shared box resolver.
+- Add the Folio library starter with adaptive navigation, rich table rows, command search, reading preview, empty recovery and undo. Generate and test the editable modules with the CLI.
+- Share Etch type metrics, wash/ink pairs, materials and motion roles. Add keyed reveals and deadline-driven notifications and hover cards. Use the same badge ink for inline, standalone and button-hosted badges.
+- Add opt-in `check --design` diagnostics, targeted `--fix` with recheck, and native pointer reachability and animation/deadline observations in `inlay:test`. Run independent compact, medium and wide views via `test --matrix` with optional `--reduced-motion`.
+
+- Use UTF-8 process arguments for the Windows developer CLI so projects with non-ASCII names are created and packaged at the requested path.
+- Add the bilingual `settings` starter with responsive field layouts, draft preview, validation, cancellation, restore defaults and host-backed saves. Extend shared density metrics to choices, tabs, selectors and sliders, and keep touch targets independent of mark sizes.
+- Use the public Select ID for focus, accessibility and automation. Navigate enabled choices by keyboard, preserve text editing in Combobox, and expose state flags and `t.get` in `inlay:test`. Generate test declarations for editors and check them in memory with the SDK.
+
+- Desktop preview and release windows default to integrated, borderless controls and use the actual logical width on the first frame. Use `--system-frame` for native decoration or `--borderless` to include the frame in a PNG. Add `Button tooltip`, focus-aware `Tooltip` anchors, and native `t.hover` / `t.move` test actions.
+
+- Use the same Etch button shell and activation path for simple and compound content. Button and Input share `sm`, `md` and `lg` control metrics. Generate control size and button variant types from the runtime definitions. Unknown button variants and control sizes now raise script errors.
+- Add typography roles, responsive `hidden` / `flex` visibility and contrast-aware `text-on-accent`. Resolve `text-fg`, `border-strong`, box `cornerRadius` and explicit Text sizing consistently.
+- Validate literal utilities in `inlay-dev check` with the native parser. Add `t.expectInViewport()` and test narrow layouts, the six generated starters, and the authoring examples in `skills/inlay/SKILL.md` and `llms.txt`.
+- Ship editable page, row and filter components in Todo. Adapt Palette, Workbench and Counter to compact windows. Building from source requires the corresponding Etch control APIs.
+
 ## [0.2.1] - 2026-12-10
 
 Patch release (`INLAY_ABI_VERSION = 1`, built on `Etch 0.2.1` C99 ABI).

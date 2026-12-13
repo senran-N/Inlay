@@ -78,17 +78,21 @@ irm https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.ps1 | 
 Create, run with live HMR, test headlessly, and package a native desktop binary in four commands:
 
 ```bash
-inlay-dev init my-app --template todo   # templates: palette (default), counter, todo, workbench
+inlay-dev init my-app --template todo   # templates: palette (default), counter, todo, workbench, settings, folio
 inlay-dev run my-app                    # native GPU window with live TSX HMR
 inlay-dev test my-app                   # headless GPU interaction & a11y test runner
 inlay-dev package my-app --target windows --out dist   # or --target macos / linux
 ```
 
+The Todo starter includes editable [page, row and filter components](examples/todo/ui/ListPage.tsx). The [Workbench](examples/workbench) starter switches between a list, a table and a two-pane layout. Run `inlay-dev test my-app --width 390 --height 640` and compare the [light and dark previews](docs/QUICKSTART.md#3-verify-the-first-screen).
+
+Preview and packaged apps use an integrated borderless title bar by default. See [desktop windows and feedback](docs/QUICKSTART.md#desktop-windows-and-feedback) for `--system-frame`, button tooltips and hover tests.
+
 ### AI Agent & IDE Support
 
-- **`llms.txt`** — concise, zero-hallucination API & authoring contract for coding agents (`llms.txt`).
+- **`llms.txt`** — [compact API and tested authoring examples](llms.txt).
 - **Agent Skill** — drop-in skill file at `skills/inlay/SKILL.md` for Claude Code, Codex, Cursor, and Pi.
-- **Typed IntelliSense** — `inlay-dev init` and `inlay-dev types` generate `.inlay/inlay-env.d.ts` + `tsconfig.json`; run `inlay-dev check <dir>` to type-check with TypeScript.
+- **Typed IntelliSense** — `inlay-dev init` and `inlay-dev types` generate `.inlay/inlay-env.d.ts` + `tsconfig.json`; run `inlay-dev check <dir>` to check types and flag unsupported literal utility classes using the native style parser.
 - **API Reference** — full TSX reference at `docs/API_REFERENCE.md`.
 
 ### Runnable Examples
@@ -98,12 +102,31 @@ inlay-dev package my-app --target windows --out dist   # or --target macos / lin
 | `examples/counter` | Fine-grained Signals & reactive leaf `<Text>` (0 idle JS ticks) | `inlay-dev run examples/counter` |
 | `examples/todo` | Stateful tasks, keyboard `Enter` submit, filters & `inlay:test` | `inlay-dev run examples/todo` |
 | `examples/palette` | Multi-file TSX + search filter + `inlay:test` (default `init` template) | `inlay-dev run examples/palette` |
+| `examples/folio` | Responsive reading library with [editable library components](examples/folio/ui/Library.tsx), search, command palette and undo | `inlay-dev run examples/folio` |
+| `examples/settings` | Bilingual preferences, editable [field layouts](examples/settings/ui/Settings.tsx), live draft preview, validation and save | `inlay-dev run examples/settings` |
 | `examples/workbench` | Multi-panel native workspace with custom subcomponents | `inlay-dev run examples/workbench` |
 | `examples/sensor-monitor` | Reactive telemetry stream & headless assertions | `inlay-dev test examples/sensor-monitor` |
 
 ## Build From Source & Verify
 
-Inlay builds with **CMake 3.24+** and **Ninja**, automatically using a sibling `../Etch` checkout when `Etch 0.2` is not pre-installed.
+Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.2.2** or a compatible newer package. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
+
+For the Windows release configuration, run these commands from an x64 developer shell with Git and HarfBuzz available. Reuse the same SDK if you built Etch first. Pass your vcpkg toolchain to the Inlay configure step if needed.
+
+```powershell
+cmake -S ../Etch/tools/windows-sdl3 -B ../Etch/.ci/windows-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build ../Etch/.ci/windows-sdl3 --parallel
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL3_DIR="$PWD/../Etch/.ci/windows-sdl3/install/cmake"
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+The Windows SDK can reuse D3D12 pipelines between preview and a packaged app
+on the same machine. The cache lives under `%LOCALAPPDATA%\Etch.D3D12`, outside
+application data and release bundles. Set `ETCH_D3D12_CACHE_DIR=0` before launch
+to measure the native driver path alone.
+
+For a system SDK or another platform:
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

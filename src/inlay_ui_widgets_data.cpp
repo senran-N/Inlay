@@ -2,6 +2,7 @@
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include "inlay_ui_builtins.h"
+#include <algorithm>
 
 namespace {
 
@@ -44,83 +45,6 @@ uint32_t find_vlist_cache_slot(const InlaySurface* s, uint32_t id) noexcept {
     return INLAY_UI_NONE;
 }
 
-inline uint32_t vlist_row_hash(uint32_t row_idx) noexcept {
-    uint32_t h = row_idx + 1u;
-    h ^= h >> 16;
-    h *= 0x7feb352du;
-    h ^= h >> 15;
-    h *= 0x846ca68bu;
-    h ^= h >> 16;
-    return h;
-}
-
-void vlist_clear_measured_heights(VirtualListWinEntry* win) noexcept {
-    if (!win || !win->measured_rows || win->measured_row_cap == 0u) return;
-    std::memset(win->measured_rows, 0, size_t(win->measured_row_cap) * sizeof(VListMeasuredRow));
-    win->measured_row_count = 0u;
-}
-
-bool vlist_get_measured_height(const VirtualListWinEntry* win, uint32_t row_idx, float* out_h) noexcept {
-    if (!win || !win->measured_rows || win->measured_row_cap == 0u) return false;
-    const uint32_t key = row_idx + 1u;
-    const uint32_t mask = win->measured_row_cap - 1u;
-    uint32_t pos = vlist_row_hash(row_idx) & mask;
-    for (uint32_t step = 0u; step < win->measured_row_cap; ++step) {
-        const auto& slot = win->measured_rows[pos];
-        if (slot.row_plus1 == 0u) return false;
-        if (slot.row_plus1 == key) {
-            if (out_h) *out_h = slot.height_px;
-            return true;
-        }
-        pos = (pos + 1u) & mask;
-    }
-    return false;
-}
-
-void vlist_set_measured_height(VirtualListWinEntry* win, uint32_t row_idx, float h) noexcept {
-    if (!win || !(h > 0.f)) return;
-    constexpr uint32_t kMaxMeasuredCap = 16384u;
-    if (!win->measured_rows || (win->measured_row_count + 1u) * 10u >= win->measured_row_cap * 7u) {
-        if (win->measured_row_cap >= kMaxMeasuredCap) {
-            vlist_clear_measured_heights(win);
-        } else {
-            const uint32_t new_cap = win->measured_row_cap ? win->measured_row_cap * 2u : 64u;
-            auto* nb = static_cast<VListMeasuredRow*>(SDL_calloc(new_cap, sizeof(VListMeasuredRow)));
-            if (!nb) return;
-            const uint32_t nmask = new_cap - 1u;
-            if (win->measured_rows) {
-                for (uint32_t i = 0u; i < win->measured_row_cap; ++i) {
-                    const auto& old_s = win->measured_rows[i];
-                    if (old_s.row_plus1 == 0u) continue;
-                    uint32_t np = vlist_row_hash(old_s.row_plus1 - 1u) & nmask;
-                    while (nb[np].row_plus1 != 0u) np = (np + 1u) & nmask;
-                    nb[np] = old_s;
-                }
-                SDL_free(win->measured_rows);
-            }
-            win->measured_rows = nb;
-            win->measured_row_cap = new_cap;
-        }
-    }
-    const uint32_t key = row_idx + 1u;
-    const uint32_t mask = win->measured_row_cap - 1u;
-    uint32_t pos = vlist_row_hash(row_idx) & mask;
-    for (uint32_t step = 0u; step < win->measured_row_cap; ++step) {
-        auto& slot = win->measured_rows[pos];
-        if (slot.row_plus1 == 0u) {
-            slot.row_plus1 = key;
-            slot.height_px = h;
-            ++win->measured_row_count;
-            return;
-        }
-        if (slot.row_plus1 == key) {
-            slot.height_px = h;
-            return;
-        }
-        pos = (pos + 1u) & mask;
-    }
-}
-
 VirtualListWinEntry* find_or_add_vlist_cache(InlaySurface* s, VirtualListSpec& spec,
                                            uint32_t child_count) noexcept {
     if (spec.cache_slot >= s->vlist_cache_count ||
@@ -143,13 +67,11 @@ VirtualListWinEntry* find_or_add_vlist_cache(InlaySurface* s, VirtualListSpec& s
             }
         }
         if (spec.cache_slot == INLAY_UI_NONE) return nullptr;
-        SDL_free(s->vlist_cache[spec.cache_slot].measured_rows);
     }
     auto& entry = s->vlist_cache[spec.cache_slot];
     entry = {};
     entry.element_id = spec.path_id;
-    entry.first_index = spec.window_start;
-    entry.end_index = spec.window_start + child_count;
+    entry.requested = {spec.window.first, spec.window.first + child_count};
     entry.last_used_frame = s->frame_counter;
     return &entry;
 }
@@ -342,6 +264,46 @@ void rebuild_table_sort_order(const InlaySurface* s, TableSortCache* cache, cons
     cache->tree_revision = s->tree_revision;
 }
 
+// Etch already includes overscan in the slice. Only the extra scroll runway is
+// capped: a tall viewport must always be able to materialize its full slice.
+VirtualListRange prefetch_range(uint32_t first, uint32_t end, uint32_t total, uint32_t overscan) noexcept {
+    constexpr uint32_t kPrefetchWindow = 256u;
+    const uint32_t rows = end - first;
+    const uint32_t room = rows < kPrefetchWindow ? (kPrefetchWindow - rows) / 2u : 0u;
+    const uint32_t margin = std::min(room, overscan ? overscan * 2u : 16u);
+    return {first > margin ? first - margin : 0u, std::min(total, end + margin)};
+}
+
+VirtualListRange render_item_range(const InlaySurface* s, const NodeStyle& st, const VirtualListSpec& spec) noexcept {
+    const uint32_t total = spec.total_count;
+    if (!total) return {};
+    if (spec.cache_slot != INLAY_UI_NONE) {
+        const auto& cache = s->vlist_cache[spec.cache_slot];
+        const auto range = cache.requested;
+        if (range.end > range.first) {
+            const uint32_t count = std::min(total, range.end - range.first);
+            const bool follow = spec.stick_to_bottom && cache.at_bottom;
+            const uint32_t first = follow ? total - count : std::min(range.first, total - count);
+            return {first, first + count};
+        }
+    }
+
+    // Before layout only an explicit fixed height is authoritative. For flex or
+    // percentage heights, bootstrap once and learn the actual slice at draw time.
+    constexpr uint32_t kBootstrapRows = 48u;
+    const auto height = inlay_ui_resolve_sizing(s, st, inlay_ui_get_cold(s, st), true, etch_sizing_grow(0.f, 0.f));
+    const bool known = height.kind == ETCH_SIZING_FIXED && height.value > 0.f;
+    uint32_t rows = std::min(total, kBootstrapRows);
+    if (known) {
+        const double stride = double(spec.item_height_px) + std::round(double(spec.row_gap_px));
+        const double needed = std::floor(double(height.value) / stride) + 1.0 + spec.overscan_rows;
+        rows = static_cast<uint32_t>(std::min(double(total), needed));
+    }
+    const uint32_t first = spec.stick_to_bottom ? total - rows : std::min(spec.window.first, total - rows);
+    if (!known) return {first, first + rows};
+    return prefetch_range(first, first + rows, total, spec.overscan_rows);
+}
+
 bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_props,
                                NodeStyle& st, uint32_t path_id) {
     const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.vlist_specs, s->tree.vlist_spec_count,
@@ -368,10 +330,10 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
             if (JS_HasException(s->js)) return false;
         }
 
-        const bool has_win_start = inlay_ui_opt_uint_prop(s, props, "windowStart", 10000000u, &spec.window_start);
+        const bool has_win_start = inlay_ui_opt_uint_prop(s, props, "windowStart", 10000000u, &spec.window.first);
         if (JS_HasException(s->js)) return false;
         if (!has_win_start) {
-            inlay_ui_opt_uint_prop(s, props, "firstIndex", 10000000u, &spec.window_start);
+            inlay_ui_opt_uint_prop(s, props, "firstIndex", 10000000u, &spec.window.first);
             if (JS_HasException(s->js)) return false;
         }
 
@@ -497,6 +459,7 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
         }
     }
 
+    if (spec.mode == VListRenderItem) spec.window = render_item_range(s, st, spec);
     s->tree.vlist_specs[idx] = spec;
     return true;
 }
@@ -941,6 +904,9 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
     vd.show_scrollbar = spec.show_scrollbar;
     vd.scroll_fade_px = spec.scroll_fade_px;
     vd.stick_to_bottom = spec.stick_to_bottom;
+    // Etch measures laid-out children and maintains the scroll anchor, including
+    // width changes and scrollbar drags. Model and data rows are fixed-height.
+    vd.variable_height = spec.variable_height && !model_mode && !data_mode;
 
     const double stride = double(vd.item_height_px) +
                           double(vd.row_gap_px > 0.f ? std::round(vd.row_gap_px) : 0.f);
@@ -1056,66 +1022,24 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
 
     // Windowed child / renderItem mode (keyed by root-relative spec.path_id so separate panes never collide).
     const bool has_on_range = has_event(spec.on_range_action, spec.on_range_handler);
-    VirtualListWinEntry* win = (has_render_item || has_on_range || spec.variable_height)
+    VirtualListWinEntry* win = (has_render_item || has_on_range)
         ? find_or_add_vlist_cache(s, spec, child_count)
         : nullptr;
-    if (win) {
-        if (spec.variable_height) {
-            const EtchRect lb = etch_element_bounds(id);
-            if (lb.w > 1.f) {
-                if (win->last_width_px > 1.f && std::fabs(lb.w - win->last_width_px) > 1.f) {
-                    etch_virtual_list_invalidate_heights(id);
-                    vlist_clear_measured_heights(win);
-                }
-                win->last_width_px = lb.w;
-            }
-        }
-        win->total_count = total_count;
-        win->item_height_px = vd.item_height_px;
-        win->scroll_y = slice.scroll_y;
-    }
+    if (win) win->at_bottom = slice.at_bottom;
 
-    uint32_t* child_indices = nullptr;
-    if (child_count > 0u) {
-        child_indices = static_cast<uint32_t*>(
-            etch_frame_arena_alloc(s->etch, size_t(child_count) * sizeof(uint32_t), alignof(uint32_t)));
-        if (child_indices) {
-            uint32_t k = 0u;
-            for (uint32_t at = node.first_child; at != INLAY_UI_NONE && k < child_count; at = s->tree.nodes[at].next_sibling) {
-                child_indices[k++] = at;
-            }
-        }
+    // Source rows and sibling links are both ordered. Skip the leading buffer
+    // once, then walk the drawn slice directly, including null-row spacers.
+    const uint32_t win_end = spec.window.first + child_count;
+    uint32_t child = node.first_child;
+    for (uint32_t i = spec.window.first; i < slice.first_index && child != INLAY_UI_NONE; ++i) {
+        child = s->tree.nodes[child].next_sibling;
     }
-
-    const uint32_t win_end = spec.window_start + child_count;
-    bool any_height_updated = false;
-    bool need_measure_frame = false;
     const bool prev_col = s->draw_parent_col;
     s->draw_parent_col = true;
-    for (uint32_t row_idx = slice.first_index; row_idx < slice.end_index; ++row_idx) {
-        if (child_indices && row_idx >= spec.window_start && row_idx < win_end) {
-            const uint32_t child_idx = child_indices[row_idx - spec.window_start];
-            inlay_ui_draw_node(s, child_idx, id, theme, events);
-            if (spec.variable_height && win) {
-                const uint32_t child_drawn_id = etch_id_index(id, s->tree.nodes[child_idx].id);
-                const EtchRect rb = etch_element_bounds(child_drawn_id);
-                if (rb.h > 0.5f) {
-                    float cached_h = vd.item_height_px;
-                    const bool had_cached = vlist_get_measured_height(win, row_idx, &cached_h);
-                    if (!had_cached || std::fabs(rb.h - cached_h) > 0.5f) {
-                        vlist_set_measured_height(win, row_idx, rb.h);
-                        if (std::fabs(rb.h - cached_h) > 0.5f) {
-                            etch_virtual_list_set_item_height(id, row_idx, rb.h);
-                            any_height_updated = true;
-                        }
-                    }
-                } else {
-                    float dummy_h = 0.f;
-                    if (!vlist_get_measured_height(win, row_idx, &dummy_h)) {
-                        need_measure_frame = true;
-                    }
-                }
-            }
+    for (uint32_t row = slice.first_index; row < slice.end_index; ++row) {
+        if (row >= spec.window.first && child != INLAY_UI_NONE) {
+            inlay_ui_draw_node(s, child, id, theme, events);
+            child = s->tree.nodes[child].next_sibling;
         } else {
             auto ph = etch_box_desc_default();
             ph.width = etch_sizing_grow(0.f, 0.f);
@@ -1124,36 +1048,24 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
         }
     }
     s->draw_parent_col = prev_col;
-
     etch_end_virtual_list();
-    if (any_height_updated || need_measure_frame) {
-        etch_request_redraw(s->etch);
-    }
 
-    // If scrolling escapes materialized child window, request one bounded window refill.
-    const bool escaped = (slice.end_index > slice.first_index) &&
-                         (slice.first_index < spec.window_start || slice.end_index > win_end);
-    if (escaped && total_count > 0u && win && (has_render_item || has_on_range)) {
-        constexpr uint32_t kPrefetchWindow = 256u;
-        uint32_t buf = spec.overscan_rows > 0u ? spec.overscan_rows * 2u : 16u;
-        const uint32_t vis = slice.end_index - slice.first_index;
-        if (vis >= kPrefetchWindow) {
-            buf = 0u;
-        } else if (buf * 2u > kPrefetchWindow - vis) {
-            buf = (kPrefetchWindow - vis) / 2u;
-        }
-        const uint32_t want_first = (slice.first_index > buf) ? (slice.first_index - buf) : 0u;
-        const uint32_t want_end = (slice.end_index + buf < total_count) ? (slice.end_index + buf) : total_count;
-        if (win->first_index != want_first || win->end_index != want_end) {
-            win->first_index = want_first;
-            win->end_index = want_end;
+    // Record the next build's demand even when the current tree covers it. A
+    // resize can then shrink a large tree without scheduling JS just to trim it.
+    if (win && (has_render_item || has_on_range)) {
+        const auto range = prefetch_range(slice.first_index, slice.end_index, total_count, spec.overscan_rows);
+        const bool changed = win->requested.first != range.first || win->requested.end != range.end;
+        const bool escaped = slice.end_index > slice.first_index &&
+                             (slice.first_index < spec.window.first || slice.end_index > win_end);
+        if (has_render_item || escaped) win->requested = range;
+        if (escaped && (has_render_item || changed)) {
             events->vlist_refill |= has_render_item;
-            if (has_on_range) {
+            if (has_on_range && changed) {
                 auto jb = frame_json_begin(s->etch, 128u);
                 frame_json_lit(jb, "{\"first\":");
-                frame_json_u32(jb, want_first);
+                frame_json_u32(jb, range.first);
                 frame_json_lit(jb, ",\"end\":");
-                frame_json_u32(jb, want_end);
+                frame_json_u32(jb, range.end);
                 frame_json_lit(jb, ",\"visibleFirst\":");
                 frame_json_u32(jb, slice.first_index);
                 frame_json_lit(jb, ",\"visibleEnd\":");
@@ -1882,16 +1794,9 @@ void free_data_widget_caches(InlaySurface* s) noexcept {
     s->model_selection_count = 0u;
     s->model_selection_cap = 0u;
 
-    if (s->vlist_cache) {
-        for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
-            SDL_free(s->vlist_cache[i].measured_rows);
-            s->vlist_cache[i].measured_rows = nullptr;
-        }
-        SDL_free(s->vlist_cache);
-        s->vlist_cache = nullptr;
-    }
-    s->vlist_cache_count = 0u;
-    s->vlist_cache_cap = 0u;
+    SDL_free(s->vlist_cache);
+    s->vlist_cache = nullptr;
+    s->vlist_cache_count = s->vlist_cache_cap = 0u;
 
     if (s->table_sort_cache) {
         for (uint32_t i = 0u; i < s->table_sort_cache_count; ++i) {

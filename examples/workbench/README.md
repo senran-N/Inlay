@@ -1,12 +1,14 @@
 # Workbench example
 
-This is the previous multi-panel starter, kept as an independent example rather than the first screen of every new app. Its task table, document, editor and theme controls exercise the native host bindings. Displayed task records are sample data, not benchmarks.
+The queue changes from a list to a table as the window grows. Open Guide and return to the queue on narrow screens; on desktop the guide sits beside the table. The document and editor tabs exercise native host bindings. Task records are sample data.
 
 From the repository root:
 
 ```sh
 inlay-dev examples/workbench
 inlay-dev check examples/workbench
+inlay-dev test examples/workbench --width 390 --height 640
+inlay-dev test examples/workbench --width 1100 --height 720
 inlay-dev examples/workbench --headless workbench.png --no-types
 ```
 

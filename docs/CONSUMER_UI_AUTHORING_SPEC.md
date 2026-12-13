@@ -8,15 +8,23 @@
 
 ## 1. Design Philosophy: "Presentation Belongs to the App, Mechanics Belong to the Primitive"
 
-Previously, `inlay_ui` mapped high-level JSX tags (`<Tabs>`, `<Combobox>`, `<Table>`, `<Input>`, `<Modal>`) onto closed C procedures accepting flat `EtchStr[]` arrays, lacked CSS `absolute/inset` and `baseline` layout, rendered `<Text>` as single-style strings, lacked parent-to-child hover/focus cascade (`group-hover`, `focus-within`, text style inheritance), cut off overlays on a single frame without exit animations, and required C-side numeric `icon_id` pre-registration.
+### Control and page ownership
 
-To achieve **GPUI / Zed / Linear / Raycast / shadcn-caliber** desktop UI craft while **strictly preserving Inlay's zero-idle-JS-tick, `< 2 ms` HMR, Orthodox C++20, and `< 10 MB` memory invariants**, `inlay_ui` MUST connect all 7 layers end-to-end.
+Start with a continuous canvas. Establish hierarchy with shared alignment, type, and spacing. Use one divider when adjoining groups need a boundary. Keep list rows, previews and form sections flat. Reserve cards for independently movable objects and elevation for transient layers. Avoid cards within cards, including visually equivalent stacks of rounded, bordered boxes. `check --design` reports literal nested panels as `INLAY107`.
 
----
+- Desktop hosts own the title bar. Preview and package use the same integrated draggable frame by default; see [desktop options](QUICKSTART.md#desktop-windows-and-feedback). Supply the available logical width on the first draw so viewport rules start in the correct layout.
+- Stable IDs keep native feedback continuous. Etch shares hover and press progress between the shell, text and opacity; explicit transitions own the properties they select. A button's `tooltip` or a `Tooltip tip` wrapper delegates contrast, timing and dismissal to Etch. A wrapper around a single button or input anchors to that child for keyboard focus.
 
-## 2. Composable Headless & Slot-Capable Widget Model (100% Backward-Compatible)
+- Etch owns the box defaults, keyboard and pointer activation, focus and button semantics. Inlay resolves the variant and custom fill through `etch_button_base_init`, applies layout and state overrides, and calls `etch_button_behavior` inside the box. A cursor, event, or richer child changes only the requested feature. Explicit text colors win while enabled; otherwise opaque custom fills use a contrast-aware foreground. The disabled shell owns its fill.
+- `control_sizes` and `button_variants` in `src/inlay_ui_builtins.h` are the shared source for the runtime and generated TypeScript unions. `inlay_ui_has_control_size` gates named sizes for actions, text fields, choices, tabs and sliders. Use `inlay_ui_control_metrics` for geometry, `etch_interaction_feedback` for hover and press, and `etch_choice_progress` for a binary value. Native marks and switch tracks have independent target rows. Specify the same `size` for adjacent fields and actions. Use typography roles for hierarchy and token colors for meaning; the roles do not select a color.
+- A selection trigger, its accessible ComboBox and its public TSX ID share one identity. Declarative option IDs descend from that trigger; floating layout and the filter editor remain internal. Use [Settings](../examples/settings/app.tsx) for field composition, validation, translated labels, staged edits and the save boundary.
+- Keep product-specific reading widths, headers, filters and actions in editable TSX. The [Todo page](../examples/todo/ui/ListPage.tsx) demonstrates a fixed composer above a shrinking scroll region. [Workbench](../examples/workbench/app.tsx) demonstrates switching from table to list and keeping secondary content reachable at small widths. Class visibility is independent of `visible` / `hidden`; both must allow drawing.
+- Use [Folio](../examples/folio) to exercise the shared type, material, tone and motion roles on a collection with a real selection and command scope. Use `--design` for [source diagnostics](API_REFERENCE.md#design-review-and-motion-contracts), and `t.expectActionable` for actual pointer targets. Capture intermediate states as well as the final layout. Verify that the primary action survives both a long translation and a transient notification.
+- `inlay-dev check` locates literal utility tokens in TSX; the runtime parser validates their grammar without constructing a tree. `inlay-dev test` exercises behavior and geometry on a real GPU. Inspect the resulting light and dark PNGs for legibility and clipping. See [the quickstart](QUICKSTART.md#3-verify-the-first-screen).
 
-All existing prop-driven shorthands (`items={["A", "B"]}`, `rows={[...]}`) MUST continue to work unchanged. When **JSX children** are supplied, widgets switch into **Composable Compound Mode**:
+## 2. Composable widgets and slots
+
+Use prop shorthands for simple data, and JSX children for compound content.
 
 ### 2.1 `<Tabs>` + `<Tab>` (With Automatic `heroId` Sliding Indicator)
 - **Composable JSX**:
@@ -127,7 +135,7 @@ All existing prop-driven shorthands (`items={["A", "B"]}`, `rows={[...]}`) MUST 
 
 ### 6.1 `<Presence>` & Overlay Unmount Transitions
 - Expose `heroId="string"` prop on all box/control elements -> hashes string via FNV-1a (`etch_id_str(0, str)`) into `EtchBoxDesc::hero_id`.
-- Expose `<Presence open={bool} exitScale={0.96} exitY={4}>...</Presence>` AND wire `etch_presence(id, is_open, spring)` into `<Modal>`, `<Popover>`, `<DropdownMenu>`, and `<Tooltip>`:
+- Expose `<Presence open={bool} exitScale={0.96} exitY={4}>...</Presence>` AND wire `etch_presence(id, is_open, spring)` into `<Modal>` and `<Popover>`:
   - Remove the abrupt single-frame `if (!open) return;` cutoff in `inlay_ui_draw.cpp`!
   - While `etch_presence` reports `.visible == true` (including during `.exiting == true` after `open` turns `false` while cached children remain in the node pool, or for `<Modal>`/`<Popover>`/`<Presence>` nodes retained with `open={false}`), render inside an `EtchLayerDesc` with animated `opacity = pres.opacity` and subtle `scale = lerp(0.96f, 1.0f, pres.opacity)` + `pointer_passthrough = pres.exiting`.
 
@@ -216,7 +224,8 @@ Concrete pool initial sizes, geometric growth limits, and timeout defaults live 
 - **GPU Icon Slot Recycling**: `svg_icon_cache` invokes `etch_unregister_icon(s->etch, evicted_icon_id)` on both LRU eviction and `inlay_surface_destroy`, eliminating icon-slot exhaustion across repeated HMR cycles.
 
 ### 12.2 Dynamic `<VirtualList>`, TSX Completeness & Unmount Snapshots
-- **Variable-Height `<VirtualList>`**: `<VirtualList variableHeight estimatedItemHeight={48} ...>` (or auto-enabled when JSX row children omit fixed `itemHeight`) measures each visible row root's post-layout height via `etch_element_bounds(child_drawn_id).h` and pushes delta updates (`> 0.5 px`) into Etch's Fenwick tree via `etch_virtual_list_set_item_height` at **0 QuickJS ticks**, automatically invalidating cached measurements on container width reflow.
+- **Variable-height lists**: for `<VirtualList variableHeight estimatedItemHeight={48} ...>` and JSX rows without a fixed `itemHeight`, use one layout root per item. Etch measures completed child layouts and owns the row-height index, width invalidation, scroll anchoring and thumb-drag restraint. Measurement does not call QuickJS. Model and plain-data rows use fixed heights.
+- **Row construction**: `renderItem` should be pure. Give a known list height and a realistic row height or estimate. A fixed viewport can build just the initial range and prefetch margin. Flexible lists learn their range from layout. A scroll within the materialized window requires no script rebuild; crossing its edge can refill the window. Do not rely on an exact callback count.
 - **TSX `enum` & Constructor Parameter Properties**: `src/inlay_ui_jsx.cpp` lowers `[export] [const] enum Name { ... }` into line-number-preserving IIFE objects (auto-incrementing, computed/self-referencing numeric members with reverse mapping, and string enums) and injects `this.<name> = <name>;` assignments for `constructor(public/private/protected/readonly ...)` parameters (placed after `super(...)` when present).
 - **Anonymous Function Component Identity**: Anonymous arrow components (`tag.name === ""`) receive stable per-function IDs via a `WeakMap` (`'Anon' + (++id)`), preventing Hook `useState` slot collisions across conditional renders.
 - **`<Presence>` Conditional Unmount Snapshots**: `<Presence>{open && <Card/>}</Presence>` captures a compact POD subtree snapshot (nodes, cold styles, text slices, and grid tracks) while children are mounted and replays that snapshot through `etch_presence`'s `exiting` phase once the child becomes `null`/`false`, then releases it when the exit spring settles.

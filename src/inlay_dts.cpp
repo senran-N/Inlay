@@ -2,6 +2,7 @@
 #include "inlay_ui_builtins.h"
 #include "inlay_declarations.h"
 #include <cstring>
+#include <span>
 
 namespace inlay_dts {
 
@@ -57,6 +58,22 @@ uint32_t write(Visit bindings, const void* owner, char* out_buf, uint32_t cap) n
         }, &w);
         w.put(w.has_name ? ";\n" : "never;\n");
     }
+    const auto choices = [&](const char* name, std::span<const inlay_builtin::Choice> entries) {
+        w.put("export type ");
+        w.put(name);
+        w.put(" = ");
+        bool first = true;
+        for (const auto& entry : entries) {
+            if (!first) w.put(" | ");
+            w.put_ts_str(entry.name);
+            first = false;
+        }
+        w.put(";\n");
+    };
+    choices("ControlSize", inlay_builtin::control_sizes);
+    choices("Material", inlay_builtin::materials);
+    choices("MotionRole", inlay_builtin::motion_roles);
+    choices("ButtonVariant", inlay_builtin::button_variants);
     for (const char* line : inlay_surface_declarations) w.put(line);
 
     // JSX resolves capitalized tags as values. Describe the actual string globals,

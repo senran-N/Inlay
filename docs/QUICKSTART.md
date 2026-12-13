@@ -8,6 +8,8 @@ You can use **Inlay** in two ways:
 
 ## Path A: Build a Multi-File TSX Desktop App (`inlay-dev`)
 
+Windows binaries include their SDL runtime. When building from source, follow the [Windows release configuration](../README.md#build-from-source--verify) so preview and packaged apps use the same SDK.
+
 ### 1. Make a color notebook
 
 ```sh
@@ -35,9 +37,8 @@ inlay-dev check my-app
 The checker points to the prop in `app.tsx`. Replace `"ghostly"` with
 `"primary"` and save. Check again: it should pass. The preview shows the
 changed button while the query still reads `mOsS`; Clear should still
-restore Apricot. The checker doesn't control the preview: a semantically
-invalid prop can still reload. A malformed TSX tree, by contrast, leaves
-the last good view in place until you fix it.
+restore Apricot. An unsupported button variant is also a runtime error. A failed
+hot reload keeps the last working view while you fix the code.
 
 Run the interaction test through the same input and button:
 
@@ -53,10 +54,40 @@ project (or `INLAY_TYPESCRIPT` set to an installed compiler package).
 It doesn't write files or run your app. Init, preview, and the interaction test
 don't need Node. `inlay-dev types my-app` refreshes the editor declarations.
 
-Want a larger project? Open the [workbench](../examples/workbench/README.md)
-for tabs, a table, a document and an editor without adding them to your app.
+### 3. Verify the first screen
+
+Start with one page surface. Use aligned columns, headings, space and an occasional hairline. Keep rows and sections flat. For an example compare the queue and guide in [Workbench](../examples/workbench); `check --design` flags nested cards and framed containers.
+
+Try an unsupported utility such as `cls="bg-red-500"` on a built-in tag. `inlay-dev check my-app` reports `INLAY001` at the token. Replace it with `bg-danger` (theme color) or `bg="#DC4C46"` (explicit color). Literal class branches are checked; composed strings still need a preview.
+
+```sh
+inlay-dev test my-app --width 390 --height 640
+inlay-dev test my-app --width 1100 --height 720
+inlay-dev run my-app --chromeless --no-types --width 390 --height 640 --light --headless narrow.png
+inlay-dev run my-app --chromeless --no-types --width 1100 --height 720 --dark --headless desktop.png
+```
+
+Check fine type and rounded controls at the target display scale. Add `--dpi 1.5` to either headless command: a 390 × 640 layout produces a 585 × 960 PNG. Compare at one image pixel per display pixel; a scaled preview introduces a second filter. Desktop windows use their actual screen scale.
+
+Compare the renders: two swatches per row become four. The generated `app.test.js` calls `await t.expectInViewport({id: "clear"})` before clicking. It checks that the whole control is on screen; the click and result assertions test what the user can do.
+
+For a task list, `inlay-dev init tasks --template todo` includes an editable [page and row composition](../examples/todo/ui/ListPage.tsx). Its header, filters and action row stay outside the scroll region. For a table and secondary pane, `inlay-dev init queue --template workbench` gives the guide its own route back to the queue in small windows.
+
+For a library with detail navigation, run `inlay-dev init library --template folio`. Try Ctrl+K, select an article, mark it read, and undo. Reuse [the product components](../examples/folio/ui/Library.tsx) with your own content. Run `inlay-dev check library --design`, then `inlay-dev test library --width 320 --height 580 --light` and `inlay-dev test library --width 1280 --height 720 --dark`. Run the full viewport sweep with `inlay-dev test library --matrix --json`; repeat with `--reduced-motion`. The sweep initializes one GPU device. Each viewport starts with a fresh Etch context, script VM, UI state and trace. See [diagnostics and fixes](API_REFERENCE.md#design-review-and-motion-contracts).
+
+For preferences, run `inlay-dev init prefs --template settings` and `inlay-dev run prefs`. Edit the name, change the start page, and switch between English and Chinese while keeping the draft. The preview moves under the form on smaller screens. Cancel restores the last save; Restore defaults stages a new draft. Try `inlay-dev test prefs --width 390 --height 640` and inspect [the reusable fields](../examples/settings/ui/Settings.tsx).
+
+The interactive preview stores values in `.inlay/storage.json`. Tests and headless previews use memory. For durable packaged storage supply `--app-data` with an existing private directory when launching the app.
 
 To try a larger data set, run `inlay-dev examples/sensor-monitor`. Click **Receive sample** to increment the sequence, then filter for `09998` to isolate one of 10,000 generated probes. The sample uses `useState`, `useMemo`, and a `VirtualList`; no external signals library or device is needed. Run `inlay-dev test examples/sensor-monitor` for its interaction test.
+
+### Desktop windows and feedback
+
+Start with the integrated, borderless title bar. Both the developer window and packaged desktop runner create the drag strip, resize edges and system buttons. Keep the application header in the content area. `--chromeless` hides the developer tools; `--system-frame` uses OS decorations. Offscreen images show only app chrome and any enabled tools by default. Include the actual title bar with `--borderless`.
+
+Use `variant="ghost"` on toolbar and row actions. Reserve the raised style for decisions. For an icon-only action, set an accessible name and describe the effect in `tooltip`: `<Button id="export" icon="download" variant="ghost" ariaLabel="Export" tooltip="Save a copy as PDF" onClick={exportPdf} />`. A compound target can use `<Tooltip tip="Save a copy as PDF">...</Tooltip>`. Avoid nested tooltips. The native host handles delay, keyboard focus, Escape, positioning and foreground contrast.
+
+Keep the button ID, padding, border width and elevation stable through hover, press and release. Use native state colors (`hover:bg-hover`, `active:bg-selected`, `hover:text-fg`) and `transition-colors` for explicit color overrides. Changing the tree, geometry or shadow preset on pointer entry causes jumps. Verify a stationary hover with `await t.hover({id: "export"}); await t.frame(32); await t.expectInViewport({role: "Tooltip", text: "Save a copy as PDF"})`. Move away with `await t.move(0, 0)`.
 
 ### Handy `inlay-dev` Shortcuts & Flags
 - **`--renderer`** selects the GPU backend for this invocation, even when `SDL_GPU_DRIVER` or `ETCH_GPU_DRIVER` is set. Without the flag, inherited driver selection stays in effect. In `inlay-dev test --json`, `renderer` reports the actual device backend.
@@ -84,8 +115,16 @@ When writing a native host in C, C++, Rust, or Zig, bind C callbacks to `action(
 int main() {
     if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
 
-    SDL_Window* win = etch::create_desktop_window("Embedded Inlay", 900, 600, SDL_WINDOW_RESIZABLE);
-    etch::Context* ctx = etch::create_context({.window = win});
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;
+#if !defined(__APPLE__)
+    flags |= SDL_WINDOW_BORDERLESS;
+#endif
+    auto* win = etch::create_desktop_window("Embedded Inlay", 900, 600, flags);
+    if (!win) return 1;
+    auto* ctx = etch::create_context({.window = win});
+    if (!ctx) return 1;
+    etch::set_window_chrome({.enabled = true}, win);
+    etch::set_desktop_window_min_size(win, 480, 300);
 
     // 1. Streaming Markdown + Math + Mermaid document
     InlayDoc* doc = inlay::create_doc(ctx);
@@ -110,7 +149,7 @@ int main() {
             <Col cls="w-full h-full bg-canvas p-5 gap-3">
               <Row cls="w-full justify-between items-center">
                 <Text cls="text-lg font-semibold">Native C++ + TSX Bridge</Text>
-                <Button variant="primary" icon="plus" onClick={() => action('appendChunk')}>
+                <Button variant="primary" icon="plus" tooltip="Append a paragraph to the report" onClick={() => action('appendChunk')}>
                   Stream Chunk
                 </Button>
               </Row>
@@ -121,26 +160,48 @@ int main() {
     )TSX"));
 
     uint64_t prev = SDL_GetTicksNS();
+    bool first = true;
     for (bool running = true; running;) {
         SDL_Event ev;
-        if (!etch::wait_events(ctx, &ev, inlay_surface_next_timer_ms(surface))) break;
-        do {
-            etch::process_event(ctx, ev);
-            if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-                running = false;
-        } while (SDL_PollEvent(&ev));
+        if (!first && etch::wait_events(ctx, &ev, inlay_surface_next_timer_ms(surface))) {
+            do {
+                etch::process_event(ctx, ev);
+                if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                    running = false;
+            } while (SDL_PollEvent(&ev));
+        }
         if (!running) break;
+        if (!first && !etch::needs_redraw(ctx) && inlay_surface_next_timer_ms(surface) != 0) continue;
 
-        uint64_t now = SDL_GetTicksNS();
-        float dt = float(double(now - prev) / 1e9);
+        const uint64_t now = SDL_GetTicksNS();
+        etch::begin_window_frame(ctx, win, float(double(now - prev) / 1e9));
         prev = now;
-
-        etch::begin_window_frame(ctx, win, dt);
-        InlaySurfaceViewDesc vdesc = inlay_surface_view_desc_default();
-        vdesc.id = etch::id("root-surface");
-        inlay::surface_view(surface, &vdesc);
+        const auto bg = etch::theme().bg_canvas;
+        ETCH_BOX({.axis = etch::Axis::Col, .width = etch::Sizing::grow(),
+                  .height = etch::Sizing::grow(), .background = bg}) {
+            if (!etch::is_window_fullscreen(ctx, win) && etch::begin_title_bar({.background = bg})) {
+                etch::text("Embedded Inlay");
+                etch::box({.width = etch::Sizing::grow()});
+#if !defined(__APPLE__)
+                etch::window_caption_buttons();
+#endif
+                etch::end_title_bar();
+            }
+            int width = 0;
+            SDL_GetWindowSizeInPixels(win, &width, nullptr);
+            auto view = inlay_surface_view_desc_default();
+            view.id = etch::id("root-surface");
+            view.width_px = float(width) / etch::dpi_scale(ctx);
+            view.height_px = 0;
+            inlay::surface_view(surface, &view);
+        }
         etch::end_window_frame(ctx);
-        etch::render_window(ctx);
+        if (!etch::render_window(ctx, bg)) break;
+        if (first) {
+            if (!SDL_ShowWindow(win)) break;
+            first = false;
+            etch::request_redraw(ctx);
+        }
     }
 
     inlay_surface_bind_document(surface, etch_str_cstr("report"), nullptr);
@@ -180,7 +241,7 @@ Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This co
 
 The package keeps its notice files under `licenses/Inlay` and `licenses/Etch` next to the payload. When building the tools against an installed Etch SDK, use one that exports its notice manifest. Older SDKs still support development; the package command explains the missing dependency without writing an output.
 
-The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. For that mode, list only host-loaded images and fonts in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
+The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. During preview, the initial build runs alongside window and GPU setup. The host evaluates the result only after installing the surface bindings and permissions. For that mode, list only host-loaded images and fonts in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
 
 ## Mobile portals and app bundles
 

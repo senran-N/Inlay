@@ -4207,7 +4207,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     if (ext(s)->net && s->loaded) inlay_net_pump(s);
 #endif
     ++s->frame_counter;
-    s->media_wake_ms = 0.0;
+    s->native_wake_ms = 0.0;
     ext(s)->last_view_id = input.id;
 
     const double current = inlay_ui_now_ms(s);
@@ -4473,8 +4473,8 @@ INLAY_API bool inlay_surface_set_video_policy(InlaySurface* s, const InlayVideoP
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface* s) {
     if (!s || !s->loaded || s->stats.has_error) return -1;
     if (ext(s)->pending_effects) return 0;
-    bool has = s->media_wake_ms > 0.0;
-    double soonest = s->media_wake_ms;
+    bool has = s->native_wake_ms > 0.0;
+    double soonest = s->native_wake_ms;
     for (uint32_t ti = 0u; ti < s->timer_cap; ++ti) {
         const auto& timer = s->timers[ti];
         if (JS_IsUndefined(timer.function)) continue;

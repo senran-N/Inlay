@@ -19,7 +19,9 @@
 
 #include "../src/inlay_bundle_format.h"
 #include "../src/inlay_dts.h"
+#include "../src/inlay_utility.h"
 #include "inlay_check_program.h"
+#include "inlay_test_declarations.h"
 #include "inlay_starter.h"
 #include "inlay_release_graph.h"
 #if defined(INLAY_ENABLE_NET)
@@ -27,7 +29,11 @@
 #endif
 #include <inlay/inlay.h>
 #include "inlay_cli_renderer.h"
+#include "inlay_desktop_chrome.h"
 #include <SDL3/SDL.h>
+// Use the same UTF-8 process arguments as the release runner. On Windows the
+// CRT's narrow argv is in the local code page, while SDL paths are UTF-8.
+#include <SDL3/SDL_main.h>
 
 #include <cmath>
 #include <cstddef>
@@ -1285,7 +1291,7 @@ This document is pre-bound as **`doc`** on every `inlay-dev` surface. Render it 
 ## Persistence & Modules
 
 - `localStorage.getItem` / `setItem` persist to `.inlay/storage.json`.
-- Local relative imports (`./components/MetricCard`) hot-reload automatically.
+- Local relative imports (`./components/QueueGuide`) hot-reload automatically.
 - `.inlay/inlay-env.d.ts` stays synced for full TypeScript IntelliSense.
 )MD";
 
@@ -1573,6 +1579,7 @@ struct DevHost {
     bool watch_disk;
     bool light_mode;
     bool show_toolbar;
+    bool borderless;
     bool start_inspect;
     bool sync_types;
     bool force_reload_requested;
@@ -1660,15 +1667,20 @@ bool default_declarations(ByteBuf* out) noexcept {
         if (kind == inlay_dts::Buffer) put(to, default_buffer.chars);
     };
     const uint32_t size = inlay_dts::write(visit, nullptr, nullptr, 0);
-    if (!byte_buf_reserve(out, size)) return false;
-    out->len = inlay_dts::write(visit, nullptr, out->data, size + 1u);
+    // An ambient module must live outside the external module exporting the SDK.
+    constexpr char reference[] = "/// <reference path=\"./inlay-test.d.ts\" />\n";
+    if (!byte_buf_reserve(out, size + sizeof(reference) - 1u)) return false;
+    byte_buf_lit(out, reference);
+    out->len += inlay_dts::write(visit, nullptr, out->data + out->len, size + 1u);
     return true;
 }
 
 bool generate_dts_standalone(const char* project_root, uint32_t* out_bytes,
                              char* out_path, size_t out_path_cap) noexcept {
-    char dir[kPathCap], path[kPathCap];
+    char dir[kPathCap], path[kPathCap], test_path[kPathCap];
     if (!join_path(project_root, ".inlay", dir, sizeof(dir)) || !SDL_CreateDirectory(dir) ||
+        !join_path(dir, "inlay-test.d.ts", test_path, sizeof(test_path)) ||
+        !save_file_if_changed(test_path, inlay_test_declarations, sizeof(inlay_test_declarations) - 1u) ||
         !join_path(dir, "inlay-env.d.ts", path, sizeof(path))) return false;
     ByteBuf types{};
     const bool ok = default_declarations(&types) && save_file_if_changed(path, types.data, types.len);
@@ -1802,8 +1814,12 @@ static constexpr StarterTemplateSpec kStarterTemplates[] = {
      starter_counter_sources, sizeof(starter_counter_sources) / sizeof(starter_counter_sources[0]), true},
     {"todo", "app.tsx demonstrates stateful task filtering, input submission, and checkboxes.",
      starter_todo_sources, sizeof(starter_todo_sources) / sizeof(starter_todo_sources[0]), true},
-    {"workbench", "app.tsx and components/MetricCard.tsx demonstrate a multi-panel native workbench.",
-     starter_workbench_sources, sizeof(starter_workbench_sources) / sizeof(starter_workbench_sources[0]), false},
+    {"workbench", "app.tsx and components/QueueGuide.tsx compose a responsive queue and guide.",
+     starter_workbench_sources, sizeof(starter_workbench_sources) / sizeof(starter_workbench_sources[0]), true},
+    {"settings", "ui/Settings.tsx composes editable fields, a live preview and a persistent save action.",
+     starter_settings_sources, sizeof(starter_settings_sources) / sizeof(starter_settings_sources[0]), true},
+    {"folio", "Responsive reading library with editable product components, commands and undo.",
+     starter_folio_sources, sizeof(starter_folio_sources) / sizeof(starter_folio_sources[0]), true},
 };
 
 const StarterTemplateSpec* find_starter_template(const char* name) noexcept {
@@ -1818,7 +1834,7 @@ int cmd_init(const char* dir_arg, bool force, const char* template_name = "palet
     const StarterTemplateSpec* tpl = find_starter_template(template_name);
     if (!tpl) {
         std::fprintf(stderr,
-                     "inlay-dev init: unknown template '%s' (choose palette, counter, todo, or workbench)\n",
+                     "inlay-dev init: unknown template '%s' (choose palette, counter, todo, workbench, settings, or folio)\n",
                      template_name ? template_name : "");
         return 1;
     }
@@ -2019,19 +2035,24 @@ bool resolve_project_entry(const char* arg, bool force_demo, ProjectWatcher* out
     return true;
 }
 
-int cmd_check(const char* target) noexcept {
+int cmd_check(const char* target, bool design, bool fix) noexcept {
     ProjectWatcher project{};
     bool disk = false;
     char display[kPathCap];
     if (!resolve_project_entry(target, false, &project, display, sizeof(display), &disk) || !disk) return 2;
 
     ByteBuf types{};
-    if (!default_declarations(&types)) return 2;
+    if (!default_declarations(&types) || !byte_buf_append(&types, "\0", 1u) ||
+        !byte_buf_lit(&types, inlay_test_declarations)) {
+        byte_buf_free(&types);
+        return 2;
+    }
     const char* args[] = {"node", "-e", inlay_check_program, "--", project.project_root,
-                          project.entry_abs_path, kTsConfigJson, nullptr};
+                          project.entry_abs_path, kTsConfigJson, fix ? "fix" : design ? "design" : "check", nullptr};
     const auto props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, const_cast<char**>(args));
     SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_APP);
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
     SDL_Process* proc = SDL_CreateProcessWithProperties(props);
     SDL_DestroyProperties(props);
     if (!proc) {
@@ -2052,9 +2073,44 @@ int cmd_check(const char* target) noexcept {
     const bool supplied = written == types.len;
     byte_buf_free(&types);
     int status = 2;
-    const bool waited = SDL_WaitProcess(proc, true, &status);
+    size_t bytes = 0;
+    auto* result = static_cast<char*>(SDL_ReadProcess(proc, &bytes, &status));
     SDL_DestroyProcess(proc);
-    return waited && (supplied || status != 0) ? status : 2;
+    if (status != 0 || !supplied || !result || !bytes || result[bytes - 1] != '\0') {
+        SDL_free(result);
+        return status != 0 ? status : 2;
+    }
+    const char* end = result + bytes;
+    const char* p = result + std::strlen(result) + 1;
+    while (p < end) {
+        const char* location = p;
+        p += std::strlen(p) + 1;
+        if (p == end) { status = 2; break; }
+        const size_t len = std::strlen(p);
+        if (design && *p == '\x02') {
+            status = 1;
+        } else if (design && *p == '\x01') {
+            const char* fg = std::strchr(p + 1, '\x1f');
+            const char* bg = fg ? std::strchr(fg + 1, '\x1f') : nullptr;
+            if (!bg) { status = 2; break; }
+            for (bool dark : {false, true}) {
+                const auto c = inlay_design_contrast(p + 1, size_t(fg - p - 1), fg + 1, size_t(bg - fg - 1),
+                                                     bg + 1, std::strlen(bg + 1), dark);
+                if (c.ratio >= c.minimum) continue;
+                std::fprintf(stderr, "%s: error INLAY105: %s text contrast %.2f:1 below %.1f:1; use text-fg on bg-surface, "
+                             "text-on-accent on bg-accent or a matching wash/ink pair\n",
+                             location, dark ? "dark" : "light", c.ratio, c.minimum);
+                status = 1;
+            }
+        } else if (!inlay_utility_supported(p, len)) {
+            std::fprintf(stderr, "%s: error INLAY001: unknown or unsupported utility '%s'\n", location, p);
+            status = 1;
+        }
+        p += len + 1;
+    }
+    if (status == 0 && !fix) std::printf("inlay-dev check: OK (TypeScript %s%s)\n", result, design ? ", design" : "");
+    SDL_free(result);
+    return status;
 }
 
 // ============================================================================
@@ -2659,229 +2715,83 @@ int cmd_mobile_bundle(int argc, char** argv, bool serve) noexcept {
     return 1;
 }
 
-void draw_toolbar_text(const char* str, float size_px, etch::Color color,
-                       uint16_t font_id, uint32_t ot_flags = etch::OpenTypeFlag_None) noexcept {
-    etch::text(etch::str_cstr(str), {
-        .color = color,
-        .font_size_px = size_px,
-        .font_id = font_id,
-        .wrap = false,
-        .opentype_flags = ot_flags,
-    });
+void draw_dev_tools(DevHost* host, bool inspector, bool picking, float available) noexcept {
+    using namespace etch;
+    if (available < 192.f) return; // Leave room to drag; shortcuts remain active.
+    const bool compact = available < 600.f;
+    const auto stats = inlay_surface_stats(host->surface);
+    const Theme& t = theme(host->ctx);
+    const auto action = [&](const char* name, const char* icon_name, Str label, Str hint, bool active = false) {
+        const uint32_t target = id(name);
+        const auto icon_id = etch_builtin_icon(inlay::to_c_context(host->ctx), etch_str_cstr(icon_name));
+        const bool clicked = button({.id=target, .label=compact ? Str{} : label, .icon_id=icon_id,
+            .variant=active ? ButtonVariant::Primary : ButtonVariant::Ghost,
+            .height=Sizing::fixed(26.f), .padding=Padding::xy(7.f, 0), .font_size_px=12.f});
+        if (compact) set_a11y_override({.element_id=target, .label=label, .has_label=true});
+        set_tooltip(target, hint);
+        return clicked;
+    };
+    if (!compact || (stats.has_error && available >= 300.f)) {
+        char status[80] = {};
+        if (stats.has_error) copy_cstr(status, sizeof(status), "HMR error");
+        else if (host->watch_disk) std::snprintf(status, sizeof(status), "%u modules  ·  HMR %.2f ms",
+                host->watcher.module_count + 1u, host->last_reload_ms);
+        else copy_cstr(status, sizeof(status), "Ready");
+        text(str_cstr(status), {.color=stats.has_error ? t.danger : t.text_muted, .font_size_px=11.f, .wrap=false});
+    }
+    if (action("dev-btn-reload", "refresh-cw", "Reload", "Reload project (F5)")) host->force_reload_requested = true;
+    if (action("dev-btn-theme", host->light_mode ? "moon" : "sun", host->light_mode ? "Dark" : "Light",
+               "Switch theme (Ctrl+Shift+L)")) apply_host_theme(host, !host->light_mode);
+    if (action("dev-btn-pick", "crosshair", "Pick", "Pick element (Ctrl+Shift+C)", picking)) {
+        if (!picking && !inspector) inlay_surface_set_inspector_open(host->surface, true);
+        inlay_surface_set_inspector_pick_mode(host->surface, !picking);
+    }
+    if (action("dev-btn-inspector", "panel-right", "Inspector", "Toggle inspector (F12)", inspector))
+        inlay_surface_set_inspector_open(host->surface, !inspector);
 }
 
 void build_dev_frame(DevHost* host) noexcept {
     using namespace etch;
     const Theme& t = theme(host->ctx);
-    const InlaySurfaceStats st = host->surface ? inlay_surface_stats(host->surface) : InlaySurfaceStats{};
-    const bool insp_open = host->surface && inlay_surface_inspector_open(host->surface);
-    const bool pick_active = host->surface && inlay_surface_inspector_pick_mode(host->surface);
-
-    constexpr float kInspectorPanelWidth = 352.0f;
-
-    begin_box({
-        .axis = Axis::Col,
-        .width = Sizing::grow(),
-        .height = Sizing::grow(),
-        .padding = {.right = insp_open ? kInspectorPanelWidth : 0.0f},
-        .background = t.bg_canvas,
-    });
-
-    if (host->show_toolbar) {
-        begin_box({
-            .id = id("inlay-dev-toolbar"),
-            .axis = Axis::Row,
-            .width = Sizing::grow(),
-            .height = Sizing::fixed(32.0f),
-            .padding = Padding::xy(10.0f, 0.0f),
-            .gap = 8.0f,
-            .align_y = AlignY::Center,
-            .background = t.bg_chrome,
-            .border_color = t.border_line,
-            .border_sides = {.bottom = 1.0f},
-        });
-
-        // Minimal geometric square mark (16x16)
-        begin_box({
-            .width = Sizing::fixed(16.0f),
-            .height = Sizing::fixed(16.0f),
-            .align_x = AlignX::Center,
-            .align_y = AlignY::Center,
-            .background = t.bg_elevated,
-            .border_color = t.border_control,
-            .border_width = 1.0f,
-            .radius = Corners::all(3.5f),
-        });
-        box({
-            .width = Sizing::fixed(6.0f),
-            .height = Sizing::fixed(6.0f),
-            .background = t.accent_primary,
-            .radius = Corners::all(1.5f),
-        });
+    const bool insp_open = inlay_surface_inspector_open(host->surface);
+    const bool pick_active = inlay_surface_inspector_pick_mode(host->surface);
+    const float width = inlay_chrome::viewport_width(inlay::to_c_context(host->ctx), host->window, host->viewport_w);
+    const float panel = SDL_min(width, 352.f);
+    // On small screens float the drawer over the app instead of crushing it.
+    const float reserve = insp_open && width - panel >= 320.f ? panel : 0.f;
+    begin_box({.axis=Axis::Col, .width=Sizing::grow(), .height=Sizing::grow(), .background=t.bg_canvas});
+    const char* title = host->display_label[0] ? host->display_label : "inlay-dev";
+    if (host->borderless && !is_window_fullscreen(host->ctx, host->window)) {
+        if (inlay_chrome::begin(host->window, title)) {
+            if (host->show_toolbar) draw_dev_tools(host, insp_open, pick_active, width - 146.f);
+            inlay_chrome::end(host->window);
+        }
+    } else if (host->show_toolbar) {
+        begin_box({.width=Sizing::grow(), .height=Sizing::fixed(32.f), .padding=Padding::xy(10.f, 0),
+                   .gap=8.f, .align_y=AlignY::Center, .background=t.bg_chrome});
+        begin_box({.width=Sizing::grow(), .shrink_width=true});
+        text(str_cstr(title), {.font_size_px=12.f, .font_id=kFontMedium, .wrap=false, .ellipsis=true});
         end_box();
-
-        draw_toolbar_text(host->display_label[0] ? host->display_label : "inlay-dev",
-                          12.0f, t.text_primary, kFontSemiBold);
-
-        box({
-            .width = Sizing::fixed(1.0f),
-            .height = Sizing::fixed(12.0f),
-            .background = t.border_line,
-        });
-
-        char mod_buf[40] = {};
-        if (host->watch_disk) {
-            const uint32_t total_files = host->watcher.module_count + 1u;
-            std::snprintf(mod_buf, sizeof(mod_buf), "%u %s",
-                          total_files, total_files == 1u ? "module" : "modules");
-        } else {
-            copy_cstr(mod_buf, sizeof(mod_buf), "in-memory");
-        }
-        draw_toolbar_text(mod_buf, 11.0f, t.text_muted, kFontMono, OpenTypeFlag_TabularNums);
-
-        // Flexible spacer
-        box({.width = Sizing::grow()});
-
-        // HMR status indicator
-        if (st.has_error) {
-            begin_box({
-                .axis = Axis::Row,
-                .height = Sizing::fixed(20.0f),
-                .padding = Padding::xy(7.0f, 0.0f),
-                .gap = 5.0f,
-                .align_y = AlignY::Center,
-                .background = host->light_mode ? Color::rgba8(220, 76, 70, 24)
-                                               : Color::rgba8(220, 76, 70, 36),
-                .border_color = Color::rgba8(t.danger.r, t.danger.g, t.danger.b, 140),
-                .border_width = 1.0f,
-                .radius = Corners::all(4.0f),
-            });
-            box({
-                .width = Sizing::fixed(5.0f),
-                .height = Sizing::fixed(5.0f),
-                .background = t.danger,
-                .radius = Corners::all(2.5f),
-            });
-            draw_toolbar_text("HMR ERR", 10.5f, t.danger, kFontMono, OpenTypeFlag_TabularNums);
-            end_box();
-        } else {
-            const Color ok_dot = host->light_mode ? Color::rgb_hex(0x1E7E4C)
-                                                  : Color::rgb_hex(0x34C77B);
-            char hmr_buf[40] = {};
-            const char* prefix = host->watch_disk ? "HMR" : "READY";
-            if (host->watch_disk) {
-                if (host->last_reload_ms > 0.0 && host->last_reload_ms < 0.01) {
-                    copy_cstr(hmr_buf, sizeof(hmr_buf), "HMR <0.01 ms");
-                } else if (host->last_reload_ms > 0.0) {
-                    std::snprintf(hmr_buf, sizeof(hmr_buf), "HMR %.2f ms", host->last_reload_ms);
-                } else {
-                    copy_cstr(hmr_buf, sizeof(hmr_buf), "HMR READY");
-                }
-            } else {
-                copy_cstr(hmr_buf, sizeof(hmr_buf), prefix);
-            }
-            begin_box({
-                .axis = Axis::Row,
-                .gap = 6.0f,
-                .align_y = AlignY::Center,
-            });
-            box({
-                .width = Sizing::fixed(6.0f),
-                .height = Sizing::fixed(6.0f),
-                .background = ok_dot,
-                .radius = Corners::all(3.0f),
-            });
-            draw_toolbar_text(hmr_buf, 11.0f, t.text_muted, kFontMono, OpenTypeFlag_TabularNums);
-            end_box();
-        }
-
-        box({
-            .width = Sizing::fixed(1.0f),
-            .height = Sizing::fixed(14.0f),
-            .background = t.border_line,
-        });
-
-        EtchContext* c_ctx = inlay::to_c_context(host->ctx);
-        const uint16_t ic_reload = etch_builtin_icon(c_ctx, ETCH_STR_LIT("refresh-cw"));
-        const uint16_t ic_theme = etch_builtin_icon(c_ctx, host->light_mode ? ETCH_STR_LIT("moon") : ETCH_STR_LIT("sun"));
-        const uint16_t ic_pick = etch_builtin_icon(c_ctx, ETCH_STR_LIT("crosshair"));
-        const uint16_t ic_insp = etch_builtin_icon(c_ctx, ETCH_STR_LIT("panel-right"));
-
-        if (button({
-                .id = id("dev-btn-reload"),
-                .label = str_lit("Reload"),
-                .icon_id = ic_reload,
-                .variant = ButtonVariant::Ghost,
-                .height = Sizing::fixed(22.0f),
-                .padding = Padding::xy(7.0f, 0.0f),
-                .font_size_px = 11.0f,
-                .radius = Corners::all(5.0f),
-            })) {
-            host->force_reload_requested = true;
-        }
-
-        if (button({
-                .id = id("dev-btn-theme"),
-                .label = host->light_mode ? str_lit("Dark") : str_lit("Light"),
-                .icon_id = ic_theme,
-                .variant = ButtonVariant::Ghost,
-                .height = Sizing::fixed(22.0f),
-                .padding = Padding::xy(7.0f, 0.0f),
-                .font_size_px = 11.0f,
-                .radius = Corners::all(5.0f),
-            })) {
-            apply_host_theme(host, !host->light_mode);
-        }
-
-        if (button({
-                .id = id("dev-btn-pick"),
-                .label = str_lit("Pick"),
-                .icon_id = ic_pick,
-                .variant = pick_active ? ButtonVariant::Primary : ButtonVariant::Ghost,
-                .height = Sizing::fixed(22.0f),
-                .padding = Padding::xy(7.0f, 0.0f),
-                .font_size_px = 11.0f,
-                .radius = Corners::all(5.0f),
-            })) {
-            const bool next = !pick_active;
-            if (next && !insp_open) inlay_surface_set_inspector_open(host->surface, true);
-            inlay_surface_set_inspector_pick_mode(host->surface, next);
-        }
-
-        if (button({
-                .id = id("dev-btn-inspector"),
-                .label = str_lit("Inspector"),
-                .icon_id = ic_insp,
-                .variant = insp_open ? ButtonVariant::Primary : ButtonVariant::Ghost,
-                .height = Sizing::fixed(22.0f),
-                .padding = Padding::xy(8.0f, 0.0f),
-                .font_size_px = 11.0f,
-                .radius = Corners::all(5.0f),
-            })) {
-            inlay_surface_set_inspector_open(host->surface, !insp_open);
-        }
-
+        draw_dev_tools(host, insp_open, pick_active, width);
         end_box();
     }
+    begin_box({.axis=Axis::Col, .width=Sizing::grow(), .height=Sizing::grow(),
+               .padding={.right=reserve}, .shrink_height=true});
 
-    // Full-bleed reactive surface (width_px = 0, height_px = 0 -> etch_sizing_grow)
     if (host->image_loader && inlay_image_loader_poll(host->image_loader, 4u) > 0u) {
         etch::request_redraw(host->ctx);
     }
     if (host->surface) {
         InlaySurfaceViewDesc vd = inlay_surface_view_desc_default();
         vd.id = id("inlay-dev-surface");
-        vd.width_px = 0.0f;
+        vd.width_px = width - reserve;
         vd.height_px = 0.0f;
         inlay_surface_view(host->surface, &vd);
     }
 
+    inlay_surface_inspector_overlay(host->surface, panel);
     end_box();
-
-    // F12 Declarative Node Inspector overlay inside the active Etch frame
-    if (host->surface) {
-        inlay_surface_inspector_overlay(host->surface, kInspectorPanelWidth);
-    }
+    end_box();
 }
 
 // Returns true if the event was consumed as a host dev shortcut.
@@ -2947,8 +2857,10 @@ struct HostOptions {
     const char* gpu_driver;
     uint32_t width;
     uint32_t height;
+    float dpi = 1.f;
     bool light_mode;
     bool chromeless;
+    inlay_chrome::Mode frame_mode;
     bool inspect;
     bool demo;
     bool no_types;
@@ -2959,10 +2871,15 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     host->headless = (opts.headless_png != nullptr);
     host->light_mode = opts.light_mode;
     host->show_toolbar = !opts.chromeless;
+    host->borderless = inlay_chrome::enabled(opts.frame_mode, host->headless);
     host->start_inspect = opts.inspect;
     host->sync_types = !opts.no_types;
     host->viewport_w = opts.width ? opts.width : 1280u;
     host->viewport_h = opts.height ? opts.height : 800u;
+    if (host->headless) {
+        host->viewport_w = uint32_t(float(host->viewport_w) * opts.dpi + .5f);
+        host->viewport_h = uint32_t(float(host->viewport_h) * opts.dpi + .5f);
+    }
 
     if (!resolve_project_entry(opts.target_arg, opts.demo, &host->watcher,
                                host->display_label, sizeof(host->display_label),
@@ -2976,16 +2893,20 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
         return false;
     }
 
+    // Rolldown can build while the desktop host creates its window and GPU device.
+    // Apply the result only after the surface, policies and bindings are ready.
+    if (host->watch_disk && !select_bundler(host->watcher, false, !host->headless)) {
+        std::fprintf(stderr, "inlay-dev: %s\n", SDL_GetError());
+        return false;
+    }
+
     if (!host->headless) {
         char title[224] = {};
         std::snprintf(title, sizeof(title), "inlay-dev — %s", host->display_label);
-        host->window = SDL_CreateWindow(title,
-                                        static_cast<int>(host->viewport_w),
-                                        static_cast<int>(host->viewport_h),
-                                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        host->window = etch_create_desktop_window(title, float(host->viewport_w), float(host->viewport_h),
+                                                  inlay_chrome::flags(host->borderless));
         if (!host->window) {
-            std::fprintf(stderr, "inlay-dev: SDL_CreateWindow failed: %s\n", SDL_GetError());
-            SDL_Quit();
+            std::fprintf(stderr, "inlay-dev: desktop window creation failed: %s\n", SDL_GetError());
             return false;
         }
     }
@@ -2997,14 +2918,10 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     });
     if (!host->ctx) {
         std::fprintf(stderr, "inlay-dev: failed to create Etch context\n");
-        if (host->window) {
-            SDL_DestroyWindow(host->window);
-            host->window = nullptr;
-        }
-        SDL_Quit();
         return false;
     }
 
+    if (host->borderless) inlay_chrome::install(host->window);
     etch::set_theme(host->light_mode ? etch::Theme::light() : etch::Theme::dark(), host->ctx);
 
     EtchContext* c_ctx = inlay::to_c_context(host->ctx);
@@ -3054,10 +2971,6 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
 
     // Initial script / multi-file module load.
     if (host->watch_disk) {
-        if (!select_bundler(host->watcher, false, !host->headless)) {
-            std::fprintf(stderr, "inlay-dev: %s\n", SDL_GetError());
-            return false;
-        }
         poll_project_watcher(host, true, false);
     } else {
         (void)load_builtin_playground(host);
@@ -3377,6 +3290,7 @@ int run_host(const HostOptions& opts) noexcept {
             etch::begin_frame(host.ctx, {
                 .viewport_w = host.viewport_w,
                 .viewport_h = host.viewport_h,
+                .dpi_scale = opts.dpi,
                 .dt_seconds = 1.0f / 60.0f,
             });
             build_dev_frame(&host);
@@ -3405,6 +3319,7 @@ int run_host(const HostOptions& opts) noexcept {
 
     // Interactive desktop HMR host loop (0% GPU/JS idle, 100ms unfocused disk watch).
     bool running = true;
+    bool first_frame = true;
     uint64_t last_frame_counter = SDL_GetPerformanceCounter();
     const double perf_freq = double(SDL_GetPerformanceFrequency());
 
@@ -3417,7 +3332,7 @@ int run_host(const HostOptions& opts) noexcept {
         }
 
         SDL_Event ev = {};
-        if (etch::wait_events(host.ctx, &ev, wait_ms)) {
+        if (!first_frame && etch::wait_events(host.ctx, &ev, wait_ms)) {
             do {
                 if (!handle_host_sdl_event(&host, ev, &running)) {
                     etch::process_event(host.ctx, ev);
@@ -3449,7 +3364,7 @@ int run_host(const HostOptions& opts) noexcept {
             etch::request_redraw(host.ctx);
         }
 
-        if (!etch::needs_redraw(host.ctx)) {
+        if (!first_frame && !etch::needs_redraw(host.ctx)) {
             continue;
         }
 
@@ -3462,8 +3377,15 @@ int run_host(const HostOptions& opts) noexcept {
         etch::begin_window_frame(host.ctx, host.window, static_cast<float>(dt_d));
         build_dev_frame(&host);
         etch::end_window_frame(host.ctx);
-        if (!etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas)) {
-            running = false;
+        if (!etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas) ||
+            (first_frame && !SDL_ShowWindow(host.window))) {
+            std::fprintf(stderr, "inlay-dev: cannot present window: %s\n", SDL_GetError());
+            shutdown_host(&host);
+            return 1;
+        }
+        if (first_frame) {
+            first_frame = false;
+            etch::request_redraw(host.ctx);
         }
     }
 
@@ -3573,6 +3495,7 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     HostOptions opts = {};
     opts.target_arg = dir;
     opts.headless_png = out_png;
+    opts.frame_mode = inlay_chrome::Mode::Borderless;
     opts.gpu_driver = gpu_driver;
     opts.width = 1280u;
     opts.height = 800u;
@@ -3615,6 +3538,14 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     };
 
     step_frames(12u);
+    ok &= test_check(etch::evaluate_window_hit(host.ctx, {100, 18}) == etch::WindowHit::Caption &&
+                     etch::evaluate_window_hit(host.ctx, {1, 100}) == etch::WindowHit::ResizeLeft,
+                     "integrated title bar leaves drag and resize hit regions");
+#if !defined(__APPLE__)
+    ok &= test_check(etch::evaluate_window_hit(host.ctx, {float(host.viewport_w) - 69, 18}) == etch::WindowHit::Maximize &&
+                     etch::evaluate_window_hit(host.ctx, {float(host.viewport_w) - 23, 18}) == etch::WindowHit::Client,
+                     "caption controls remain outside the drag region");
+#endif
     const bool png_ok = etch::render_headless_png(
         host.ctx, host.viewport_w, host.viewport_h,
         out_png, etch::theme(host.ctx).bg_canvas);
@@ -4037,22 +3968,25 @@ void print_usage() noexcept {
         "\n"
         "Usage:\n"
         "  inlay-dev [run] [dir-or-entry.tsx] [options]  Launch live native HMR desktop host\n"
-        "  inlay-dev init [dir] [--template palette|counter|todo|workbench] [--force]\n"
-        "  inlay-dev check [dir-or-entry]           Type-check TSX without launching the app or writing files\n"
+        "  inlay-dev init [dir] [--template palette|counter|todo|workbench|settings|folio] [--force]\n"
+        "  inlay-dev check [dir-or-entry] [--design [--fix]]  Check types, utilities and optional design rules without running the app\n"
         "  inlay-dev package <dir> --target windows|macos|linux --out <dist> [--key <private-key>] [--app-id <id>] [--version <n>]\n"
         "  inlay-dev keygen <new-private-key-file>\n"
         "  inlay-dev sign <bundle> --key <private-key> --app-id <id> --version <number> --out <output> [--delta-from <signed-base>]\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
-        "  inlay-dev test <entry-or-dir> [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
+        "  inlay-dev test <entry-or-dir> [--matrix | --width px --height px --light|--dark] [--reduced-motion] [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
         "\n"
         "Options:\n"
         "  --demo                    Run built-in interactive playground\n"
         "  --light | --dark          Select initial color theme (default: dark)\n"
         "  --inspect                 Open F12 Declarative Node Inspector at startup\n"
-        "  --chromeless              Hide 32 px dev toolbar at startup (toggle with F11)\n"
+        "  --borderless              Use the integrated title bar (default for desktop windows)\n"
+        "  --system-frame            Use the operating system's window frame\n"
+        "  --chromeless              Hide dev tools at startup (toggle with F11)\n"
         "  --no-types                Skip automatic .inlay/inlay-env.d.ts sync on launch\n"
         "  --headless <out.png>      Render 12 frames headlessly and export PNG\n"
+        "  --dpi <factor>            Headless display scale (e.g. 1.25); sizes stay logical\n"
         "  --width <px>              Initial window / headless width (default: 1280)\n"
         "  --height <px>             Initial window / headless height (default: 800)\n"
         "  --renderer <d3d12|vulkan> Select backend for this run, overriding driver environment variables\n"
@@ -4161,7 +4095,7 @@ int main(int argc, char** argv) {
                     force = true;
                 } else if (std::strcmp(argv[i], "--template") == 0 || std::strcmp(argv[i], "-t") == 0) {
                     if (i + 1 >= argc) {
-                        std::fprintf(stderr, "inlay-dev init: --template requires a name (palette|counter|todo|workbench)\n");
+                        std::fprintf(stderr, "inlay-dev init: --template requires a name (palette|counter|todo|workbench|settings|folio)\n");
                         return 1;
                     }
                     tpl = argv[++i];
@@ -4178,11 +4112,17 @@ int main(int argc, char** argv) {
             return cmd_init(dir, force, tpl);
         }
         if (std::strcmp(argv[1], "types") == 0 || std::strcmp(argv[1], "check") == 0) {
+            const bool checking = std::strcmp(argv[1], "check") == 0;
+            bool design = false, fix = false;
             const char* target = nullptr;
             for (int i = 2; i < argc; ++i) {
                 if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
                     print_usage();
                     return 0;
+                } else if (checking && std::strcmp(argv[i], "--design") == 0) {
+                    design = true;
+                } else if (checking && std::strcmp(argv[i], "--fix") == 0) {
+                    fix = true;
                 } else if (argv[i][0] != '-' && !target) {
                     target = argv[i];
                 } else {
@@ -4191,7 +4131,16 @@ int main(int argc, char** argv) {
                 }
             }
             if (!target) target = ".";
-            return std::strcmp(argv[1], "check") == 0 ? cmd_check(target) : cmd_types(target);
+            if (!checking) return cmd_types(target);
+            if (fix && !design) {
+                std::fprintf(stderr, "inlay-dev check: --fix requires --design\n");
+                return 2;
+            }
+            if (fix) {
+                const int result = cmd_check(target, true, true);
+                if (result != 0) return result;
+            }
+            return cmd_check(target, design, false);
         }
     }
 
@@ -4231,10 +4180,21 @@ int main(int argc, char** argv) {
             opts.inspect = true;
         } else if (std::strcmp(a, "--chromeless") == 0) {
             opts.chromeless = true;
+        } else if (std::strcmp(a, "--borderless") == 0) {
+            opts.frame_mode = inlay_chrome::Mode::Borderless;
+        } else if (std::strcmp(a, "--system-frame") == 0) {
+            opts.frame_mode = inlay_chrome::Mode::System;
         } else if (std::strcmp(a, "--demo") == 0) {
             opts.demo = true;
         } else if (std::strcmp(a, "--no-types") == 0) {
             opts.no_types = true;
+        } else if (std::strcmp(a, "--dpi") == 0) {
+            char* end = nullptr;
+            opts.dpi = ++i < argc ? std::strtof(argv[i], &end) : 0.f;
+            if (!(opts.dpi >= 1.f && opts.dpi <= 4.f) || *end) {
+                std::fprintf(stderr, "inlay-dev: --dpi requires a scale from 1 to 4\n");
+                return 1;
+            }
         } else if (std::strcmp(a, "--width") == 0) {
             if (i + 1 >= argc || !parse_u32_clamped(argv[++i], 320u, 4096u, &opts.width)) {
                 std::fprintf(stderr, "inlay-dev: invalid --width value\n");
@@ -4261,6 +4221,10 @@ int main(int argc, char** argv) {
 
     if (self_test_dir) {
         return cmd_self_test(self_test_dir, opts.gpu_driver);
+    }
+    if (!opts.headless_png && opts.dpi != 1.f) {
+        std::fprintf(stderr, "inlay-dev: --dpi is only available with --headless\n");
+        return 1;
     }
     return run_host(opts);
 }
