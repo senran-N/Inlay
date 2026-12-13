@@ -60,9 +60,16 @@ int main(int argc, char** argv) {
     const char* render[] = {run, "--headless", "result.png", nullptr};
     const char* framed[] = {run, "--headless", "framed.png", "--borderless", nullptr};
     ok = ok && SDL_CreateDirectory("Release Sample") && invoke(make, false) &&
+#ifdef INLAY_PACKAGE_VIDEO
+         SDL_CopyFile(INLAY_PACKAGE_VIDEO, "Release Sample/clip.mp4") &&
+         write_text("Release Sample/inlay.release.json", "[\"clip.mp4\"]") &&
+#endif
          write_text("Release Sample/app.tsx",
                     "export function render(){ if(typeof fetch!=='undefined')throw Error('unexpected network access');"
                     "return <Box cls=\"w-full h-full bg-[#802040] lg:bg-[#208040]\">"
+#ifdef INLAY_PACKAGE_VIDEO
+                    "<Video src=\"./clip.mp4\" muted width={160} height={90}/>"
+#endif
                     "<Text>Packaged application</Text></Box>; }") &&
          write_text("Release Sample/inlay.json","{\"bundler\":false}") && invoke(make, false) &&
          write_text("Release Sample/inlay.json","{\"bundler\":\"builtin\",\"privateDev\":\"development-only-marker\",\"permissions\":{\"net\":[]}}") &&
@@ -78,6 +85,10 @@ int main(int argc, char** argv) {
                g > r + 20 && g > b + 20;
     };
     ok = ok && green(8) && green(image->h - 30);
+#ifdef INLAY_PACKAGE_VIDEO
+    // The source folder is offline. Only the bundled video can supply the red frame.
+    ok = ok && SDL_ReadSurfacePixel(image, 80, 45, &r, &g, &b, &a) && r > 190 && g < 80 && b < 80;
+#endif
     SDL_DestroySurface(image);
     image = ok && invoke(framed, true) ? SDL_LoadPNG("framed.png") : nullptr;
     ok = ok && image && !green(8) && green(image->h - 30);

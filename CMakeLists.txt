@@ -603,6 +603,9 @@ endif()
    target_compile_definitions(inlay_package_tests PRIVATE INLAY_ENABLE_NET=1)
   endif()
   target_link_libraries(inlay_package_tests PRIVATE Inlay::inlay)
+  if(ETCH_ENABLE_NATIVE_VIDEO AND EXISTS "${etch_SOURCE_DIR}/tests/fixtures/media-colors.mp4")
+   target_compile_definitions(inlay_package_tests PRIVATE INLAY_PACKAGE_VIDEO="${etch_SOURCE_DIR}/tests/fixtures/media-colors.mp4")
+  endif()
   add_test(NAME inlay_macos_bundle_layout COMMAND ${CMAKE_COMMAND}
            "-DPLIST=${CMAKE_CURRENT_SOURCE_DIR}/platforms/macos/Info.plist"
            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/_mac_bundle_layout"
