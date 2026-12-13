@@ -174,6 +174,81 @@ void frame_wake(InlaySurface *s, const InlayMediaSlot &m, EtchMediaFrame f, doub
     if (m.playing && f.next_ms != UINT64_MAX)
         inlay_ui_wake_at(s, now + SDL_max(1., (double(f.next_ms) - m.position) / double(m.rate)));
 }
+
+void video_controls(InlaySurface* s, const NodeStyle& style, uint32_t id, InlayMediaSlot& m,
+                    const EtchTheme& theme, double now) {
+    const auto metrics = inlay_ui_control_metrics(s, style);
+    const bool disabled = (style.flags & NfDisabled) != 0u;
+    auto bar = etch_box_desc_default();
+    bar.width = etch_sizing_grow(0.f, 0.f);
+    bar.height = etch_sizing_fixed(metrics.height + metrics.gap);
+    bar.align_y = ETCH_ALIGN_Y_CENTER;
+    bar.background = theme.bg_surface;
+    bar.padding = etch_padding_xy(metrics.gap * .5f, 0.f);
+    bar.gap = metrics.gap;
+    etch_begin_box(&bar);
+
+    auto button = etch_button_desc_default();
+    button.id = etch_id_index(id, 0x20u);
+    button.variant = ETCH_BUTTON_GHOST;
+    button.width = button.height = etch_sizing_fixed(metrics.height);
+    button.padding = etch_padding_all(0.f);
+    button.disabled = disabled;
+    button.font_size_px = metrics.indicator;
+    button.icon_id = etch_builtin_icon(s->etch, m.playing ? ETCH_STR_LIT("pause") : ETCH_STR_LIT("play"));
+    const auto play_label = m.playing ? ETCH_STR_LIT("Pause") : ETCH_STR_LIT("Play");
+    if (etch_button(&button)) {
+        if (m.ended) {
+            m.position = 0.;
+            m.audio_seek = true;
+            m.ended = false;
+        }
+        m.playing = !m.playing;
+        m.anchor = now;
+        inlay_ui_ext(s)->child_consumed_mask |= ConsumeClick;
+        etch_request_redraw(s->etch);
+    }
+    EtchA11yOverrideDesc name{};
+    name.has_label = true;
+    name.element_id = button.id;
+    name.label = play_label;
+    etch_set_a11y_override(&name);
+    etch_set_tooltip_text(button.id, play_label);
+
+    if (m.duration != UINT64_MAX && m.duration) {
+        float value = float(m.position / 1000.);
+        auto slider = etch_slider_desc_default();
+        slider.id = etch_id_index(id, 0x21u);
+        slider.value = &value;
+        slider.max_value = float(double(m.duration) / 1000.);
+        slider.height_px = metrics.height;
+        slider.track_color = theme.border_control;
+        slider.show_value = false;
+        slider.disabled = disabled;
+        if (etch_slider(&slider)) {
+            m.position = double(value) * 1000.;
+            m.audio_seek = true;
+            m.ended = false;
+            m.anchor = now;
+            inlay_ui_ext(s)->child_consumed_mask |= ConsumeClick;
+            etch_request_redraw(s->etch);
+        }
+        name.element_id = slider.id;
+        name.label = ETCH_STR_LIT("Seek");
+        etch_set_a11y_override(&name);
+    }
+    const uint64_t seconds = position_ms(m.position) / 1000u;
+    char clock[32];
+    std::snprintf(clock, sizeof(clock), "%02llu:%02u", static_cast<unsigned long long>(seconds / 60u),
+                  static_cast<unsigned>(seconds % 60u));
+    auto time = etch_text_desc_default();
+    time.font_id = ETCH_FONT_MONO;
+    time.font_size_px = metrics.font;
+    time.color = theme.text_secondary;
+    time.wrap = false;
+    etch_text(inlay_ui_frame_text(s, etch_str_cstr(clock)), &time);
+    etch_end_box();
+}
 } // namespace
 
 bool inlay_ui_parse_video(InlaySurface *s, JSValueConst props, NodeStyle &style) {
@@ -290,6 +365,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
     auto *m = mount(s, id, inlay_ui_slice(s, c->src), true, now);
     auto box = etch_box_desc_default();
     box.id = id;
+    box.axis = ETCH_AXIS_COL;
     box.width = inlay_ui_resolve_sizing(s, style, cold, false, etch_sizing_fixed(320.f));
     box.height = inlay_ui_resolve_sizing(s, style, cold, true, etch_sizing_fit(0.f, 0.f));
     etch_begin_box(&box);
@@ -355,8 +431,12 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
             image.id = etch_id_index(id, 0x19u);
             image.texture = f.texture;
             image.width = etch_sizing_percent(1.f);
-            image.height = etch_sizing_fit(0.f, 0.f);
-            image.aspect_ratio = float(f.width) / float(f.height);
+            if (box.height.kind == ETCH_SIZING_FIT) {
+                image.height = etch_sizing_fit(0.f, 0.f);
+                image.aspect_ratio = float(f.width) / float(f.height);
+            } else {
+                image.height = etch_sizing_grow(0.f, 0.f);
+            }
             if (style.flags & NfRadiusSet)
                 image.radius = inlay_ui_resolve_corners(style, cold, theme, 0.f);
             image.fit = ETCH_IMAGE_FIT_CONTAIN;
@@ -372,36 +452,7 @@ void inlay_ui_draw_video(InlaySurface *s, uint32_t index, uint32_t id, const Etc
             }
         }
         frame_wake(s, *m, f, now);
-        if (c->media_controls) {
-            auto button = etch_button_desc_default();
-            button.id = etch_id_index(id, 0x20u);
-            button.label = m->playing ? ETCH_STR_LIT("Pause") : ETCH_STR_LIT("Play");
-            if (etch_button(&button)) {
-                if (m->ended) {
-                    m->position = 0.;
-                    m->ended = false;
-                }
-                m->playing = !m->playing;
-                m->anchor = now;
-                etch_request_redraw(s->etch);
-            }
-            if (m->duration != UINT64_MAX && m->duration) {
-                float value = float(m->position / 1000.);
-                auto slider = etch_slider_desc_default();
-                slider.id = etch_id_index(id, 0x21u);
-                slider.label = ETCH_STR_LIT("Seek");
-                slider.value = &value;
-                slider.min_value = 0.f;
-                slider.max_value = float(double(m->duration) / 1000.);
-                if (etch_slider(&slider)) {
-                    m->position = double(value) * 1000.;
-                    m->audio_seek = true;
-                    m->ended = false;
-                    m->anchor = now;
-                    etch_request_redraw(s->etch);
-                }
-            }
-        }
+        if (c->media_controls) video_controls(s, style, id, *m, theme, now);
     } else {
         auto label = etch_text_desc_default();
         etch_text(ETCH_STR_LIT("Video unavailable"), &label);
