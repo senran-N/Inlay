@@ -2212,9 +2212,14 @@ bool add_bundle_file(BundleFiles& files, const char* name, uint32_t kind, const 
     const uint32_t max_sz = is_mod
         ? inlay_bundle::max_source_bytes : inlay_bundle::max_asset_bytes;
     const bool size_ok = is_mod ? (info.size <= max_sz) : (info.size > 0 && info.size <= max_sz);
+    if (!size_ok) {
+        std::fprintf(stderr, "inlay-dev: '%s' is %llu bytes; expected %u to %u bytes\n",
+                     name, static_cast<unsigned long long>(info.size), is_mod ? 0u : 1u, max_sz);
+        return false;
+    }
     const bool count_ok = files.count < inlay_bundle::max_records &&
                   (!is_mod || files.module_count < inlay_bundle::max_modules);
-    bool ok = valid_bundle_record_name(name) && size_ok && count_ok;
+    bool ok = valid_bundle_record_name(name) && count_ok;
     if (ok && files.count == files.cap) {
         const uint32_t next = files.cap ? files.cap * 2u : 8u;
         auto* grown = static_cast<BundleSource*>(SDL_realloc(files.sources, size_t(next) * sizeof(BundleSource)));

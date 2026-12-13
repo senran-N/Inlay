@@ -106,13 +106,14 @@ bool extra_roots(JSContext* ctx, Inputs& in) {
         ok = JS_ToUint32(ctx, &count, length) == 0 && count <= inlay_bundle::max_records;
         JS_FreeValue(ctx, length);
     }
+    if (!ok) std::fprintf(stderr, "%s must contain an array of release paths\n", manifest);
     for (uint32_t i = 0; ok && i < count; ++i) {
         const JSValue item = JS_GetPropertyUint32(ctx, paths, i);
         size_t chars = 0;
         const char* name = JS_IsString(item) ? JS_ToCStringLen(ctx, &chars, item) : nullptr;
         const uint32_t kind = name && chars && chars == std::strlen(name) ? in.record(in.owner, name) : UINT32_MAX;
         ok = kind != UINT32_MAX;
-        if (!ok) std::fprintf(stderr, "%s[%u]: expected an existing project-relative resource or module, got '%s'\n",
+        if (!ok) std::fprintf(stderr, "%s[%u]: cannot include release path '%s'\n",
                               manifest, i, name ? name : "(not a string)");
         else if (kind == inlay_bundle::RecordModule) {
             // A synthetic static import goes through the compiler's interned module table.
@@ -132,7 +133,6 @@ bool extra_roots(JSContext* ctx, Inputs& in) {
         JS_FreeValue(ctx, item);
     }
     JS_FreeValue(ctx, paths);
-    if (!ok) std::fprintf(stderr, "%s must contain an array of release paths\n", manifest);
     return ok;
 }
 }
