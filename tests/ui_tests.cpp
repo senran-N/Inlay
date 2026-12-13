@@ -2154,28 +2154,46 @@ function onEvent(name, v, s) {
         return fill && (settled ? fill == endpoint : fill != endpoint) &&
                has_rect_prim(ctx, action, fill, fill, true);
     };
-    const bool reduced = etch_system_preferences(ctx).reduced_motion;
+    // Headless Etch ignores OS motion preferences unless a test overrides them.
+    auto prefs = etch_system_preferences(ctx);
+    prefs.reduced_motion = false;
+    etch_set_system_preferences_override(ctx, &prefs);
     frame.dt_seconds = .1f;
     step();
     frame.dt_seconds = 1.f / 60.f;
-    ok &= check(verify_paint(0xff604020u, reduced) &&
-                (reduced || (!has_text_prim(ctx, action, 0xffffffffu) && !has_text_prim(ctx, action, 0xff55eeffu))),
+    ok &= check(verify_paint(0xff604020u, false) && !has_text_prim(ctx, action, 0xffffffffu) &&
+                !has_text_prim(ctx, action, 0xff55eeffu),
                 "first hover sample after idle interpolates the shell and text");
     for (int i = 0; i < 32; ++i) step();
     ok &= check(verify_paint(0xff604020u, true) && has_text_prim(ctx, action, 0xff55eeffu),
                 "hover reaches the declared border, fill and foreground");
     frame.pointer_down = true;
     step();
-    ok &= check(verify_paint(0xff998855u, reduced), "press stroke follows the fill without snapping");
+    ok &= check(verify_paint(0xff998855u, false), "press stroke follows the fill without snapping");
     for (int i = 0; i < 32; ++i) step();
     ok &= check(verify_paint(0xff998855u, true), "press reaches the declared endpoint");
     frame.pointer_down = false;
     frame.pointer_pos = {330.f, 190.f};
     step();
-    ok &= check(verify_paint(0xff302010u, reduced), "release outside interpolates back to rest");
+    ok &= check(verify_paint(0xff302010u, false), "release outside interpolates back to rest");
     for (int i = 0; i < 36; ++i) step();
     ok &= check(verify_paint(0xff302010u, true) && !etch_needs_redraw(ctx) &&
                 inlay_surface_stats(s).js_ticks == ticks_before_hover, "feedback returns to sleep without a JS tick");
+
+    prefs.reduced_motion = true;
+    etch_set_system_preferences_override(ctx, &prefs);
+    frame.pointer_pos = {action.x + 12.f, action.y + 12.f};
+    step();
+    ok &= check(verify_paint(0xff604020u, true) && has_text_prim(ctx, action, 0xff55eeffu),
+                "reduced motion applies hover fill, stroke and text immediately");
+    frame.pointer_down = true;
+    step();
+    ok &= check(verify_paint(0xff998855u, true), "reduced motion applies press immediately");
+    frame.pointer_down = false;
+    frame.pointer_pos = default_ptr;
+    step();
+    ok &= check(verify_paint(0xff302010u, true), "reduced motion restores the resting colors immediately");
+    etch_set_system_preferences_override(ctx, nullptr);
 
     // Transform state change and smooth return to identity (does not snap!).
     ok &= check(inlay_surface_dispatch(s, ETCH_STR_LIT("setBig"), ETCH_STR_LIT("true")),
