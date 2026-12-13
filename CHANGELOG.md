@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Include explicitly listed MP4 files in release bundles. The desktop runner reads videos and animated GIF/WebP images from the app bundle after relocation. Packages with video records require an updated runner and native playback requires a decoder-enabled Etch build.
+- Report the size and allowed range of rejected release resources instead of treating a valid manifest as malformed.
+
 ## [0.2.3] - 2026-12-13
 
 Patch release for Etch 0.2.3. `INLAY_ABI_VERSION` remains `1`.

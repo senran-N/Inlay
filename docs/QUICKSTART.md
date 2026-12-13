@@ -241,7 +241,28 @@ Move the whole `dist/Palette` folder to the target PC and run `App.exe`. This co
 
 The package keeps its notice files under `licenses/Inlay` and `licenses/Etch` next to the payload. When building the tools against an installed Etch SDK, use one that exports its notice manifest. Older SDKs still support development; the package command explains the missing dependency without writing an output.
 
-The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. During preview, the initial build runs alongside window and GPU setup. The host evaluates the result only after installing the surface bindings and permissions. For that mode, list only host-loaded images and fonts in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
+The built-in packer follows static imports. With a project-local Rolldown installation, configure `"bundler": "rolldown"` in `inlay.json` (or use an npm project); Rolldown owns the module graph. During preview, the initial build runs alongside window and GPU setup. The host evaluates the result only after installing the surface bindings and permissions. For that mode, list only runtime assets (images, fonts and videos) in `inlay.release.json`, and import modules from the application. The release bundle omits the project's configuration; supported runtime permissions are handled separately by the packaging command.
+
+### Include local media in a desktop app
+
+Preview can read project files. A packaged desktop app reads its own bundle, so list the files it will need in `inlay.release.json` at the project root:
+
+```json
+["media/film.mp4", "media/pulse.gif"]
+```
+
+Use those project-relative paths in TSX:
+
+```tsx
+export function render() {
+  return <Col>
+    <Video src="media/film.mp4" width={320} controls muted />
+    <Image src="media/pulse.gif" width={108} height={72} />
+  </Col>;
+}
+```
+
+Build the package with the matching desktop runner. MP4 playback requires an Etch build with `ETCH_ENABLE_NATIVE_VIDEO=ON` and a system decoder. An older runner cannot read bundles with video records. Missing or unsupported video reports `video-unavailable` through `onError`. You can move the output directory without copying the original media files next to the executable.
 
 ## Mobile portals and app bundles
 
@@ -254,7 +275,7 @@ inlay-dev serve ./my-app --port 8787 --transpile
 
 The release packer starts at the application entry and follows static imports and re-exports, including JSON modules. It does not copy unrelated project files. This keeps the starter's `app.test.js` and its test-only dependencies out of the bundle; a module imported by the app is included regardless of its filename.
 
-For paths that are not static imports (images, fonts, or modules loaded at runtime), add an `inlay.release.json` array at the project root. For example:
+For paths that are not static imports (images, fonts, videos, or modules loaded at runtime), add an `inlay.release.json` array at the project root. For example:
 
 ```json
 ["assets/logo.svg", "fonts/body.ttf", "panels/settings.tsx"]

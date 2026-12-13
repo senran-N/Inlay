@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 
+bool inlay_ui_read_bundle_media(EtchStr, const char*, const void**, size_t*, void*) noexcept;
+
 namespace {
 // The packager provisions this field in the staged native executable before
 // platform code signing. Volatile reads observe that installed identity.
@@ -89,7 +91,15 @@ bool load_authenticated_release(InlaySurface* surface, const char* path, const c
     if (ok) ok = inlay_surface_load_bundle(surface, value.payload, value.payload_size);
     else SDL_SetError("Application signature, release identity or update state is invalid");
     SDL_free(factory);
-    return ok;
+    if (!ok) return false;
+
+    InlayVideoPolicy policy = {};
+    policy.struct_size = sizeof(policy);
+    policy.read = inlay_ui_read_bundle_media;
+    policy.release = [](const void*, void*) {};
+    policy.user = surface;
+    policy.transfer = ETCH_VIDEO_CPU_UPLOAD;
+    return inlay_surface_set_video_policy(surface, &policy);
 }
 struct Capture {
     const char* png;

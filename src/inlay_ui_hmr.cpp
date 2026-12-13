@@ -2376,10 +2376,9 @@ static bool bundle_ends_with_ci(const char* s, uint32_t len, const char* suf) no
     return true;
 }
 
-bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResult* out) noexcept {
-    if (!s || !s->etch || !src.chars || src.length == 0u || !out) return false;
+static BundleAsset* find_bundle_asset(InlaySurface* s, EtchStr src, inlay_bundle::RecordKind kind) noexcept {
     auto& set = ext(s)->bundle_assets;
-    if (set.count == 0u) return false;
+    if (!set.count || !src.chars || !src.length) return nullptr;
     uint32_t start = 0u;
     while (start + 1u < src.length && src.chars[start] == '.' &&
            (src.chars[start + 1u] == '/' || src.chars[start + 1u] == '\\')) {
@@ -2387,35 +2386,44 @@ bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResul
         while (start < src.length && (src.chars[start] == '/' || src.chars[start] == '\\')) ++start;
     }
     const uint32_t rem = src.length - start;
-    if (rem == 0u || rem > inlay_bundle::max_name_bytes) return false;
-    char norm[inlay_bundle::max_name_bytes + 1u] = {};
+    if (rem == 0u || rem > inlay_bundle::max_name_bytes) return nullptr;
+    char norm[inlay_bundle::max_name_bytes];
     for (uint32_t i = 0u; i < rem; ++i) {
         norm[i] = (src.chars[start + i] == '\\') ? '/' : src.chars[start + i];
     }
-    norm[rem] = '\0';
-
     for (uint32_t i = 0u; i < set.count; ++i) {
         auto& a = set.items[i];
-        if (a.kind != inlay_bundle::RecordImage || a.name_len != rem) continue;
-        if (std::memcmp(a.name, norm, rem) != 0) continue;
-        if (!a.decode_attempted) {
-            a.decode_attempted = true;
-            if (bundle_ends_with_ci(a.name, a.name_len, ".svg")) {
-                a.cached_tex = etch_load_svg_memory(s->etch, a.data, a.data_len, nullptr);
-            } else {
-                a.cached_tex = etch_load_texture_memory(s->etch, a.data, a.data_len, true);
-            }
-        }
-        if (a.cached_tex.texture && a.cached_tex.width > 0u && a.cached_tex.height > 0u) {
-            out->texture = a.cached_tex.texture;
-            out->width_px = static_cast<float>(a.cached_tex.width);
-            out->height_px = static_cast<float>(a.cached_tex.height);
-            out->radius_px = 0.f;
-            return true;
-        }
-        return false;
+        if (a.kind == kind && a.name_len == rem && !std::memcmp(a.name, norm, rem)) return &a;
     }
-    return false;
+    return nullptr;
+}
+
+bool inlay_ui_resolve_bundle_image(InlaySurface* s, EtchStr src, InlayImageResult* out) noexcept {
+    if (!s || !s->etch || !out) return false;
+    auto* a = find_bundle_asset(s, src, inlay_bundle::RecordImage);
+    if (!a) return false;
+    auto& tex = a->cached_tex;
+    if (!a->decode_attempted) {
+        a->decode_attempted = true;
+        tex = bundle_ends_with_ci(a->name, a->name_len, ".svg")
+            ? etch_load_svg_memory(s->etch, a->data, a->data_len, nullptr)
+            : etch_load_texture_memory(s->etch, a->data, a->data_len, true);
+    }
+    if (!tex.texture || !tex.width || !tex.height) return false;
+    *out = {tex.texture, float(tex.width), float(tex.height), 0.f};
+    return true;
+}
+
+bool inlay_ui_read_bundle_media(EtchStr src, const char*, const void** bytes, size_t* size, void* user) noexcept {
+    const bool video = bundle_ends_with_ci(src.chars, src.length, ".mp4");
+    if (!video && !bundle_ends_with_ci(src.chars, src.length, ".gif") &&
+        !bundle_ends_with_ci(src.chars, src.length, ".webp")) return false;
+    const auto* asset = find_bundle_asset(static_cast<InlaySurface*>(user), src,
+                                          video ? inlay_bundle::RecordVideo : inlay_bundle::RecordImage);
+    if (!asset) return false;
+    *bytes = asset->data;
+    *size = asset->data_len;
+    return true;
 }
 
 static bool bundle_add_asset(BundleAssetSet& set, EtchStr name, uint32_t kind,
@@ -2471,7 +2479,7 @@ static bool parse_bundle(const unsigned char* bytes, size_t size, RegisteredModu
         const uint32_t payload_len = bundle_u32(bytes + offset + 4u);
         const uint32_t kind = bundle_u32(bytes + offset + 8u);
         offset += record_bytes;
-        if (kind > RecordSourceMap || name_len > size - offset || payload_len > size - offset - name_len) {
+        if (kind > RecordVideo || name_len > size - offset || payload_len > size - offset - name_len) {
             return false;
         }
         const EtchStr name = {reinterpret_cast<const char*>(bytes + offset), name_len, false};
@@ -3325,6 +3333,7 @@ INLAY_API bool inlay_surface_load_bundle(InlaySurface* s, const void* bytes, siz
                                 &modules, staged_fonts, staged_font_count, source_map);
     inlay_ui_free_modules(modules);
     if (ok) {
+        if (s->media_policy.read == inlay_ui_read_bundle_media) inlay_ui_sweep_media(s, true);
         inlay_ui_free_bundle_assets(s->etch, e->bundle_assets);
         e->bundle_assets = assets;
         recycle_bundle_font_slots(e, e->active_bundle_font_slots, e->active_bundle_font_slot_count);
