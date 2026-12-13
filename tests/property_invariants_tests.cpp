@@ -352,6 +352,16 @@ bool check_math_and_diagram_invariants(EtchContext* ctx) noexcept {
             fail("mermaid_gantt_jan31_feb01_collision", gmeta.gantt_bar_count);
         }
 
+        const EtchStr workdays = ETCH_STR_LIT(
+            "gantt\nexcludes weekends\n"
+            "Proof :a, 2026-12-11, 3d\n"
+            "Wednesday :2026-12-16, 1d\n"
+            "Print :after a, 1d\n");
+        if (!inlay_diagram_layout_ex(workdays, &dd, &gmeta).valid || gmeta.gantt_bar_count != 3u ||
+            std::fabs(gmeta.gantt_bars[1].bar_bounds.x - gmeta.gantt_bars[2].bar_bounds.x) > 0.01f) {
+            fail("mermaid_gantt_friday_three_workdays_end_wednesday");
+        }
+
         // Unclosed classDiagram `{` MUST be rejected (valid == false).
         const EtchStr unclosed_class = ETCH_STR_LIT("classDiagram\nclass Foo {\n+int x\n");
         const InlayDiagramResult cr = inlay_diagram_layout(unclosed_class, &dd);

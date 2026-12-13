@@ -168,6 +168,31 @@ void test_vt_sgr_and_chunk_equivalence() {
     inlay_terminal_destroy(step);
 }
 
+void test_vt_chunked_graphemes() {
+    auto desc = inlay_terminal_desc_default();
+    InlayTerminal* t = inlay_terminal_create(&desc);
+    if (!check(t != nullptr, "graphemes: create")) return;
+
+    const char text[] = "cafe\u0301\U0001F469\u200D\U0001F4BB";
+    feed_bytewise(t, text, sizeof(text) - 1u);
+    auto snap = inlay_terminal_snapshot_default();
+    inlay_terminal_snapshot(t, &snap);
+    const auto accent = cell_at(snap, 3u, 0u);
+    const auto emoji = cell_at(snap, 4u, 0u);
+    check(accent.grapheme_len == 3u && std::memcmp(accent.grapheme_utf8, text + 3, 3u) == 0,
+          "graphemes: combining acute stays with e");
+    check(emoji.grapheme_len == 11u && std::memcmp(emoji.grapheme_utf8, text + 6, 11u) == 0 &&
+          emoji.width == 2u && cell_at(snap, 5u, 0u).width == 0u && snap.cursor_column == 6,
+          "graphemes: woman technologist occupies one wide cell");
+    char copy[sizeof(text)];
+    check(inlay_terminal_copy_selection(t, 0, 0, 5, 0, false, copy, sizeof(copy)) == sizeof(text) - 1u &&
+          std::strcmp(copy, text) == 0, "graphemes: copy preserves the input bytes");
+    EtchTerminalSearchMatch match{};
+    check(inlay_terminal_search_viewport(t, make_str(text + 3), true, 0u, &match, 1u) == 1u &&
+          match.start_col == 3u && match.end_col == 6u, "graphemes: search returns visual columns");
+    inlay_terminal_destroy(t);
+}
+
 void test_vt_cursor_scroll_region_and_alt_screen() {
     auto desc = inlay_terminal_desc_default();
     desc.columns = 20u;
@@ -763,6 +788,7 @@ function render() {
 
 int main() {
     test_vt_sgr_and_chunk_equivalence();
+    test_vt_chunked_graphemes();
     test_vt_cursor_scroll_region_and_alt_screen();
     test_vt_dec_graphics_wide_repair_and_edits();
     test_selection_search_queries_paste_sync_resize();

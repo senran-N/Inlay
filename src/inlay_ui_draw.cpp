@@ -302,6 +302,74 @@ uint32_t hash_str_bytes(EtchStr s) noexcept {
     return h ? h : 1u;
 }
 
+bool description_visible(const InlayUiNode& n, const NodeStyle& st) noexcept {
+    if (st.flags3 & (Nf3Hidden | Nf3ClassHidden)) return false;
+    if (n.kind == INLAY_UI_MODAL || n.kind == INLAY_UI_POPOVER ||
+        (n.kind == INLAY_UI_PRESENCE && (st.flags2 & Nf2HasOpen))) return (st.flags & NfOpen) != 0u;
+    return true;
+}
+
+uint32_t find_description_target(const RebuildTreePools& tree, uint32_t index, uint32_t id) noexcept {
+    const auto& n = tree.nodes[index];
+    if (!description_visible(n, tree.styles[index])) return INLAY_UI_NONE;
+    if (n.id == id) return index;
+    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = tree.nodes[at].next_sibling) {
+        const uint32_t found = find_description_target(tree, at, id);
+        if (found != INLAY_UI_NONE) return found;
+    }
+    return INLAY_UI_NONE;
+}
+
+struct DescriptionText {
+    char* data;
+    uint32_t length;
+    bool separate;
+};
+
+void append_description_text(const RebuildTreePools& tree, uint32_t index, DescriptionText& out) noexcept {
+    const auto& n = tree.nodes[index];
+    const auto& st = tree.styles[index];
+    if (!description_visible(n, st)) return;
+    if (n.text.length && (n.kind == INLAY_UI_TEXT || n.kind == INLAY_UI_SPAN || n.kind == INLAY_UI_LINK ||
+                          n.kind == INLAY_UI_KBD || n.kind == INLAY_UI_BADGE || n.kind == INLAY_UI_BUTTON)) {
+        if (out.length && out.separate) {
+            if (out.data) out.data[out.length] = ' ';
+            ++out.length;
+        }
+        if (out.data) std::memcpy(out.data + out.length, n.text.chars, n.text.length);
+        out.length += n.text.length;
+        out.separate = false;
+    }
+    for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = tree.nodes[at].next_sibling) {
+        if (!(st.flags2 & Nf2RichInline)) out.separate = true;
+        append_description_text(tree, at, out);
+    }
+}
+
+EtchStr resolve_description(InlaySurface* s, EtchStr ids) noexcept {
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    const auto collect = [&](char* data) {
+        DescriptionText out = {data, 0u, false};
+        for (uint32_t i = 0u; i < ids.length;) {
+            while (i < ids.length && space(ids.chars[i])) ++i;
+            const uint32_t start = i;
+            while (i < ids.length && !space(ids.chars[i])) ++i;
+            if (i == start) break;
+            const uint32_t hash = hash_str_bytes({ids.chars + start, i - start, false});
+            const uint32_t target = find_description_target(s->tree, 0u, hash);
+            if (target == INLAY_UI_NONE) continue;
+            out.separate = true;
+            append_description_text(s->tree, target, out);
+            if (out.length > s->desc.max_text_bytes) return 0u;
+        }
+        return out.length;
+    };
+    const uint32_t len = collect(nullptr);
+    if (!len) return {};
+    auto* data = static_cast<char*>(etch_frame_arena_alloc(s->etch, len, 1u));
+    return data ? EtchStr{data, collect(data), false} : EtchStr{};
+}
+
 void dispatch_box_interaction(InlaySurface* s, const NodeStyle& st, const ColdVisualStyle* cold,
                               const CoreNodeExtra* extra, uint32_t id, WidgetEvents* events,
                               uint8_t descendants_consumed = 0u, uint8_t descendants_bubbled = 0u) {
@@ -2252,6 +2320,12 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     }
     const bool dark = inlay_is_dark_theme(theme);
     const bool disabled = (st.flags & NfDisabled) != 0u;
+    const bool focus_opt_in = extra && (extra->flags2 & Cef2Focusable);
+    const bool focus_opt_out = extra && (extra->flags2 & Cef2NotFocusable);
+    if ((focus_opt_out || (disabled && focus_opt_in)) && etch_focused(id)) etch_request_focus(0u);
+    const auto box_focusable = [=](bool inferred) noexcept {
+        return !disabled && !focus_opt_out && (focus_opt_in || inferred);
+    };
     if (!disabled && extra && has_event(extra->long_press_action, extra->long_press_handler) &&
         etch_long_press_triggered(id)) {
         inlay_ui_queue_event(s, events, inlay_ui_slice(s, extra->long_press_action),
@@ -2509,10 +2583,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         } else if (snap && snap->blob && snap->node_count > 0u) {
             replay_presence_snapshot(s, *snap, id, theme);
         }
-    } else if (n.kind == INLAY_UI_BOX || n.kind == INLAY_UI_SCROLL ||
-               n.kind == INLAY_UI_CARD || n.kind == INLAY_UI_POPOVER ||
-               n.kind == INLAY_UI_FORM || n.kind == INLAY_UI_INPUT_GROUP ||
-               n.kind == INLAY_UI_SELECTION_GROUP || n.kind == INLAY_UI_SAFE_AREA) {
+    } else if (inlay_ui_box_container(n.kind)) {
         auto box = etch_box_desc_default();
         if (n.kind == INLAY_UI_SCROLL) {
             box.scroll_x = false;
@@ -2549,10 +2620,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             box.padding = etch_padding_all(10.f);
             box.gap = 6.f;
         }
-        if (((st.flags & NfClickable) != 0u ||
-             (cold && has_event(cold->on_focus_action, cold->on_focus_handler))) && !disabled) {
-            box.focusable = true;
-        }
+        box.focusable = box_focusable((st.flags & NfClickable) != 0u ||
+                                      (cold && has_event(cold->on_focus_action, cold->on_focus_handler)));
         inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
         if (n.kind == INLAY_UI_POPOVER && pres.exiting) {
             box.pointer_passthrough = true;
@@ -3608,8 +3677,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             dot.background = st.bg.set ? inlay_ui_resolve_color(st.bg, theme, bc.dot)
                            : st.color.set ? inlay_ui_resolve_color(st.color, theme, bc.dot)
                                           : bc.dot;
+            dot.focusable = box_focusable(false);
             inlay_ui_populate_box_desc(s, st, theme, id, dot, use_layer);
-            if (!dot.pointer_passthrough && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
+            if (!dot.pointer_passthrough && !dot.focusable && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
                 dot.hitbox_behavior = ETCH_HITBOX_PASSIVE;
             }
             etch_box(&dot);
@@ -3624,7 +3694,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             box.border_color = bc.border;
             box.border_width = st.border_color.set ? 1.f : bc.border_w;
             box.radius = etch_corners_all(theme.radius_small_px);
-            if ((st.flags & NfClickable) != 0u && !disabled) box.focusable = true;
+            box.focusable = box_focusable((st.flags & NfClickable) != 0u);
             inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
             if (!box.pointer_passthrough && !box.focusable && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
                 box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
@@ -3810,7 +3880,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             box.align_y = ETCH_ALIGN_Y_CENTER;
             box.width = etch_sizing_fit(0.f, 0.f);
             box.height = etch_sizing_fit(0.f, 0.f);
-            if ((st.flags & NfClickable) != 0u && !disabled && !icon_passthrough) box.focusable = true;
+            box.focusable = !icon_passthrough && box_focusable((st.flags & NfClickable) != 0u);
             inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
             if (!box.pointer_passthrough && !box.focusable && !icon_interactive) {
                 box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
@@ -3842,8 +3912,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         box.border_sides = {1.f, 1.f, 1.f, 2.f};
         box.radius = etch_corners_all(5.f);
         box.continuous_corners = true;
+        box.focusable = box_focusable(false);
         inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
-        if (!box.pointer_passthrough && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
+        if (!box.pointer_passthrough && !box.focusable && !inlay_ui_node_captures_pointer(s, st, cold, extra)) {
             box.hitbox_behavior = ETCH_HITBOX_PASSIVE;
         }
         etch_begin_box(&box);
@@ -3863,7 +3934,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         const bool text_captures_pointer = n.kind == INLAY_UI_LINK ||
             inlay_ui_node_captures_pointer(s, st, cold, extra);
         const bool text_has_hover = cold && has_event(cold->on_hover_action, cold->on_hover_handler);
-        const bool text_interactive = text_captures_pointer || text_has_hover;
+        const bool text_focusable = box_focusable(cold && has_event(cold->on_focus_action, cold->on_focus_handler));
+        const bool text_interactive = text_captures_pointer || text_has_hover || text_focusable;
         const bool need_wrapper = text_interactive || inlay_ui_eff_bg(st, cold, dark).set || st.border_color.set ||
             (st.flags & (NfHasPadding | NfHasBorderWidth)) ||
             (cold && ((cold->cflags3 & Cf3MobileLayout) != 0u || (cold->cflags & CfHasMargin) != 0u ||
@@ -3876,10 +3948,10 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if (need_wrapper) {
             auto wbox = etch_box_desc_default();
             wbox.id = text_interactive ? id : etch_id_index(id, 0x7E01u);
-            if (!disabled && cold && has_event(cold->on_focus_action, cold->on_focus_handler)) wbox.focusable = true;
+            wbox.focusable = text_focusable;
             if (cold && (cold->cflags & CfPointerPassthrough) != 0u) {
                 wbox.hitbox_behavior = ETCH_HITBOX_PASSTHROUGH;
-            } else if (!text_captures_pointer) {
+            } else if (!text_captures_pointer && !text_focusable) {
                 wbox.hitbox_behavior = ETCH_HITBOX_PASSIVE;
             }
             // The same box resolver owns the painted background, responsive
@@ -4042,7 +4114,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             aov.has_role = true;
         }
         const EtchStr albl = inlay_ui_slice(s, extra->a11y_label);
-        const EtchStr adesc = inlay_ui_slice(s, extra->a11y_description);
+        const EtchStr desc = inlay_ui_slice(s, extra->a11y_description);
+        const EtchStr adesc = (extra->flags2 & Cef2DescribedBy) ? resolve_description(s, desc) : desc;
         if (albl.length > 0u) {
             aov.label = inlay_ui_frame_text(s, albl);
             aov.has_label = true;
@@ -4051,7 +4124,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const bool has_live_value =
                 n.kind == INLAY_UI_INPUT || n.kind == INLAY_UI_SLIDER || n.kind == INLAY_UI_PROGRESS ||
                 n.kind == INLAY_UI_CODE_EDITOR || n.kind == INLAY_UI_COMBOBOX || n.kind == INLAY_UI_SELECT ||
-                n.kind == INLAY_UI_TOGGLE || n.kind == INLAY_UI_CHECKBOX;
+                n.kind == INLAY_UI_TOGGLE || n.kind == INLAY_UI_CHECKBOX || n.kind == INLAY_UI_DATE_PICKER;
             if (!has_live_value) {
                 aov.value_text = inlay_ui_frame_text(s, adesc);
                 aov.has_value_text = true;

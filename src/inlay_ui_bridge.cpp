@@ -2250,7 +2250,8 @@ void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t nod
 
     TextSlice desc = inlay_ui_string_slice_prop(s, props, "ariaDescription");
     if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "aria-description");
-    if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "ariaDescribedBy");
+    const bool described_by = desc.len == 0u;
+    if (described_by && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "ariaDescribedBy");
     if (desc.len == 0u && !JS_HasException(s->js)) desc = inlay_ui_string_slice_prop(s, props, "aria-describedby");
 
     EtchA11yRole role = ETCH_A11Y_NONE;
@@ -2265,7 +2266,10 @@ void inlay_ui_parse_a11y_props(InlaySurface* s, JSValueConst props, uint32_t nod
         if (auto* cx = inlay_ui_ensure_core_extra(s, node_index)) {
             cx->flags2 |= Cef2HasA11y;
             if (lbl.len > 0u) cx->a11y_label = lbl;
-            if (desc.len > 0u) cx->a11y_description = desc;
+            if (desc.len > 0u) {
+                cx->a11y_description = desc;
+                if (described_by) cx->flags2 |= Cef2DescribedBy;
+            }
             if (has_role) {
                 cx->a11y_role = static_cast<uint8_t>(role);
                 cx->has_a11y_role = true;

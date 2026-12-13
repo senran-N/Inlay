@@ -3189,6 +3189,12 @@ int main(int argc,char** argv) {
               inlay_i18n_plural_category(ETCH_STR_LIT("ar"), 100.0) == INLAY_PLURAL_OTHER;
    i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("zh"), 1.0) == INLAY_PLURAL_OTHER &&
               inlay_i18n_plural_category(ETCH_STR_LIT("ja"), 1.0) == INLAY_PLURAL_OTHER;
+   i18n_ok &= inlay_i18n_plural_category(ETCH_STR_LIT("ka"), 1) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("he-IL"), 2) == INLAY_PLURAL_TWO &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("fil"), 12) == INLAY_PLURAL_ONE &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("fil"), 1.4) == INLAY_PLURAL_OTHER &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("lv"), 0.11) == INLAY_PLURAL_ZERO &&
+              inlay_i18n_plural_category(ETCH_STR_LIT("lv"), 0.111) == INLAY_PLURAL_ONE;
    // CLDR pt vs pt-PT (including million MANY rule) and sr/bs/hr fractional rules
    const bool plurals_ok =
               inlay_i18n_plural_category(ETCH_STR_LIT("pt"), 0.0) == INLAY_PLURAL_ONE &&

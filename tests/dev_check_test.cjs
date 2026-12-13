@@ -33,7 +33,7 @@ try {
     assert.equal(missing.status, 2, missing.text);
     assert.match(missing.text, /INLAY_TYPESCRIPT/);
     const available = run(["check", root]);
-    if (available.status === 2 && available.text.includes("cannot load TypeScript")) {
+    if (!process.env.INLAY_TYPESCRIPT && available.status === 2 && available.text.includes("cannot load TypeScript")) {
         console.log("TypeScript unavailable; set INLAY_TYPESCRIPT to run the semantic-check fixtures.");
         process.exitCode = 77;
     } else {

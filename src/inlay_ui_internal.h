@@ -419,10 +419,10 @@ enum class InlayDirOverride : uint8_t { Inherit = 0u, Ltr = 1u, Rtl = 2u };
 // Only Video nodes consume an entry in the rebuild-owned extension pool. Event
 // handler indices and text slices have exactly the same lifetime as this tree.
 struct InlayVideoSpec {
-    TextSlice src, media_time_action, media_end_action;
-    uint32_t media_time_handler, media_end_handler;
+    TextSlice src, media_time_action, media_end_action, media_error_action;
+    uint32_t media_time_handler, media_end_handler, media_error_handler;
     float media_rate, media_seek, media_volume;
-    bool media_play, media_loop, media_controls, media_has_seek, media_time_event, media_end_event, media_muted;
+    bool media_play, media_loop, media_controls, media_has_seek, media_muted;
 };
 
 struct ColdVisualStyle {
@@ -1674,7 +1674,10 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2DefaultChecked = 1u << 7,
     Cef2Searchable     = 1u << 8,
     Cef2NotSearchable  = 1u << 9,
-    Cef2SliderHideValue = 1u << 10
+    Cef2SliderHideValue = 1u << 10,
+    Cef2Focusable      = 1u << 11,
+    Cef2NotFocusable   = 1u << 12,
+    Cef2DescribedBy    = 1u << 13
 };
 
 struct MobileInputProps {
@@ -2657,6 +2660,12 @@ inline float inlay_ui_line_height(const NodeStyle& st, const ColdVisualStyle* co
 
 inline void inlay_ui_wake_at(InlaySurface* s, double when) noexcept {
     if (s->native_wake_ms <= 0. || when < s->native_wake_ms) s->native_wake_ms = when;
+}
+
+inline bool inlay_ui_box_container(InlayUiKind kind) noexcept {
+    return kind == INLAY_UI_BOX || kind == INLAY_UI_SCROLL || kind == INLAY_UI_CARD ||
+           kind == INLAY_UI_POPOVER || kind == INLAY_UI_FORM || kind == INLAY_UI_INPUT_GROUP ||
+           kind == INLAY_UI_SELECTION_GROUP || kind == INLAY_UI_SAFE_AREA;
 }
 
 inline bool inlay_ui_has_control_size(InlayUiKind kind) noexcept {

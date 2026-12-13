@@ -1,4 +1,5 @@
 #include "inlay_internal.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -17,6 +18,35 @@ struct DiagramEnv {
     }
     EtchVec2 measure_text(EtchStr s, uint16_t font_id, float font_size) const noexcept {
         return etch_measure_text(s, font_id, font_size, 0);
+    }
+};
+
+struct GanttCalendar {
+    bool excluded[7];
+    int32_t* dates;
+    uint32_t date_count;
+    int32_t workdays_per_week;
+
+    bool excluded_weekday(int64_t day) const noexcept {
+        constexpr int kUnixEpochThursday = 3; // Monday = 0.
+        return excluded[(day + kUnixEpochThursday) % 7];
+    }
+
+    float elapsed(int32_t base_day, float start, float duration) const noexcept {
+        const float first_day = std::floor(start);
+        const int64_t first = base_day + int64_t(first_day);
+        const int64_t days = int64_t(std::ceil(start - first_day + duration));
+        const int64_t weeks = (days - 1) / workdays_per_week;
+        int64_t end = first + weeks * 7;
+        for (int64_t left = days - weeks * workdays_per_week; left; ++end) {
+            if (!excluded_weekday(end)) --left;
+        }
+        for (uint32_t i = 0u; i < date_count && dates[i] < end; ++i) {
+            if (dates[i] < first || excluded_weekday(dates[i])) continue;
+            while (excluded_weekday(end)) ++end;
+            ++end;
+        }
+        return duration + float(end - first - days);
     }
 };
 
@@ -933,6 +963,7 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
             EtchStr id;
             EtchStr label;
             EtchStr section;
+            EtchStr spec;
             float start_u;
             float dur_u;
             uint8_t status;
@@ -944,11 +975,14 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         auto* gbars = static_cast<InlayDiagramGanttBar*>(env.alloc(kMaxTasks * sizeof(InlayDiagramGanttBar), alignof(InlayDiagramGanttBar)));
         if (!tasks || !gnodes || !gshapes || !gbars) return {};
         uint32_t task_count = 0u;
-        float cursor_u = 0.0f;
-        bool has_base_day = false;
-        int32_t base_day = 0;
+        GanttCalendar calendar = {};
+        bool weekends = false;
+        uint32_t weekend_start = 5u;
+        const auto match_day = [](EtchStr s, const char* name) noexcept {
+            return s.length == std::strlen(name) && !SDL_strncasecmp(s.chars, name, s.length);
+        };
         const auto parse_ymd_days = [](EtchStr s, int32_t* out_days) noexcept -> bool {
-            if (s.length < 10u || s.chars[4] != '-' || s.chars[7] != '-') return false;
+            if (s.length != 10u || s.chars[4] != '-' || s.chars[7] != '-') return false;
             auto rd = [&](uint32_t off, uint32_t cnt) noexcept -> int32_t {
                 int32_t v = 0;
                 for (uint32_t i = 0u; i < cnt; ++i) {
@@ -976,93 +1010,157 @@ InlayDiagramResult diagram_layout_core(EtchStr source, const InlayDiagramDesc* i
         while (g.pos < source.length) {
             spaces(&g);
             if (g.pos >= source.length) break;
-            if (source.chars[g.pos] == '\n') { ++g.pos; continue; }
+            if (statement_end(g)) { ++g.pos; continue; }
             if (starts(g, ETCH_STR_LIT("%%"))) { while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos; continue; }
             const uint32_t ls = g.pos;
-            while (g.pos < source.length && source.chars[g.pos] != '\n') ++g.pos;
+            while (!statement_end(g)) ++g.pos;
             const EtchStr line = trim_slice(source, ls, g.pos);
             if (line.length == 0u) continue;
-            auto starts_kw = [&](const char* kw) noexcept -> bool {
-                const uint32_t kl = static_cast<uint32_t>(std::strlen(kw));
-                return line.length > kl && std::memcmp(line.chars, kw, kl) == 0 &&
-                       (line.chars[kl] == ' ' || line.chars[kl] == '\t');
+            uint32_t kw_end = 0u;
+            while (kw_end < line.length && line.chars[kw_end] != ' ' && line.chars[kw_end] != '\t') ++kw_end;
+            const EtchStr kw = { line.chars, kw_end, false };
+            const EtchStr rest = trim_slice(line, kw_end, line.length);
+            const auto unsupported = [&]() noexcept {
+                diagnostic(INLAY_DIAGRAM_UNSUPPORTED_DIRECTIVE, ls, kw.length);
+                return InlayDiagramResult{};
             };
-            if (starts_kw("title")) {
-                title = trim_slice(line, 5u, line.length);
+            if (equal(kw, ETCH_STR_LIT("title"))) {
+                title = rest;
                 continue;
             }
-            if (starts_kw("section")) {
-                cur_section = trim_slice(line, 7u, line.length);
+            if (equal(kw, ETCH_STR_LIT("section"))) {
+                cur_section = rest;
                 cur_section_fresh = true;
                 continue;
             }
-            if (starts_kw("dateFormat") || starts_kw("axisFormat") || starts_kw("excludes") ||
-                starts_kw("todayMarker") || starts_kw("tickInterval") || starts_kw("weekday")) {
+            if (equal(kw, ETCH_STR_LIT("dateFormat"))) {
+                if (!equal(rest, ETCH_STR_LIT("YYYY-MM-DD"))) return unsupported();
                 continue;
             }
-            uint32_t colon = UINT32_MAX;
-            for (uint32_t ci = 0u; ci < line.length; ++ci) {
-                if (line.chars[ci] == ':') { colon = ci; break; }
+            if (equal(kw, ETCH_STR_LIT("axisFormat")) || equal(kw, ETCH_STR_LIT("todayMarker")) ||
+                equal(kw, ETCH_STR_LIT("tickInterval")) || equal(kw, ETCH_STR_LIT("weekday"))) {
+                continue;
             }
-            if (colon == UINT32_MAX || task_count >= kMaxTasks) continue;
-            const EtchStr tlabel = trim_slice(line, 0u, colon);
-            if (tlabel.length == 0u) continue;
-            const EtchStr meta_s = trim_slice(line, colon + 1u, line.length);
-            uint8_t status = 0u;
-            EtchStr tid = {};
-            float start_u = cursor_u;
-            float dur_u = 3.0f;
-            bool explicit_start = false;
-            uint32_t mp = 0u;
-            while (mp <= meta_s.length) {
-                uint32_t me = mp;
-                while (me < meta_s.length && meta_s.chars[me] != ',') ++me;
-                const EtchStr tok = trim_slice(meta_s, mp, me);
-                if (tok.length > 0u) {
-                    int32_t ymd = 0;
-                    if (equal(tok, ETCH_STR_LIT("done"))) status = 1u;
-                    else if (equal(tok, ETCH_STR_LIT("active"))) status = 2u;
-                    else if (equal(tok, ETCH_STR_LIT("crit"))) status = 3u;
-                    else if (equal(tok, ETCH_STR_LIT("milestone"))) { dur_u = 0.6f; }
-                    else if (tok.length > 6u && std::memcmp(tok.chars, "after ", 6u) == 0) {
-                        const EtchStr ref = trim_slice(tok, 6u, tok.length);
-                        for (uint32_t ti = 0u; ti < task_count; ++ti) {
-                            if (equal(tasks[ti].id, ref) || equal(tasks[ti].label, ref)) {
-                                start_u = tasks[ti].start_u + tasks[ti].dur_u;
-                                explicit_start = true;
-                                break;
-                            }
-                        }
-                    } else if (parse_ymd_days(tok, &ymd)) {
-                        if (!has_base_day) { has_base_day = true; base_day = ymd; }
-                        start_u = float(ymd - base_day);
-                        explicit_start = true;
-                    } else if (tok.chars[0] >= '0' && tok.chars[0] <= '9') {
-                        char nb[32] = {};
-                        const uint32_t nn = tok.length < 31u ? tok.length : 31u;
-                        std::memcpy(nb, tok.chars, nn);
-                        char* ep = nullptr;
-                        const float v = std::strtof(nb, &ep);
-                        if (ep > nb && std::isfinite(v) && v > 0.0f) {
-                            float mult = 1.0f;
-                            if (*ep == 'w' || *ep == 'W') mult = 7.0f;
-                            else if (*ep == 'h' || *ep == 'H') mult = 1.0f / 24.0f;
-                            dur_u = std::fmax(0.4f, v * mult);
-                        }
-                    } else if (tid.length == 0u) {
-                        tid = tok;
+            const auto* colon = static_cast<const char*>(std::memchr(line.chars, ':', line.length));
+            if (colon) {
+                const auto split = static_cast<uint32_t>(colon - line.chars);
+                const EtchStr label = trim_slice(line, 0u, split);
+                if (!label.length || task_count >= kMaxTasks) continue;
+                auto& task = tasks[task_count++];
+                task = {};
+                task.label = label;
+                task.section = cur_section;
+                task.section_first = cur_section_fresh;
+                task.spec = trim_slice(line, split + 1u, line.length);
+                cur_section_fresh = false;
+                continue;
+            }
+            if (equal(kw, ETCH_STR_LIT("includes")) || equal(kw, ETCH_STR_LIT("inclusiveEndDates"))) return unsupported();
+            if (equal(kw, ETCH_STR_LIT("weekend"))) {
+                if (match_day(rest, "friday")) weekend_start = 4u;
+                else if (match_day(rest, "saturday")) weekend_start = 5u;
+                else return unsupported();
+                continue;
+            }
+            if (equal(kw, ETCH_STR_LIT("excludes"))) {
+                constexpr const char* weekdays[] = { "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday" };
+                const auto separator = [](char c) { return c == ',' || c == ' ' || c == '\t'; };
+                bool any = false;
+                for (uint32_t p = 0u; p < rest.length;) {
+                    if (separator(rest.chars[p])) { ++p; continue; }
+                    any = true;
+                    const uint32_t start = p;
+                    while (p < rest.length && !separator(rest.chars[p])) ++p;
+                    const EtchStr token = { rest.chars + start, p - start, false };
+                    if (match_day(token, "weekends")) { weekends = true; continue; }
+                    uint32_t wd = 0u;
+                    while (wd < 7u && !match_day(token, weekdays[wd])) ++wd;
+                    if (wd < 7u) { calendar.excluded[wd] = true; continue; }
+                    int32_t date;
+                    if (!parse_ymd_days(token, &date)) return unsupported();
+                    if (!calendar.dates) {
+                        calendar.dates = static_cast<int32_t*>(env.alloc((source.length / 10u) * sizeof(int32_t), alignof(int32_t)));
+                        if (!calendar.dates) return {};
                     }
+                    calendar.dates[calendar.date_count++] = date;
                 }
-                if (me >= meta_s.length) break;
-                mp = me + 1u;
+                if (!any) return syntax_failure(ls);
             }
-            if (!explicit_start) start_u = cursor_u;
-            cursor_u = start_u + dur_u;
-            tasks[task_count] = { tid.length ? tid : tlabel, tlabel, cur_section, start_u, dur_u, status, cur_section_fresh };
-            cur_section_fresh = false;
-            ++task_count;
         }
-        if (task_count == 0u) return syntax_failure(g.pos);
+        if (weekends) calendar.excluded[weekend_start] = calendar.excluded[weekend_start + 1u] = true;
+        calendar.workdays_per_week = int32_t(std::count(calendar.excluded, calendar.excluded + 7, false));
+        if (!calendar.workdays_per_week || task_count == 0u) return syntax_failure(g.pos);
+        if (calendar.date_count) {
+            auto* const dates = calendar.dates;
+            std::sort(dates, dates + calendar.date_count);
+            calendar.date_count = uint32_t(std::unique(dates, dates + calendar.date_count) - dates);
+        }
+
+        float cursor_u = 0.0f;
+        int32_t base_day = -1;
+        for (uint32_t i = 0u; i < task_count; ++i) {
+            auto& task = tasks[i];
+            const EtchStr spec = task.spec;
+            const auto invalid = [&](EtchStr token) { return syntax_failure(uint32_t(token.chars - source.chars)); };
+            EtchStr fields[3] = {};
+            uint32_t count = 0u;
+            for (uint32_t p = 0u; p <= spec.length; ++p) {
+                const uint32_t start = p;
+                while (p < spec.length && spec.chars[p] != ',') ++p;
+                const EtchStr token = trim_slice(spec, start, p);
+                if (equal(token, ETCH_STR_LIT("done"))) task.status = 1u;
+                else if (equal(token, ETCH_STR_LIT("active"))) task.status = 2u;
+                else if (equal(token, ETCH_STR_LIT("crit"))) task.status = 3u;
+                else if (!equal(token, ETCH_STR_LIT("milestone"))) {
+                    if (count == 3u) return invalid(token);
+                    fields[count++] = token;
+                }
+            }
+            if (!count) return invalid(spec);
+            task.id = count == 3u && fields[0].length ? fields[0] : task.label;
+            task.start_u = cursor_u;
+            int32_t ymd = 0;
+            if (count > 1u) {
+                const EtchStr from = fields[count - 2u];
+                if (parse_ymd_days(from, &ymd)) {
+                    if (base_day < 0) base_day = ymd;
+                    task.start_u = float(ymd - base_day);
+                } else if (from.length > 6u && !std::memcmp(from.chars, "after ", 6u)) {
+                    const EtchStr ref = trim_slice(from, 6u, from.length);
+                    uint32_t ti = 0u;
+                    while (ti < i && !equal(tasks[ti].id, ref) && !equal(tasks[ti].label, ref)) ++ti;
+                    if (ti == i) return invalid(from);
+                    task.start_u = tasks[ti].start_u + tasks[ti].dur_u;
+                } else if (from.length) {
+                    if (count != 2u || (from.chars[0] >= '0' && from.chars[0] <= '9') ||
+                        std::memchr(from.chars, ' ', from.length) || std::memchr(from.chars, '\t', from.length)) return invalid(from);
+                    task.id = from;
+                }
+            }
+            const EtchStr to = fields[count - 1u];
+            if (parse_ymd_days(to, &ymd)) {
+                if (base_day < 0) return invalid(to);
+                task.dur_u = float(ymd - base_day) - task.start_u;
+                if (task.dur_u < 0.0f) return invalid(to);
+            } else {
+                char nb[32] = {};
+                if (!to.length || to.length >= sizeof(nb)) return invalid(to);
+                std::memcpy(nb, to.chars, to.length);
+                char* ep = nullptr;
+                const float v = std::strtof(nb, &ep);
+                if (ep == nb || ep + 1 < nb + to.length) return invalid(to);
+                if (*ep == 'w' || *ep == 'W') task.dur_u = v * 7.0f;
+                else if (*ep == 'h' || *ep == 'H') task.dur_u = v / 24.0f;
+                else if (!*ep || *ep == 'd' || *ep == 'D') task.dur_u = v;
+                else return invalid(to);
+                if (!(task.dur_u >= 0.0f && task.dur_u < float(INT32_MAX))) return invalid(to);
+                if (calendar.workdays_per_week < 7 || calendar.date_count) {
+                    if (base_day < 0) return invalid(spec);
+                    if (task.dur_u > 0) task.dur_u = calendar.elapsed(base_day, task.start_u, task.dur_u);
+                }
+            }
+            cursor_u = task.start_u + task.dur_u;
+        }
         float min_u = tasks[0].start_u, max_u = tasks[0].start_u + tasks[0].dur_u;
         for (uint32_t i = 1u; i < task_count; ++i) {
             if (tasks[i].start_u < min_u) min_u = tasks[i].start_u;

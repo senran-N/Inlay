@@ -62,7 +62,7 @@ Common props include `id`, `key`, `cls`, `style`, `ariaLabel`, `role`, and layou
 | `<Scroll>` | Native GPU clipped scroll region with momentum & scrollbars |
 | `<Split>` | Resizable split pane |
 | `<DockSpace>` | Dockable workspace layout |
-| `<VirtualList>` | Windowed rows (`count`, `itemHeight`, `renderItem`, `overscan`). For uneven JSX rows set `variableHeight` and `estimatedItemHeight`; Etch measures each row root and uses measured offsets for scroll-to-row. |
+| `<VirtualList>` | Windowed rows (`count`, `itemHeight`, `renderItem`, `overscan`). Scrolling within the prefetched window is native. Crossing it runs `renderItem` for new rows. For uneven JSX rows set `variableHeight` and `estimatedItemHeight`; Etch measures each row root and uses measured offsets for scroll-to-row. |
 | `<Spacer>` / `<Divider>` | Flexible space / hairline separator |
 
 ### Semantic `cls` Utility Tokens
@@ -89,6 +89,9 @@ Common props include `id`, `key`, `cls`, `style`, `ariaLabel`, `role`, and layou
 See [desktop windows and feedback](QUICKSTART.md#desktop-windows-and-feedback). Use `--system-frame` to opt into system decoration; `--borderless` includes the integrated frame in headless previews. `--chromeless` hides the development tools. A button can take a direct `tooltip="Description"` or use a `<Tooltip tip="Description">` wrapper. Use `await t.hover(query)` or `await t.move(x, y)` and advance the delay with `await t.frame(32)`.
 
 ### Interactive Controls
+
+- On custom `Box`, `Row`, `Col` and similar containers, `focusable` sets a Tab stop. `focusable={false}` keeps pointer clicks but skips Tab. Omit it to infer focus from click or focus handlers. Disabled containers cannot opt in.
+- `aria-describedby="hint details"` (or `ariaDescribedBy`) reads the current visible text of those IDs in order. Missing or hidden targets are skipped. A nonempty `ariaDescription` or `aria-description` takes precedence. For inputs and selects, descriptions extend the accessible label and preserve the field value.
 - `<Button variant="default|primary|secondary|ghost|danger" disabled={...} onClick={...}>`
 - `<Input id="..." value={...} placeholder={...} multiline={...} password={...} onChange={...} onSubmit={...} />`
 - `<Toggle checked={...} label="..." onChange={...} />`
@@ -107,7 +110,8 @@ For Select and Combobox, `items` accepts strings or `{label, disabled?}` entries
 - `<Doc markdown={md} />` — native CommonMark/GFM + TeX math + Mermaid diagrams
 - `<CodeEditor buffer="editor" language="typescript" />` with a host-registered buffer
 - `<Table>`, `<Tree>`, `<Card>`, `<Avatar>`, `<Skeleton>`
-- `<Image src="..." fit="cover|contain" />`, `<Video src="..." />`
+- `<Image src="..." fit="cover|contain" />`
+- `<Video src="movie.mp4" controls onError={setPlaybackError} />` requires a host media policy and an Etch build with `ETCH_ENABLE_NATIVE_VIDEO=ON`. The prebuilt Windows and macOS `inlay-dev` preview hosts enable local MP4 decoding. On Linux, build from source with GStreamer and the appropriate codecs. The native bar supports play and pause. It adds a seek slider when the duration is known. A fixed height includes the controls. `onError` receives `video-unavailable` if the source cannot open or `audio-unavailable` if audio output fails. A persistent failure emits once, not on every frame.
 - `<Canvas width={...} height={...} onPaint={(ctx, view) => ...} />` — immediate GPU 2D vector drawing
 
 ### Overlays & Motion
