@@ -215,6 +215,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
             -DINLAY_ENABLE_PORTAL_MACOS=ON \
+            -DETCH_ENABLE_NATIVE_VIDEO=ON \
             -DINLAY_BUILD_TESTS=ON \
             -DINLAY_BUILD_EXAMPLES=ON \
             -DINLAY_BUILD_TOOLS=ON \
@@ -227,7 +228,9 @@ jobs:
       - name: Run CTest (Metal)
         env:
           SDL_GPU_DRIVER: metal
-        run: ctest --test-dir build-inlay --output-on-failure
+        run: |
+          ctest --test-dir build-inlay --output-on-failure
+          ./build-inlay/inlay_ui_tests --native-media Etch/tests/fixtures/media-colors.mp4 Inlay/tests/fixtures/motion.gif build-inlay
 
   ios:
     name: Apple iOS Simulator (arm64, Metal, WKWebView Portal)

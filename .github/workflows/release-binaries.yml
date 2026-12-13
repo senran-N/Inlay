@@ -138,6 +138,7 @@ jobs:
             -DINLAY_BUILD_EXAMPLES=OFF `
             -DINLAY_BUILD_TOOLS=ON `
             -DINLAY_INSTALL=ON `
+            -DETCH_ENABLE_NATIVE_VIDEO=ON `
             -DETCH_COMPILE_SHADERS=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-inlay --parallel --target inlay_dev
@@ -154,6 +155,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
             -DINLAY_ENABLE_PORTAL_MACOS=ON \
+            -DETCH_ENABLE_NATIVE_VIDEO=ON \
             -DINLAY_BUILD_TESTS=OFF \
             -DINLAY_BUILD_EXAMPLES=OFF \
             -DINLAY_BUILD_TOOLS=ON \
