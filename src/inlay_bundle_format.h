@@ -57,7 +57,8 @@ enum RecordKind : uint32_t {
     RecordModule = 0u,
     RecordImage = 1u,
     RecordFont = 2u,
-    RecordSourceMap = 3u
+    RecordSourceMap = 3u,
+    RecordVideo = 4u
 };
 
 struct Sha256Ctx {

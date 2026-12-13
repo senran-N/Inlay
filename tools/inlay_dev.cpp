@@ -2494,7 +2494,9 @@ bool collect_release_files(BundleProject* project, BundleFiles& files) noexcept 
             }
             for (uint32_t i = 0; i < input.files.count; ++i)
                 if (!std::strcmp(input.files.sources[i].name,name)) return input.files.sources[i].kind;
-            const uint32_t kind = classify_bundle_file_kind(name);
+            // Videos are explicit release resources. Do not collect every MP4 during a dev-server scan.
+            const uint32_t kind = str_ends_with_ci(name, ".mp4") ? inlay_bundle::RecordVideo
+                                                                 : classify_bundle_file_kind(name);
             if (input.files.assets_only && kind == inlay_bundle::RecordModule) {
                 std::fprintf(stderr, "inlay-dev: import %s from the Rolldown entry; only runtime assets belong in its release manifest\n", name);
                 return UINT32_MAX;
