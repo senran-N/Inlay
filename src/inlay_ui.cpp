@@ -2265,7 +2265,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     }
 
     if ((pm & PmDisabled) &&
-        (box_focus || inlay_ui_has_control_size(kind) || kind == INLAY_UI_MENU ||
+        (box_focus || inlay_ui_has_control_size(kind) || kind == INLAY_UI_VIDEO || kind == INLAY_UI_MENU ||
          kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION || kind == INLAY_UI_MENU_ITEM)) {
         if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
     }
