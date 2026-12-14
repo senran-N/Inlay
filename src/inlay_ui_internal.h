@@ -2073,6 +2073,7 @@ struct UncontrolledControlSlot {
     bool initialized;
     bool checked_val;
     bool has_str_val;
+    bool slider_snapped;
     float num_val;
     int32_t int_val;
     char* str_val;

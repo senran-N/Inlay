@@ -293,6 +293,37 @@ EtchStr arena_json_finish(const ArenaJsonWriter& w) noexcept {
     return (w.data && !w.overflow) ? EtchStr{w.data, w.len, false} : EtchStr{};
 }
 
+struct SliderDecimal { double units, scale; int places; };
+
+SliderDecimal slider_decimal(float value) noexcept {
+    // Find the fewest decimal places that round-trip the float, down to binary32 subnormals.
+    double scale = 1.0;
+    for (int places = 0; places <= 45; ++places, scale *= 10.0) {
+        const double units = std::round(value * scale);
+        if (float(units / scale) == value) return {units, scale, places};
+    }
+    return {value, 1.0, 0};
+}
+
+SliderDecimal slider_number(const EtchSliderDesc& sl, bool snapped) noexcept {
+    const float value = *sl.value;
+    if (sl.step > 0.f && value > sl.min_value && value < sl.max_value) {
+        const float tick = std::round((value - sl.min_value) / sl.step);
+        if (tick < 0x1p24f) { // binary32 still distinguishes adjacent tick indices
+            const auto origin = slider_decimal(sl.min_value);
+            const auto step = slider_decimal(sl.step);
+            auto grid = origin.places > step.places ? origin : step;
+            grid.units = origin.units * (grid.scale / origin.scale) + tick * step.units * (grid.scale / step.scale);
+            // A controlled value round-trips the decimal. Only edits can carry Etch's
+            // intermediate float rounding (13 * 0.05f and 0.65f are different floats).
+            if (snapped && value == sl.min_value + tick * sl.step) return grid;
+            const double number = grid.units / grid.scale;
+            if (number > sl.min_value && number < sl.max_value && float(number) == value) return grid;
+        }
+    }
+    return slider_decimal(value);
+}
+
 uint32_t hash_str_bytes(EtchStr s) noexcept {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0u; i < s.length; ++i) {
@@ -3641,25 +3672,27 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             sl.track_color = inlay_ui_resolve_color(cold->track_color, theme, sl.track_color);
         }
         if (st.color.set) sl.fill_color = inlay_ui_resolve_color(st.color, theme, sl.fill_color);
-        if (etch_slider(&sl)) {
-            if (sl_us) sl_us->num_val = val;
-            ext(s)->child_consumed_mask |= ConsumeClick;
-            if (has_event(st.action, st.handler)) {
-                char buf[32] = {};
-                const int len = std::snprintf(buf, sizeof(buf), "%.9g", double(val));
-                if (len > 0) {
-                    inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
-                                         inlay_ui_frame_text(s, {buf, uint32_t(len), false}));
-                }
+        const bool changed = etch_slider(&sl);
+        if (changed) {
+            if (sl_us) {
+                sl_us->num_val = val;
+                sl_us->slider_snapped = sl.step > 0.f;
             }
+            ext(s)->child_consumed_mask |= ConsumeClick;
         }
-        if (ext(s)->active_form && extra && extra->field_name.len > 0u) {
-            char buf[32] = {};
-            const int len = std::snprintf(buf, sizeof(buf), "%.9g", double(val));
-            if (len > 0) {
-                (void)inlay_ui_form_push_field(s, ext(s)->active_form, {
-                    id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
-                    inlay_ui_frame_text(s, {buf, uint32_t(len), false}), EtchStr{}, true, true
+        const bool notify = changed && has_event(st.action, st.handler);
+        auto* form = extra && extra->field_name.len ? ext(s)->active_form : nullptr;
+        if ((notify || form) && std::isfinite(val)) {
+            const auto value = slider_number(sl, changed || (sl_us && sl_us->slider_snapped));
+            // QuickJS parses JSON with strtod. An integer coefficient (65e-2) avoids locale-specific separators.
+            char buf[96]; // 39 integer and 45 fractional digits, sign and exponent
+            const int len = value.places ? std::snprintf(buf, sizeof(buf), "%.0fe-%d", value.units, value.places)
+                                         : std::snprintf(buf, sizeof(buf), "%.0f", value.units);
+            const auto number = inlay_ui_frame_text(s, {buf, uint32_t(len), false});
+            if (notify) inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, number);
+            if (form) {
+                (void)inlay_ui_form_push_field(s, form, {
+                    id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)), number, EtchStr{}, true, true
                 });
             }
         }
