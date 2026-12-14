@@ -12679,6 +12679,45 @@ export function render(st) {
         inlay_surface_destroy(s);
     }
 
+    // 4. Calendar keyboard navigation crosses disabledDates without deadlocking and clears focus when disabled
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kCalNav[] = R"JS(
+export function render(st) {
+  return <Calendar id="nav_cal" defaultValue="2024-02-25" disabledDates={['2024-02-26']}
+    disabled={!!st.locked} onChange={v => { state.picked = v; }} />;
+}
+)JS";
+        ok &= check(s && inlay_surface_set_script(s, {kCalNav, uint32_t(sizeof(kCalNav) - 1u), true}),
+                    "Calendar disabledDates navigation fixture loads");
+        step(s); step(s);
+        uint32_t cnt = 0; const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t cal_id = find_surface_eid(nodes, cnt, view.id, "nav_cal");
+        const uint32_t grid_id = etch_id_index(cal_id, 11u);
+        const uint32_t day25 = etch_id_index(grid_id, 20240225u);
+        const uint32_t day27 = etch_id_index(grid_id, 20240227u);
+        etch_request_focus(day25); step(s);
+        // Step right onto disabled 2024-02-26 (Enter must not select), then right again to 2024-02-27 and Enter
+        press_key(s, SDLK_RIGHT); press_key(s, SDLK_RETURN);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && !std::strstr(js.chars, "\"picked\""),
+                    "Enter on disabledDates day does not select it");
+        press_key(s, SDLK_RIGHT); press_key(s, SDLK_RETURN);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"picked\":\"2024-02-27\""),
+                    "ArrowRight crosses disabledDates onto 2024-02-27 and selects it");
+        // Dynamically locking the calendar clears focus before emitting a11y semantics on the same frame
+        ok &= check(etch_focused(day27) && inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"locked\":true}")),
+                    "lock focused calendar");
+        step(s);
+        EtchA11yNode d27 = {};
+        ok &= check(etch_find_a11y_node(day27, &d27, ctx, nullptr) &&
+                    (d27.state_flags & ETCH_A11Y_STATE_DISABLED) != 0u &&
+                    (d27.state_flags & ETCH_A11Y_STATE_FOCUSED) == 0u,
+                    "locking Calendar clears focus before emitting disabled cell semantics");
+        inlay_surface_destroy(s);
+    }
+
     return ok;
 }
 

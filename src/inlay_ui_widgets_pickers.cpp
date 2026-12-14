@@ -138,6 +138,7 @@ void picker_icon(uint16_t icon_id, EtchColor color) {
 void cell_label(uint32_t id, EtchStr label, EtchStr accessible, EtchA11yRole role,
                 const EtchTheme& theme, EtchSizing width, float height, bool tab_stop,
                 bool disabled, bool endpoint, bool selected, uint16_t icon = ETCH_INVALID_ICON) {
+    if (disabled && !tab_stop && etch_focused(id)) etch_request_focus(0u);
     auto cell = etch_box_desc_default();
     cell.id = id;
     cell.width = width;
@@ -476,11 +477,11 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
             char n[16], iso[16];
             std::snprintf(n, sizeof(n), "%d", d);
             iso_day(date, iso);
-            if (blocked && etch_focused(cid)) etch_request_focus(0u);
+            if (disabled && etch_focused(cid)) etch_request_focus(0u);
             cell_label(cid, etch_str_cstr(n), etch_str_cstr(iso), ETCH_A11Y_GRID_CELL, theme,
-                       cell.width, row_height, !blocked && date == cursor, blocked, endpoint, selected);
-            if (!blocked && focus_day && date == cursor) etch_request_focus(cid);
-            else if (!focus_day && !blocked && etch_focused(cid)) state.cursor = date;
+                       cell.width, row_height, !disabled && date == cursor, blocked, endpoint, selected);
+            if (!disabled && focus_day && date == cursor) etch_request_focus(cid);
+            else if (!focus_day && !disabled && etch_focused(cid)) state.cursor = date;
             if (!blocked && picked(cid)) { chosen = date; etch_request_focus(cid); }
         }
         etch_end_box();

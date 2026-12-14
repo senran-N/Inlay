@@ -2993,6 +2993,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         static constexpr const char* kTabStrKeys[3] = {"value", "active", "selected"};
         static constexpr const char* kTabIntKeys[3] = {"active", "selected", "value"};
         parse_keyed_str_or_num_value(s, props, st, kTabStrKeys, kTabIntKeys);
+        if (JS_HasException(s->js)) return;
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
         }
@@ -3014,6 +3015,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         inlay_ui_parse_event_prop(s, props, "onBack", &st.action, &st.handler);
     } else if (kind == INLAY_UI_TAB || kind == INLAY_UI_BOTTOM_TAB_BAR) {
         parse_value_str_or_num(s, props, st);
+        if (JS_HasException(s->js)) return;
         if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
             inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler);
         } else {
@@ -3037,6 +3039,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         static constexpr const char* kSelStrKeys[3] = {"value", "selected", "active"};
         static constexpr const char* kSelIntKeys[3] = {"selected", "active", "value"};
         parse_keyed_str_or_num_value(s, props, st, kSelStrKeys, kSelIntKeys);
+        if (JS_HasException(s->js)) return;
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler) &&
             !inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
