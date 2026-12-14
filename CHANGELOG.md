@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Keep the focused date visible in short windows. Date picker popovers and bottom sheets now scroll to the selected day when opened and follow keyboard navigation across months.
 - Include explicitly listed MP4 files in release bundles. The desktop runner reads videos and animated GIF/WebP images from the app bundle after relocation. Packages with video records require an updated runner and native playback requires a decoder-enabled Etch build.
 - Report the size and allowed range of rejected release resources instead of treating a valid manifest as malformed.
 
