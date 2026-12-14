@@ -1987,6 +1987,14 @@ function render() {
       <Box id="oklch_box" width={80} height={24} bg="oklch(0.7 0.15 240)" />
       <Box id="rgb_box" width={80} height={24} bg="rgb(255 0 0 / 50%)" />
       <Box id="override_box" cls="w-20 h-10 bg-[#112233]" width={150} bg="#445566" />
+      <Row gap={8}>
+        <Row gap={8} bg="#F8F9F6">
+          <Checkbox id="verify" label="Verify" color="#182F2B" />
+          <Toggle id="notify" label="Notify" color="#142F33" onColor="#118877" checked />
+        </Row>
+        <Toggle id="auto" label="Auto" onColor="#118877" />
+        <Checkbox id="locked" label="Lock" color="#182F2B" disabled />
+      </Row>
     </Col>
   );
 }
@@ -2051,6 +2059,16 @@ function render() {
                     has_rect_prim(ctx, ov_b, etch_color_pack_rgba8(etch_rgba8(0x44, 0x55, 0x66, 255)), 0, false),
                 "explicit props override cls width and bg while preserving cls height");
 
+    const auto bounds = [&](const char* id) { return etch_element_bounds(find_surface_eid(nodes, cnt, view.id, id)); };
+    const auto ink = etch_color_pack_rgba8(etch_rgb_hex(0x182F2B, 255));
+    ok &= check(has_text_prim(ctx, bounds("verify"), ink), "unchecked checkbox uses its explicit label color");
+    ok &= check(has_text_prim(ctx, bounds("notify"), etch_color_pack_rgba8(etch_rgb_hex(0x142F33, 255))) &&
+                    has_rect_prim(ctx, bounds("notify"), etch_color_pack_rgba8(etch_rgb_hex(0x118877, 255)), 0, true),
+                "toggle color styles the label independently of onColor");
+    ok &= check(has_text_prim(ctx, bounds("auto"), etch_color_pack_rgba8(dark_t.text_primary)) &&
+                    has_text_prim(ctx, bounds("locked"), etch_color_pack_rgba8(dark_t.text_disabled)),
+                "track-only and disabled choices keep their theme label colors");
+
     // Live theme switch Dark -> Light with ZERO JS ticks!
     const uint64_t ticks_before_theme = inlay_surface_stats(s).js_ticks;
     etch_set_theme(&light_t, ctx);
@@ -2059,6 +2077,9 @@ function render() {
     ok &= check(light_surf_rgba != dark_surf_rgba &&
                     has_rect_prim(ctx, theme_b, light_surf_rgba, 0, true),
                 "bg-surface updates instantaneously on non-transitioned box in Light theme");
+    ok &= check(has_text_prim(ctx, bounds("verify"), ink) &&
+                    has_text_prim(ctx, bounds("auto"), etch_color_pack_rgba8(light_t.text_primary)),
+                "theme switch updates default choice labels and preserves explicit ink");
     for (int i = 0; i < 30; ++i)
         step();
     ok &= check(inlay_surface_stats(s).js_ticks == ticks_before_theme,
@@ -2594,7 +2615,7 @@ function render(s) {
             <TreeItem id="ti_leaf" label="LeafNode" leaf onSelect={e => { state.treeSel = e.label; }} />
           </TreeItem>
         </Tree>
-        <Accordion id="uacc" title="Details" defaultOpen={false} onToggle={e => { state.accOpen = e.open; }}>
+        <Accordion id="uacc" title="Details" defaultOpen={false} onToggle={open => { state.accOpen = open; state.accType = typeof open; }}>
           <Text>Accordion Body</Text>
         </Accordion>
       </Row>
@@ -2745,8 +2766,14 @@ function onEvent(name, v, s) {
     const auto acc_hdr_b = etch_element_bounds(etch_id_index(acc_eid, 0xC011u));
     click_pt(acc_hdr_b.x + 24.f, acc_hdr_b.y + acc_hdr_b.h * 0.5f);
     st_json = inlay_surface_state_json(s);
-    ok &= check(st_json.chars && std::strstr(st_json.chars, "\"accOpen\":true") != nullptr,
-                "ui.accordion toggle opens and dispatches onToggle");
+    ok &= check(st_json.chars && std::strstr(st_json.chars, "\"accOpen\":true") != nullptr &&
+                    std::strstr(st_json.chars, "\"accType\":\"boolean\"") != nullptr,
+                "ui.accordion toggle opens and dispatches boolean true to onToggle");
+    click_pt(acc_hdr_b.x + 24.f, acc_hdr_b.y + acc_hdr_b.h * 0.5f);
+    st_json = inlay_surface_state_json(s);
+    ok &= check(st_json.chars && std::strstr(st_json.chars, "\"accOpen\":false") != nullptr &&
+                    std::strstr(st_json.chars, "\"accType\":\"boolean\"") != nullptr,
+                "ui.accordion toggle closes and dispatches boolean false to onToggle");
 
     // ui.menu trigger press opens popup cleanly and Escape dismisses it.
     nodes = inlay_surface_nodes(s, &cnt);
@@ -12368,7 +12395,8 @@ export function render() {
         <Route path="/home" component={Page}/>
         <Route path="/items/:id" component={Page}/>
         <Route path="/items/static"><Text>static match</Text></Route>
-        <Route path="/docs" layout component={Shell}><Route path=":slug"><Text>doc-leaf</Text></Route></Route>
+        <Route path="/orders" element={<Text>element-orders</Text>} />
+        <Route path="/docs" layout element={<Shell/>}><Route path=":slug" element={<Text>doc-leaf</Text>} /></Route>
         <Route path="/admin" guard={()=>'/home'}><Route path=":id" component={Page}/></Route>
         <Route path="/loop" guard={()=>'/loop'} component={Page}/>
         <Route path="/denied" guard={()=>false} component={Page}/>
@@ -12398,7 +12426,8 @@ export function render() {
     ok &= check(events.kind == INLAY_ROUTE_TRAVERSE && events.index == 1u, "host receives traverse");
     ok &= check(!route("/items/\xC0\xAF") && !route("/%") && !route("/denied") && !route("/loop") && !route("/missing") &&
         !inlay_surface_move_history(s, -3), "rejected URLs and guards preserve current history");
-    ok &= check(route("/docs/intro") && has("shell-layout") && has("doc-leaf"), "nested layout route renders via Outlet");
+    ok &= check(route("/docs/intro") && has("shell-layout") && has("doc-leaf"), "nested layout route element renders via Outlet");
+    ok &= check(replace("/orders") && has("element-orders"), "Route element prop renders matched view");
     ok &= check(replace("/admin/child") && has("[\"/home\",null,null,2,false]") &&
         events.kind == INLAY_ROUTE_REPLACE && !inlay_surface_move_history(s, 1),
         "replace + ancestor guard redirects without growing stack");
@@ -12425,6 +12454,218 @@ export function render() {
     for (unsigned j = 0; j < 24; ++j) step();
     ok &= check(inlay_surface_stats(s).js_ticks == count, "settled navigation executes zero JS");
     inlay_surface_destroy(s);
+    return ok;
+}
+
+static bool test_form_choice_and_disabled_contracts(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    bool ok = true;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 640; frame.viewport_h = 560; frame.dt_seconds = 1.f / 60.f;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("audit-contracts"); view.width_px = 640; view.height_px = 560;
+    const auto step = [&](InlaySurface* s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    const auto click_pt = [&](InlaySurface* s, float x, float y) {
+        frame.pointer_pos = {x, y}; frame.pointer_down = true; step(s);
+        frame.pointer_down = false; step(s); step(s);
+    };
+    const auto press_key = [&](InlaySurface* s, uint32_t key) {
+        frame.key_pressed_code = key; step(s);
+        frame.key_pressed_code = 0; step(s);
+    };
+
+    // 1. Numeric Select/Combobox IDs (large >32-bit, >65535, negative, decimal, duplicate labels)
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kNumeric[] = R"JS(
+export function render(st) {
+  const cur = st.cur === undefined ? 21 : st.cur;
+  return (
+    <Form id="nf" onSubmit={d => {
+      state.sub = d;
+      state.exactBig = d.project === 4294967331 && typeof d.project === 'number';
+      state.exactDup = d.owner === 35 && typeof d.owner === 'number';
+      state.exactNeg = d.temp === -2 && typeof d.temp === 'number';
+      state.exactHalf = d.scale === 35.5 && typeof d.scale === 'number';
+      state.exactWide = d.wide === 65536 && typeof d.wide === 'number';
+    }}>
+      <Select id="sel_big" name="project" ariaLabel="Project" value={cur}
+        onChange={v => { state.cur = v; state.changedBig = v === 4294967331; }}>
+        <Option value={21} label="Default" />
+        <Option value={35} label="OldProject" />
+        <Option value={4294967331} label="NewProject" />
+      </Select>
+      <Select id="sel_dup" name="owner" ariaLabel="Owner" defaultValue={35} required>
+        <Option value={21} label="SameName" />
+        <Option value={35} label="SameName" />
+      </Select>
+      <Combobox id="sel_neg" name="temp" ariaLabel="Temp" defaultValue={-2} required>
+        <Option value={21} label="Normal" />
+        <Option value={-2} label="Temporary" />
+      </Combobox>
+      <Select id="sel_half" name="scale" ariaLabel="Scale" value={35.5} required>
+        <Option value={35} label="Exact35" />
+        <Option value={35.5} label="Half35" />
+      </Select>
+      <Select id="sel_wide" name="wide" ariaLabel="Wide" value={65536} required>
+        <Option value={65536} label="Wide65536" />
+      </Select>
+      <Button id="nf_go" type="submit">Submit</Button>
+    </Form>
+  );
+}
+)JS";
+        ok &= check(s && inlay_surface_set_script(s, {kNumeric, uint32_t(sizeof(kNumeric) - 1u), true}),
+                    "numeric choice contract script loads");
+        step(s); step(s);
+        uint32_t cnt = 0; const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t big_id = find_surface_eid(nodes, cnt, view.id, "sel_big");
+        ok &= check(etch_perform_a11y_action(big_id, ETCH_A11Y_ACT_EXPAND, 0, {}, ctx, nullptr), "open numeric Select");
+        step(s); step(s);
+        // ArrowDown twice from Default (21) -> OldProject (35) -> NewProject (4294967331), then Enter
+        press_key(s, SDLK_DOWN); press_key(s, SDLK_DOWN); press_key(s, SDLK_RETURN);
+        step(s); step(s);
+        EtchA11yNode sel_a11y = {};
+        ok &= check(etch_find_a11y_node(big_id, &sel_a11y, ctx, nullptr) && str_eq(sel_a11y.value_text, "NewProject"),
+                    "selecting 4294967331 displays NewProject rather than colliding with 35");
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto go_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "nf_go"));
+        click_pt(s, go_b.x + go_b.w * 0.5f, go_b.y + go_b.h * 0.5f);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars &&
+                    std::strstr(js.chars, "\"changedBig\":true") &&
+                    std::strstr(js.chars, "\"exactBig\":true") &&
+                    std::strstr(js.chars, "\"exactDup\":true") &&
+                    std::strstr(js.chars, "\"exactNeg\":true") &&
+                    std::strstr(js.chars, "\"exactHalf\":true") &&
+                    std::strstr(js.chars, "\"exactWide\":true"),
+                    "numeric Select/Combobox IDs round-trip cleanly into onChange and Form.onSubmit");
+        // Reject non-finite / unsafe numeric Option & Select values immediately.
+        ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT("export function render(){return <Select value={Infinity}><Option value={1} label='A'/></Select>;}")),
+                    "non-finite Select value is rejected at declaration");
+        ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT("export function render(){return <Select value={1}><Option value={1e20} label='A'/></Select>;}")),
+                    "unsafe integer Option value is rejected at declaration");
+        inlay_surface_destroy(s);
+    }
+
+    // 2. RadioGroup removed option clears stale value and blocks required Form submit
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kRadio[] = R"JS(
+export function render(st) {
+  return (
+    <Form id="rf" onSubmit={d => { state.ok = d; }} onInvalid={a => { state.bad = a; }}>
+      <RadioGroup id="rg" name="point" required items={st.gone ? ['South', 'North'] : ['East', 'South']} />
+      <Button id="rf_go" type="submit">Save</Button>
+    </Form>
+  );
+}
+)JS";
+        ok &= check(s && inlay_surface_set_script(s, {kRadio, uint32_t(sizeof(kRadio) - 1u), true}),
+                    "RadioGroup stale-option fixture loads");
+        step(s); step(s);
+        uint32_t cnt = 0; const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t rg_id = find_surface_eid(nodes, cnt, view.id, "rg");
+        const auto east_b = etch_element_bounds(etch_id_index(rg_id, 0xA100u));
+        click_pt(s, east_b.x + east_b.w * 0.5f, east_b.y + east_b.h * 0.5f);
+        // Remove 'East' from items and submit
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"gone\":true}")), "update RadioGroup items");
+        step(s); step(s);
+        nodes = inlay_surface_nodes(s, &cnt);
+        const auto go_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "rf_go"));
+        click_pt(s, go_b.x + go_b.w * 0.5f, go_b.y + go_b.h * 0.5f);
+        const EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && !std::strstr(js.chars, "\"ok\"") && std::strstr(js.chars, "\"point\""),
+                    "RadioGroup rejects required submit after previously chosen option is removed");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. Disabled DatePicker/Calendar/TimeField/ColorPicker/TreeItem + Form disabled required exclusion + TreeItem boolean onToggle
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kDisabled[] = R"JS(
+export function render(st) {
+  return (
+    <Col gap={8}>
+      <Form id="df" onSubmit={d => { state.sub = d; }} onInvalid={a => { state.inv = a; }}>
+        <Input id="d_req" name="archived" required disabled />
+        <Input id="ro_in" name="kept" readOnly defaultValue="retain" />
+        <Checkbox id="d_chk" name="ok" required disabled label="Locked" />
+        <Select id="d_sel" name="store" required disabled items={['A', 'B']} />
+        <RadioGroup id="d_rg" name="zone" required disabled items={['X', 'Y']} />
+        <Button id="df_go" type="submit">Submit</Button>
+      </Form>
+      <DatePicker id="d_dp" defaultValue="2026-12-14" disabled onChange={v => { state.dp = v; }} />
+      <Calendar id="d_cal" defaultValue="2026-12-14" disabled onChange={v => { state.cal = v; }} />
+      <TimeField id="d_tf" defaultValue="10:00" disabled onChange={v => { state.tf = v; }} />
+      <ColorPicker id="d_cp" defaultValue="#00FF00" disabled onChange={v => { state.cp = v; }} />
+      <Tree id="d_tree" height={80}>
+        <TreeItem id="d_ti" label="LockedNode" disabled defaultOpen={false} onToggle={o => { state.tiDis = o; }}>
+          <TreeItem label="Child" leaf />
+        </TreeItem>
+        <TreeItem id="e_ti" label="LiveNode" defaultOpen={false} onToggle={o => { state.tiOpen = o; state.tiType = typeof o; }}>
+          <TreeItem label="Leaf" leaf />
+        </TreeItem>
+      </Tree>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(s && inlay_surface_set_script(s, {kDisabled, uint32_t(sizeof(kDisabled) - 1u), true}),
+                    "disabled controls & form exclusion fixture loads");
+        step(s); step(s);
+        uint32_t cnt = 0; const auto* nodes = inlay_surface_nodes(s, &cnt);
+        // Submit Form: disabled required fields must not block or submit; readOnly field must submit.
+        const auto go_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "df_go"));
+        click_pt(s, go_b.x + go_b.w * 0.5f, go_b.y + go_b.h * 0.5f);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && !std::strstr(js.chars, "\"inv\"") &&
+                    std::strstr(js.chars, "\"kept\":\"retain\"") &&
+                    !std::strstr(js.chars, "\"archived\"") &&
+                    !std::strstr(js.chars, "\"ok\"") &&
+                    !std::strstr(js.chars, "\"store\"") &&
+                    !std::strstr(js.chars, "\"zone\""),
+                    "disabled required fields neither block submit nor serialize; readOnly submits");
+        // Check a11y disabled state on DatePicker, TimeField, ColorPicker, TreeItem
+        auto is_a11y_disabled = [&](const char* name) {
+            EtchA11yNode a = {};
+            return etch_find_a11y_node(find_surface_eid(nodes, cnt, view.id, name), &a, ctx, nullptr) &&
+                   (a.state_flags & ETCH_A11Y_STATE_DISABLED) != 0u;
+        };
+        ok &= check(is_a11y_disabled("d_dp") && is_a11y_disabled("d_tf") &&
+                    is_a11y_disabled("d_cp") && is_a11y_disabled("d_ti"),
+                    "DatePicker, TimeField, ColorPicker, and TreeItem expose A11Y_STATE_DISABLED");
+        // Verify disabled controls reject clicks and keyboard mutations
+        const auto dp_b = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "d_dp"));
+        click_pt(s, dp_b.x + dp_b.w * 0.5f, dp_b.y + dp_b.h * 0.5f);
+        const uint32_t tf_id = find_surface_eid(nodes, cnt, view.id, "d_tf");
+        etch_request_focus(etch_id_index(tf_id, 1u)); step(s); press_key(s, SDLK_UP);
+        const uint32_t cp_id = find_surface_eid(nodes, cnt, view.id, "d_cp");
+        etch_request_focus(etch_id_index(cp_id, 0xC001u)); step(s); press_key(s, SDLK_LEFT);
+        const uint32_t dti_id = find_surface_eid(nodes, cnt, view.id, "d_ti");
+        etch_request_focus(dti_id); step(s); press_key(s, SDLK_RIGHT);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && !std::strstr(js.chars, "\"dp\"") && !std::strstr(js.chars, "\"tf\"") &&
+                    !std::strstr(js.chars, "\"cp\"") && !std::strstr(js.chars, "\"tiDis\""),
+                    "disabled DatePicker, TimeField, ColorPicker, and TreeItem ignore mutations");
+        // Verify live TreeItem onToggle emits boolean true on expand and false on collapse
+        const uint32_t eti_id = find_surface_eid(nodes, cnt, view.id, "e_ti");
+        ok &= check(etch_perform_a11y_action(eti_id, ETCH_A11Y_ACT_EXPAND, 0, {}, ctx, nullptr), "expand live TreeItem");
+        step(s); step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"tiOpen\":true") && std::strstr(js.chars, "\"tiType\":\"boolean\""),
+                    "TreeItem onToggle dispatches boolean true on expand");
+        ok &= check(etch_perform_a11y_action(eti_id, ETCH_A11Y_ACT_COLLAPSE, 0, {}, ctx, nullptr), "collapse live TreeItem");
+        step(s); step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"tiOpen\":false") && std::strstr(js.chars, "\"tiType\":\"boolean\""),
+                    "TreeItem onToggle dispatches boolean false on collapse");
+        inlay_surface_destroy(s);
+    }
+
     return ok;
 }
 
@@ -12788,6 +13029,7 @@ int main(int argc, char **argv) {
     ok &= test_wave4_p1_behavioral_parity(context, functional_desc);
     ok &= test_wave4_p2_caps_and_fastpath(context, functional_desc);
     ok &= test_wave4b_logic_audit_fixes(context, functional_desc);
+    ok &= test_form_choice_and_disabled_contracts(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");
