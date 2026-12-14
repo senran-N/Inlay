@@ -1206,7 +1206,8 @@ struct PickerState {
     uint64_t last_used_frame;
     DateSelection selected;
     int cursor, minutes;
-    bool open, sheet_visible;
+    float focused_overflow;
+    bool open, sheet_visible, reveal_after_layout;
 };
 struct CalendarLabels {
     EtchStr month, weekday[7];
