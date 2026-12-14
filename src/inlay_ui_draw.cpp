@@ -3732,7 +3732,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             ext(s)->child_consumed_mask |= ConsumeClick;
         }
         const bool notify = changed && has_event(st.action, st.handler);
-        auto* form = extra && extra->field_name.len ? ext(s)->active_form : nullptr;
+        auto* form = (!disabled && extra && extra->field_name.len) ? ext(s)->active_form : nullptr;
         if ((notify || form) && std::isfinite(val)) {
             const auto value = slider_number(sl, cold, changed || (sl_us && sl_us->slider_snapped));
             char buf[kSliderNumberBytes];

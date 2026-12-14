@@ -670,7 +670,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
     }
     etch_end_box();
 
-    if (inlay_ui_ext(s)->active_form && spec.field_name.len > 0u) {
+    if ((st.flags & NfDisabled) == 0u && inlay_ui_ext(s)->active_form && spec.field_name.len > 0u) {
         const bool valid = !spec.required || cur_val.length > 0u;
         const EtchStr err = valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
         (void)inlay_ui_form_push_field(s, inlay_ui_ext(s)->active_form, {
@@ -792,6 +792,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
                               const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
     if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.color_picker_spec_count) return;
     const ColorPickerSpec& spec = s->tree.color_picker_specs[st.ext_idx];
+    const bool disabled = (st.flags & NfDisabled) != 0u;
     auto rgb_eq = [](EtchColor a, EtchColor b) noexcept { return a.r == b.r && a.g == b.g && a.b == b.b; };
 
     bool cslot_created = false;
@@ -841,16 +842,20 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     inlay_ui_populate_box_desc(s, st, theme, id, card, use_layer);
     card.axis = ETCH_AXIS_COL;
     etch_begin_box(&card);
+    if (disabled) {
+        etch_emit_a11y_node(id, ETCH_A11Y_GROUP, EtchStr{}, EtchStr{}, uint32_t(ETCH_A11Y_STATE_DISABLED), 0u, 0.f, {});
+    }
 
     // 1. SV 2D Pad
     const uint32_t sv_id = etch_id_index(id, 0xC001u);
+    if (disabled && etch_focused(sv_id)) etch_request_focus(0u);
     auto sv_box = etch_box_desc_default();
     sv_box.id = sv_id;
     sv_box.width = etch_sizing_fixed(pad_w);
     sv_box.height = etch_sizing_fixed(pad_h);
     sv_box.radius = etch_corners_all(6.f);
     sv_box.clip_children = true;
-    sv_box.focusable = true;
+    sv_box.focusable = !disabled;
     etch_begin_box(&sv_box);
     {
         const EtchColor hue_col = hsv_to_rgb(cur_h, 1.f, 1.f);
@@ -873,7 +878,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
         etch_draw_rect(&dot);
     }
     etch_end_box();
-    if (etch_pressed(sv_id)) {
+    if (!disabled && etch_pressed(sv_id)) {
         const EtchRect b = etch_element_bounds(sv_id);
         const EtchVec2 p = etch_pointer_pos();
         if (b.w > 1.f && b.h > 1.f) {
@@ -881,7 +886,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
             cur_v = std::fmin(1.f, std::fmax(0.f, 1.f - (p.y - b.y) / b.h));
             changed = true;
         }
-    } else if (etch_focused(sv_id)) {
+    } else if (!disabled && etch_focused(sv_id)) {
         if (etch_key_pressed(SDLK_LEFT, true))  { cur_s = std::fmax(0.f, cur_s - 0.05f); changed = true; }
         if (etch_key_pressed(SDLK_RIGHT, true)) { cur_s = std::fmin(1.f, cur_s + 0.05f); changed = true; }
         if (etch_key_pressed(SDLK_UP, true))    { cur_v = std::fmin(1.f, cur_v + 0.05f); changed = true; }
@@ -890,13 +895,14 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
 
     // 2. Hue Slider Bar
     const uint32_t hue_id = etch_id_index(id, 0xC002u);
+    if (disabled && etch_focused(hue_id)) etch_request_focus(0u);
     auto hue_box = etch_box_desc_default();
     hue_box.id = hue_id;
     hue_box.width = etch_sizing_fixed(pad_w);
     hue_box.height = etch_sizing_fixed(14.f);
     hue_box.radius = etch_corners_all(7.f);
     hue_box.clip_children = true;
-    hue_box.focusable = true;
+    hue_box.focusable = !disabled;
     etch_begin_box(&hue_box);
     {
         const EtchColor stops[7] = {
@@ -922,14 +928,14 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
         etch_draw_rect(&thumb);
     }
     etch_end_box();
-    if (etch_pressed(hue_id)) {
+    if (!disabled && etch_pressed(hue_id)) {
         const EtchRect b = etch_element_bounds(hue_id);
         const EtchVec2 p = etch_pointer_pos();
         if (b.w > 1.f) {
             cur_h = std::fmin(359.9f, std::fmax(0.f, ((p.x - b.x) / b.w) * 360.f));
             changed = true;
         }
-    } else if (etch_focused(hue_id)) {
+    } else if (!disabled && etch_focused(hue_id)) {
         if (etch_key_pressed(SDLK_LEFT, true))  { cur_h = std::fmod(cur_h + 355.f, 360.f); changed = true; }
         if (etch_key_pressed(SDLK_RIGHT, true)) { cur_h = std::fmod(cur_h + 5.f, 360.f); changed = true; }
     }
@@ -944,6 +950,7 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     etch_begin_box(&sw_row);
     for (uint8_t pi = 0u; pi < spec.preset_count; ++pi) {
         const uint32_t sw_id = etch_id_index(id, 0xC100u + pi);
+        if (disabled && etch_focused(sw_id)) etch_request_focus(0u);
         auto sw = etch_box_desc_default();
         sw.id = sw_id;
         sw.width = etch_sizing_fixed(20.f);
@@ -952,10 +959,10 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
         sw.background = spec.presets[pi];
         sw.border_width = 1.f;
         sw.border_color = theme.border_subtle;
-        sw.focusable = true;
+        sw.focusable = !disabled;
         etch_box(&sw);
-        if (etch_hovered(sw_id)) etch_set_cursor(ETCH_CURSOR_HAND);
-        if (is_activated(sw_id)) {
+        if (!disabled && etch_hovered(sw_id)) etch_set_cursor(ETCH_CURSOR_HAND);
+        if (!disabled && is_activated(sw_id)) {
             float nh = cur_h, ns = cur_s, nv = cur_v;
             rgb_to_hsv(spec.presets[pi], &nh, &ns, &nv);
             if (ns > 0.001f && nv > 0.001f) cur_h = nh;
@@ -997,9 +1004,10 @@ void inlay_ui_draw_color_picker_widget(InlaySurface* s, const NodeStyle& st, uin
     hi.font_size_px = 12.f;
     hi.width = etch_sizing_grow(0.f, 0.f);
     hi.height = etch_sizing_fixed(26.f);
+    hi.disabled = disabled;
     hi.submit_on_enter = true;
     const auto hedit = etch_text_input(&hi);
-    if (hedit.changed || hedit.submitted) {
+    if (!disabled && (hedit.changed || hedit.submitted)) {
         if (cslot) cslot->hex_dirty = true;
         const char* hp = hex_buf;
         uint32_t hl = hedit.byte_length;
@@ -1495,7 +1503,7 @@ void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
         storage->child_consumed_mask |= ConsumeClick;
         inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, payload);
     }
-    if (storage->active_form && extra && extra->field_name.len > 0u) {
+    if (!disabled && storage->active_form && extra && extra->field_name.len > 0u) {
         const bool valid = !(extra->flags & CefInputRequired) || checked;
         const auto err = valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
         (void)inlay_ui_form_push_field(s, storage->active_form, {
@@ -1671,7 +1679,7 @@ void inlay_ui_draw_input_widget(InlaySurface* s, uint32_t index, uint32_t id,
     EtchStr pre_err_str = {};
     const bool pre_valid = validate_input_field(s, extra, s->edit_buffer, length, pre_err_buf, &pre_err_str);
     const bool explicit_err = extra && extra->field_error.len > 0u;
-    const bool show_field_err = explicit_err || (!pre_valid && active_form && active_form->show_errors);
+    const bool show_field_err = explicit_err || (!disabled && !pre_valid && active_form && active_form->show_errors);
     if (show_field_err) {
         input.border_color = theme.danger;
         input.hover_border_color = theme.danger;
@@ -1769,7 +1777,7 @@ void inlay_ui_draw_input_widget(InlaySurface* s, uint32_t index, uint32_t id,
     if (edit.changed || edit.submitted || etch_clicked(id)) {
         inlay_ui_ext(s)->child_consumed_mask |= ConsumeClick;
     }
-    if (active_form) {
+    if (!disabled && active_form) {
         char post_err_buf[96] = {};
         EtchStr post_err_str = {};
         const bool post_valid = validate_input_field(s, extra, s->edit_buffer, edit.byte_length, post_err_buf, &post_err_str);
@@ -2287,7 +2295,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
     ActiveFormCtx* sel_form = inlay_ui_ext(s)->active_form;
     const bool sel_valid = !(extra && (extra->flags & CefInputRequired)) ||
                            (active_opt_idx >= 0 && (active_val_is_raw_json || active_val.length > 0u));
-    const bool sel_show_err = !sel_valid && sel_form && sel_form->show_errors;
+    const bool sel_show_err = !disabled && !sel_valid && sel_form && sel_form->show_errors;
 
     // One layout, focus and accessibility identity. The popup is a separate
     // visual layer, not a second parent for declarative option IDs.
@@ -2682,7 +2690,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
             inlay_ui_ext(s)->child_consumed_mask |= ConsumeEscape;
         }
     }
-    if (sel_form && extra && extra->field_name.len > 0u) {
+    if (!disabled && sel_form && extra && extra->field_name.len > 0u) {
         const EtchStr err = sel_valid ? EtchStr{} : inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
         (void)inlay_ui_form_push_field(s, sel_form, {
             id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
