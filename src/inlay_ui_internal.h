@@ -537,7 +537,8 @@ struct ColdVisualStyle {
     TextSlice placeholder;
     TextSlice src;
     ColorRef track_color;
-    float min_val, max_val, step;
+    double min_val, step;  // Keep the declared slider grid until delivery to JS.
+    float max_val;
     uint32_t sprite_id;
     uint32_t item_offset;
     TextSlice on_hover_action;

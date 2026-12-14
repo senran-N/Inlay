@@ -319,7 +319,8 @@ bool parse_color_prop(InlaySurface* s, JSValueConst obj, const char* name, Color
     });
 }
 
-bool read_float_val(InlaySurface* s, JSValueConst v, const char* name, float* out,
+template <typename T>
+bool read_float_val(InlaySurface* s, JSValueConst v, const char* name, T* out,
                     double min_v, double max_v, bool unbounded = false) {
     double value = 0.0;
     if (JS_ToFloat64(s->js, &value, v) < 0) return false;
@@ -329,8 +330,21 @@ bool read_float_val(InlaySurface* s, JSValueConst v, const char* name, float* ou
         JS_ThrowTypeError(s->js, "Invalid UI numeric property: %s", name);
         return false;
     }
-    *out = narrowed;
+    *out = static_cast<T>(value);
     return true;
+}
+
+template <typename T>
+bool read_number_prop(InlaySurface* s, JSValueConst obj, const char* name, T* out,
+                      bool unbounded, double min_v = -1.0, double max_v = 16384.0) {
+    const JSValue v = JS_GetPropertyStr(s->js, obj, name);
+    if (JS_IsUndefined(v) || inlay_ui_is_reactive_value(s, v)) {
+        JS_FreeValue(s->js, v);
+        return false;
+    }
+    const bool ok = read_float_val(s, v, name, out, min_v, max_v, unbounded);
+    JS_FreeValue(s->js, v);
+    return ok;
 }
 
 bool read_vec2_array(InlaySurface* s, JSValueConst arr, const char* name, float* ox, float* oy,
@@ -2817,14 +2831,14 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (auto* c = inlay_ui_ensure_cold(s, st)) c->track_color = tc;
         }
         if (inlay_ui_opt_number_prop(s, props, "value", &st.value, true)) st.flags2 |= Nf2HasValue;
-        float mv = 0.f;
-        if (inlay_ui_opt_number_prop(s, props, "min", &mv, true)) {
+        double mv = 0.0;
+        if (read_number_prop(s, props, "min", &mv, true)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) { c->min_val = mv; st.flags2 |= Nf2HasMin; }
         }
-        if (inlay_ui_opt_number_prop(s, props, "max", &mv, true)) {
-            if (auto* c = inlay_ui_ensure_cold(s, st)) { c->max_val = mv; st.flags2 |= Nf2HasMax; }
+        if (read_number_prop(s, props, "max", &mv, true)) {
+            if (auto* c = inlay_ui_ensure_cold(s, st)) { c->max_val = float(mv); st.flags2 |= Nf2HasMax; }
         }
-        if (inlay_ui_opt_number_prop(s, props, "step", &mv, true)) {
+        if (read_number_prop(s, props, "step", &mv, true)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) { c->step = mv; st.flags2 |= Nf2HasStep; }
         }
         if (kind == INLAY_UI_PROGRESS) {
@@ -4653,14 +4667,7 @@ EtchStr inlay_ui_string_prop(InlaySurface* s, JSValueConst obj, const char* name
 
 bool inlay_ui_opt_number_prop(InlaySurface* s, JSValueConst obj, const char* name, float* out,
                               bool unbounded, double min_v, double max_v) {
-    const JSValue v = JS_GetPropertyStr(s->js, obj, name);
-    if (JS_IsUndefined(v) || inlay_ui_is_reactive_value(s, v)) {
-        JS_FreeValue(s->js, v);
-        return false;
-    }
-    const bool ok = read_float_val(s, v, name, out, min_v, max_v, unbounded);
-    JS_FreeValue(s->js, v);
-    return ok;
+    return read_number_prop(s, obj, name, out, unbounded, min_v, max_v);
 }
 
 bool inlay_ui_bool_prop(InlaySurface* s, JSValueConst obj, const char* name) {
