@@ -2827,7 +2827,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             st.flags |= NfIndeterminate;
         }
         if (kind == INLAY_UI_TOGGLE) {
-            parse_color_prop(s, props, "onColor", &st.color);
+            ColorRef on_col = {};
+            const bool has_on = parse_color_prop(s, props, "onColor", &on_col);
             float tw = 0.f, th = 0.f;
             const bool has_tw = inlay_ui_opt_number_prop(s, props, "trackWidth", &tw, false, 16.0, 256.0);
             const bool has_th = inlay_ui_opt_number_prop(s, props, "trackHeight", &th, false, 10.0, 128.0);
@@ -2839,7 +2840,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             const bool has_off = parse_color_prop(s, props, "offColor", &off_col);
             ColorRef thumb_col = {};
             const bool has_thumb = parse_color_prop(s, props, "thumbColor", &thumb_col);
-            if (has_tw || has_th || has_tr || has_thr || has_tpad || has_off || has_thumb) {
+            if (has_on || has_tw || has_th || has_tr || has_thr || has_tpad || has_off || has_thumb) {
                 if (auto* cx = ensure_core_extra(s, node_index)) {
                     if (has_tw) { cx->aux_f0 = tw; cx->flags |= CefSwitchHasTrackW; }
                     if (has_th) { cx->aux_f1 = th; cx->flags |= CefSwitchHasTrackH; }
@@ -2848,6 +2849,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                     if (has_tpad) { cx->aux_f4 = tpad; cx->flags |= CefSwitchHasThumbPad; }
                     if (has_off) cx->color_a = off_col;
                     if (has_thumb) cx->color_b = thumb_col;
+                    if (has_on) cx->color_c = on_col;
                 }
             }
         }

@@ -1716,6 +1716,7 @@ struct CoreNodeExtra {
     uint32_t max_length;       // Input maxLength
     ColorRef color_a;          // Text selection_color, Switch off_color, or Icon secondary_color
     ColorRef color_b;          // Switch thumb_color
+    ColorRef color_c;          // Switch on_color
     float aux_f0;              // Switch track_width, Progress ring thickness, or Split divider_size_px
     float aux_f1;              // Switch track_height or Split divider_hit_px
     float aux_f2;              // Switch track_radius

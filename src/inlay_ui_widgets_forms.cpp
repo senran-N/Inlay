@@ -1454,7 +1454,13 @@ void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
     const EtchControlRow row{min_w, min_h, (st.flags & NfHasGap) ? st.gap : m.gap};
     const float font = inlay_ui_control_font(st, m);
     const uint16_t face = (st.flags & NfHasFontId) ? st.font_id : uint16_t(ETCH_FONT_SANS);
-    const ColorRef accent = inlay_ui_eff_text(st, cold, inlay_is_dark_theme(theme));
+    const ColorRef label_fg = inlay_ui_eff_text(st, cold, inlay_is_dark_theme(theme));
+    const bool scoped_label = !disabled && label_fg.set;
+    if (scoped_label) {
+        EtchTheme scoped = theme;
+        scoped.text_primary = inlay_ui_resolve_color(label_fg, theme, theme.text_primary);
+        etch_push_theme(&scoped);
+    }
     bool changed;
     if (n.kind == INLAY_UI_TOGGLE) {
         auto toggle = etch_toggle_switch_desc_default();
@@ -1468,7 +1474,6 @@ void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
         // compact track; trackWidth/trackHeight always override its paint.
         toggle.track_width_px = fixed_w ? st.w_val : m.switch_width;
         toggle.track_height_px = fixed_h && fixed_w ? st.h_val : std::fmin(min_h, m.switch_height);
-        if (accent.set) toggle.on_color = inlay_ui_resolve_color(accent, theme, theme.accent);
         const auto edge = inlay_ui_eff_border(st, cold, inlay_is_dark_theme(theme));
         if (edge.set) toggle.border_color = inlay_ui_resolve_color(edge, theme, toggle.border_color);
         if (st.flags & NfHasBorderWidth) toggle.border_width = std::fmax(0.f, st.border_width);
@@ -1480,6 +1485,7 @@ void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
             if (extra->flags & CefSwitchHasThumbPad) toggle.thumb_padding_px = extra->aux_f4;
             if (extra->color_a.set) toggle.off_color = inlay_ui_resolve_color(extra->color_a, theme, toggle.off_color);
             if (extra->color_b.set) toggle.thumb_color = inlay_ui_resolve_color(extra->color_b, theme, toggle.thumb_color);
+            if (extra->color_c.set) toggle.on_color = inlay_ui_resolve_color(extra->color_c, theme, theme.accent);
         }
         toggle.track_height_px = std::fmin(toggle.track_height_px, toggle.track_width_px);
         changed = etch_toggle_switch_in_row(&toggle, row);
@@ -1493,9 +1499,9 @@ void inlay_ui_draw_choice_widget(InlaySurface* s, uint32_t index, uint32_t id,
         cb.font_size_px = font;
         cb.font_id = face;
         cb.box_size_px = fixed_h ? std::fmin(st.h_val, m.indicator) : m.indicator;
-        if (accent.set) cb.accent = inlay_ui_resolve_color(accent, theme, theme.accent);
         changed = etch_checkbox_in_row(&cb, row);
     }
+    if (scoped_label) etch_pop_theme();
     auto* storage = inlay_ui_ext(s);
     const auto payload = checked ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false");
     if (changed) {
