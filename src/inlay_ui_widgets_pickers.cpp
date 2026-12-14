@@ -476,11 +476,11 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
             char n[16], iso[16];
             std::snprintf(n, sizeof(n), "%d", d);
             iso_day(date, iso);
+            if (blocked && etch_focused(cid)) etch_request_focus(0u);
             cell_label(cid, etch_str_cstr(n), etch_str_cstr(iso), ETCH_A11Y_GRID_CELL, theme,
-                       cell.width, row_height, !disabled && date == cursor, blocked, endpoint, selected);
-            if (disabled && etch_focused(cid)) etch_request_focus(0u);
-            else if (focus_day && date == cursor) etch_request_focus(cid);
-            else if (!focus_day && !disabled && etch_focused(cid)) state.cursor = date;
+                       cell.width, row_height, !blocked && date == cursor, blocked, endpoint, selected);
+            if (!blocked && focus_day && date == cursor) etch_request_focus(cid);
+            else if (!focus_day && !blocked && etch_focused(cid)) state.cursor = date;
             if (!blocked && picked(cid)) { chosen = date; etch_request_focus(cid); }
         }
         etch_end_box();
@@ -584,19 +584,20 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
         button.border_color = theme.border_input;
         button.border_width = 1;
         button.radius = etch_corners_all(8);
+        if (disabled) {
+            if (etch_focused(id)) etch_request_focus(0u);
+            state.open = false;
+        }
         button.focusable = !disabled;
         inlay_ui_populate_box_desc(s, st, theme, id, button, use_layer);
-        if (etch_keyboard_focus_visible(id)) { button.border_color = theme.focus_ring; button.border_width = 2; }
+        if (!disabled && etch_keyboard_focus_visible(id)) { button.border_color = theme.focus_ring; button.border_width = 2; }
         etch_begin_box(&button);
         semantics(id, ETCH_A11Y_BUTTON, label.length ? label : display, display, disabled,
                   state.open ? uint32_t(ETCH_A11Y_STATE_EXPANDED) : 0u, kFocus | kPress);
         text(display, disabled ? theme.text_disabled : theme.text_primary, 14);
         picker_icon(etch_builtin_icon(s->etch, ETCH_STR_LIT("chevron-down")), theme.text_secondary);
         etch_end_box();
-        if (disabled) {
-            if (etch_focused(id)) etch_request_focus(0u);
-            state.open = false;
-        }
+        if (disabled) {}
         else if (picked(id)) {
             state.open = !state.open;
             opened = state.open;

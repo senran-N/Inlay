@@ -12491,6 +12491,7 @@ export function render(st) {
       state.exactNeg = d.temp === -2 && typeof d.temp === 'number';
       state.exactHalf = d.scale === 35.5 && typeof d.scale === 'number';
       state.exactWide = d.wide === 65536 && typeof d.wide === 'number';
+      state.exactTiny = d.tiny === 1e-24 && d.eps === Number.EPSILON && d.sub === 1e-50 && d.sub !== 0;
     }}>
       <Select id="sel_big" name="project" ariaLabel="Project" value={cur}
         onChange={v => { state.cur = v; state.changedBig = v === 4294967331; }}>
@@ -12512,6 +12513,17 @@ export function render(st) {
       </Select>
       <Select id="sel_wide" name="wide" ariaLabel="Wide" value={65536} required>
         <Option value={65536} label="Wide65536" />
+      </Select>
+      <Select id="sel_tiny" name="tiny" ariaLabel="Tiny" value={1e-24} required>
+        <Option value={0} label="Zero" />
+        <Option value={1e-24} label="Tiny" />
+      </Select>
+      <Select id="sel_eps" name="eps" ariaLabel="Eps" value={Number.EPSILON} required>
+        <Option value={Number.EPSILON} label="Eps" />
+      </Select>
+      <Select id="sel_sub" name="sub" ariaLabel="Sub" value={1e-50} required>
+        <Option value={0} label="Zero" />
+        <Option value={1e-50} label="Sub" />
       </Select>
       <Button id="nf_go" type="submit">Submit</Button>
     </Form>
@@ -12541,7 +12553,8 @@ export function render(st) {
                     std::strstr(js.chars, "\"exactDup\":true") &&
                     std::strstr(js.chars, "\"exactNeg\":true") &&
                     std::strstr(js.chars, "\"exactHalf\":true") &&
-                    std::strstr(js.chars, "\"exactWide\":true"),
+                    std::strstr(js.chars, "\"exactWide\":true") &&
+                    std::strstr(js.chars, "\"exactTiny\":true"),
                     "numeric Select/Combobox IDs round-trip cleanly into onChange and Form.onSubmit");
         // Reject non-finite / unsafe numeric Option & Select values immediately.
         ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT("export function render(){return <Select value={Infinity}><Option value={1} label='A'/></Select>;}")),

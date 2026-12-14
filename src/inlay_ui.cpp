@@ -249,14 +249,17 @@ static bool read_choice_number(InlaySurface* s, JSValueConst v, const char* name
 }
 
 static void store_choice_number(InlaySurface* s, NodeStyle& st, double d) noexcept {
+    bool stored = false;
     if (auto* c = inlay_ui_ensure_cold(s, st)) {
         c->value_num = d;
         c->cflags2 |= Cf2HasValueNum;
+        stored = true;
     }
     if (std::trunc(d) == d && d >= double(INT32_MIN) && d <= double(INT32_MAX)) {
         st.int_value = static_cast<int32_t>(d);
+        stored = true;
     }
-    st.flags2 |= Nf2HasValue;
+    if (stored) st.flags2 |= Nf2HasValue;
 }
 
 static void parse_value_str_or_num(InlaySurface* s, JSValueConst props, NodeStyle& st) noexcept {
@@ -3081,6 +3084,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
     } else if (kind == INLAY_UI_OPTION) {
         parse_value_str_or_num(s, props, st);
+        if (JS_HasException(s->js)) return;
         const TextSlice lbl = inlay_ui_string_slice_prop(s, props, "label");
         if (lbl.len > 0u) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) {

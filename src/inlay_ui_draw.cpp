@@ -1461,33 +1461,40 @@ EtchStr inlay_ui_format_choice_number(InlaySurface* s, double v) noexcept {
         const int len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
         return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
     }
-    const SliderDecimal dec = slider_decimal(v);
-    if (dec.places > 0 && dec.places <= 15 && std::fabs(dec.units) < 0x1p53) {
-        const bool neg = dec.units < 0.0;
-        const unsigned long long mag = static_cast<unsigned long long>(std::llround(std::fabs(dec.units)));
-        char digits[32] = {};
-        const int dlen = std::snprintf(digits, sizeof(digits), "%llu", mag);
-        if (dlen > 0) {
-            int pos = 0;
-            if (neg) buf[pos++] = '-';
-            if (dlen <= dec.places) {
-                buf[pos++] = '0';
-                buf[pos++] = '.';
-                for (int z = 0; z < dec.places - dlen; ++z) buf[pos++] = '0';
-                std::memcpy(buf + pos, digits, size_t(dlen));
-                pos += dlen;
-            } else {
-                const int int_len = dlen - dec.places;
-                std::memcpy(buf + pos, digits, size_t(int_len));
-                pos += int_len;
-                buf[pos++] = '.';
-                std::memcpy(buf + pos, digits + int_len, size_t(dec.places));
-                pos += dec.places;
+    // Exact fixed-point representation for short decimals; lossless 17-digit scientific notation otherwise.
+    double scale = 1.0;
+    for (int places = 1; places <= 15; ++places) {
+        scale *= 10.0;
+        const double units = std::round(v * scale);
+        if (std::fabs(units) >= 0x1p53) break;
+        if (units / scale == v) {
+            const bool neg = units < 0.0;
+            const unsigned long long mag = static_cast<unsigned long long>(std::llround(std::fabs(units)));
+            char digits[32] = {};
+            const int dlen = std::snprintf(digits, sizeof(digits), "%llu", mag);
+            if (dlen > 0) {
+                int pos = 0;
+                if (neg) buf[pos++] = '-';
+                if (dlen <= places) {
+                    buf[pos++] = '0';
+                    buf[pos++] = '.';
+                    for (int z = 0; z < places - dlen; ++z) buf[pos++] = '0';
+                    std::memcpy(buf + pos, digits, size_t(dlen));
+                    pos += dlen;
+                } else {
+                    const int int_len = dlen - places;
+                    std::memcpy(buf + pos, digits, size_t(int_len));
+                    pos += int_len;
+                    buf[pos++] = '.';
+                    std::memcpy(buf + pos, digits + int_len, size_t(places));
+                    pos += places;
+                }
+                return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(pos), false});
             }
-            return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(pos), false});
+            break;
         }
     }
-    const int len = slider_json(buf, dec);
+    const int len = slider_json(buf, {v, 1.0, 0});
     return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
 }
 

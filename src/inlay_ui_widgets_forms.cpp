@@ -597,6 +597,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
                               (!cur_val.length || std::memcmp(cur_val.chars, iv.chars, cur_val.length) == 0);
         const bool dis = item.disabled || ((st.flags & NfDisabled) != 0u);
         const uint32_t rid = etch_id_index(id, 0xA100u + i);
+        if (dis && etch_focused(rid)) etch_request_focus(0u);
         if (i == 0u) first_rid = rid;
 
         auto row = etch_box_desc_default();
