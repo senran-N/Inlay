@@ -8553,7 +8553,11 @@ export function render() {
 export function render(st) {
   return (
     <Form id="v_form"
-      onSubmit={d => { state.sub = d; state.exactLevels = d.speed === 0.65 && d.level === 0.75; }}
+      onSubmit={d => {
+        state.sub = d;
+        state.exactLevels = d.speed === 0.65 && d.level === 0.75;
+        state.exactPreset = d.preset === 0.125 && d.unit === 1 / 4096;
+      }}
       onInvalid={arr => { state.inv = arr; }}>
       <Input id="i_email" name="email" type="email" defaultValue={st.valid ? 'a@b.co' : 'not-an-email'} required />
       <Input id="i_age" name="age" type="number" defaultValue={st.valid ? '42.5' : 'nan_txt'} required />
@@ -8561,9 +8565,15 @@ export function render(st) {
       <Input id="i_code" name="code" pattern="^[A-Z]{3}-[0-9]{2}$" defaultValue={st.valid ? 'ABC-12' : 'abc-1'} required />
       <Checkbox id="c_agree" name="agree" defaultChecked={!!st.valid} required label="Agree" />
       <Toggle id="t_notify" name="notify" defaultChecked={true} label="Notify" />
-      <Slider id="s_level" name="level" defaultValue={0.75} min={0} max={1} step={0.1} />
-      <Slider id="s_speed" name="speed" defaultValue={0.6} step={0.05}
-        onChange={v => { state.exactSpeed = v === 0.65; }} />
+      <Row>
+        <Slider id="s_level" name="level" defaultValue={0.75} min={0} max={1} step={0.1} />
+        <Slider name="preset" defaultValue={0.125} step={1 / 4096} />
+      </Row>
+      <Row>
+        <Slider id="s_speed" name="speed" defaultValue={0.6} step={0.05}
+          onChange={v => { state.exactSpeed = v === 0.65; }} />
+        <Slider name="unit" defaultValue={1 / 4096} step={1 / 4096} />
+      </Row>
       <Select id="sel_role" name="role" defaultValue="admin" required>
         <Option value="user">User</Option>
         <Option value="admin">Admin</Option>
@@ -8621,6 +8631,8 @@ export function render(st) {
         js = inlay_surface_state_json(s);
         ok &= check(js.chars && std::strstr(js.chars, "\"exactLevels\":true"),
                     "T2B Form submits the exact 0.65 tick and preserves the off-grid 0.75 default");
+        ok &= check(js.chars && std::strstr(js.chars, "\"exactPreset\":true"),
+                    "T2B Form preserves an untouched 0.125 preset and the exact 1/4096 step");
         ok &= check(js.chars &&
                     std::strstr(js.chars, "\"email\":\"a@b.co\"") != nullptr &&
                     std::strstr(js.chars, "\"age\":\"42.5\"") != nullptr &&
