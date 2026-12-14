@@ -11828,6 +11828,42 @@ function render(st) {
     const auto desktop = find(ETCH_A11Y_GRID, "Custom February 2024");
     ok &= check(desktop.id && desktop.bounds.w < 320 &&
                 desktop.bounds.y + desktop.bounds.h <= 640.f, "desktop DatePicker uses a viewport-clamped popover");
+
+    frame.viewport_h = 240;
+    view.height_px = 240;
+    ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(
+        "function render(){return <DatePicker ariaLabel='Due' defaultValue='2026-08-31' firstDayOfWeek={0}/>;}")),
+        "mount a six-week month in a short view");
+    step();
+    const auto due = find(ETCH_A11Y_BUTTON, "Due");
+    auto click_month = [&](const char* label) {
+        const auto b = find(ETCH_A11Y_BUTTON, label).bounds;
+        frame.pointer_pos = {b.x + b.w * .5f, b.y + b.h * .5f};
+        step();
+        frame.pointer_down = true; step();
+        frame.pointer_down = false; step();
+        step();
+    };
+    const EtchInputDensity densities[] = {ETCH_INPUT_DENSITY_DESKTOP, ETCH_INPUT_DENSITY_TOUCH};
+    for (auto density : densities) {
+        etch_set_input_density(ctx, density);
+        ok &= check(etch_perform_a11y_action(due.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "open short DatePicker");
+        for (int i = 0; i < 90; ++i) step();
+        const auto last = find(ETCH_A11Y_GRID_CELL, "2026-08-31");
+        ok &= check((last.state_flags & ETCH_A11Y_STATE_FOCUSED) && (last.state_flags & ETCH_A11Y_STATE_SELECTED),
+                    "DatePicker focuses the selected day in the sixth week");
+        ok &= check(last.bounds.y >= 0 && last.bounds.h > 0 && last.bounds.y + last.bounds.h <= view.height_px,
+                    density == ETCH_INPUT_DENSITY_TOUCH ? "focused day fits in a short DatePicker sheet"
+                                                       : "focused day fits in a short DatePicker popover");
+        click_month("Next month");
+        const auto first = find(ETCH_A11Y_GRID_CELL, "2026-09-01");
+        EtchElementGeometry cell{};
+        ok &= check(first.id && etch_element_geometry(first.id, &cell) && cell.visible_bounds.h == first.bounds.h,
+                    "Next month shows September 1 below the weekdays");
+        click_month("Previous month");
+        ok &= check(etch_perform_a11y_action(last.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "choose the selected day");
+        step();
+    }
     etch_set_input_density(ctx, ETCH_INPUT_DENSITY_AUTO);
     etch_set_locale(ctx, ETCH_STR_LIT("en-US"));
     inlay_surface_destroy(s);

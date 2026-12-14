@@ -7,6 +7,7 @@
 namespace {
 
 constexpr int kFirstDay = 10101, kLastDay = 99991231;
+constexpr float kWeekdayHeight = 26.f, kDayHeight = 34.f, kTouchDayHeight = 44.f;
 
 int month_length(int year, int month) {
     constexpr int length[] = {31,28,31,30,31,30,31,31,30,31,30,31};
@@ -333,7 +334,7 @@ void time_field(InlaySurface* s, const NodeStyle& st, const PickerSpec& spec, Pi
 }
 
 bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, PickerState& state,
-                   uint32_t id, const EtchTheme& theme, bool focus_day, WidgetEvents* events) {
+                   uint32_t id, uint32_t popup_id, const EtchTheme& theme, bool focus_day, WidgetEvents* events) {
     int cursor = state.cursor;
     const uint32_t prev = etch_id_index(id, 1u), next = etch_id_index(id, 2u);
     int step_month = 0;
@@ -351,14 +352,24 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
         if (step_month) cursor = move_month(cursor, step_month);
     }
     cursor = std::clamp(cursor, spec.min_day, spec.max_day);
-    state.cursor = cursor;
     const int first = cursor / 100 * 100 + 1;
     const int m = cursor / 100 % 100, year = cursor / 10000;
     const int days = month_length(year, m);
+    if (popup_id && step_month && !focus_day) {
+        if (state.selected.start / 100 == cursor / 100) cursor = state.selected.start;
+        else if (state.selected.end / 100 == cursor / 100) cursor = state.selected.end;
+        else {
+            const int last = first + days - 1;
+            for (int day = step_month > 0 ? first : last; day >= first && day <= last; day += step_month) {
+                if (selectable(s, spec, day, day)) { cursor = day; break; }
+            }
+        }
+    }
+    state.cursor = cursor;
     const auto labels = inlay_ui_calendar_labels(s, m);
     const int week_start = spec.first_weekday >= 0 ? spec.first_weekday : labels.first_weekday;
     const int offset = (weekday(first) + 7 - week_start) % 7;
-    const float row_height = etch_is_touch_density(s->etch) ? 44.f : 34.f;
+    const float row_height = etch_is_touch_density(s->etch) ? kTouchDayHeight : kDayHeight;
     auto head = etch_box_desc_default();
     head.width = etch_sizing_grow(0, 0);
     head.height = etch_sizing_fixed(row_height);
@@ -396,12 +407,34 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
     auto grid = etch_box_desc_default();
     grid.id = id;
     grid.width = etch_sizing_grow(0, 0);
-    grid.height = etch_sizing_fit(0, 0);
     grid.axis = ETCH_AXIS_COL;
+    if (popup_id) {
+        grid.height = etch_sizing_fit(row_height, 0);
+        grid.scroll_y = grid.shrink_height = true;
+        const float spare = std::max(0.f, etch_element_bounds(grid.id).h - row_height);
+        grid.scroll_fade_px = std::min(spare * 0.5f, 12.f);
+
+        const float grid_max = etch_scroll_max(grid.id).y;
+        const bool focused = etch_focused(etch_id_index(id, uint32_t(cursor)));
+        const float overflow = focused ? grid_max + etch_scroll_max(popup_id).y : 0.f;
+        if (state.reveal_after_layout || (overflow > 0 && overflow != state.focused_overflow)) {
+            if (grid_max > 0) {
+                // A shorter month can clamp the offset after Etch recorded the old cell bounds.
+                const float top = ((offset + cursor - first) / 7) * row_height;
+                const float y = std::clamp(etch_scroll_offset(grid.id).y,
+                                           top - (spare - grid.scroll_fade_px), top - grid.scroll_fade_px);
+                etch_set_scroll_offset(grid.id, {0, y}, true);
+            }
+            etch_scroll_into_view(popup_id, grid.id, 0);
+        }
+        state.focused_overflow = overflow;
+        state.reveal_after_layout = focus_day || step_month != 0;
+        if (state.reveal_after_layout) etch_request_redraw(s->etch);
+    }
 
     auto week = etch_box_desc_default();
     week.width = etch_sizing_grow(0, 0);
-    week.height = etch_sizing_fixed(26);
+    week.height = etch_sizing_fixed(kWeekdayHeight);
     auto cell = etch_box_desc_default();
     cell.width = etch_sizing_grow(0, 0);
     cell.height = etch_sizing_grow(0, 0);
@@ -508,7 +541,10 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
     state.cursor = std::clamp(state.cursor, spec.min_day, spec.max_day);
     const bool popup = node.kind == INLAY_UI_DATE_PICKER;
     const uint32_t panel_id = etch_id_index(id, 10);
+    const uint32_t grid_id = etch_id_index(id, 11);
     const bool sheet = popup && (etch_is_touch_density(s->etch) || (s->last_view_width_px > 0 && s->last_view_width_px < 480));
+    const bool restore_day = state.open && sheet != state.sheet_visible &&
+                             etch_focused(etch_id_index(grid_id, uint32_t(state.cursor)));
     bool opened = false;
     auto panel = etch_box_desc_default();
     panel.width = etch_sizing_fixed(296);
@@ -563,6 +599,7 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             etch_request_focus(id);
         }
         if (!state.open && !(sheet && state.sheet_visible)) return;
+        const float fixed_height = panel.padding.top + panel.padding.bottom + kWeekdayHeight;
         if (sheet) {
             sheet_was_open = state.open;
             auto sd = etch_sheet_desc_default();
@@ -575,9 +612,9 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             sd.edge = ETCH_SHEET_BOTTOM;
             sd.open = &state.open;
             const auto safe = etch_window_safe_area_insets(s->etch, nullptr);
-            const float cell_height = etch_is_touch_density(s->etch) ? 44.f : 34.f;
+            const float cell_height = etch_is_touch_density(s->etch) ? kTouchDayHeight : kDayHeight;
             // Handle, padding, weekday labels, header and at most six weeks.
-            sd.extent_px = 24.f + 20.f + 26.f + 7.f * cell_height + safe.bottom;
+            sd.extent_px = 24.f + fixed_height + 7.f * cell_height + safe.bottom;
             sd.top_inset_px = safe.top;
             sd.background = theme.bg_surface;
             state.sheet_visible = etch_begin_sheet(&sd);
@@ -595,6 +632,10 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
         } else {
             state.sheet_visible = false;
             panel.id = panel_id;
+            constexpr float viewport_insets = 12.f;
+            const float vh = etch_element_bounds(inlay_ui_ext(s)->last_view_id).h;
+            if (vh > viewport_insets) panel.height = etch_sizing_fit(0, vh - viewport_insets);
+            panel.scroll_y = node.first_child != INLAY_UI_NONE || panel.height.max < fixed_height + 2.f * kDayHeight;
             panel.attach_to = ETCH_ATTACH_ELEMENT;
             panel.attach_element_id = id;
             panel.anchor_parent = ETCH_ANCHOR_BOTTOM_LEFT;
@@ -616,7 +657,7 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
     const bool active = !popup || state.open;
     if (sheet && active) etch_begin_focus_scope(panel.id, true);
     const bool committed = draw_calendar(s, (st.flags & NfDisabled) || !active, spec, state,
-                                         etch_id_index(id, 11), theme, opened, events);
+                                         grid_id, popup ? panel.id : 0, theme, opened || restore_day, events);
     // Drawing nested pickers can grow the persistent state pool.
     const bool parent_col = s->draw_parent_col;
     s->draw_parent_col = true;
