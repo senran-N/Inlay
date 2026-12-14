@@ -352,10 +352,20 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
         if (step_month) cursor = move_month(cursor, step_month);
     }
     cursor = std::clamp(cursor, spec.min_day, spec.max_day);
-    state.cursor = cursor;
     const int first = cursor / 100 * 100 + 1;
     const int m = cursor / 100 % 100, year = cursor / 10000;
     const int days = month_length(year, m);
+    if (popup_id && step_month && !focus_day) {
+        if (state.selected.start / 100 == cursor / 100) cursor = state.selected.start;
+        else if (state.selected.end / 100 == cursor / 100) cursor = state.selected.end;
+        else {
+            const int last = first + days - 1;
+            for (int day = step_month > 0 ? first : last; day >= first && day <= last; day += step_month) {
+                if (selectable(s, spec, day, day)) { cursor = day; break; }
+            }
+        }
+    }
+    state.cursor = cursor;
     const auto labels = inlay_ui_calendar_labels(s, m);
     const int week_start = spec.first_weekday >= 0 ? spec.first_weekday : labels.first_weekday;
     const int offset = (weekday(first) + 7 - week_start) % 7;
