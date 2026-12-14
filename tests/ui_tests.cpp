@@ -8553,7 +8553,7 @@ export function render() {
 export function render(st) {
   return (
     <Form id="v_form"
-      onSubmit={d => { state.sub = d; }}
+      onSubmit={d => { state.sub = d; state.exactLevels = d.speed === 0.65 && d.level === 0.75; }}
       onInvalid={arr => { state.inv = arr; }}>
       <Input id="i_email" name="email" type="email" defaultValue={st.valid ? 'a@b.co' : 'not-an-email'} required />
       <Input id="i_age" name="age" type="number" defaultValue={st.valid ? '42.5' : 'nan_txt'} required />
@@ -8561,7 +8561,9 @@ export function render(st) {
       <Input id="i_code" name="code" pattern="^[A-Z]{3}-[0-9]{2}$" defaultValue={st.valid ? 'ABC-12' : 'abc-1'} required />
       <Checkbox id="c_agree" name="agree" defaultChecked={!!st.valid} required label="Agree" />
       <Toggle id="t_notify" name="notify" defaultChecked={true} label="Notify" />
-      <Slider id="s_level" name="level" defaultValue={0.75} min={0} max={1} />
+      <Slider id="s_level" name="level" defaultValue={0.75} min={0} max={1} step={0.1} />
+      <Slider id="s_speed" name="speed" defaultValue={0.6} step={0.05}
+        onChange={v => { state.exactSpeed = v === 0.65; }} />
       <Select id="sel_role" name="role" defaultValue="admin" required>
         <Option value="user">User</Option>
         <Option value="admin">Admin</Option>
@@ -8606,9 +8608,19 @@ export function render(st) {
         const uint32_t rg_opt0 = etch_id_index(rg_eid, 0xA100u);
         const auto rg_b = etch_element_bounds(rg_opt0);
         click_pt(s, rg_b.x + rg_b.w * 0.5f, rg_b.y + rg_b.h * 0.5f);
+        const uint32_t speed = find_surface_eid(nodes, cnt, view.id, "s_speed");
+        ok &= check(etch_perform_a11y_action(speed, ETCH_A11Y_ACT_INCREMENT, 0, {}, ctx, nullptr),
+                    "T2B increment speed by one decimal step");
+        step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"exactSpeed\":true"),
+                    "T2B Slider onChange receives exactly 0.65 after stepping from 0.6 by 0.05");
+        nodes = inlay_surface_nodes(s, &cnt);
         const auto vsb2 = etch_element_bounds(find_surface_eid(nodes, cnt, view.id, "v_sub"));
         click_pt(s, vsb2.x + vsb2.w * 0.5f, vsb2.y + vsb2.h * 0.5f);
         js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"exactLevels\":true"),
+                    "T2B Form submits the exact 0.65 tick and preserves the off-grid 0.75 default");
         ok &= check(js.chars &&
                     std::strstr(js.chars, "\"email\":\"a@b.co\"") != nullptr &&
                     std::strstr(js.chars, "\"age\":\"42.5\"") != nullptr &&
@@ -8616,7 +8628,6 @@ export function render(st) {
                     std::strstr(js.chars, "\"code\":\"ABC-12\"") != nullptr &&
                     std::strstr(js.chars, "\"agree\":true") != nullptr &&
                     std::strstr(js.chars, "\"notify\":true") != nullptr &&
-                    std::strstr(js.chars, "\"level\":0.75") != nullptr &&
                     std::strstr(js.chars, "\"role\":\"admin\"") != nullptr &&
                     std::strstr(js.chars, "\"plan\":\"free\"") != nullptr,
                     "T2B <Form> submits all valid controls including uncontrolled RadioGroup mutation, Checkbox, Toggle, Slider, Select");
