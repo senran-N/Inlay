@@ -11836,6 +11836,14 @@ function render(st) {
         "mount a six-week month in a short view");
     step();
     const auto due = find(ETCH_A11Y_BUTTON, "Due");
+    auto click_month = [&](const char* label) {
+        const auto b = find(ETCH_A11Y_BUTTON, label).bounds;
+        frame.pointer_pos = {b.x + b.w * .5f, b.y + b.h * .5f};
+        step();
+        frame.pointer_down = true; step();
+        frame.pointer_down = false; step();
+        step();
+    };
     const EtchInputDensity densities[] = {ETCH_INPUT_DENSITY_DESKTOP, ETCH_INPUT_DENSITY_TOUCH};
     for (auto density : densities) {
         etch_set_input_density(ctx, density);
@@ -11847,7 +11855,13 @@ function render(st) {
         ok &= check(last.bounds.y >= 0 && last.bounds.h > 0 && last.bounds.y + last.bounds.h <= view.height_px,
                     density == ETCH_INPUT_DENSITY_TOUCH ? "focused day fits in a short DatePicker sheet"
                                                        : "focused day fits in a short DatePicker popover");
-        ok &= check(etch_perform_a11y_action(last.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "choose the focused day");
+        click_month("Next month");
+        const auto first = find(ETCH_A11Y_GRID_CELL, "2026-09-01");
+        EtchElementGeometry cell{};
+        ok &= check(first.id && etch_element_geometry(first.id, &cell) && cell.visible_bounds.h == first.bounds.h,
+                    "Next month shows September 1 below the weekdays");
+        click_month("Previous month");
+        ok &= check(etch_perform_a11y_action(last.id, ETCH_A11Y_ACT_PRESS, 0, {}, ctx, nullptr), "choose the selected day");
         step();
     }
     etch_set_input_density(ctx, ETCH_INPUT_DENSITY_AUTO);
