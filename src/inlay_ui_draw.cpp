@@ -293,12 +293,13 @@ EtchStr arena_json_finish(const ArenaJsonWriter& w) noexcept {
     return (w.data && !w.overflow) ? EtchStr{w.data, w.len, false} : EtchStr{};
 }
 
+constexpr int kSliderMaxPlaces = 45;
+constexpr int kSliderNumberBytes = 39 + kSliderMaxPlaces + sizeof("-e-45");
 struct SliderDecimal { double units, scale; int places; };
 
 SliderDecimal slider_decimal(float value) noexcept {
-    // Find the fewest decimal places that round-trip the float, down to binary32 subnormals.
     double scale = 1.0;
-    for (int places = 0; places <= 45; ++places, scale *= 10.0) {
+    for (int places = 0; places <= kSliderMaxPlaces; ++places, scale *= 10.0) {
         const double units = std::round(value * scale);
         if (float(units / scale) == value) return {units, scale, places};
     }
@@ -3685,7 +3686,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         if ((notify || form) && std::isfinite(val)) {
             const auto value = slider_number(sl, changed || (sl_us && sl_us->slider_snapped));
             // QuickJS parses JSON with strtod. An integer coefficient (65e-2) avoids locale-specific separators.
-            char buf[96]; // 39 integer and 45 fractional digits, sign and exponent
+            char buf[kSliderNumberBytes];
             const int len = value.places ? std::snprintf(buf, sizeof(buf), "%.0fe-%d", value.units, value.places)
                                          : std::snprintf(buf, sizeof(buf), "%.0f", value.units);
             const auto number = inlay_ui_frame_text(s, {buf, uint32_t(len), false});
