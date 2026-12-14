@@ -293,6 +293,58 @@ EtchStr arena_json_finish(const ArenaJsonWriter& w) noexcept {
     return (w.data && !w.overflow) ? EtchStr{w.data, w.len, false} : EtchStr{};
 }
 
+constexpr int kSliderMaxPlaces = 45;
+constexpr int kSliderNumberBytes = 39 + kSliderMaxPlaces + sizeof("-e-45");
+struct SliderDecimal { double units, scale; int places; };
+
+template <typename T>
+SliderDecimal slider_decimal(T value) noexcept {
+    double scale = 1.0;
+    for (int places = 0; ; ++places, scale *= 10.0) {
+        const double units = std::round(value * scale);
+        if (T(units / scale) == value || places == kSliderMaxPlaces) return {units, scale, places};
+    }
+}
+
+SliderDecimal slider_number(const EtchSliderDesc& sl, const ColdVisualStyle* cold, bool snapped) noexcept {
+    const float value = *sl.value;
+    if (sl.step > 0.f && value > sl.min_value && value < sl.max_value) {
+        const float tick = std::round((value - sl.min_value) / sl.step);
+        if (tick < 0x1p24f) { // binary32 still distinguishes adjacent tick indices
+            const auto origin = slider_decimal(cold->min_val);
+            const auto step = slider_decimal(cold->step);
+            auto grid = origin.places > step.places ? origin : step;
+            const double start = origin.units * (grid.scale / origin.scale);
+            const double offset = tick * step.units * (grid.scale / step.scale);
+            grid.units = start + offset;
+            // A double represents powers of ten through 10^22 and all integers through 2^53.
+            // Outside those bounds, keep the scalar rather than multiply an approximate grid.
+            if (grid.places > 22 || std::fabs(start) >= 0x1p53 || offset >= 0x1p53 || std::fabs(grid.units) >= 0x1p53) {
+                if (cold->min_val + tick * cold->step == value) return {value, 1.0, 0};
+                return slider_decimal(value);
+            }
+            // A controlled value round-trips the decimal. Only edits can carry Etch's
+            // intermediate float rounding (13 * 0.05f and 0.65f are different floats).
+            if (snapped && value == sl.min_value + tick * sl.step) return grid;
+            const double number = grid.units / grid.scale;
+            if (number > sl.min_value && number < sl.max_value && float(number) == value) return grid;
+        }
+    }
+    return slider_decimal(value);
+}
+
+int slider_json(char (&buf)[kSliderNumberBytes], SliderDecimal value) noexcept {
+    // QuickJS parses JSON with strtod. An integer coefficient (65e-2) avoids locale-specific separators.
+    if (value.places) return std::snprintf(buf, sizeof(buf), "%.0fe-%d", value.units, value.places);
+    if (value.units == std::trunc(value.units)) return std::snprintf(buf, sizeof(buf), "%.0f", value.units);
+    // An unscaled fraction needs all 17 significant digits to round-trip as a JS number.
+    char digits[kSliderNumberBytes];
+    std::snprintf(digits, sizeof(digits), "%.16e", std::fabs(value.units));
+    const char* exponent = std::strchr(digits, 'e');
+    return std::snprintf(buf, sizeof(buf), "%s%c%.16se%d", value.units < 0 ? "-" : "", digits[0],
+                         exponent - 16, std::atoi(exponent + 1) - 16);
+}
+
 uint32_t hash_str_bytes(EtchStr s) noexcept {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0u; i < s.length; ++i) {
@@ -3221,7 +3273,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         const bool has_min = (st.flags2 & Nf2HasMin) != 0u && cold != nullptr;
         const bool has_max = (st.flags2 & Nf2HasMax) != 0u && cold != nullptr;
         float ratio = (st.flags2 & Nf2HasValue) ? st.value : 0.5f;
-        const float min_r = has_min ? std::fmin(0.95f, std::fmax(0.02f, cold->min_val)) : 0.0f;
+        const float min_r = has_min ? std::fmin(0.95f, std::fmax(0.02f, float(cold->min_val))) : 0.0f;
         const float max_r = has_max ? std::fmin(0.98f, std::fmax(0.05f, cold->max_val)) : 1.0f;
         if (has_min && ratio < min_r) ratio = min_r;
         if (has_max && ratio > max_r) ratio = max_r;
@@ -3464,7 +3516,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         }
         etch_end_box();
     } else if (n.kind == INLAY_UI_PROGRESS) {
-        const float min_v = ((st.flags2 & Nf2HasMin) && cold) ? cold->min_val : 0.f;
+        const float min_v = ((st.flags2 & Nf2HasMin) && cold) ? float(cold->min_val) : 0.f;
         const float max_v = ((st.flags2 & Nf2HasMax) && cold) ? cold->max_val : 1.f;
         const float denom = max_v - min_v;
         const float raw = (st.flags2 & Nf2HasValue) ? st.value : 0.f;
@@ -3615,7 +3667,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         sl.height_px = m.height;
         sl.thumb_size_px = m.indicator - 4.f;
         sl.show_value = !(extra && (extra->flags2 & Cef2SliderHideValue));
-        sl.min_value = ((st.flags2 & Nf2HasMin) && cold) ? cold->min_val : 0.f;
+        sl.min_value = ((st.flags2 & Nf2HasMin) && cold) ? float(cold->min_val) : 0.f;
         sl.max_value = ((st.flags2 & Nf2HasMax) && cold) ? cold->max_val : 1.f;
         if (sl.max_value <= sl.min_value) sl.max_value = sl.min_value + 1.f;
         const bool sl_ctrl = (st.flags2 & Nf2HasValue) != 0u;
@@ -3628,7 +3680,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         sl.id = id;
         sl.label = inlay_ui_frame_text(s, n.text);
         sl.value = &val;
-        sl.step = ((st.flags2 & Nf2HasStep) && cold && cold->step >= 0.f) ? cold->step : 0.f;
+        sl.step = ((st.flags2 & Nf2HasStep) && cold && cold->step >= 0.f) ? float(cold->step) : 0.f;
         sl.disabled = disabled;
         if (has_explicit_w(s, st, cold)) {
             sl.width = inlay_ui_resolve_sizing(s, st, cold, false, sl.width);
@@ -3641,25 +3693,25 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             sl.track_color = inlay_ui_resolve_color(cold->track_color, theme, sl.track_color);
         }
         if (st.color.set) sl.fill_color = inlay_ui_resolve_color(st.color, theme, sl.fill_color);
-        if (etch_slider(&sl)) {
-            if (sl_us) sl_us->num_val = val;
-            ext(s)->child_consumed_mask |= ConsumeClick;
-            if (has_event(st.action, st.handler)) {
-                char buf[32] = {};
-                const int len = std::snprintf(buf, sizeof(buf), "%.9g", double(val));
-                if (len > 0) {
-                    inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler,
-                                         inlay_ui_frame_text(s, {buf, uint32_t(len), false}));
-                }
+        const bool changed = etch_slider(&sl);
+        if (changed) {
+            if (sl_us) {
+                sl_us->num_val = val;
+                sl_us->slider_snapped = sl.step > 0.f;
             }
+            ext(s)->child_consumed_mask |= ConsumeClick;
         }
-        if (ext(s)->active_form && extra && extra->field_name.len > 0u) {
-            char buf[32] = {};
-            const int len = std::snprintf(buf, sizeof(buf), "%.9g", double(val));
-            if (len > 0) {
-                (void)inlay_ui_form_push_field(s, ext(s)->active_form, {
-                    id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)),
-                    inlay_ui_frame_text(s, {buf, uint32_t(len), false}), EtchStr{}, true, true
+        const bool notify = changed && has_event(st.action, st.handler);
+        auto* form = extra && extra->field_name.len ? ext(s)->active_form : nullptr;
+        if ((notify || form) && std::isfinite(val)) {
+            const auto value = slider_number(sl, cold, changed || (sl_us && sl_us->slider_snapped));
+            char buf[kSliderNumberBytes];
+            const int len = slider_json(buf, value);
+            const auto number = inlay_ui_frame_text(s, {buf, uint32_t(len), false});
+            if (notify) inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, number);
+            if (form) {
+                (void)inlay_ui_form_push_field(s, form, {
+                    id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)), number, EtchStr{}, true, true
                 });
             }
         }
