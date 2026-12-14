@@ -1450,6 +1450,7 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
                 const props = {params:p.router.params, location:p.router.location, outlet, children:outlet};
                 if (r.props.component) return G.h(r.props.component, props);
                 if (r.props.render) return r.props.render(props);
+                if (r.props.element !== undefined && r.props.element !== null) return r.props.element;
                 return r.views.length ? r.views : outlet;
             }
             function RouteLink(p) {

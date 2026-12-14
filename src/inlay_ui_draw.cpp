@@ -1439,6 +1439,65 @@ EtchColor inlay_ui_resolve_live_text_color(InlaySurface* s, const NodeStyle& st,
     return target;
 }
 
+bool inlay_ui_choice_number(const InlaySurface* s, const NodeStyle& st, double* out) noexcept {
+    if (const ColdVisualStyle* c = inlay_ui_get_cold(s, st)) {
+        if (c->cflags2 & Cf2HasValueNum) {
+            if (out) *out = c->value_num;
+            return true;
+        }
+    }
+    if (st.flags2 & Nf2HasValue) {
+        if (out) *out = static_cast<double>(st.int_value);
+        return true;
+    }
+    return false;
+}
+
+EtchStr inlay_ui_format_choice_number(InlaySurface* s, double v) noexcept {
+    if (!std::isfinite(v)) return {};
+    if (v == 0.0) v = 0.0;
+    char buf[kSliderNumberBytes] = {};
+    if (std::trunc(v) == v && std::fabs(v) <= 9007199254740991.0) {
+        const int len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+        return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
+    }
+    // Exact fixed-point representation for short decimals; lossless 17-digit scientific notation otherwise.
+    double scale = 1.0;
+    for (int places = 1; places <= 15; ++places) {
+        scale *= 10.0;
+        const double units = std::round(v * scale);
+        if (std::fabs(units) >= 0x1p53) break;
+        if (units / scale == v) {
+            const bool neg = units < 0.0;
+            const unsigned long long mag = static_cast<unsigned long long>(std::llround(std::fabs(units)));
+            char digits[32] = {};
+            const int dlen = std::snprintf(digits, sizeof(digits), "%llu", mag);
+            if (dlen > 0) {
+                int pos = 0;
+                if (neg) buf[pos++] = '-';
+                if (dlen <= places) {
+                    buf[pos++] = '0';
+                    buf[pos++] = '.';
+                    for (int z = 0; z < places - dlen; ++z) buf[pos++] = '0';
+                    std::memcpy(buf + pos, digits, size_t(dlen));
+                    pos += dlen;
+                } else {
+                    const int int_len = dlen - places;
+                    std::memcpy(buf + pos, digits, size_t(int_len));
+                    pos += int_len;
+                    buf[pos++] = '.';
+                    std::memcpy(buf + pos, digits + int_len, size_t(places));
+                    pos += places;
+                }
+                return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(pos), false});
+            }
+            break;
+        }
+    }
+    const int len = slider_json(buf, {v, 1.0, 0});
+    return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
+}
+
 void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host_st,
                                 const NodeStyle* item_st, int32_t fallback_index) {
     if (!has_event(host_st.action, host_st.handler)) return;
@@ -1449,12 +1508,14 @@ void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const 
                              inlay_ui_input_json(s->etch, val.chars, val.length), true);
         return;
     }
-    const int32_t out_v = (item_st && (item_st->flags2 & Nf2HasValue)) ? item_st->int_value : fallback_index;
-    char buf[16] = {};
-    const int len = std::snprintf(buf, sizeof(buf), "%d", out_v);
-    if (len > 0) {
-        inlay_ui_queue_event(s, events, inlay_ui_slice(s, host_st.action), host_st.handler,
-                             inlay_ui_frame_text(s, {buf, uint32_t(len), false}), true);
+    double out_v = static_cast<double>(fallback_index);
+    if (item_st) {
+        double explicit_num = 0.0;
+        if (inlay_ui_choice_number(s, *item_st, &explicit_num)) out_v = explicit_num;
+    }
+    const EtchStr num_json = inlay_ui_format_choice_number(s, out_v);
+    if (num_json.length > 0u) {
+        inlay_ui_queue_event(s, events, inlay_ui_slice(s, host_st.action), host_st.handler, num_json, true);
     }
 }
 
@@ -3702,7 +3763,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             ext(s)->child_consumed_mask |= ConsumeClick;
         }
         const bool notify = changed && has_event(st.action, st.handler);
-        auto* form = extra && extra->field_name.len ? ext(s)->active_form : nullptr;
+        auto* form = (!disabled && extra && extra->field_name.len) ? ext(s)->active_form : nullptr;
         if ((notify || form) && std::isfinite(val)) {
             const auto value = slider_number(sl, cold, changed || (sl_us && sl_us->slider_snapped));
             char buf[kSliderNumberBytes];

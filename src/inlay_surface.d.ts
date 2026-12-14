@@ -249,7 +249,7 @@ export interface RouteMatch { params:Readonly<Record<_S,_S>>;location:RouteLocat
 export interface RoutePageProps extends RouteMatch { outlet:InlayNode;children:InlayNode; }
 export interface RouterState extends RouteMatch { index:number;canGoBack:boolean;canGoForward:boolean;push(to:_S):boolean;replace(to:_S):boolean;back():boolean;forward():boolean; }
 export interface RouterProps extends CommonProps { initialPath?:_S;fallback?:InlayNode; }
-export interface RouteProps { path:_S;layout?:_B;title?:_S;focus?:_SN;component?:(p:RoutePageProps)=>InlayNode;render?:(p:RoutePageProps)=>InlayNode;guard?:(m:RouteMatch)=>boolean|string|void;children?:InlayNode; }
+export interface RouteProps { path:_S;layout?:_B;title?:_S;focus?:_SN;element?:InlayNode;component?:(p:RoutePageProps)=>InlayNode;render?:(p:RoutePageProps)=>InlayNode;guard?:(m:RouteMatch)=>boolean|string|void;children?:InlayNode; }
 /** Controlled: apply onReorder to the model to commit. Without a handler the source is read-only. In a scrolling view, hold before dragging. Alt+arrow reorders within the focused list. */
 export interface SortableProps extends Omit<CommonProps, "axis"> { listId?:_S;group?:_S;axis?:'x'|'y'|'grid';onReorder?:Ev<{from:_N0;to:_N0;fromList:_S;toList:_S;item:_S}>; }
 export interface SortableItemProps extends CommonProps { itemId?:_S; }
@@ -364,5 +364,6 @@ declare global {
   function saveDockLayout(id:_SN):_S;function loadDockLayout(id:_SN,j:_S):_B;function detachDockPane(d:_SN,p:_SN):_B;
   function encodeTerminalKey(k:_N0,m?:_N0,a?:_B):_S;function encodeTerminalMouseSgr(b:_N0,c:_N0,r:_N0,m:_N0,p:_B,mv:_B):_S;
   function pushFocusRestorePoint():_B;function popFocusRestorePoint():_N0;function setUiZoom(z:_N0):_N0;function getUiZoom():_N0;
+  interface Math { (props: MathProps): InlayNode; }
   const Canvas:((p?:CanvasProps,...c:_N[])=>_N)&{Line:_S;Polyline:_S;Area:_S;Bezier:_S;Path:_S;Polygon:_S;Ring:_S;Rect:_S;Circle:_S;Text:_S;Icon:_S};
 }

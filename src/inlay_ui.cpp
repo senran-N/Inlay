@@ -232,7 +232,37 @@ bool hash_string_prop_atom(InlaySurface* s, JSValueConst props, JSAtom atom, uin
     return ok;
 }
 
-static void parse_value_str_or_int(InlaySurface* s, JSValueConst props, NodeStyle& st) noexcept {
+static bool read_choice_number(InlaySurface* s, JSValueConst v, const char* name, double* out) noexcept {
+    constexpr double kMaxSafeChoiceNum = 9007199254740991.0;
+    if (!JS_IsNumber(v)) {
+        JS_ThrowTypeError(s->js, "Invalid UI numeric property: %s", name);
+        return false;
+    }
+    double d = 0.0;
+    if (JS_ToFloat64(s->js, &d, v) < 0 || !std::isfinite(d) || std::fabs(d) > kMaxSafeChoiceNum) {
+        JS_ThrowTypeError(s->js, "Invalid UI numeric property: %s", name);
+        return false;
+    }
+    if (d == 0.0) d = 0.0;
+    *out = d;
+    return true;
+}
+
+static void store_choice_number(InlaySurface* s, NodeStyle& st, double d) noexcept {
+    bool stored = false;
+    if (auto* c = inlay_ui_ensure_cold(s, st)) {
+        c->value_num = d;
+        c->cflags2 |= Cf2HasValueNum;
+        stored = true;
+    }
+    if (std::trunc(d) == d && d >= double(INT32_MIN) && d <= double(INT32_MAX)) {
+        st.int_value = static_cast<int32_t>(d);
+        stored = true;
+    }
+    if (stored) st.flags2 |= Nf2HasValue;
+}
+
+static void parse_value_str_or_num(InlaySurface* s, JSValueConst props, NodeStyle& st) noexcept {
     const JSValue vv = JS_GetPropertyStr(s->js, props, "value");
     if (JS_IsString(vv)) {
         const TextSlice sl = inlay_ui_copy_text_slice(s, vv);
@@ -240,19 +270,18 @@ static void parse_value_str_or_int(InlaySurface* s, JSValueConst props, NodeStyl
             c->value_str = sl;
             c->cflags2 |= Cf2HasValueStr;
         }
-    } else if (JS_IsNumber(vv)) {
-        int32_t iv = 0;
-        if (JS_ToInt32(s->js, &iv, vv) == 0) {
-            st.int_value = iv;
-            st.flags2 |= Nf2HasValue;
+    } else if (!JS_IsUndefined(vv) && !JS_IsNull(vv)) {
+        double num = 0.0;
+        if (read_choice_number(s, vv, "value", &num)) {
+            store_choice_number(s, st, num);
         }
     }
     JS_FreeValue(s->js, vv);
 }
 
-static void parse_keyed_str_or_int_value(InlaySurface* s, JSValueConst props, NodeStyle& st,
+static void parse_keyed_str_or_num_value(InlaySurface* s, JSValueConst props, NodeStyle& st,
                                          const char* const str_keys[3],
-                                         const char* const int_keys[3], int32_t max_idx) noexcept {
+                                         const char* const num_keys[3]) noexcept {
     bool got_str_val = false;
     for (int vi = 0; vi < 3; ++vi) {
         const JSValue vv = JS_GetPropertyStr(s->js, props, str_keys[vi]);
@@ -269,12 +298,17 @@ static void parse_keyed_str_or_int_value(InlaySurface* s, JSValueConst props, No
         JS_FreeValue(s->js, vv);
     }
     if (!got_str_val) {
-        int32_t idx = 0;
-        if (inlay_ui_opt_int_prop(s, props, int_keys[0], -1, max_idx, &idx) ||
-            inlay_ui_opt_int_prop(s, props, int_keys[1], -1, max_idx, &idx) ||
-            inlay_ui_opt_int_prop(s, props, int_keys[2], -1, max_idx, &idx)) {
-            st.int_value = idx;
-            st.flags2 |= Nf2HasValue;
+        for (int vi = 0; vi < 3; ++vi) {
+            const JSValue vv = JS_GetPropertyStr(s->js, props, num_keys[vi]);
+            if (JS_IsUndefined(vv) || JS_IsNull(vv)) {
+                JS_FreeValue(s->js, vv);
+                continue;
+            }
+            double num = 0.0;
+            const bool ok = read_choice_number(s, vv, num_keys[vi], &num);
+            JS_FreeValue(s->js, vv);
+            if (ok) store_choice_number(s, st, num);
+            break;
         }
     }
 }
@@ -2278,9 +2312,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         parse_opentype_props(s, props, st);
     }
 
-    if ((pm & PmDisabled) &&
-        (box_focus || inlay_ui_has_control_size(kind) || kind == INLAY_UI_VIDEO || kind == INLAY_UI_MENU ||
-         kind == INLAY_UI_TAB || kind == INLAY_UI_OPTION || kind == INLAY_UI_MENU_ITEM)) {
+    if (pm & PmDisabled) {
         if (inlay_ui_bool_prop(s, props, "disabled")) st.flags |= NfDisabled;
     }
 
@@ -2798,7 +2830,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             st.flags |= NfIndeterminate;
         }
         if (kind == INLAY_UI_TOGGLE) {
-            parse_color_prop(s, props, "onColor", &st.color);
+            ColorRef on_col = {};
+            const bool has_on = parse_color_prop(s, props, "onColor", &on_col);
             float tw = 0.f, th = 0.f;
             const bool has_tw = inlay_ui_opt_number_prop(s, props, "trackWidth", &tw, false, 16.0, 256.0);
             const bool has_th = inlay_ui_opt_number_prop(s, props, "trackHeight", &th, false, 10.0, 128.0);
@@ -2810,7 +2843,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             const bool has_off = parse_color_prop(s, props, "offColor", &off_col);
             ColorRef thumb_col = {};
             const bool has_thumb = parse_color_prop(s, props, "thumbColor", &thumb_col);
-            if (has_tw || has_th || has_tr || has_thr || has_tpad || has_off || has_thumb) {
+            if (has_on || has_tw || has_th || has_tr || has_thr || has_tpad || has_off || has_thumb) {
                 if (auto* cx = ensure_core_extra(s, node_index)) {
                     if (has_tw) { cx->aux_f0 = tw; cx->flags |= CefSwitchHasTrackW; }
                     if (has_th) { cx->aux_f1 = th; cx->flags |= CefSwitchHasTrackH; }
@@ -2819,6 +2852,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                     if (has_tpad) { cx->aux_f4 = tpad; cx->flags |= CefSwitchHasThumbPad; }
                     if (has_off) cx->color_a = off_col;
                     if (has_thumb) cx->color_b = thumb_col;
+                    if (has_on) cx->color_c = on_col;
                 }
             }
         }
@@ -2958,7 +2992,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         static constexpr const char* kTabStrKeys[3] = {"value", "active", "selected"};
         static constexpr const char* kTabIntKeys[3] = {"active", "selected", "value"};
-        parse_keyed_str_or_int_value(s, props, st, kTabStrKeys, kTabIntKeys, 4095);
+        parse_keyed_str_or_num_value(s, props, st, kTabStrKeys, kTabIntKeys);
+        if (JS_HasException(s->js)) return;
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
         }
@@ -2979,7 +3014,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         inlay_ui_parse_event_prop(s, props, "onBack", &st.action, &st.handler);
     } else if (kind == INLAY_UI_TAB || kind == INLAY_UI_BOTTOM_TAB_BAR) {
-        parse_value_str_or_int(s, props, st);
+        parse_value_str_or_num(s, props, st);
+        if (JS_HasException(s->js)) return;
         if (kind == INLAY_UI_BOTTOM_TAB_BAR) {
             inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler);
         } else {
@@ -3002,7 +3038,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         static constexpr const char* kSelStrKeys[3] = {"value", "selected", "active"};
         static constexpr const char* kSelIntKeys[3] = {"selected", "active", "value"};
-        parse_keyed_str_or_int_value(s, props, st, kSelStrKeys, kSelIntKeys, 65535);
+        parse_keyed_str_or_num_value(s, props, st, kSelStrKeys, kSelIntKeys);
+        if (JS_HasException(s->js)) return;
         if (!inlay_ui_parse_event_prop(s, props, "onChange", &st.action, &st.handler) &&
             !inlay_ui_parse_event_prop(s, props, "onSelect", &st.action, &st.handler)) {
             inlay_ui_parse_event_prop(s, props, "action", &st.action, &st.handler);
@@ -3023,18 +3060,18 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         const TextSlice fname = !JS_HasException(s->js) ? inlay_ui_string_slice_prop(s, props, "name") : TextSlice{};
         const bool req = inlay_ui_bool_prop(s, props, "required");
         TextSlice def_sl = {};
+        double def_num = 0.0;
         const ColdVisualStyle* sel_cold = inlay_ui_get_cold(s, st);
-        const bool sel_controlled = (st.flags2 & Nf2HasValue) != 0u || (sel_cold && (sel_cold->cflags2 & Cf2HasValueStr) != 0u);
+        const bool sel_controlled = (st.flags2 & Nf2HasValue) != 0u ||
+                                    (sel_cold && (sel_cold->cflags2 & (Cf2HasValueStr | Cf2HasValueNum)) != 0u);
         if (!sel_controlled && !JS_HasException(s->js)) {
             const JSValue dv = JS_GetPropertyStr(s->js, props, "defaultValue");
             if (JS_IsString(dv)) {
                 def_sl = inlay_ui_copy_text_slice(s, dv);
                 sel_f2 |= Cef2HasDefaultVal | Cef2DefaultChecked;
             } else if (!JS_IsUndefined(dv) && !JS_IsNull(dv)) {
-                int32_t di = 0;
-                if (JS_ToInt32(s->js, &di, dv) == 0 && di >= 0 && di <= 65535) {
-                    st.int_value = di;
-                    sel_f2 |= Cef2HasDefaultVal;
+                if (read_choice_number(s, dv, "defaultValue", &def_num)) {
+                    sel_f2 |= Cef2HasDefaultVal | Cef2DefaultNum;
                 }
             }
             JS_FreeValue(s->js, dv);
@@ -3043,12 +3080,14 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (auto* cx = ensure_core_extra(s, node_index)) {
                 cx->flags2 |= sel_f2;
                 if (def_sl.len > 0u) cx->default_val_str = def_sl;
+                if (sel_f2 & Cef2DefaultNum) cx->default_val_num = def_num;
                 if (fname.len > 0u) cx->field_name = fname;
                 if (req) cx->flags |= CefInputRequired;
             }
         }
     } else if (kind == INLAY_UI_OPTION) {
-        parse_value_str_or_int(s, props, st);
+        parse_value_str_or_num(s, props, st);
+        if (JS_HasException(s->js)) return;
         const TextSlice lbl = inlay_ui_string_slice_prop(s, props, "label");
         if (lbl.len > 0u) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) {
@@ -3474,7 +3513,8 @@ bool cold_style_is_plain_cacheable(const ColdVisualStyle& c) noexcept {
         c.on_text_handler != INLAY_UI_NONE || c.on_text_action.len != 0u) return false;
     if (c.placeholder.len != 0u || c.src.len != 0u || c.icon_name.len != 0u ||
         c.trailing_icon_name.len != 0u || c.svg_path.len != 0u ||
-        c.value_str.len != 0u || c.label_str.len != 0u) return false;
+        c.value_str.len != 0u || c.label_str.len != 0u ||
+        (c.cflags2 & (Cf2HasValueStr | Cf2HasValueNum)) != 0u) return false;
     return true;
 }
 

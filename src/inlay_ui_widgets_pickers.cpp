@@ -138,6 +138,7 @@ void picker_icon(uint16_t icon_id, EtchColor color) {
 void cell_label(uint32_t id, EtchStr label, EtchStr accessible, EtchA11yRole role,
                 const EtchTheme& theme, EtchSizing width, float height, bool tab_stop,
                 bool disabled, bool endpoint, bool selected, uint16_t icon = ETCH_INVALID_ICON) {
+    if (disabled && !tab_stop && etch_focused(id)) etch_request_focus(0u);
     auto cell = etch_box_desc_default();
     cell.id = id;
     cell.width = width;
@@ -279,6 +280,7 @@ void time_field(InlaySurface* s, const NodeStyle& st, const PickerSpec& spec, Pi
     for (int segment = 0; segment < 2; ++segment) {
         if (segment) text(etch_str_cstr(":"), theme.text_muted, 15.f);
         const uint32_t sid = etch_id_index(id, uint32_t(segment + 1));
+        if (disabled && etch_focused(sid)) etch_request_focus(0u);
         int part = segment ? state.minutes % 60 : state.minutes / 60;
         const int limit = segment ? 60 : 24;
         if (!disabled) {
@@ -338,7 +340,9 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
     int cursor = state.cursor;
     const uint32_t prev = etch_id_index(id, 1u), next = etch_id_index(id, 2u);
     int step_month = 0;
-    if (!disabled) {
+    if (disabled) {
+        if (etch_focused(prev) || etch_focused(next)) etch_request_focus(0u);
+    } else {
         if (picked(prev) && cursor / 100 > spec.min_day / 100) step_month = -1;
         if (picked(next) && cursor / 100 < spec.max_day / 100) step_month = 1;
         if (etch_focused(etch_id_index(id, uint32_t(cursor)))) {
@@ -473,9 +477,10 @@ bool draw_calendar(InlaySurface* s, bool disabled, const PickerSpec& spec, Picke
             char n[16], iso[16];
             std::snprintf(n, sizeof(n), "%d", d);
             iso_day(date, iso);
+            if (disabled && etch_focused(cid)) etch_request_focus(0u);
             cell_label(cid, etch_str_cstr(n), etch_str_cstr(iso), ETCH_A11Y_GRID_CELL, theme,
                        cell.width, row_height, !disabled && date == cursor, blocked, endpoint, selected);
-            if (focus_day && date == cursor) etch_request_focus(cid);
+            if (!disabled && focus_day && date == cursor) etch_request_focus(cid);
             else if (!focus_day && !disabled && etch_focused(cid)) state.cursor = date;
             if (!blocked && picked(cid)) { chosen = date; etch_request_focus(cid); }
         }
@@ -580,16 +585,20 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
         button.border_color = theme.border_input;
         button.border_width = 1;
         button.radius = etch_corners_all(8);
+        if (disabled) {
+            if (etch_focused(id)) etch_request_focus(0u);
+            state.open = false;
+        }
         button.focusable = !disabled;
         inlay_ui_populate_box_desc(s, st, theme, id, button, use_layer);
-        if (etch_keyboard_focus_visible(id)) { button.border_color = theme.focus_ring; button.border_width = 2; }
+        if (!disabled && etch_keyboard_focus_visible(id)) { button.border_color = theme.focus_ring; button.border_width = 2; }
         etch_begin_box(&button);
         semantics(id, ETCH_A11Y_BUTTON, label.length ? label : display, display, disabled,
                   state.open ? uint32_t(ETCH_A11Y_STATE_EXPANDED) : 0u, kFocus | kPress);
         text(display, disabled ? theme.text_disabled : theme.text_primary, 14);
         picker_icon(etch_builtin_icon(s->etch, ETCH_STR_LIT("chevron-down")), theme.text_secondary);
         etch_end_box();
-        if (disabled) state.open = false;
+        if (disabled) {}
         else if (picked(id)) {
             state.open = !state.open;
             opened = state.open;

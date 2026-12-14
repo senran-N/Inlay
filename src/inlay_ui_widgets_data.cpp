@@ -1753,8 +1753,9 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
     if (st.bg.set) td.selected_bg = inlay_ui_resolve_color(st.bg, theme, theme.surface_selected);
     if (cold && cold->hover_bg.set) td.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, theme.surface_active);
 
-    const EtchTreeNodeResult tr = etch_begin_tree_node(&td);
-    if (tr.hovered) etch_set_cursor(ETCH_CURSOR_HAND);
+    const bool disabled = (st.flags & NfDisabled) != 0u;
+    const EtchTreeNodeResult tr = etch_begin_tree_node_ex(&td, disabled);
+    if (!disabled && tr.hovered) etch_set_cursor(ETCH_CURSOR_HAND);
 
     if (tr.open) {
         const bool prev_col = s->draw_parent_col;
@@ -1766,7 +1767,7 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
         etch_end_tree_node();
     }
 
-    if (tr.clicked && has_event(st.action, st.handler)) {
+    if (!disabled && tr.clicked && has_event(st.action, st.handler)) {
         auto jb = frame_json_begin(s->etch, frame_json_cap(node.text.length, 64u));
         frame_json_lit(jb, "{\"label\":");
         frame_json_quoted(jb, node.text);
@@ -1779,12 +1780,9 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
         }
     }
 
-    if (tr.toggled && has_event(spec.on_toggle_action, spec.on_toggle_handler)) {
-        auto jb = frame_json_begin(s->etch, 32u);
-        frame_json_lit(jb, "{\"open\":");
-        frame_json_bool(jb, tr.open);
-        frame_json_lit(jb, "}");
-        queue_slice_event(s, events, spec.on_toggle_action, spec.on_toggle_handler, frame_json_finish(jb));
+    if (!disabled && tr.toggled && has_event(spec.on_toggle_action, spec.on_toggle_handler)) {
+        queue_slice_event(s, events, spec.on_toggle_action, spec.on_toggle_handler,
+                          tr.open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
     }
 }
 

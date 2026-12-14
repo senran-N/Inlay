@@ -2154,11 +2154,8 @@ void inlay_ui_draw_accordion_widget(InlaySurface* s, const InlayUiNode& node, co
             etch_end_collapsible();
         }
         if (cr.toggled && has_event(st.action, st.handler)) {
-            auto jb = frame_json_begin(s->etch, 24u);
-            frame_json_lit(jb, "{\"open\":");
-            frame_json_bool(jb, cr.open);
-            frame_json_lit(jb, "}");
-            queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb));
+            queue_slice_event(s, events, st.action, st.handler,
+                              cr.open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
         }
         return;
     }
@@ -2249,11 +2246,8 @@ void inlay_ui_draw_accordion_widget(InlaySurface* s, const InlayUiNode& node, co
     if (!disabled) {
         if (hov) etch_set_cursor(ETCH_CURSOR_HAND);
         if (is_activated(hdr_id) && has_event(st.action, st.handler)) {
-            auto jb = frame_json_begin(s->etch, 24u);
-            frame_json_lit(jb, "{\"open\":");
-            frame_json_bool(jb, !is_open);
-            frame_json_lit(jb, "}");
-            queue_slice_event(s, events, st.action, st.handler, frame_json_finish(jb), true);
+            queue_slice_event(s, events, st.action, st.handler,
+                              !is_open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"), true);
         }
     }
 

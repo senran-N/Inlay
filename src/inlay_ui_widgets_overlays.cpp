@@ -2324,9 +2324,11 @@ bool mobile_tab_selected(const InlaySurface* s, const NodeStyle& host, const Nod
         const auto right = inlay_ui_slice(s, tc->value_str);
         return left.length == right.length && (left.length == 0u || std::memcmp(left.chars, right.chars, left.length) == 0);
     }
-    if ((host.flags2 & Nf2HasValue) == 0u) return index == 0;
+    double host_num = 0.0;
+    if (!inlay_ui_choice_number(s, host, &host_num)) return index == 0;
     if (tc && (tc->cflags2 & Cf2HasValueStr)) return false;
-    return host.int_value == ((tab.flags2 & Nf2HasValue) ? tab.int_value : index);
+    double tab_num = 0.0;
+    return host_num == (inlay_ui_choice_number(s, tab, &tab_num) ? tab_num : static_cast<double>(index));
 }
 
 void draw_bottom_tabs(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,

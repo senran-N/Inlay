@@ -3629,6 +3629,7 @@ UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint
 void inlay_ui_uncontrolled_set_str(UncontrolledControlSlot* slot, EtchStr val) noexcept {
     if (!slot) return;
     slot->has_str_val = true;
+    slot->has_num_val = false;
     const uint32_t need = val.length + 1u;
     if (need > slot->str_cap) {
         if (!inlay_grow_pod(slot->str_val, slot->str_cap, need, 64u, kInputBufHardCap)) return;

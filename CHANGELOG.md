@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Preserve explicit numeric `Option` values (including negative, decimal, and safe integers up to `Number.MAX_SAFE_INTEGER`) across `Select`/`Combobox` selection, `onChange`, and `Form.onSubmit`, rejecting non-finite or unsafe numbers at declaration time.
+- Clear stale `RadioGroup` values when the selected option is removed from `items` so `required` forms do not submit deleted values.
+- Enforce `disabled` consistently across `DatePicker`, `Calendar`, `TimeField`, `ColorPicker`, and `TreeItem`, and exclude disabled fields from `Form` validation, focus redirection, and submission while keeping `readOnly` inputs included.
+- Emit a `boolean` payload from `Accordion` and `TreeItem` `onToggle` handlers, support the documented `element` prop on `<Route>`, and expose a strict global JSX signature for `<Math>` without shadowing `Math.*` methods.
+- Apply explicit foreground `color` to `Checkbox` and `Toggle` labels (with `Toggle` keeping `onColor` independent of label color) so labels stay readable across theme overrides.
 - Send decimal slider steps consistently to `onChange` and form submissions. A playback speed set to `0.65` now saves as `0.65`, including on hosts that use a decimal comma.
 - Keep the focused date visible in short windows. Date picker popovers and bottom sheets now scroll to the selected day when opened and follow keyboard navigation across months.
 - Include explicitly listed MP4 files in release bundles. The desktop runner reads videos and animated GIF/WebP images from the app bundle after relocation. Packages with video records require an updated runner and native playback requires a decoder-enabled Etch build.
