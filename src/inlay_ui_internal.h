@@ -386,7 +386,8 @@ enum ColdFlags2 : uint32_t {
     Cf2HasValueStr        = 1u << 27,
     Cf2HasLabelStr        = 1u << 28,
     Cf2HoverHighlight     = 1u << 29,
-    Cf2StaticRing         = 1u << 30
+    Cf2StaticRing         = 1u << 30,
+    Cf2HasValueNum        = 1u << 31
 };
 
 enum ColdFlags3 : uint32_t {
@@ -529,6 +530,7 @@ struct ColdVisualStyle {
     uint16_t leading_icon_id;
     uint16_t trailing_icon_id;
     TextSlice value_str;
+    double value_num;
     TextSlice label_str;
     float exit_scale;
     float exit_y;
@@ -1679,7 +1681,8 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2SliderHideValue = 1u << 10,
     Cef2Focusable      = 1u << 11,
     Cef2NotFocusable   = 1u << 12,
-    Cef2DescribedBy    = 1u << 13
+    Cef2DescribedBy    = 1u << 13,
+    Cef2DefaultNum     = 1u << 14
 };
 
 struct MobileInputProps {
@@ -1706,6 +1709,7 @@ struct CoreNodeExtra {
     TextSlice field_error;     // Input error text, Form onInvalid action, or CodeEditor searchQuery
     TextSlice field_pattern;
     TextSlice default_val_str;
+    double default_val_num;
     TextSlice slot_props_json; // Serialized JSON props for <Slot>
     uint32_t invalid_handler;  // Form onInvalid handler (INLAY_UI_NONE if none)
     uint32_t min_length;       // Input minLength
@@ -2074,8 +2078,10 @@ struct UncontrolledControlSlot {
     bool initialized;
     bool checked_val;
     bool has_str_val;
+    bool has_num_val;
     bool slider_snapped;
     float num_val;
+    double sel_num_val;
     int32_t int_val;
     char* str_val;
     uint32_t str_len;
@@ -2850,6 +2856,8 @@ void inlay_ui_parse_safe_area(InlaySurface* s, JSValueConst props, bool empty, N
 void inlay_ui_apply_mobile_insets(const InlaySurface* s, uint32_t flags,
                                   EtchPadding& padding, EtchPadding& margin) noexcept;
 void inlay_ui_set_overlay_back(WidgetEvents* events, EtchStr action, uint32_t handler, int32_t z, uint32_t select_id = 0u) noexcept;
+bool inlay_ui_choice_number(const InlaySurface* s, const NodeStyle& st, double* out) noexcept;
+EtchStr inlay_ui_format_choice_number(InlaySurface* s, double v) noexcept;
 void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host,
                                    const NodeStyle* item, int32_t fallback);
 void inlay_ui_draw_mobile_widget(InlaySurface* s, uint32_t index, uint32_t id, const EtchTheme& theme,

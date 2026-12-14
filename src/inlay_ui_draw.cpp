@@ -1,6 +1,7 @@
 #include "inlay_ui_widgets_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include <SDL3/SDL_keycode.h>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1439,6 +1440,33 @@ EtchColor inlay_ui_resolve_live_text_color(InlaySurface* s, const NodeStyle& st,
     return target;
 }
 
+bool inlay_ui_choice_number(const InlaySurface* s, const NodeStyle& st, double* out) noexcept {
+    if (const ColdVisualStyle* c = inlay_ui_get_cold(s, st)) {
+        if (c->cflags2 & Cf2HasValueNum) {
+            if (out) *out = c->value_num;
+            return true;
+        }
+    }
+    if (st.flags2 & Nf2HasValue) {
+        if (out) *out = static_cast<double>(st.int_value);
+        return true;
+    }
+    return false;
+}
+
+EtchStr inlay_ui_format_choice_number(InlaySurface* s, double v) noexcept {
+    if (!std::isfinite(v)) return {};
+    if (v == 0.0) v = 0.0;
+    char buf[64] = {};
+    if (std::trunc(v) == v && std::fabs(v) <= 9007199254740991.0) {
+        const int len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+        return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
+    }
+    const auto res = std::to_chars(buf, buf + sizeof(buf) - 1u, v);
+    if (res.ec != std::errc{}) return {};
+    return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(res.ptr - buf), false});
+}
+
 void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host_st,
                                 const NodeStyle* item_st, int32_t fallback_index) {
     if (!has_event(host_st.action, host_st.handler)) return;
@@ -1449,12 +1477,14 @@ void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const 
                              inlay_ui_input_json(s->etch, val.chars, val.length), true);
         return;
     }
-    const int32_t out_v = (item_st && (item_st->flags2 & Nf2HasValue)) ? item_st->int_value : fallback_index;
-    char buf[16] = {};
-    const int len = std::snprintf(buf, sizeof(buf), "%d", out_v);
-    if (len > 0) {
-        inlay_ui_queue_event(s, events, inlay_ui_slice(s, host_st.action), host_st.handler,
-                             inlay_ui_frame_text(s, {buf, uint32_t(len), false}), true);
+    double out_v = static_cast<double>(fallback_index);
+    if (item_st) {
+        double explicit_num = 0.0;
+        if (inlay_ui_choice_number(s, *item_st, &explicit_num)) out_v = explicit_num;
+    }
+    const EtchStr num_json = inlay_ui_format_choice_number(s, out_v);
+    if (num_json.length > 0u) {
+        inlay_ui_queue_event(s, events, inlay_ui_slice(s, host_st.action), host_st.handler, num_json, true);
     }
 }
 
