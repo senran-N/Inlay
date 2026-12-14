@@ -1,7 +1,6 @@
 #include "inlay_ui_widgets_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include <SDL3/SDL_keycode.h>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1457,14 +1456,39 @@ bool inlay_ui_choice_number(const InlaySurface* s, const NodeStyle& st, double* 
 EtchStr inlay_ui_format_choice_number(InlaySurface* s, double v) noexcept {
     if (!std::isfinite(v)) return {};
     if (v == 0.0) v = 0.0;
-    char buf[64] = {};
+    char buf[kSliderNumberBytes] = {};
     if (std::trunc(v) == v && std::fabs(v) <= 9007199254740991.0) {
         const int len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
         return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
     }
-    const auto res = std::to_chars(buf, buf + sizeof(buf) - 1u, v);
-    if (res.ec != std::errc{}) return {};
-    return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(res.ptr - buf), false});
+    const SliderDecimal dec = slider_decimal(v);
+    if (dec.places > 0 && dec.places <= 15 && std::fabs(dec.units) < 0x1p53) {
+        const bool neg = dec.units < 0.0;
+        const unsigned long long mag = static_cast<unsigned long long>(std::llround(std::fabs(dec.units)));
+        char digits[32] = {};
+        const int dlen = std::snprintf(digits, sizeof(digits), "%llu", mag);
+        if (dlen > 0) {
+            int pos = 0;
+            if (neg) buf[pos++] = '-';
+            if (dlen <= dec.places) {
+                buf[pos++] = '0';
+                buf[pos++] = '.';
+                for (int z = 0; z < dec.places - dlen; ++z) buf[pos++] = '0';
+                std::memcpy(buf + pos, digits, size_t(dlen));
+                pos += dlen;
+            } else {
+                const int int_len = dlen - dec.places;
+                std::memcpy(buf + pos, digits, size_t(int_len));
+                pos += int_len;
+                buf[pos++] = '.';
+                std::memcpy(buf + pos, digits + int_len, size_t(dec.places));
+                pos += dec.places;
+            }
+            return inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(pos), false});
+        }
+    }
+    const int len = slider_json(buf, dec);
+    return len > 0 ? inlay_ui_frame_text(s, {buf, static_cast<uint32_t>(len), false}) : EtchStr{};
 }
 
 void inlay_ui_emit_selection_value(InlaySurface* s, WidgetEvents* events, const NodeStyle& host_st,
