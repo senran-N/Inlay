@@ -1781,11 +1781,8 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
     }
 
     if (!disabled && tr.toggled && has_event(spec.on_toggle_action, spec.on_toggle_handler)) {
-        auto jb = frame_json_begin(s->etch, 32u);
-        frame_json_lit(jb, "{\"open\":");
-        frame_json_bool(jb, tr.open);
-        frame_json_lit(jb, "}");
-        queue_slice_event(s, events, spec.on_toggle_action, spec.on_toggle_handler, frame_json_finish(jb));
+        queue_slice_event(s, events, spec.on_toggle_action, spec.on_toggle_handler,
+                          tr.open ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
     }
 }
 
