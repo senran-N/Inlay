@@ -2,7 +2,7 @@
 # Inlay CLI installer for macOS (arm64) and Linux (x86_64).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.sh | sh -s -- --version v0.2.3
+#   curl -fsSL https://raw.githubusercontent.com/senran-N/Inlay/main/scripts/install.sh | sh -s -- --version v0.2.4
 set -eu
 
 REPO="${INLAY_REPO:-senran-N/Inlay}"

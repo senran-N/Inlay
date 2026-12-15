@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-15
+
+Patch release for Etch 0.2.4. `INLAY_ABI_VERSION` remains `1`.
+
 - Preserve explicit numeric `Option` values (including negative, decimal, and safe integers up to `Number.MAX_SAFE_INTEGER`) across `Select`/`Combobox` selection, `onChange`, and `Form.onSubmit`, rejecting non-finite or unsafe numbers at declaration time.
 - Clear stale `RadioGroup` values when the selected option is removed from `items` so `required` forms do not submit deleted values.
 - Enforce `disabled` consistently across `DatePicker`, `Calendar`, `TimeField`, `ColorPicker`, and `TreeItem`, and exclude disabled fields from `Form` validation, focus redirection, and submission while keeping `readOnly` inputs included.
