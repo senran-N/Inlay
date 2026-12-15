@@ -5950,7 +5950,7 @@ function render(st) {
           <Option id="opt_y" value="y" label="Choice Y"><Icon name="star" size={13} /><Text>Choice Y</Text></Option>
         </Select>
         <DropdownMenu id="cdrop" label="More">
-          <MenuItem id="mi_copy" value="copy" icon="copy" shortcut="⌘C" onSelect={v => { state.menuAct = v; }}>Copy</MenuItem>
+          <MenuItem id="mi_copy" value="copy" icon="copy" shortcut="⌘C" onSelect={v => { state.menuAct = v && v.value; state.menuLbl = v && v.label; }}>Copy</MenuItem>
           <MenuSeparator />
           <MenuItem id="mi_del" value="del" danger>Delete</MenuItem>
         </DropdownMenu>
@@ -6011,20 +6011,20 @@ function render(st) {
         nodes = inlay_surface_nodes(s, &cnt);
         const uint32_t cdrop_eid = find_surface_eid(nodes, cnt, view.id, "cdrop");
         const uint32_t cdrop_trig = etch_id_index(cdrop_eid, 0xE101u);
-        const uint32_t cdrop_pop = etch_id_index(cdrop_eid, 0xE102u);
         const auto dtrig_b = etch_element_bounds(cdrop_trig);
         const uint64_t ticks_drop = inlay_surface_stats(s).js_ticks;
         click_pt(dtrig_b.x + dtrig_b.w * 0.5f, dtrig_b.y + dtrig_b.h * 0.5f);
         for (int i = 0; i < 6; ++i) step();
         ok &= check(inlay_surface_stats(s).js_ticks == ticks_drop,
                     "opening composable <DropdownMenu> runs 0 JS ticks");
-        const uint32_t mi_copy_eid = etch_id_index(cdrop_pop, etch_id("mi_copy"));
+        const uint32_t mi_copy_eid = find_surface_eid(nodes, cnt, view.id, "mi_copy");
         const auto mi_b = etch_element_bounds(mi_copy_eid);
         ok &= check(mi_b.w > 40.f && mi_b.h > 14.f, "composable <MenuItem> renders inside popup");
         click_pt(mi_b.x + mi_b.w * 0.5f, mi_b.y + mi_b.h * 0.5f);
         wjson = inlay_surface_state_json(s);
-        ok &= check(wjson.chars && std::strstr(wjson.chars, "\"menuAct\":\"copy\"") != nullptr,
-                    "clicking composable <MenuItem> dispatches 'copy'");
+        ok &= check(wjson.chars && std::strstr(wjson.chars, "\"menuAct\":\"copy\"") != nullptr &&
+                        std::strstr(wjson.chars, "\"menuLbl\":\"Copy\"") != nullptr,
+                    "clicking composable <MenuItem> dispatches {index,value,label}");
 
         // 5d. Composable <Table> aligns header and body cells to shared Grid tracks (120px 1fr 80px)
         nodes = inlay_surface_nodes(s, &cnt);
@@ -10261,9 +10261,7 @@ bool test_wave4_p2_caps_and_fastpath(EtchContext *ctx, const InlaySurfaceDesc &d
             step(s);
             uint32_t cnt = 0u;
             const auto *nodes = inlay_surface_nodes(s, &cnt);
-            const uint32_t menu_eid = find_surface_eid(nodes, cnt, view.id, "menu70");
-            const uint32_t popup_id = etch_id_index(menu_eid, 0xE102u);
-            const uint32_t mi68_eid = etch_id_index(popup_id, etch_id("mi_68"));
+            const uint32_t mi68_eid = find_surface_eid(nodes, cnt, view.id, "mi_68");
             const uint32_t tc39 = find_surface_eid(nodes, cnt, view.id, "tc_39");
             const EtchRect b_tc39 = etch_element_bounds(tc39);
             ok &= check(b_tc39.w > 0.f && b_tc39.h > 0.f,
@@ -12721,6 +12719,312 @@ export function render(st) {
     return ok;
 }
 
+static bool test_round3_audit_fixes(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    bool ok = true;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 640; frame.viewport_h = 520; frame.dt_seconds = 1.f / 60.f;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("r3-audit"); view.width_px = 640; view.height_px = 520;
+    const auto step = [&](InlaySurface* s) {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(s, &view);
+        etch_end_frame(ctx);
+    };
+    const auto click_pt = [&](InlaySurface* s, float x, float y) {
+        frame.pointer_pos = {x, y}; frame.pointer_down = true; step(s);
+        frame.pointer_down = false; step(s); step(s);
+    };
+    const auto press_key = [&](InlaySurface* s, uint32_t key) {
+        frame.key_pressed_code = key; step(s);
+        frame.key_pressed_code = 0; step(s);
+    };
+    const auto find_a11y = [&](EtchA11yRole role, const char* label, EtchA11yNode* out) -> bool {
+        const uint32_t n = etch_a11y_node_count(ctx, nullptr);
+        for (uint32_t i = 0u; i < n; ++i) {
+            EtchA11yNode an{};
+            if (etch_get_a11y_node(i, &an, ctx, nullptr) && an.role == role &&
+                (!label || (an.label.chars && an.label.length == std::strlen(label) &&
+                            std::memcmp(an.label.chars, label, an.label.length) == 0))) {
+                if (out) *out = an;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. R3-01: Modal + overflowing Select + Toast z-order & Esc cascade
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kScript[] = R"JS(
+export function render() {
+  const [m, setM] = useState(true);
+  const [t, setT] = useState(true);
+  const [sel, setSel] = useState(1);
+  state.modalOpen = m;
+  state.sel = sel;
+  return (
+    <Col cls="w-full h-full p-4 gap-2 bg-surface">
+      <Modal id="r3m" title="Modal" open={m} onClose={() => { setM(false); state.modalClosed = true; }}>
+        <Select id="r3sel" ariaLabel="Dept" value={sel} onChange={v => { setSel(v); state.picked = v; }}>
+          {[1,2,3,4,5,6,7,8].map(i => <Option key={i} value={i} label={'Opt ' + i} />)}
+        </Select>
+      </Modal>
+      <Toast id="r3tst" open={t} title="Notice" actionLabel="ActNow" onAction={() => { state.toastAct = true; }} onDismiss={() => setT(false)} />
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}), "R3-01 script loads");
+        for (int i = 0; i < 20; ++i) step(s);
+        // Click Toast action button above Modal backdrop: must trigger toastAct without closing Modal.
+        EtchA11yNode act_btn{};
+        ok &= check(find_a11y(ETCH_A11Y_BUTTON, "ActNow", &act_btn) && act_btn.bounds.w > 10.f, "R3-01 Toast action found");
+        click_pt(s, act_btn.bounds.x + act_btn.bounds.w * 0.5f, act_btn.bounds.y + act_btn.bounds.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"toastAct\":true") != nullptr &&
+                        std::strstr(js.chars, "\"modalOpen\":true") != nullptr,
+                    "R3-01 Toast click triggers onAction without closing Modal");
+        // Open Select inside Modal, press Escape -> closes Select only, Modal remains open.
+        uint32_t cnt = 0u;
+        const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t sel_eid = find_surface_eid(nodes, cnt, view.id, "r3sel");
+        const auto sb = etch_element_bounds(sel_eid);
+        click_pt(s, sb.x + sb.w * 0.5f, sb.y + sb.h * 0.5f);
+        for (int i = 0; i < 12; ++i) step(s);
+        EtchA11yNode opt8{};
+        ok &= check(find_a11y(ETCH_A11Y_LIST_ITEM, "Opt 8", &opt8), "R3-01 Select option 8 open inside Modal");
+        press_key(s, SDLK_ESCAPE);
+        for (int i = 0; i < 36; ++i) step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"modalOpen\":true") != nullptr &&
+                        !find_a11y(ETCH_A11Y_LIST_ITEM, "Opt 8", nullptr),
+                    "R3-01 Escape closes Select first while Modal stays open");
+        // Re-open Select and click overflowing Opt 8 -> picks 8 and keeps Modal open.
+        click_pt(s, sb.x + sb.w * 0.5f, sb.y + sb.h * 0.5f);
+        for (int i = 0; i < 12; ++i) step(s);
+        ok &= check(find_a11y(ETCH_A11Y_LIST_ITEM, "Opt 8", &opt8), "R3-01 Select option 8 re-opened");
+        click_pt(s, opt8.bounds.x + opt8.bounds.w * 0.5f, opt8.bounds.y + opt8.bounds.h * 0.5f);
+        for (int i = 0; i < 12; ++i) step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"picked\":8") != nullptr &&
+                        std::strstr(js.chars, "\"modalOpen\":true") != nullptr,
+                    "R3-01 clicking overflowing Select option inside Modal commits 8 without closing Modal");
+        inlay_surface_destroy(s);
+    }
+
+    // 2. R3-02 (JS fuzzyMatch UTF-16 indices) + R3-03 (bindOpen on Toast/Sheet/Menu/TreeItem) + R3-04 (Link payload/a11y)
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kScript[] = R"JS(
+const openSig = createSignal(false);
+export function render() {
+  const fh = fuzzyMatch('北', '大包丗');
+  const th = fuzzyMatch('北灯', '北厅吊灯闪烁');
+  state.fuzzyOk = !fh.matched && th.matched && th.positions.length === 2 && th.positions[0] === 0 && th.positions[1] === 3;
+  return (
+    <Col cls="w-full h-full p-4 gap-2 bg-surface">
+      <Button id="r3open" onClick={() => batchSignals(() => openSig.set(true))}>OpenAll</Button>
+      <Tree id="r3tree"><TreeItem id="r3ti" label="Folder" bindOpen={openSig}><Text id="r3tc">LeafNode</Text></TreeItem></Tree>
+      <Toast id="r3bt" bindOpen={openSig} title="BoundToast" />
+      <Sheet id="r3bs" bindOpen={openSig} edge="bottom" extent={120}><Text>SheetBody</Text></Sheet>
+      <Link id="r3lk1" href="https://example.com/a" onClick={u => { state.lk1 = u; }}>SoloLink</Link>
+      <Link id="r3lk2" onClick={u => { state.lk2 = (u === null ? 'NULL_OK' : typeof u); }}>NoHrefLink</Link>
+      <Text>Go <Link id="r3lkin" href="https://example.com/in" onClick={u => { state.lkin = u; }}>InlineLink</Link> now</Text>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}), "R3-02/03/04 script loads");
+        for (int i = 0; i < 16; ++i) step(s);
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"fuzzyOk\":true") != nullptr, "R3-02 JS fuzzyMatch CJK UTF-16 ok");
+        ok &= check(!find_a11y(ETCH_A11Y_STATIC_TEXT, "BoundToast", nullptr) &&
+                        !find_a11y(ETCH_A11Y_STATIC_TEXT, "LeafNode", nullptr) &&
+                        !find_a11y(ETCH_A11Y_STATIC_TEXT, "SheetBody", nullptr),
+                    "R3-03 bindOpen(false) keeps Toast, TreeItem and Sheet closed initially");
+        // Verify standalone + inline Link roles, non-zero bounds, and href/null payloads before Sheet opens
+        EtchA11yNode lk1{}, lk2{}, lkin{};
+        ok &= check(find_a11y(ETCH_A11Y_LINK, "SoloLink", &lk1) && lk1.bounds.w > 10.f &&
+                        find_a11y(ETCH_A11Y_LINK, "NoHrefLink", &lk2) && lk2.bounds.w > 10.f &&
+                        find_a11y(ETCH_A11Y_LINK, "InlineLink", &lkin) && lkin.bounds.w > 10.f,
+                    "R3-04 standalone and inline Links expose Link role with non-zero bounds");
+        etch_perform_a11y_action(lk1.id, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr); step(s); step(s);
+        etch_perform_a11y_action(lk2.id, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr); step(s); step(s);
+        etch_perform_a11y_action(lkin.id, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr); step(s); step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"lk1\":\"https://example.com/a\"") != nullptr &&
+                        std::strstr(js.chars, "\"lk2\":\"NULL_OK\"") != nullptr &&
+                        std::strstr(js.chars, "\"lkin\":\"https://example.com/in\"") != nullptr,
+                    "R3-04 standalone and inline Links emit href string or null payload");
+        EtchA11yNode ob{};
+        ok &= check(find_a11y(ETCH_A11Y_BUTTON, "OpenAll", &ob), "R3-03 OpenAll button found");
+        click_pt(s, ob.bounds.x + ob.bounds.w * 0.5f, ob.bounds.y + ob.bounds.h * 0.5f);
+        for (int i = 0; i < 20; ++i) step(s);
+        ok &= check(find_a11y(ETCH_A11Y_STATIC_TEXT, "BoundToast", nullptr) &&
+                        find_a11y(ETCH_A11Y_STATIC_TEXT, "LeafNode", nullptr) &&
+                        find_a11y(ETCH_A11Y_STATIC_TEXT, "SheetBody", nullptr),
+                    "R3-03 bindOpen(true) opens Toast, TreeItem and Sheet");
+        inlay_surface_destroy(s);
+    }
+
+    // 3. R3-07 (declarative <Terminal ansi> OSC 8 + ZWJ emoji) + R3-08 (<Doc> link a11y bounds/click) + R3-09 (Table numeric blank last)
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kScript[] = R"JS(
+export function render() {
+  return (
+    <Col cls="w-full h-full p-4 gap-2 bg-surface">
+      <Terminal id="r3term" cols={32} rows={3}
+        ansi={'\x1b]8;;https://example.com/term\x1b\\TermLink\x1b]8;;\x1b\\ \uD83D\uDC69\uD83C\uDFFD\u200D\uD83D\uDD2C'}
+        onLinkClick={e => { state.termLinkId = e.hyperlinkId; }} />
+      <Doc id="r3doc" height={72} markdown={'Read [DocLink](https://example.com/doc) here'}
+        onLinkClick={e => { state.docUrl = e.url; }} />
+      <Table id="r3tbl" height={160} sortColumn={1} sortDesc={true}
+        columns={[{key:'name',title:'Name'},{key:'val',title:'Val',numeric:true,sortable:true}]}
+        rows={[{name:'A',val:'$10'},{name:'Blank',val:''},{name:'Big',val:'$900'}]}
+        onRowClick={e => { state.clickedRow = e.row; }} />
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}), "R3-07/08/09 script loads");
+        for (int i = 0; i < 12; ++i) step(s);
+        // R3-07: click row 0 col 2 inside Terminal where "TermLink" is rendered
+        uint32_t cnt = 0u;
+        const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t term_eid = find_surface_eid(nodes, cnt, view.id, "r3term");
+        const auto tb = etch_element_bounds(etch_id_index(term_eid, 0x7E4Au));
+        ok &= check(tb.w > 40.f && tb.h > 20.f, "R3-07 Terminal grid has non-zero bounds");
+        click_pt(s, tb.x + 14.f, tb.y + 8.f);
+        for (int i = 0; i < 4; ++i) step(s);
+        // R3-08: Doc link a11y bounds non-zero and PRESS triggers onLinkClick
+        EtchA11yNode dlk{};
+        ok &= check(find_a11y(ETCH_A11Y_LINK, "DocLink", &dlk) && dlk.bounds.w > 20.f && dlk.bounds.h > 10.f,
+                    "R3-08 Doc link has non-zero a11y bounds");
+        etch_perform_a11y_action(dlk.id, ETCH_A11Y_ACT_PRESS, 0.f, {}, ctx, nullptr);
+        step(s); step(s);
+        // R3-09: verify descending numeric sort places Blank row LAST (after $900 and $10)
+        EtchA11yNode c_big{}, c_a{}, c_blank{};
+        const bool got_cells = find_a11y(ETCH_A11Y_STATIC_TEXT, "Big", &c_big) &&
+                               find_a11y(ETCH_A11Y_STATIC_TEXT, "A", &c_a) &&
+                               find_a11y(ETCH_A11Y_STATIC_TEXT, "Blank", &c_blank);
+        ok &= check(got_cells && c_big.bounds.y < c_a.bounds.y && c_a.bounds.y < c_blank.bounds.y,
+                    "R3-09 Table descending numeric sort keeps blank cell at bottom");
+        EtchStr js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"termLinkId\":1") != nullptr,
+                    "R3-07 declarative Terminal triggers OSC 8 onLinkClick with hyperlinkId=1");
+        ok &= check(js.chars && std::strstr(js.chars, "\"docUrl\":\"https://example.com/doc\"") != nullptr,
+                    "R3-08 Doc link a11y Press triggers onLinkClick");
+        inlay_surface_destroy(s);
+    }
+
+    // 4. Review follow-up regressions: nested Titled+Headless Modal, items-Menu in Headless Modal,
+    //    4-byte surrogate-pair fuzzyMatch, bindOpen on Menu, composable Menu trigger/a11y/Kbd,
+    //    declarative Terminal LF->CRLF incremental append, and Table ascending blank stability.
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        static const char kScript[] = R"JS(
+const menuSig = createSignal(false);
+export function render(st) {
+  const [outerM, setOuterM] = useState(true);
+  const [innerH, setInnerH] = useState(true);
+  const [termLines, setTermLines] = useState('Row0\nRow1');
+  const em = fuzzyMatch('🚀x', 'a🚀b_x');
+  state.outerM = outerM;
+  state.innerH = innerH;
+  state.surrogateOk = em.matched && em.positions.length === 2 && em.positions[0] === 1 && em.positions[1] === 5;
+  return (
+    <Col cls="w-full h-full p-4 gap-2 bg-surface">
+      <Button id="r3_mopen" onClick={() => batchSignals(() => menuSig.set(true))}>OpenMenuSig</Button>
+      <Menu id="r3_bmenu" label="SigMenu" open={false} bindOpen={menuSig}
+        onClose={() => batchSignals(() => menuSig.set(false))}
+        items={[{label:'SigItem', value:'si'}]} />
+      <Menu id="r3_cmenu" onSelect={e => { state.cmenuLbl = e.label; state.cmenuVal = e.value; }}>
+        <Button id="r3_ctrig">CustomTrig</Button>
+        <MenuItem id="r3_cmi" value="act"><Text>DoAction</Text><Kbd>Ctrl+D</Kbd></MenuItem>
+        <MenuItem id="r3_cdis" disabled>DisabledItem</MenuItem>
+      </Menu>
+      <Button id="r3_tadd" onClick={() => setTermLines(v => v + '\nRow2')}>AppendTerm</Button>
+      <Terminal id="r3_tinc" cols={24} rows={4} ansi={termLines} />
+      <Table id="r3_tasc" height={140} sortColumn={1} sortDesc={false}
+        columns={[{key:'name',title:'Name'},{key:'val',title:'Val',numeric:true,sortable:true}]}
+        rows={[{name:'NA1',val:''},{name:'High',val:'$50'},{name:'NA2',val:'N/A'},{name:'Low',val:'$5'}]} />
+      <Modal id="r3_outer" title="Outer" open={outerM} onClose={() => setOuterM(false)}>
+        <Text>OuterBody</Text>
+        <Modal id="r3_inner_h" headless open={innerH} onClose={() => setInnerH(false)}>
+          <Col p={12}><Text>InnerHeadless</Text></Col>
+        </Modal>
+      </Modal>
+    </Col>
+  );
+}
+)JS";
+        ok &= check(inlay_surface_set_script(s, {kScript, uint32_t(sizeof(kScript) - 1u), true}), "R3 review extra script loads");
+        for (int i = 0; i < 16; ++i) step(s);
+        EtchStr js = inlay_surface_state_json(s);
+        // 'a'(0) + '🚀'(1,2) + 'b'(3) + '_'(4) + 'x'(5) -> positions [1, 5]
+        ok &= check(js.chars && std::strstr(js.chars, "\"surrogateOk\":true") != nullptr,
+                    "R3-02 JS fuzzyMatch 4-byte emoji surrogate pair UTF-16 index ok");
+        // Press Escape once -> closes inner Headless Modal only; Outer Titled Modal stays open!
+        press_key(s, SDLK_ESCAPE);
+        for (int i = 0; i < 24; ++i) step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"innerH\":false") != nullptr &&
+                        std::strstr(js.chars, "\"outerM\":true") != nullptr,
+                    "R3-01 Escape closes nested Headless Modal first while outer Titled Modal stays open");
+        // Press Escape second time -> now closes outer Titled Modal cleanly!
+        press_key(s, SDLK_ESCAPE);
+        for (int i = 0; i < 24; ++i) step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"outerM\":false") != nullptr,
+                    "R3-01 second Escape closes outer Titled Modal cleanly");
+        // R3-03: bindOpen overrides literal open={false} on Menu
+        ok &= check(!find_a11y(ETCH_A11Y_MENU_ITEM, "SigItem", nullptr), "R3-03 Menu bindOpen(false) initially closed");
+        EtchA11yNode omb{};
+        ok &= check(find_a11y(ETCH_A11Y_BUTTON, "OpenMenuSig", &omb), "R3-03 OpenMenuSig button found");
+        click_pt(s, omb.bounds.x + omb.bounds.w * 0.5f, omb.bounds.y + omb.bounds.h * 0.5f);
+        for (int i = 0; i < 16; ++i) step(s);
+        ok &= check(find_a11y(ETCH_A11Y_MENU_ITEM, "SigItem", nullptr), "R3-03 Menu bindOpen(true) opens menu");
+        press_key(s, SDLK_ESCAPE);
+        for (int i = 0; i < 16; ++i) step(s);
+        // R3-05: Composable Menu custom trigger explicit id addressable, MenuItem a11y/disabled, Kbd excluded from label
+        uint32_t cnt = 0u;
+        const auto* nodes = inlay_surface_nodes(s, &cnt);
+        const uint32_t ctrig_eid = find_surface_eid(nodes, cnt, view.id, "r3_ctrig");
+        const auto ctb = etch_element_bounds(ctrig_eid);
+        ok &= check(ctb.w > 20.f && ctb.h > 10.f, "R3-05 custom trigger explicit id has valid bounds");
+        click_pt(s, ctb.x + ctb.w * 0.5f, ctb.y + ctb.h * 0.5f);
+        for (int i = 0; i < 16; ++i) step(s);
+        EtchA11yNode cmi{}, cdis{};
+        ok &= check(find_a11y(ETCH_A11Y_MENU_ITEM, "DoAction", &cmi) &&
+                        find_a11y(ETCH_A11Y_MENU_ITEM, "DisabledItem", &cdis) &&
+                        (cdis.state_flags & ETCH_A11Y_STATE_DISABLED) != 0u,
+                    "R3-05 composable MenuItem exposes role, disabled state, and excludes Kbd from label");
+        click_pt(s, cmi.bounds.x + cmi.bounds.w * 0.5f, cmi.bounds.y + cmi.bounds.h * 0.5f);
+        for (int i = 0; i < 10; ++i) step(s);
+        js = inlay_surface_state_json(s);
+        ok &= check(js.chars && std::strstr(js.chars, "\"cmenuLbl\":\"DoAction\"") != nullptr &&
+                        std::strstr(js.chars, "\"cmenuVal\":\"act\"") != nullptr,
+                    "R3-05 composable Menu onSelect receives clean label without Kbd text");
+        // R3-09: Table ascending numeric sort keeps NA1 before NA2 stably at the bottom after Low & High
+        EtchA11yNode low{}, high{}, na1{}, na2{};
+        const bool got_asc = find_a11y(ETCH_A11Y_STATIC_TEXT, "Low", &low) &&
+                             find_a11y(ETCH_A11Y_STATIC_TEXT, "High", &high) &&
+                             find_a11y(ETCH_A11Y_STATIC_TEXT, "NA1", &na1) &&
+                             find_a11y(ETCH_A11Y_STATIC_TEXT, "NA2", &na2);
+        ok &= check(got_asc && low.bounds.y < high.bounds.y && high.bounds.y < na1.bounds.y && na1.bounds.y < na2.bounds.y,
+                    "R3-09 Table ascending numeric sort anchors non-numeric/blank rows stably at bottom");
+        // R3-07: Incremental declarative Terminal append works without error
+        EtchA11yNode tadd{};
+        ok &= check(find_a11y(ETCH_A11Y_BUTTON, "AppendTerm", &tadd), "R3-07 AppendTerm button found");
+        click_pt(s, tadd.bounds.x + tadd.bounds.w * 0.5f, tadd.bounds.y + tadd.bounds.h * 0.5f);
+        for (int i = 0; i < 6; ++i) step(s);
+        ok &= check(!inlay_surface_stats(s).has_error, "R3-07 declarative Terminal incremental LF append clean");
+        inlay_surface_destroy(s);
+    }
+    return ok;
+}
 int main(int argc, char **argv) {
     auto config = etch_context_desc_default();
     config.headless = true;
@@ -13082,6 +13386,7 @@ int main(int argc, char **argv) {
     ok &= test_wave4_p2_caps_and_fastpath(context, functional_desc);
     ok &= test_wave4b_logic_audit_fixes(context, functional_desc);
     ok &= test_form_choice_and_disabled_contracts(context, functional_desc);
+    ok &= test_round3_audit_fixes(context, functional_desc);
     inlay_surface_destroy(surface);
     etch_destroy_context(context);
     std::puts(ok ? "Sandbox reactive/HMR PASS" : "Sandbox reactive/HMR FAIL");

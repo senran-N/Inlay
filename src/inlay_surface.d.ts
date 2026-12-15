@@ -77,7 +77,7 @@ export interface TabProps extends CommonProps { value?:_SN;icon?:IconName;iconId
 export interface SelectProps extends CommonProps { size?:ControlSize;value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;name?:_S;required?:_B;items?:_IndexedChoice[];onChange?:Ev<any>;onOpenChange?:Ev<_B>; }
 export interface OptionProps extends CommonProps { value?:_SN; }
 export interface MenuItemProps extends CommonProps { value?:_S;shortcut?:_S;icon?:IconName;iconId?:_N0;checked?:_B;danger?:_B;destructive?:_B;onSelect?:Ev<{index:_N0;value:_S;label:_S}>; }
-export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;stickyHeader?:_B;striped?:_B;onRowClick?:Ev<{row:_N0}>; }
+export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;sortColumn?:_N0;sortCol?:_N0;sortDesc?:_B;sortDescending?:_B;stickyHeader?:_B;striped?:_B;zebra?:_B;showColumnLines?:_B;columnLines?:_B;horizontalScroll?:_B;headerBg?:_S;zebraBg?:_S;hoverRowBg?:_S;selectedRowBg?:_S;onSort?:Ev<{column:_N0;key:_S;descending:_B}>;onRowClick?:Ev<{row:_N0}>; }
 export interface TableRowProps extends CommonProps { selected?:_B; }
 export interface TableCellProps extends CommonProps { align?:'left'|'center'|'right';numeric?:_B; }
 export interface ModalProps extends CommonProps { open?:_B;headless?:_B;bare?:_B;onClose?:Ev<_B>; }

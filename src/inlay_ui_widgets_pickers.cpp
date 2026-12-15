@@ -605,6 +605,7 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             if (opened && state.selected.start) state.cursor = state.selected.start;
         } else if (state.open && etch_should_close_popover(panel_id, id)) {
             state.open = false;
+            inlay_ui_ext(s)->child_consumed_mask |= ConsumeEscape;
             etch_request_focus(id);
         }
         if (!state.open && !(sheet && state.sheet_visible)) return;
@@ -626,6 +627,7 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             sd.extent_px = 24.f + fixed_height + 7.f * cell_height + safe.bottom;
             sd.top_inset_px = safe.top;
             sd.background = theme.bg_surface;
+            sd.z_index = inlay_ui_floating_z(s, 200, 30, inlay_ui_get_cold(s, st));
             state.sheet_visible = etch_begin_sheet(&sd);
             if (sheet_was_open && !state.open) etch_request_focus(id);
             if (!state.sheet_visible) return;
@@ -652,7 +654,7 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             panel.floating_offset = {0, 4};
             panel.flip_on_overflow = true;
             panel.clamp_to_viewport = true;
-            panel.z_index = 140;
+            panel.z_index = inlay_ui_floating_z(s, 140, 30, inlay_ui_get_cold(s, st));
             etch_begin_focus_scope(panel_id, true);
         }
     } else {
@@ -681,6 +683,9 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
         if (committed) {
             s->picker_states[slot].open = false;
             etch_request_focus(id);
+        } else if (s->picker_states[slot].open) {
+            const int16_t dp_z = sheet ? inlay_ui_floating_z(s, 200, 30, inlay_ui_get_cold(s, st)) : panel.z_index;
+            etch_register_overlay(panel_id, dp_z, true);
         }
     }
 }

@@ -1432,6 +1432,49 @@ JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv
         {pat, static_cast<uint32_t>(plen), false},
         {cand, static_cast<uint32_t>(clen), false},
         pos, 64u);
+    const uint32_t n = r.match_count > 64u ? 64u : r.match_count;
+    uint32_t utf16_pos[64] = {};
+    if (r.matched && n > 0u) {
+        size_t byte_cur = 0u;
+        uint32_t u16_cur = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const size_t target = pos[i] <= clen ? size_t(pos[i]) : clen;
+            while (byte_cur < target) {
+                const uint8_t lead = static_cast<uint8_t>(cand[byte_cur]);
+                size_t step = 1u;
+                uint32_t units = 1u;
+                if (lead < 0x80u) {
+                    step = 1u;
+                } else if ((lead & 0xE0u) == 0xC0u && byte_cur + 2u <= clen) {
+                    const uint8_t b1 = static_cast<uint8_t>(cand[byte_cur + 1u]);
+                    const uint32_t cp = (uint32_t(lead & 0x1Fu) << 6) | uint32_t(b1 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && cp >= 0x80u) step = 2u;
+                } else if ((lead & 0xF0u) == 0xE0u && byte_cur + 3u <= clen) {
+                    const uint8_t b1 = static_cast<uint8_t>(cand[byte_cur + 1u]);
+                    const uint8_t b2 = static_cast<uint8_t>(cand[byte_cur + 2u]);
+                    const uint32_t cp = (uint32_t(lead & 0x0Fu) << 12) | (uint32_t(b1 & 0x3Fu) << 6) | uint32_t(b2 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                        step = 3u;
+                    }
+                } else if ((lead & 0xF8u) == 0xF0u && byte_cur + 4u <= clen) {
+                    const uint8_t b1 = static_cast<uint8_t>(cand[byte_cur + 1u]);
+                    const uint8_t b2 = static_cast<uint8_t>(cand[byte_cur + 2u]);
+                    const uint8_t b3 = static_cast<uint8_t>(cand[byte_cur + 3u]);
+                    const uint32_t cp = (uint32_t(lead & 0x07u) << 18) | (uint32_t(b1 & 0x3Fu) << 12) |
+                                        (uint32_t(b2 & 0x3Fu) << 6) | uint32_t(b3 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u &&
+                        cp >= 0x10000u && cp <= 0x10FFFFu) {
+                        step = 4u;
+                        units = 2u;
+                    }
+                }
+                if (byte_cur + step > target) break;
+                byte_cur += step;
+                u16_cur += units;
+            }
+            utf16_pos[i] = u16_cur;
+        }
+    }
     JS_FreeCString(js, pat);
     JS_FreeCString(js, cand);
     const JSValue obj = JS_NewObject(js);
@@ -1439,9 +1482,8 @@ JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     JS_SetPropertyStr(js, obj, "matched", JS_NewBool(js, r.matched));
     JS_SetPropertyStr(js, obj, "score", JS_NewInt32(js, r.score));
     const JSValue arr = JS_NewArray(js);
-    const uint32_t n = r.match_count > 64u ? 64u : r.match_count;
     for (uint32_t i = 0u; i < n; ++i) {
-        JS_SetPropertyUint32(js, arr, i, JS_NewUint32(js, pos[i]));
+        JS_SetPropertyUint32(js, arr, i, JS_NewUint32(js, utf16_pos[i]));
     }
     JS_SetPropertyStr(js, obj, "positions", arr);
     return obj;
@@ -4396,6 +4438,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             s->draw_parent_col = true;
             ext(s)->child_consumed_mask = 0u;
             ext(s)->child_bubbled_mask = 0u;
+            ext(s)->overlay_z_base = 0;
             ext(s)->draw_path_id = 0u;
             ext(s)->draw_eb_key = {};
             ext(s)->event_eb_tag_count = 0u;

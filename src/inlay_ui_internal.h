@@ -1468,22 +1468,19 @@ struct DocCacheEntry {
     uint64_t last_used_frame;
 };
 
+struct InlayTerminal;
+
 struct TermCacheEntry {
     uint32_t element_id;
-    EtchTerminalCell* cells;
+    InlayTerminal* term;
     char* source;
-    uint32_t cell_cap;
     uint32_t source_cap;
     uint32_t source_len;
     uint32_t cols;
     uint32_t rows;
-    uint32_t cursor_col;
-    uint32_t cursor_row;
-    EtchTerminalColor foreground;
-    EtchTerminalColor background;
     uint32_t spec_index;
-    uint32_t resume_offset;
-    bool bold, underline, inverse;
+    bool last_was_cr;
+    uint8_t esc_state;
     uint32_t last_vis_cols;
     uint32_t last_vis_rows;
     uint64_t revision;
@@ -2394,6 +2391,7 @@ struct SurfaceStorage {
     bool needs_container_rebuild;
     uint8_t child_consumed_mask;
     uint8_t child_bubbled_mask;
+    int16_t overlay_z_base;
     uint8_t* bootstrap_bc;
     size_t bootstrap_bc_len;
     uint8_t* bootstrap_globals_bc;
@@ -2944,6 +2942,22 @@ bool inlay_ui_parse_event_prop(InlaySurface* s, JSValueConst props, const char* 
 bool inlay_ui_check_watchdog(InlaySurface* s) noexcept;
 void inlay_ui_queue_event(InlaySurface* s, WidgetEvents* events, EtchStr name, uint32_t handler,
                           EtchStr payload, bool is_click = false);
+inline int16_t inlay_ui_floating_z(const InlaySurface* s, int16_t default_z, int16_t nested_offset,
+                                   const ColdVisualStyle* cold) noexcept {
+    if (cold && (cold->cflags & CfHasZIndex)) return cold->z_index;
+    const int16_t base = inlay_ui_ext(s)->overlay_z_base;
+    if (base > 0) {
+        const int32_t lifted = int32_t(base) + int32_t(nested_offset);
+        return static_cast<int16_t>(lifted > 30000 ? 30000 : lifted);
+    }
+    return default_z;
+}
+inline int16_t inlay_ui_next_overlay_base(int16_t prev_base, int16_t host_z) noexcept {
+    const int32_t from_prev = prev_base > 0 ? (int32_t(prev_base) + 40) : 0;
+    const int32_t from_host = int32_t(host_z) + 20;
+    const int32_t next = from_prev > from_host ? from_prev : from_host;
+    return static_cast<int16_t>(next > 29000 ? 29000 : next);
+}
 
 // Host bridge, action policy, async actions, JS globals & .d.ts export (src/inlay_ui_bridge.cpp)
 void inlay_ui_release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool notify_host) noexcept;
