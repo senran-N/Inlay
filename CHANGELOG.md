@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Lift z-index dynamically for popovers, hover cards, selects, date pickers, and menus rendered inside `Modal` or `Sheet`, elevate `Toast` above modal backdrops, register active overlays with Etch, and prevent headless modals from re-consuming Escape after nested overlays close.
+- Convert UTF-8 codepoint byte offsets from `etch_fuzzy_match` to JS UTF-16 code-unit indices in `fuzzyMatch`.
+- Honor `bindOpen` (`Nf2HasOpen` / `NfOpen`) in `Toast`, `Sheet`, `Menu`, and `TreeItem` so fine-grained signal bindings control initial and subsequent open state consistently.
+- Emit `href ?? null` (never `state`) from standalone and inline `<Link onClick>`, expose `ETCH_A11Y_LINK` semantics for both, and accept accessibility `Press` actions on `<Doc>` and inline links.
+- Align composable `<Menu>` / `<MenuItem>` with `items` mode: emit `{index, value, label}` with subtree label fallback, expose `MenuItem` / `Disabled` / `Checked` / `Selected` accessibility semantics, and preserve explicit `id` addressing on custom triggers and menu items.
+- Delegate declarative `<Terminal ansi / lines>` rendering to `InlayTerminal` so compound emoji clusters and OSC 8 hyperlinks work identically to live host-bound terminals.
+- Declare `sortColumn`, `sortDesc`, `onSort`, and table styling props on `TableProps`, and keep blank/non-numeric cells anchored at the bottom in both ascending and descending numeric sorts.
+
 ## [0.2.4] - 2026-12-15
 
 Patch release for Etch 0.2.4. `INLAY_ABI_VERSION` remains `1`.

@@ -2024,7 +2024,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
    if (span.id) {
     push_u32(&m->vis_span_ids, &m->vis_span_count, &m->vis_span_cap, span.id);
     if (etch_hovered(span.id)) etch_set_cursor(ETCH_CURSOR_HAND);
-    if (etch_clicked(span.id)) {
+    if (etch_clicked(span.id) || etch_take_a11y_action(span.id, ETCH_A11Y_ACT_PRESS, nullptr, nullptr)) {
      result->clicked_link = slice(source, t.url_offset, t.url_length);
      m->last_clicked_text = span.text;
      result->clicked_kind = INLAY_INLINE_LINK;
@@ -2072,7 +2072,7 @@ float rich_line(InlayMeasure* m, EtchStr line, uint32_t base_id, float font, Inl
     push_u32(&m->vis_span_ids, &m->vis_span_count, &m->vis_span_cap, span.id);
     if (etch_hovered(span.id)) etch_set_cursor(ETCH_CURSOR_HAND);
     if (link && url.length) etch_set_tooltip_text(span.id, url);
-    if (etch_clicked(span.id)) {
+    if (etch_clicked(span.id) || etch_take_a11y_action(span.id, ETCH_A11Y_ACT_PRESS, nullptr, nullptr)) {
      result->clicked_link = link ? url : clicked_text;
      m->last_clicked_text = link ? slice(source, t.offset, t.length) : clicked_text;
      result->clicked_kind = link ? INLAY_INLINE_LINK : INLAY_INLINE_CODE;

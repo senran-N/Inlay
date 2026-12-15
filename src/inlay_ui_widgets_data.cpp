@@ -179,10 +179,17 @@ int compare_table_rows(const InlaySurface* s, const TableSpec& spec,
         const bool ok_a = parse_numeric_cell(a, &da);
         const bool ok_b = parse_numeric_cell(b, &db);
         if (ok_a && ok_b) {
-            cmp = (da < db) ? -1 : ((da > db) ? 1 : 0);
-        } else if (ok_a != ok_b) {
-            cmp = ok_a ? -1 : 1;
+            if (da != db) {
+                cmp = (da < db) ? -1 : 1;
+                return sort_desc ? -cmp : cmp;
+            }
+            return (row_a < row_b) ? -1 : ((row_a > row_b) ? 1 : 0);
         }
+        if (ok_a != ok_b) {
+            // Keep blank / non-numeric cells anchored at the bottom in both ascending and descending orders.
+            return ok_a ? -1 : 1;
+        }
+        return (row_a < row_b) ? -1 : ((row_a > row_b) ? 1 : 0);
     }
     if (cmp == 0) {
         const uint32_t n = a.length < b.length ? a.length : b.length;
@@ -1733,15 +1740,17 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
         : empty_item;
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
-    if (spec.controlled_open && etch_is_tree_open(id) != spec.open) {
-        etch_set_tree_open(id, spec.open);
+    const bool has_ctrl_open = spec.controlled_open || ((st.flags2 & Nf2HasOpen) != 0u);
+    const bool ctrl_open = (st.flags2 & Nf2HasOpen) ? ((st.flags & NfOpen) != 0u) : spec.open;
+    if (has_ctrl_open && etch_is_tree_open(id) != ctrl_open) {
+        etch_set_tree_open(id, ctrl_open);
     }
 
     auto td = etch_tree_node_desc_default();
     td.id = id;
     td.label = inlay_ui_frame_text(s, node.text);
     td.icon_id = (st.flags2 & Nf2HasIcon) ? st.icon_id : uint16_t(ETCH_INVALID_ICON);
-    td.default_open = spec.controlled_open ? spec.open : spec.default_open;
+    td.default_open = has_ctrl_open ? ctrl_open : spec.default_open;
     td.selected = spec.selected;
     td.leaf = spec.leaf_explicit ? spec.leaf : (node.first_child == INLAY_UI_NONE);
     td.show_indent_guide = spec.guide_explicit ? spec.show_indent_guide : !s->hide_tree_guide;

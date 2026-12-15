@@ -2726,7 +2726,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             box.attach_to = ETCH_ATTACH_PARENT;
             box.anchor_parent = ETCH_ANCHOR_BOTTOM_LEFT;
             box.anchor_element = ETCH_ANCHOR_TOP_LEFT;
-            box.z_index = 60;
+            box.z_index = inlay_ui_floating_z(s, 60, 10, cold);
             box.clamp_to_viewport = true;
             box.flip_on_overflow = true;
             inlay_ui_apply_surface(box, theme, ETCH_MATERIAL_FLOATING);
@@ -3000,11 +3000,14 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (!pres.exiting && etch_back_button_pressed(s->etch) && has_event(st.action, st.handler)) {
                 inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, box.z_index);
             }
+            bool pop_closed = false;
             if (!pres.exiting && (descendants_consumed & ConsumeEscape) == 0u && has_event(st.action, st.handler) &&
                 !etch_back_button_pressed(s->etch) && etch_should_close_popover(id, box.attach_to == ETCH_ATTACH_ROOT ? 0u : parent)) {
                 inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, ETCH_STR_LIT("false"));
                 ext(s)->child_consumed_mask |= ConsumeEscape;
+                pop_closed = true;
             }
+            if (trap_popover && !pop_closed) etch_register_overlay(id, box.z_index, true);
         } else {
             dispatch_box_interaction(s, st, cold, extra, id, events, descendants_consumed, descendants_bubbled);
         }
@@ -3195,7 +3198,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             backdrop.align_x = ETCH_ALIGN_X_CENTER;
             backdrop.align_y = ETCH_ALIGN_Y_CENTER;
             backdrop.background = etch_rgba8(0u, 0u, 0u, static_cast<uint8_t>(std::round(pres.opacity * 120.f)));
-            backdrop.z_index = (cold && (cold->cflags & CfHasZIndex)) ? cold->z_index : int16_t(200);
+            backdrop.z_index = inlay_ui_floating_z(s, 200, 10, cold);
             backdrop.pointer_passthrough = pres.exiting;
             etch_begin_box(&backdrop);
 
@@ -3220,9 +3223,12 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (pres.exiting) card.pointer_passthrough = true;
             etch_begin_box(&card);
             if (!pres.exiting) etch_begin_focus_scope(card_id, true);
+            uint8_t modal_desc_consumed = 0u;
             {
                 const uint8_t modal_parent_consumed = ext(s)->child_consumed_mask;
                 const uint8_t modal_parent_bubbled = ext(s)->child_bubbled_mask;
+                const int16_t prev_overlay_z = ext(s)->overlay_z_base;
+                ext(s)->overlay_z_base = inlay_ui_next_overlay_base(prev_overlay_z, backdrop.z_index);
                 ext(s)->child_consumed_mask = 0u;
                 ext(s)->child_bubbled_mask = 0u;
                 const bool prev_col = s->draw_parent_col;
@@ -3231,7 +3237,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                     inlay_ui_draw_node(s, at, card_id, theme, events);
                 }
                 s->draw_parent_col = prev_col;
-                ext(s)->child_consumed_mask = static_cast<uint8_t>(modal_parent_consumed | ext(s)->child_consumed_mask);
+                ext(s)->overlay_z_base = prev_overlay_z;
+                modal_desc_consumed = ext(s)->child_consumed_mask;
+                ext(s)->child_consumed_mask = static_cast<uint8_t>(modal_parent_consumed | modal_desc_consumed);
                 ext(s)->child_bubbled_mask = modal_parent_bubbled;
             }
             if (!pres.exiting) etch_end_focus_scope();
@@ -3239,16 +3247,24 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (modal_anim) etch_pop_layer();
             etch_end_box();
 
+            bool headless_closed = false;
             if (!pres.exiting && has_event(st.action, st.handler)) {
                 if (etch_back_button_pressed(s->etch)) {
                     inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, backdrop.z_index);
                 }
-                const bool esc = etch_key_pressed(SDLK_ESCAPE, false);
-                const bool outside_click = etch_clicked(backdrop_id) && !etch_hovered(card_id);
+                const bool esc = (modal_desc_consumed & ConsumeEscape) == 0u && etch_consume_key_pressed(SDLK_ESCAPE, false);
+                const bool outside_click = (modal_desc_consumed & ConsumeEscape) == 0u &&
+                    (modal_desc_consumed & ConsumeClick) == 0u &&
+                    etch_clicked(backdrop_id) && !etch_hovered(card_id);
                 if (esc || outside_click) {
                     inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, ETCH_STR_LIT("false"));
                     if (esc) ext(s)->child_consumed_mask |= ConsumeEscape;
+                    if (outside_click) ext(s)->child_consumed_mask |= ConsumeClick;
+                    headless_closed = true;
                 }
+            }
+            if (!pres.exiting && !headless_closed) {
+                etch_register_overlay(backdrop_id, backdrop.z_index, true);
             }
         } else {
             if (modal_anim) {
@@ -3276,14 +3292,17 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             if (st.bg.set) m.background = inlay_ui_resolve_color(st.bg, theme, m.background);
             if (st.border_color.set) m.border_color = inlay_ui_resolve_color(st.border_color, theme, m.border_color);
             if (st.flags & NfRadiusSet) m.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_panel_px);
-            if (cold && (cold->cflags & CfHasZIndex)) m.z_index = cold->z_index;
+            m.z_index = inlay_ui_floating_z(s, m.z_index, 10, cold);
             if (etch_begin_modal(&m)) {
+                const int16_t prev_overlay_z = ext(s)->overlay_z_base;
+                ext(s)->overlay_z_base = inlay_ui_next_overlay_base(prev_overlay_z, m.z_index);
                 const bool prev_col = s->draw_parent_col;
                 s->draw_parent_col = true;
                 for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
                     inlay_ui_draw_node(s, at, id, theme, events);
                 }
                 s->draw_parent_col = prev_col;
+                ext(s)->overlay_z_base = prev_overlay_z;
                 etch_end_modal();
             } else if (!open && !pres.exiting) {
                 inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, ETCH_STR_LIT("false"));
@@ -4047,7 +4066,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         const bool text_captures_pointer = n.kind == INLAY_UI_LINK ||
             inlay_ui_node_captures_pointer(s, st, cold, extra);
         const bool text_has_hover = cold && has_event(cold->on_hover_action, cold->on_hover_handler);
-        const bool text_focusable = box_focusable(cold && has_event(cold->on_focus_action, cold->on_focus_handler));
+        const bool text_focusable = box_focusable(
+            (n.kind == INLAY_UI_LINK && !disabled) ||
+            (cold && has_event(cold->on_focus_action, cold->on_focus_handler)));
         const bool text_interactive = text_captures_pointer || text_has_hover || text_focusable;
         const bool need_wrapper = text_interactive || inlay_ui_eff_bg(st, cold, dark).set || st.border_color.set ||
             (st.flags & (NfHasPadding | NfHasBorderWidth)) ||
@@ -4145,8 +4166,28 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                 etch_set_cursor(ETCH_CURSOR_HAND);
                             }
                         }
+                        if (click_ni != INLAY_UI_NONE && s->tree.nodes[click_ni].kind == INLAY_UI_LINK) {
+                            const auto& cl_st = s->tree.styles[click_ni];
+                            const ColdVisualStyle* cl_c = inlay_ui_get_cold(s, cl_st);
+                            const EtchStr href = (cl_c && (cl_c->cflags2 & Cf2HasLabelStr) && cl_c->label_str.len > 0u)
+                                ? inlay_ui_slice(s, cl_c->label_str)
+                                : EtchStr{};
+                            EtchStr span_lbl = s->tree.nodes[click_ni].text;
+                            if (!span_lbl.length) {
+                                for (uint32_t si = 0u; si < rctx.span_count; ++si) {
+                                    if (rctx.spans[si].id == sp_id && rctx.spans[si].text.length > 0u) {
+                                        span_lbl = rctx.spans[si].text;
+                                        break;
+                                    }
+                                }
+                            }
+                            const uint32_t link_states = sp_clickable ? ETCH_A11Y_STATE_NONE : ETCH_A11Y_STATE_DISABLED;
+                            const uint32_t link_acts = sp_clickable ? etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS) : 0u;
+                            etch_emit_a11y_node(sp_id, ETCH_A11Y_LINK, inlay_ui_frame_text(s, span_lbl),
+                                                inlay_ui_frame_text(s, href), link_states, link_acts, 0.f, {});
+                        }
                         if (sp_clickable) {
-                            if (etch_clicked(sp_id)) {
+                            if (etch_clicked(sp_id) || etch_take_a11y_action(sp_id, ETCH_A11Y_ACT_PRESS, nullptr, nullptr)) {
                                 const auto& cl_st = s->tree.styles[click_ni];
                                 const ColdVisualStyle* cl_c = inlay_ui_get_cold(s, cl_st);
                                 if (has_event(cl_st.action, cl_st.handler)) {
@@ -4155,8 +4196,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                         const EtchStr href = inlay_ui_slice(s, cl_c->label_str);
                                         payload = inlay_ui_input_json(s->etch, href.chars, href.length);
                                     }
+                                    const bool is_link_node = (s->tree.nodes[click_ni].kind == INLAY_UI_LINK);
                                     inlay_ui_queue_event(s, events, inlay_ui_slice(s, cl_st.action),
-                                                         cl_st.handler, payload, true);
+                                                         cl_st.handler, payload, !is_link_node);
                                     ext(s)->child_consumed_mask |= ConsumeClick;
                                     span_clicked = true;
                                 }
@@ -4191,8 +4233,48 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             etch_text(inlay_ui_frame_text(s, n.text), &td);
         }
 
+        if (n.kind == INLAY_UI_LINK) {
+            const EtchStr href = (cold && (cold->cflags2 & Cf2HasLabelStr) && cold->label_str.len > 0u)
+                ? inlay_ui_slice(s, cold->label_str)
+                : EtchStr{};
+            EtchStr link_lbl = n.text;
+            if (!link_lbl.length && n.first_child != INLAY_UI_NONE) {
+                DescriptionText m = {nullptr, 0u, false};
+                append_description_text(s->tree, index, m);
+                if (m.length > 0u) {
+                    if (auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, m.length, 1u))) {
+                        DescriptionText out = {buf, 0u, false};
+                        append_description_text(s->tree, index, out);
+                        link_lbl = {buf, out.length, false};
+                    }
+                }
+            }
+            const uint32_t link_states = disabled ? ETCH_A11Y_STATE_DISABLED : ETCH_A11Y_STATE_NONE;
+            const uint32_t link_acts = disabled ? 0u
+                : (etch_a11y_action_bit(ETCH_A11Y_ACT_FOCUS) | etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS));
+            etch_emit_a11y_node(id, ETCH_A11Y_LINK, inlay_ui_frame_text(s, link_lbl),
+                                inlay_ui_frame_text(s, href), link_states, link_acts, 0.f, {});
+        }
         if (need_wrapper) etch_end_box();
-        if (!span_clicked && text_interactive) {
+        if (!span_clicked && n.kind == INLAY_UI_LINK) {
+            uint8_t link_consumed = 0u;
+            if (!disabled && has_event(st.action, st.handler) &&
+                (is_activated(id) || ((span_bubbled & ConsumeClick) != 0u)))
+            {
+                EtchStr payload = ETCH_STR_LIT("null");
+                if (cold && (cold->cflags2 & Cf2HasLabelStr) && cold->label_str.len > 0u) {
+                    const EtchStr href = inlay_ui_slice(s, cold->label_str);
+                    payload = inlay_ui_input_json(s->etch, href.chars, href.length);
+                }
+                inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, payload, false);
+                link_consumed = ConsumeClick;
+                ext(s)->child_consumed_mask |= ConsumeClick;
+            }
+            if (!disabled && etch_hovered(id) && !(cold && (cold->cflags & CfHasCursor))) {
+                etch_set_cursor(ETCH_CURSOR_HAND);
+            }
+            dispatch_box_interaction(s, st, cold, extra, id, events, link_consumed, span_bubbled);
+        } else if (!span_clicked && text_interactive) {
             dispatch_box_interaction(s, st, cold, extra, id, events, 0u, span_bubbled);
         } else if (!span_clicked && span_bubbled != 0u) {
             ext(s)->child_bubbled_mask |= span_bubbled;

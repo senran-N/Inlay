@@ -1,4 +1,5 @@
 #include "inlay_ui_widgets_internal.h"
+#include <inlay/inlay_terminal_c.h>
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 
@@ -166,7 +167,7 @@ TermCacheEntry* find_or_add_term_cache(InlaySurface* s, uint32_t id) noexcept {
                 victim = i;
         }
         entry = &s->term_cache[victim];
-        SDL_free(entry->cells);
+        inlay_terminal_destroy(entry->term);
         SDL_free(entry->source);
         *entry = {};
     }
@@ -233,266 +234,88 @@ float eval_skeleton_pulse(InlaySurface* s, uint32_t element_id) noexcept {
 }
 
 // ============================================================================
-// ANSI SGR + UTF-8 Terminal Parser
+// Declarative ANSI Terminal Cache (delegates to production InlayTerminal)
 // ============================================================================
 
-uint8_t term_codepoint_width(uint32_t cp) noexcept {
-    // Zero-width combining marks and format characters.
-    if ((cp >= 0x0300u && cp <= 0x036Fu) ||
-        (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
-        (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
-        (cp >= 0x200Bu && cp <= 0x200Fu) ||
-        (cp >= 0x20D0u && cp <= 0x20FFu) ||
-        (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
-        (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
-        cp == 0xFEFFu) {
-        return 0u;
-    }
-    // East Asian Wide / Fullwidth + Emoji blocks.
-    if ((cp >= 0x1100u && cp <= 0x115Fu) ||
-        cp == 0x2329u || cp == 0x232Au ||
-        (cp >= 0x2E80u && cp <= 0xA4CFu && cp != 0x303Fu) ||
-        (cp >= 0xAC00u && cp <= 0xD7A3u) ||
-        (cp >= 0xF900u && cp <= 0xFAFFu) ||
-        (cp >= 0xFE10u && cp <= 0xFE19u) ||
-        (cp >= 0xFE30u && cp <= 0xFE6Fu) ||
-        (cp >= 0xFF00u && cp <= 0xFF60u) ||
-        (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
-        (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
-        (cp >= 0x20000u && cp <= 0x3FFFDu)) {
-        return 2u;
-    }
-    return 1u;
-}
-
-void parse_terminal_ansi(TermCacheEntry* entry, EtchStr text, uint32_t start) noexcept {
-    const uint32_t cols = entry->cols, rows = entry->rows;
-    const uint32_t total = cols * rows;
-    const EtchTerminalCell blank = etch_terminal_cell_default();
-    auto* const cells = entry->cells;
-    if (!start) std::fill_n(cells, total, blank);
-    uint32_t top = 0u;
-    uint32_t col = start ? entry->cursor_col : 0u;
-    uint32_t row = start ? entry->cursor_row : 0u;
-    auto* line = cells + row * cols;
-    const auto next_line = [&]() noexcept {
-        col = 0u;
-        if (row + 1u < rows) {
-            ++row;
-            line += cols;
+void feed_declarative_ansi(InlayTerminal* term, const char* data, size_t len,
+                           bool* io_last_was_cr, uint8_t* io_esc_state) noexcept {
+    if (!term || !data || len == 0u) return;
+    // esc_state: 0=ground, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC
+    bool last_cr = io_last_was_cr ? *io_last_was_cr : false;
+    uint8_t st = io_esc_state ? *io_esc_state : 0u;
+    size_t seg = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t ch = static_cast<uint8_t>(data[i]);
+        if (st == 0u) {
+            if (ch == 0x1Bu) {
+                st = 1u;
+                last_cr = false;
+            } else if (ch == '\n' && !last_cr) {
+                if (i > seg) inlay_terminal_feed(term, data + seg, i - seg);
+                inlay_terminal_feed(term, "\r\n", 2u);
+                seg = i + 1u;
+                last_cr = false;
+            } else {
+                last_cr = (ch == '\r');
+            }
+        } else if (st == 1u) {
+            if (ch == '[') st = 2u;
+            else if (ch == ']') st = 3u;
+            else st = 0u;
+            last_cr = false;
+        } else if (st == 2u) {
+            if (ch == 0x18u || ch == 0x1Au || (ch >= 0x40u && ch <= 0x7Eu)) st = 0u;
+            else if (ch == 0x1Bu) st = 1u;
+            last_cr = false;
+        } else if (st == 3u) {
+            if (ch == 0x07u || ch == 0x18u || ch == 0x1Au) st = 0u;
+            else if (ch == 0x1Bu) st = 4u;
+            last_cr = false;
         } else {
-            line = cells + top;
-            std::fill_n(line, cols, blank);
-            top += cols;
-            if (top == total) top = 0u;
-        }
-    };
-    const EtchTerminalColor default_color = {ETCH_TERMINAL_DEFAULT, 0u};
-    EtchTerminalColor fg = start ? entry->foreground : default_color;
-    EtchTerminalColor bg = start ? entry->background : default_color;
-    bool bold = start && entry->bold;
-    bool underline = start && entry->underline;
-    bool inverse = start && entry->inverse;
-    const char* src = text.chars ? text.chars : "";
-    const size_t len = text.length;
-    size_t pos = start;
-    size_t resume = len;
-
-    while (pos < len) {
-        const uint8_t b = static_cast<uint8_t>(src[pos]);
-        if (b == 0x1Bu && pos + 1u < len && src[pos + 1u] == ']') {
-            // Skip OSC sequence (ESC ] ... BEL or ESC \) cleanly without leaking bytes.
-            const size_t escape = pos;
-            pos += 2u;
-            resume = escape;
-            while (pos < len) {
-                const uint8_t c = static_cast<uint8_t>(src[pos++]);
-                if (c == 0x07u) {
-                    resume = len;
-                    break;
-                }
-                if (c == 0x1Bu && pos < len && src[pos] == '\\') {
-                    ++pos;
-                    resume = len;
-                    break;
-                }
-            }
-            continue;
-        }
-        if (b == 0x1Bu && pos + 1u < len && src[pos + 1u] == '[') {
-            const size_t escape = pos;
-            pos += 2u;
-            uint32_t params[16] = {};
-            uint32_t param_count = 0u;
-            uint32_t cur = 0u;
-            bool in_num = false;
-            char final_ch = '\0';
-
-            while (pos < len) {
-                const uint8_t c = static_cast<uint8_t>(src[pos++]);
-                if (c >= '0' && c <= '9') {
-                    cur = cur * 10u + uint32_t(c - '0');
-                    if (cur > 65535u) cur = 65535u;
-                    in_num = true;
-                } else if (c == ';' || c == ':') {
-                    if (param_count < 16u) params[param_count++] = in_num ? cur : 0u;
-                    cur = 0u;
-                    in_num = false;
-                } else if (c >= 0x40u && c <= 0x7Eu) {
-                    if (in_num || param_count > 0u) {
-                        if (param_count < 16u) params[param_count++] = in_num ? cur : 0u;
-                    }
-                    final_ch = static_cast<char>(c);
-                    break;
-                }
-            }
-
-            if (!final_ch) {
-                resume = escape;
-            } else if (final_ch == 'm') {
-                if (param_count == 0u) {
-                    params[0] = 0u;
-                    param_count = 1u;
-                }
-                for (uint32_t pi = 0u; pi < param_count; ++pi) {
-                    const uint32_t p = params[pi];
-                    if (p == 0u) {
-                        fg = {ETCH_TERMINAL_DEFAULT, 0u};
-                        bg = {ETCH_TERMINAL_DEFAULT, 0u};
-                        bold = false;
-                        underline = false;
-                        inverse = false;
-                    } else if (p == 1u) {
-                        bold = true;
-                    } else if (p == 4u) {
-                        underline = true;
-                    } else if (p == 7u) {
-                        inverse = true;
-                    } else if (p == 22u) {
-                        bold = false;
-                    } else if (p == 24u) {
-                        underline = false;
-                    } else if (p == 27u) {
-                        inverse = false;
-                    } else if (p >= 30u && p <= 37u) {
-                        fg = {ETCH_TERMINAL_ANSI16, p - 30u};
-                    } else if (p == 39u) {
-                        fg = {ETCH_TERMINAL_DEFAULT, 0u};
-                    } else if (p >= 40u && p <= 47u) {
-                        bg = {ETCH_TERMINAL_ANSI16, p - 40u};
-                    } else if (p == 49u) {
-                        bg = {ETCH_TERMINAL_DEFAULT, 0u};
-                    } else if (p >= 90u && p <= 97u) {
-                        fg = {ETCH_TERMINAL_ANSI16, 8u + (p - 90u)};
-                    } else if (p >= 100u && p <= 107u) {
-                        bg = {ETCH_TERMINAL_ANSI16, 8u + (p - 100u)};
-                    } else if ((p == 38u || p == 48u) && pi + 1u < param_count) {
-                        EtchTerminalColor* target = (p == 38u) ? &fg : &bg;
-                        const uint32_t mode = params[pi + 1u];
-                        if (mode == 5u && pi + 2u < param_count) {
-                            *target = {ETCH_TERMINAL_ANSI256, params[pi + 2u] & 255u};
-                            pi += 2u;
-                        } else if (mode == 2u && pi + 4u < param_count) {
-                            const uint32_t r = params[pi + 2u] & 255u;
-                            const uint32_t g = params[pi + 3u] & 255u;
-                            const uint32_t bl = params[pi + 4u] & 255u;
-                            *target = {ETCH_TERMINAL_TRUE_COLOR, (r << 16) | (g << 8) | bl};
-                            pi += 4u;
-                        }
-                    }
-                }
-            } else if (final_ch == 'K') {
-                // Erase from cursor to end of line.
-                std::fill_n(line + col, cols - col, blank);
-            } else if (final_ch == 'J' && param_count > 0u && params[0] == 2u) {
-                std::fill_n(cells, total, blank);
-                top = 0u;
-                line = cells;
-                col = 0u;
-                row = 0u;
-            }
-            continue;
-        }
-        if (b == '\r') {
-            col = 0u;
-            ++pos;
-            continue;
-        }
-        if (b == '\n') {
-            next_line();
-            ++pos;
-            continue;
-        }
-        if (b == '\t') {
-            uint32_t next_tab = (col + 8u) & ~7u;
-            if (next_tab > cols) next_tab = cols;
-            while (col < next_tab) {
-                line[col] = {' ', fg, bg, 1u, bold, underline, inverse,
-                    false, false, false, {}, {}, 0u, nullptr, 0u};
-                ++col;
-            }
-            ++pos;
-            continue;
-        }
-        if (b < 0x20u || b == 0x7Fu) {
-            if (b == 0x1Bu && pos + 1u == len) resume = pos;
-            ++pos;
-            continue;
-        }
-
-        const uint32_t cp = inlay_utf8_next(src, len, &pos);
-        uint8_t w = term_codepoint_width(cp);
-        if (w == 0u) continue;
-        if (w == 2u && cols == 1u) w = 1u;
-
-        if (col + w > cols) next_line();
-        line[col] = {cp, fg, bg, w, bold, underline, inverse,
-            false, false, false, {}, {}, 0u, nullptr, 0u};
-        if (w == 2u) {
-            line[col + 1u] = line[col];
-            line[col + 1u].codepoint = ' ';
-            line[col + 1u].width = 0u;
-        }
-        col += w;
-    }
-
-    if (resume == len) {
-        size_t tail = len;
-        while (tail > start && len - tail < 3u && (static_cast<uint8_t>(src[tail - 1u]) & 0xC0u) == 0x80u) --tail;
-        if (tail > start) {
-            const uint8_t lead = static_cast<uint8_t>(src[tail - 1u]);
-            if (lead >= 0xC2u && lead <= 0xF4u) {
-                const uint32_t width = lead < 0xE0u ? 2u : lead < 0xF0u ? 3u : 4u;
-                // A truncated character can already have painted replacement cells.
-                if (len - tail + 1u < width) resume = 0u;
-            }
+            st = (ch == '\\') ? 0u : (ch == 0x1Bu ? 4u : 3u);
+            last_cr = false;
         }
     }
-    // Etch consumes a contiguous grid in logical row order.
-    if (top) std::rotate(cells, cells + top, cells + total);
-    entry->cursor_col = col;
-    entry->cursor_row = row;
-    entry->foreground = fg;
-    entry->background = bg;
-    entry->bold = bold;
-    entry->underline = underline;
-    entry->inverse = inverse;
-    entry->resume_offset = static_cast<uint32_t>(resume);
+    if (len > seg) inlay_terminal_feed(term, data + seg, len - seg);
+    if (io_last_was_cr) *io_last_was_cr = last_cr;
+    if (io_esc_state) *io_esc_state = st;
 }
 
 bool update_terminal_ansi(InlaySurface* s, TermCacheEntry* entry, EtchStr text,
                           uint32_t cols, uint32_t rows, uint32_t spec_index) noexcept {
-    const bool same_grid = entry->cols == cols && entry->rows == rows;
+    const bool same_grid = entry->term != nullptr && entry->cols == cols && entry->rows == rows;
     if (same_grid && entry->revision == s->tree_revision && entry->spec_index == spec_index) return true;
-    const bool same_prefix = entry->source_len && entry->source_len <= text.length &&
-        std::memcmp(entry->source, text.chars, entry->source_len) == 0;
+    const bool same_prefix = same_grid && entry->source_len > 0u && entry->source_len <= text.length &&
+        text.chars && std::memcmp(entry->source, text.chars, entry->source_len) == 0;
     const uint32_t prefix = same_prefix ? entry->source_len : 0u;
-    if (!same_grid || !same_prefix || prefix != text.length) {
-        const uint32_t total = cols * rows;
-        if (!inlay_grow_pod(entry->cells, entry->cell_cap, total, total, 512u * 512u)) return false;
+    if (!entry->term) {
+        auto td = inlay_terminal_desc_default();
+        td.columns = cols;
+        td.rows = rows;
+        td.scrollback_lines = 0u;
+        entry->term = inlay_terminal_create(&td);
+        if (!entry->term) return false;
         entry->cols = cols;
         entry->rows = rows;
-        parse_terminal_ansi(entry, text, same_grid && same_prefix ? entry->resume_offset : 0u);
+        entry->last_was_cr = false;
+        entry->esc_state = 0u;
+        if (text.chars && text.length > 0u) {
+            feed_declarative_ansi(entry->term, text.chars, text.length, &entry->last_was_cr, &entry->esc_state);
+        }
+    } else if (!same_grid || !same_prefix) {
+        if (entry->cols != cols || entry->rows != rows) {
+            if (!inlay_terminal_resize(entry->term, cols, rows)) return false;
+            entry->cols = cols;
+            entry->rows = rows;
+        }
+        inlay_terminal_reset(entry->term);
+        entry->last_was_cr = false;
+        entry->esc_state = 0u;
+        if (text.chars && text.length > 0u) {
+            feed_declarative_ansi(entry->term, text.chars, text.length, &entry->last_was_cr, &entry->esc_state);
+        }
+    } else if (prefix < text.length && text.chars) {
+        feed_declarative_ansi(entry->term, text.chars + prefix, text.length - prefix, &entry->last_was_cr, &entry->esc_state);
     }
     if (text.length > entry->source_cap) {
         uint32_t budget = s->desc.max_text_bytes;
@@ -504,7 +327,9 @@ bool update_terminal_ansi(InlaySurface* s, TermCacheEntry* entry, EtchStr text,
         inlay_grow_pod(entry->source, entry->source_cap, text.length, init_source_bytes, budget);
     }
     entry->source_len = text.length <= entry->source_cap ? text.length : 0u;
-    if (entry->source_len > prefix) std::memcpy(entry->source + prefix, text.chars + prefix, entry->source_len - prefix);
+    if (entry->source_len > prefix && text.chars) {
+        std::memcpy(entry->source + prefix, text.chars + prefix, entry->source_len - prefix);
+    }
     entry->revision = s->tree_revision;
     entry->spec_index = spec_index;
     return true;
@@ -1691,6 +1516,8 @@ void inlay_ui_draw_terminal_widget(InlaySurface* s, const InlayUiNode& node, con
         const uint32_t cols = spec.cols > 0u ? spec.cols : 80u;
         const uint32_t rows = spec.rows > 0u ? spec.rows : 24u;
         if (!update_terminal_ansi(s, entry, node.text, cols, rows, st.ext_idx)) return;
+        if (!entry->term || !inlay_terminal_snapshot(entry->term, &snap) ||
+            !snap.cells || snap.columns == 0u || snap.rows == 0u) return;
     }
 
     const bool dark = inlay_is_dark_theme(theme);
@@ -1786,36 +1613,31 @@ void inlay_ui_draw_terminal_widget(InlaySurface* s, const InlayUiNode& node, con
 
     auto tg = etch_terminal_grid_desc_default();
     tg.id = etch_id_index(id, 0x7E4Au);
+    tg.cells = snap.cells;
+    tg.cell_count = snap.cell_count;
+    tg.columns = snap.columns;
+    tg.rows = snap.rows;
+    tg.first_row = snap.first_row;
     if (live_mode) {
-        tg.cells = snap.cells;
-        tg.cell_count = snap.cell_count;
-        tg.columns = snap.columns;
-        tg.rows = snap.rows;
-        tg.first_row = snap.first_row;
         tg.cursor_column = snap.cursor_column;
         tg.cursor_row = snap.cursor_row;
         tg.cursor_shape = spec.has_cursor_shape ? static_cast<EtchTerminalCursorShape>(spec.cursor_shape) : snap.cursor_shape;
         tg.cursor_visible = spec.has_cursor_visible ? spec.cursor_visible : snap.cursor_visible;
-        tg.selection_start_col = snap.selection_start_col;
-        tg.selection_start_row = snap.selection_start_row;
-        tg.selection_end_col = snap.selection_end_col;
-        tg.selection_end_row = snap.selection_end_row;
-        tg.selection_block = snap.selection_block;
-        tg.selection_color = snap.selection_color;
-        tg.hovered_hyperlink_id = snap.hovered_hyperlink_id;
-        tg.inline_images = snap.inline_images;
-        tg.inline_image_count = snap.inline_image_count;
     } else {
-        tg.cells = entry->cells;
-        tg.cell_count = size_t(entry->cols) * size_t(entry->rows);
-        tg.columns = entry->cols;
-        tg.rows = entry->rows;
-        tg.first_row = 0u;
         tg.cursor_column = spec.has_cursor ? spec.cursor_col : -1;
         tg.cursor_row = spec.has_cursor ? spec.cursor_row : -1;
         if (spec.has_cursor_shape) tg.cursor_shape = static_cast<EtchTerminalCursorShape>(spec.cursor_shape);
         if (spec.has_cursor_visible) tg.cursor_visible = spec.cursor_visible;
     }
+    tg.selection_start_col = snap.selection_start_col;
+    tg.selection_start_row = snap.selection_start_row;
+    tg.selection_end_col = snap.selection_end_col;
+    tg.selection_end_row = snap.selection_end_row;
+    tg.selection_block = snap.selection_block;
+    tg.selection_color = snap.selection_color;
+    tg.hovered_hyperlink_id = snap.hovered_hyperlink_id;
+    tg.inline_images = snap.inline_images;
+    tg.inline_image_count = snap.inline_image_count;
     tg.cell_width_px = cell_w;
     tg.line_height_px = line_h;
     tg.font_size_px = font_px;
@@ -3048,7 +2870,7 @@ void inlay_ui_free_content_widget_caches(InlaySurface* s) noexcept {
 
     if (s->term_cache) {
         for (uint32_t i = 0u; i < s->term_cache_count; ++i) {
-            SDL_free(s->term_cache[i].cells);
+            inlay_terminal_destroy(s->term_cache[i].term);
             SDL_free(s->term_cache[i].source);
         }
         SDL_free(s->term_cache);

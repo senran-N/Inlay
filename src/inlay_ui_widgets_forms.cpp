@@ -2445,7 +2445,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
         pop.floating_offset = {0.f, 4.f};
         pop.flip_on_overflow = true;
         pop.clamp_to_viewport = true;
-        pop.z_index = 140;
+        pop.z_index = inlay_ui_floating_z(s, 140, 30, cold);
         pop.pointer_passthrough = pop_inactive;
         etch_begin_box(&pop);
         if (!pop_inactive) {
@@ -2695,6 +2695,8 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                    etch_should_close_popover(popup_id, id)) {
             emit_open_change(false);
             inlay_ui_ext(s)->child_consumed_mask |= ConsumeEscape;
+        } else if (!pop_inactive && is_open) {
+            etch_register_overlay(popup_id, pop.z_index, true);
         }
     }
     if (!disabled && sel_form && extra && extra->field_name.len > 0u) {

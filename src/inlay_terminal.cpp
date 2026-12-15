@@ -1435,6 +1435,18 @@ void soft_reset_state(InlayTerminal* t) noexcept {
     t->esc_intermediate = '\0';
     reset_csi_params(t);
     t->osc_buf.len = 0u;
+    if (t->hyperlinks) {
+        for (uint32_t i = 0u; i < t->hyperlink_cap; ++i) {
+            if (t->hyperlinks[i].uri) {
+                SDL_free(t->hyperlinks[i].uri);
+                t->hyperlinks[i].uri = nullptr;
+            }
+            t->hyperlinks[i].id = 0u;
+            t->hyperlinks[i].len = 0u;
+        }
+    }
+    t->hyperlink_cursor = 0u;
+    t->next_hyperlink_id = 0u;
     t->utf8_remaining = 0u;
     t->utf8_cp = 0u;
     reset_tab_stops(t);
