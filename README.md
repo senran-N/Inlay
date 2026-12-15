@@ -109,7 +109,7 @@ Preview and packaged apps use an integrated borderless title bar by default. See
 
 ## Build From Source & Verify
 
-Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.2.4** or a compatible newer package. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
+Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.2.5** or a compatible newer package. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
 
 For the Windows release configuration, run these commands from an x64 developer shell with Git and HarfBuzz available. Reuse the same SDK if you built Etch first. Pass your vcpkg toolchain to the Inlay configure step if needed.
 

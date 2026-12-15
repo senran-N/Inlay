@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-15
+
+Patch release for Etch 0.2.5. `INLAY_ABI_VERSION` remains `1`.
+
 - Lift z-index dynamically for popovers, hover cards, selects, date pickers, and menus rendered inside `Modal` or `Sheet`, elevate `Toast` above modal backdrops, register active overlays with Etch, and prevent headless modals from re-consuming Escape after nested overlays close.
 - Convert UTF-8 codepoint byte offsets from `etch_fuzzy_match` to JS UTF-16 code-unit indices in `fuzzyMatch`.
 - Honor `bindOpen` (`Nf2HasOpen` / `NfOpen`) in `Toast`, `Sheet`, `Menu`, and `TreeItem` so fine-grained signal bindings control initial and subsequent open state consistently.
