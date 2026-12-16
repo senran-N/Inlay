@@ -8,13 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Honor hidden choices, disabled menus and tables, controlled sort requests, and overlay keyboard ownership. Preserve keyed navigation and scroll long menus into view.
-- Size rich text runs and interaction records per paragraph, honor explicit link labels and avoid duplicate Tab stops for hoverable runs.
-- Validate URL hosts and Unicode whitespace, submit indexed choices by index, and keep URL parameters live across query, fragment and relative path changes.
+## [0.2.6] - 2026-12-16
 
-- Synchronize menu navigation and activation, expose Menu.onOpenChange in TypeScript, and honor disabled bottom tab bars.
-- Route Escape to the topmost sheet and keep backdrop dismissal independent of the Escape policy.
-- Preserve numeric sorting across wide tables, return all fuzzy highlight positions, and support keyboard activation, full inline link names and empty href values.
+Patch release for Etch 0.2.6. `INLAY_ABI_VERSION` remains `1`.
+
+- Keep menu focus, keyboard selection and activation synchronized across reordering, competing overlays and long lists. Route Escape to the upper layer and restore sheet backdrop dismissal.
+- Respect hidden choices, disabled menu and tab parents, and disabled table interaction. Type `Menu.onOpenChange` in the TSX declarations.
+- Preserve numeric sorting in wide tables, retain every UTF-16 fuzzy match position and handle longer rich paragraphs without losing runs or links.
+- Give inline links one keyboard stop and an accessible name across hoverable spans. Preserve empty string hrefs separately from missing hrefs.
+- Reject hostless HTTP(S) form values and whitespace-only required fields. Keep URL query references live and normalize fragments and relative paths.
+
+**Application changes:** With `sortColumn` set, update the sort props in response to `onSort` to accept a request. For `Select` and `Combobox` using `items`, `Form.onSubmit` now returns the same zero-based index as `onChange`. Use explicit `<Option value="...">` entries for string payloads.
 
 ## [0.2.5] - 2026-12-15
 
