@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Honor hidden choices, disabled menus and tables, controlled sort requests, and overlay keyboard ownership. Preserve keyed navigation and scroll long menus into view.
+- Size rich text runs and interaction records per paragraph, honor explicit link labels and avoid duplicate Tab stops for hoverable runs.
+- Validate URL hosts and Unicode whitespace, submit indexed choices by index, and keep URL parameters live across query, fragment and relative path changes.
+
+- Synchronize menu navigation and activation, expose Menu.onOpenChange in TypeScript, and honor disabled bottom tab bars.
+- Route Escape to the topmost sheet and keep backdrop dismissal independent of the Escape policy.
+- Preserve numeric sorting across wide tables, return all fuzzy highlight positions, and support keyboard activation, full inline link names and empty href values.
+
 ## [0.2.5] - 2026-12-15
 
 Patch release for Etch 0.2.5. `INLAY_ABI_VERSION` remains `1`.

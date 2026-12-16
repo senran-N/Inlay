@@ -203,7 +203,8 @@ void draw_menu_items(InlaySurface* s, uint32_t popup_id, const MenuSpec& spec,
             continue;
         }
 
-        const bool tint_danger = mi.danger && !mi.disabled;
+        const bool disabled = mi.disabled || (st.flags & NfDisabled);
+        const bool tint_danger = mi.danger && !disabled;
         if (tint_danger) {
             EtchTheme danger_thm = theme;
             danger_thm.text_primary = theme.danger;
@@ -216,7 +217,8 @@ void draw_menu_items(InlaySurface* s, uint32_t popup_id, const MenuSpec& spec,
         mid.shortcut_hint = inlay_ui_frame_text(s, inlay_ui_slice(s, mi.shortcut));
         mid.icon_id = mi.has_icon ? mi.icon_id : uint16_t(ETCH_INVALID_ICON);
         mid.checked = mi.checked;
-        mid.disabled = mi.disabled;
+        mid.disabled = disabled;
+        if (disabled && etch_focused(mid.id)) etch_request_focus(0u);
         const bool activated = etch_menu_item(&mid);
 
         if (tint_danger) etch_pop_theme();
@@ -549,6 +551,8 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
         const bool has_ctrl_open = spec.has_open || ((st.flags2 & Nf2HasOpen) != 0u);
         const bool ctrl_open_val = (st.flags2 & Nf2HasOpen) ? ((st.flags & NfOpen) != 0u) : spec.open;
         bool is_open = has_ctrl_open ? ctrl_open_val : (init_mslot && init_mslot->open);
+        const bool was_open = is_open;
+        if ((!is_open || (st.flags & NfDisabled)) && init_mslot) init_mslot->highlight_idx = -1;
         const auto set_menu_open = [&](bool next_open) {
             if (!has_ctrl_open) {
                 if (SelectStateSlot* ms = get_mslot()) {
@@ -606,40 +610,57 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             if (etch_button(&btn)) set_menu_open(!is_open);
         }
 
-        // Keyboard Up/Down/Enter navigation while open
+        // Navigate by logical item, then activate only the focused row. A stale
+        // focus ID must never overwrite a separate highlight-based commit.
         int32_t commit_mi = -1;
-        SelectStateSlot* mslot = get_mslot();
-        if (is_open && mslot && menu_item_cnt > 0u) {
-            if (etch_key_pressed(SDLK_DOWN, true)) {
-                int32_t start = mslot->highlight_idx;
-                for (uint32_t step = 1u; step <= menu_item_cnt; ++step) {
-                    const int32_t cand = (start + int32_t(step)) % int32_t(menu_item_cnt);
-                    const uint32_t ni = menu_item_nodes[cand];
-                    if (s->tree.nodes[ni].kind == INLAY_UI_MENU_ITEM && (s->tree.styles[ni].flags & NfDisabled) == 0u) {
-                        mslot->highlight_idx = cand;
-                        etch_request_redraw(s->etch);
+        const bool parent_disabled = (st.flags & NfDisabled) != 0u;
+        const bool keyboard_owner = is_open && !parent_disabled && etch_overlay_accepts_keyboard(popup_id);
+        bool reveal = false;
+        if (auto* ms = get_mslot(); ms && was_open && keyboard_owner && menu_item_cnt) {
+            const bool down = etch_consume_key_pressed(SDLK_DOWN, true);
+            const bool up = !down && etch_consume_key_pressed(SDLK_UP, true);
+            const bool tab = etch_key_pressed(SDLK_TAB, true);
+            const auto delta = etch_pointer_delta();
+            const bool moved = allows_hover(s) && (delta.x != 0.f || delta.y != 0.f);
+            const int32_t count = int32_t(menu_item_cnt);
+            // Keep the first arrow's edge semantics, then follow the stable focused ID
+            // across reordering rather than interpreting the previous ordinal again.
+            const int32_t old = ms->highlight_idx;
+            ms->highlight_idx = -1;
+            const auto available = [&](uint32_t ni) {
+                return s->tree.nodes[ni].kind == INLAY_UI_MENU_ITEM && !hidden_child(s, ni) &&
+                       (s->tree.styles[ni].flags & NfDisabled) == 0u;
+            };
+            if (old >= 0 || tab || moved) {
+                for (int32_t i = 0; i < count; ++i) {
+                    const uint32_t ni = menu_item_nodes[i];
+                    const auto& item = s->tree.nodes[ni];
+                    if (!available(ni)) continue;
+                    const uint32_t mid = etch_id_index(id, item.id);
+                    if (moved && !tab && !up && !down && etch_hovered(mid)) {
+                        ms->highlight_idx = i;
+                        if (!etch_focused(mid)) etch_request_focus(mid);
                         break;
                     }
-                }
-            } else if (etch_key_pressed(SDLK_UP, true)) {
-                int32_t start = mslot->highlight_idx < 0 ? 0 : mslot->highlight_idx;
-                for (uint32_t step = 1u; step <= menu_item_cnt; ++step) {
-                    const int32_t cand = (start - int32_t(step) + int32_t(menu_item_cnt) * 4) % int32_t(menu_item_cnt);
-                    const uint32_t ni = menu_item_nodes[cand];
-                    if (s->tree.nodes[ni].kind == INLAY_UI_MENU_ITEM && (s->tree.styles[ni].flags & NfDisabled) == 0u) {
-                        mslot->highlight_idx = cand;
-                        etch_request_redraw(s->etch);
-                        break;
-                    }
-                }
-            } else if (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false)) {
-                if (mslot->highlight_idx >= 0 && mslot->highlight_idx < int32_t(menu_item_cnt)) {
-                    const uint32_t ni = menu_item_nodes[mslot->highlight_idx];
-                    if (s->tree.nodes[ni].kind == INLAY_UI_MENU_ITEM && (s->tree.styles[ni].flags & NfDisabled) == 0u) {
-                        commit_mi = mslot->highlight_idx;
-                    }
+                    if (etch_focused(mid)) ms->highlight_idx = i;
                 }
             }
+            // Keep an unavailable item's position for the next arrow without
+            // arming its replacement on Enter.
+            if (ms->highlight_idx < 0 && old >= 0 && old < count && !available(menu_item_nodes[old]))
+                ms->highlight_idx = old;
+            if (down || up) {
+                const int32_t start = ms->highlight_idx < 0 ? (up ? 0 : -1) : ms->highlight_idx;
+                for (int32_t i = 0; i < count; ++i) {
+                    const int32_t next = down ? (start + i + 1) % count : (start + count - i - 1) % count;
+                    const uint32_t ni = menu_item_nodes[next];
+                    if (!available(ni)) continue;
+                    ms->highlight_idx = next;
+                    etch_request_focus(etch_id_index(id, s->tree.nodes[ni].id));
+                    break;
+                }
+            }
+            reveal = down || up || tab || (!moved && old != ms->highlight_idx);
         }
 
         const auto motion = inlay_ui_motion(cold, ETCH_MOTION_OVERLAY);
@@ -653,7 +674,10 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             pop.id = popup_id;
             pop.axis = ETCH_AXIS_COL;
             pop.width = etch_sizing_fit(184.f, 360.f);
-            pop.height = etch_sizing_fit(0.f, 420.f);
+            const float vh = etch_element_bounds(inlay_ui_ext(s)->last_view_id).h;
+            const float max_height = vh > 12.f ? std::fmin(420.f, vh - 12.f) : 420.f;
+            pop.height = etch_sizing_fit(0.f, max_height);
+            pop.scroll_y = pop.clip_children = pop.show_scrollbar = true;
             pop.padding = etch_padding_all(4.f);
             pop.gap = 2.f;
             inlay_ui_apply_surface(pop, theme, ETCH_MATERIAL_FLOATING);
@@ -670,7 +694,8 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
             pop.z_index = inlay_ui_floating_z(s, 145, 35, cold);
             pop.pointer_passthrough = mpres.exiting;
             etch_begin_box(&pop);
-            if (!mpres.exiting) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C4u), true);
+            const bool trap_keys = !mpres.exiting && keyboard_owner;
+            if (trap_keys) etch_begin_focus_scope(etch_id_index(popup_id, 0xF0C4u), true);
 
             const uint16_t chk_ic = etch_builtin_icon(s->etch, ETCH_STR_LIT("check"));
             for (uint32_t mi = 0u; mi < menu_item_cnt; ++mi) {
@@ -679,6 +704,10 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                 const auto& mst = s->tree.styles[ni];
                 const ColdVisualStyle* mcold = inlay_ui_get_cold(s, mst);
                 const uint32_t mid = etch_id_index(id, mnode.id);
+                if (hidden_child(s, ni)) {
+                    if (etch_focused(mid)) etch_request_focus(0u);
+                    continue;
+                }
                 inlay_ui_stamp_drawn(s, ni, mid);
 
                 if (mnode.kind == INLAY_UI_MENU_SEPARATOR) {
@@ -691,12 +720,13 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                     continue;
                 }
 
-                const bool mdis = (mst.flags & NfDisabled) != 0u;
+                const bool mdis = parent_disabled || (mst.flags & NfDisabled) != 0u;
+                if (mdis && etch_focused(mid)) etch_request_focus(0u);
                 const bool mchk = (mst.flags & NfChecked) != 0u;
                 const CoreNodeExtra* mextra = inlay_ui_get_core_extra(s, ni);
                 const bool mdanger = mextra && (mextra->flags2 & Cef2MenuItemDanger) != 0u;
                 SelectStateSlot* cur_mslot = get_mslot();
-                const bool mhl = cur_mslot && (int32_t(mi) == cur_mslot->highlight_idx);
+                const bool mhl = !mdis && cur_mslot && int32_t(mi) == cur_mslot->highlight_idx && etch_focused(mid);
                 const EtchColor fg = mdis ? theme.text_disabled
                                    : (mdanger ? theme.danger : resolve_ref(mst.color, theme, theme.text_primary));
 
@@ -716,8 +746,9 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                         ? etch_rgba8(theme.danger.r, theme.danger.g, theme.danger.b, 24u)
                         : theme.surface_hover;
                 }
-                row.focusable = !mdis && !mpres.exiting;
                 inlay_ui_populate_box_desc(s, mst, theme, mid, row, false);
+                row.focusable = !mdis && trap_keys;
+                if (mhl && reveal) etch_scroll_into_view(popup_id, mid, 4.f);
                 etch_begin_box(&row);
                 const EtchStr mlabel = extract_menu_item_label(s, ni);
                 const EtchStr mshortcut = (mcold && (mcold->cflags2 & Cf2HasLabelStr) && mcold->label_str.len > 0u)
@@ -797,14 +828,14 @@ void inlay_ui_draw_menu_widget(InlaySurface* s, const InlayUiNode& node, const N
                 etch_end_box();
 
                 if (!mdis && !mpres.exiting) {
-                    if (etch_hovered(mid)) {
-                        etch_set_cursor(ETCH_CURSOR_HAND);
-                        if (SelectStateSlot* hms = get_mslot()) hms->highlight_idx = int32_t(mi);
-                    }
-                    if (is_activated(mid)) commit_mi = int32_t(mi);
+                    if (etch_hovered(mid)) etch_set_cursor(ETCH_CURSOR_HAND);
+                    if (was_open && commit_mi < 0 && (etch_clicked(mid) ||
+                        (keyboard_owner && etch_focused(mid) && (etch_consume_key_pressed(SDLK_RETURN, false) ||
+                         etch_consume_key_pressed(SDLK_KP_ENTER, false) || etch_consume_key_pressed(SDLK_SPACE, false)))))
+                        commit_mi = int32_t(mi);
                 }
             }
-            if (!mpres.exiting) etch_end_focus_scope();
+            if (trap_keys) etch_end_focus_scope();
             etch_end_box();
             if (anim) etch_pop_layer();
 
@@ -1843,7 +1874,8 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         if (slot) sd.snap_index = &snap_idx;
     }
     sd.dismiss_on_backdrop = spec.dismiss_on_backdrop;
-    sd.dismiss_on_escape = spec.dismiss_on_escape;
+    // The host arbitrates Escape after drawing all sheet children and siblings.
+    sd.dismiss_on_escape = false;
     sd.show_handle = spec.show_handle;
     if (st.bg.set) sd.background = inlay_ui_resolve_color(st.bg, theme, sd.background);
     if (st.border_color.set) sd.border_color = inlay_ui_resolve_color(st.border_color, theme, sd.border_color);
@@ -1861,7 +1893,6 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         inlay_ui_set_overlay_back(events, inlay_ui_slice(s, spec.on_close_action),
                                   spec.on_close_handler, sd.z_index);
     }
-    bool sheet_esc_dismissed = false;
     if (etch_begin_sheet(&sd)) {
         inlay_ui_stamp_drawn(s, index, id);
         auto body = etch_box_desc_default();
@@ -1901,13 +1932,13 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
         etch_end_box();
         const uint8_t sheet_desc_consumed = inlay_ui_ext(s)->child_consumed_mask;
         inlay_ui_ext(s)->child_consumed_mask = static_cast<uint8_t>(sheet_parent_consumed | sheet_desc_consumed);
-        if (open_val && sheet_open && spec.dismiss_on_escape &&
-            (sheet_desc_consumed & ConsumeEscape) == 0u &&
-            etch_key_pressed(SDLK_ESCAPE, false)) {
-            open_val = false;
-            sheet_esc_dismissed = true;
+        if (open_val && sheet_open && !(sheet_desc_consumed & ConsumeEscape) && etch_key_pressed(SDLK_ESCAPE, false) &&
+            etch_overlay_accepts_keyboard(id)) {
+            if (!events->escape_sheet || sd.z_index >= events->escape_sheet_z) {
+                events->escape_sheet = &spec;
+                events->escape_sheet_z = sd.z_index;
+            }
             inlay_ui_ext(s)->child_consumed_mask |= ConsumeEscape;
-            etch_request_redraw(s->etch);
         }
         etch_end_sheet();
     }
@@ -1923,13 +1954,13 @@ void inlay_ui_draw_sheet_widget(InlaySurface* s, uint32_t index, const InlayUiNo
             }
         }
     }
-    if (((sheet_open && !open_val) || sheet_esc_dismissed)) {
+    if (sheet_open && !open_val) {
         inlay_ui_ext(s)->child_consumed_mask |= (ConsumeEscape | ConsumeClick);
         if (has_event(spec.on_close_action, spec.on_close_handler)) {
             queue_slice_event(s, events, spec.on_close_action, spec.on_close_handler, ETCH_STR_LIT("false"), true);
         }
     } else if (sheet_open && open_val) {
-        etch_register_overlay(id, sd.z_index, spec.dismiss_on_escape);
+        etch_register_overlay(id, sd.z_index, true);
     }
 }
 
@@ -2419,11 +2450,16 @@ void draw_bottom_tabs(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
     for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
         const auto& item = s->tree.nodes[at];
         if (item.kind != INLAY_UI_TAB) continue;
+        if (hidden_child(s, at)) {
+            if (etch_focused(etch_id_index(box.id, item.id))) etch_request_focus(0u);
+            ++index;
+            continue;
+        }
         const auto& ts = s->tree.styles[at];
         const auto* cold = inlay_ui_get_cold(s, ts);
         const auto* extra = inlay_ui_get_core_extra(s, at);
         const bool selected = mobile_tab_selected(s, st, ts, index);
-        const bool disabled = (ts.flags & NfDisabled) != 0u;
+        const bool disabled = ((st.flags | ts.flags) & NfDisabled) != 0u;
         const auto color = disabled ? theme.text_disabled : selected ? theme.accent : theme.text_secondary;
         const uint32_t tab_id = etch_id_index(box.id, item.id);
         auto tab = etch_box_desc_default();
@@ -2448,6 +2484,7 @@ void draw_bottom_tabs(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
         tab.align_x = ETCH_ALIGN_X_CENTER;
         tab.align_y = ETCH_ALIGN_Y_CENTER;
         tab.focusable = !disabled;
+        if (disabled && etch_focused(tab_id)) etch_request_focus(0u);
         etch_begin_box(&tab);
         inlay_ui_stamp_drawn(s, at, tab_id);
         EtchStr label = item.text;
@@ -2483,6 +2520,8 @@ void draw_bottom_tabs(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
         a11y.element_id = tab_id;
         a11y.has_role = true;
         a11y.role = ETCH_A11Y_TAB;
+        a11y.has_actions_mask = true;
+        a11y.actions_mask = disabled ? 0u : etch_a11y_action_bit(ETCH_A11Y_ACT_FOCUS) | etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS);
         a11y.has_label = true;
         a11y.label = inlay_ui_frame_text(s, label);
         a11y.add_states = (selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |

@@ -807,6 +807,7 @@ struct TableColSpec {
     uint8_t sizing;  // EtchTableColumnSizing
     bool resizable;
     bool sortable;
+    bool numeric;
 };
 
 struct TableSpec {
@@ -819,7 +820,6 @@ struct TableSpec {
     float cell_padding_x;
     int32_t selected_row;
     int32_t sort_col;
-    uint16_t numeric_mask;
     bool sort_desc;
     bool has_sort;
     bool zebra;
@@ -1607,6 +1607,8 @@ struct WidgetEvents {
     WidgetEvent* first;
     WidgetEvent* last;
     bool vlist_refill;
+    const SheetSpec* escape_sheet;
+    int16_t escape_sheet_z;
     WidgetEvent overlay_back;
     int32_t overlay_back_z;
     bool has_overlay_back;

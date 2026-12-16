@@ -889,13 +889,26 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
             };
         }
         if (typeof G.URL !== 'function') {
+            function normalizedPath(path) {
+                if (!path.startsWith('/')) return path;
+                const parts = path.split('/'), out = [''];
+                for (let i = 1; i < parts.length; ++i) {
+                    const dot = parts[i].replace(/%2e/ig, '.');
+                    if (dot === '.' || dot === '..') {
+                        if (dot === '..' && out.length > 1) out.pop();
+                        if (i === parts.length - 1) out.push('');
+                    } else out.push(parts[i]);
+                }
+                return out.join('/');
+            }
             G.URL = class URL {
                 constructor(url, base) {
                     let raw = String(url);
                     if (base !== undefined) {
                         const b = base instanceof URL ? base : new URL(base);
                         if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
-                            if (raw.startsWith('//')) raw = b.protocol + raw;
+                            if (!raw) raw = b.href.split('#', 1)[0];
+                            else if (raw.startsWith('//')) raw = b.protocol + raw;
                             else if (raw.startsWith('/')) raw = b.origin + raw;
                             else if (raw.startsWith('?')) raw = b.origin + b.pathname + raw;
                             else if (raw.startsWith('#')) raw = b.origin + b.pathname + b.search + raw;
@@ -912,7 +925,7 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                     this.password = m[3] || '';
                     this.hostname = (m[4] || '').toLowerCase();
                     this.port = m[5] || '';
-                    this.pathname = m[6] || (this.hostname ? '/' : '');
+                    this.pathname = normalizedPath(m[6] || (this.hostname ? '/' : ''));
                     this._search = m[7] || '';
                     this.hash = m[8] || '';
                     this.searchParams = new G.URLSearchParams(this._search);
@@ -922,7 +935,17 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                 set host(v) { const s = String(v), c = s.lastIndexOf(':'); if (c >= 0) { this.hostname = s.slice(0, c); this.port = s.slice(c + 1); } else { this.hostname = s; this.port = ''; } }
                 get origin() { return this.hostname ? (this.protocol + '//' + this.host) : 'null'; }
                 get search() { return this._search; }
-                set search(v) { const s = String(v); this._search = s ? (s.startsWith('?') ? s : '?' + s) : ''; this.searchParams = new G.URLSearchParams(this._search); this.searchParams._cb = () => { const qs = this.searchParams.toString(); this._search = qs ? ('?' + qs) : ''; }; }
+                set search(v) {
+                    const s = String(v);
+                    this._search = s ? (s.startsWith('?') ? s : '?' + s) : '';
+                    // searchParams is a live object. Replace its entries, not the object.
+                    this.searchParams._p = new G.URLSearchParams(this._search)._p;
+                }
+                get hash() { return this._hash; }
+                set hash(v) {
+                    const s = String(v);
+                    this._hash = s ? (s.startsWith('#') ? s : '#' + s) : '';
+                }
                 get href() {
                     const auth = this.username ? (this.username + (this.password ? ':' + this.password : '') + '@') : '';
                     const authHost = this.hostname ? ('//' + auth + this.host) : '';

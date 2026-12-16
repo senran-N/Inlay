@@ -103,13 +103,17 @@ See [desktop windows and feedback](QUICKSTART.md#desktop-windows-and-feedback). 
 - `<Select value={...} onChange={...}><Option value="x" label="Option X" /></Select>` (also supports compound `<SelectTrigger>` + `<Option>`)
 - `<Combobox>`, `<DatePicker>`, `<ColorPicker>`, `<ToggleGroup>`, `<Accordion>`
 
-For Select and Combobox, `items` accepts strings or `{label, disabled?}` entries and reports the zero-based index. Child `Option` elements can supply explicit string or finite numeric values (exact up to `Number.MAX_SAFE_INTEGER`), which round-trip with their type in `onChange` and `Form.onSubmit`. Disabled form fields are excluded from validation and submission. `Checkbox` and `Toggle` apply `color` to the label text; `Toggle` uses `onColor` for the active track. `Accordion` and `TreeItem` pass a `boolean` to `onToggle`. Use `ariaLabel` for the field name and `placeholder` for its empty value. The outer ID identifies the actual ComboBox trigger. Enter opens the list; Up/Down skip disabled options, Enter commits, and Escape cancels. Home/End navigate a non-editing list. In search, Home/End remain text-editing keys. Tabs and horizontal groups respect reading direction. ToggleGroup uses `value` for a single choice or `multiple values={...}` for a string array.
+For Select and Combobox, `items` accepts strings or `{label, disabled?}` entries and reports the zero-based index in both `onChange` and `Form.onSubmit`, even for repeated labels. Child `Option` elements can supply explicit string or finite numeric values (exact up to `Number.MAX_SAFE_INTEGER`), which round-trip with their type in `onChange` and `Form.onSubmit`. Disabled form fields are excluded from validation and submission. `Checkbox` and `Toggle` apply `color` to the label text; `Toggle` uses `onColor` for the active track. `Accordion` and `TreeItem` pass a `boolean` to `onToggle`. Use `ariaLabel` for the field name and `placeholder` for its empty value. The outer ID identifies the actual ComboBox trigger. Enter opens the list; Up/Down skip disabled options, Enter commits, and Escape cancels. Home/End navigate a non-editing list. In search, Home/End remain text-editing keys. Tabs and horizontal groups respect reading direction. ToggleGroup uses `value` for a single choice or `multiple values={...}` for a string array.
+
+Hidden choices, tabs, and menu entries are excluded from presentation and interaction without renumbering the remaining source indices. Required text fields reject Unicode whitespace-only values. URL fields require an HTTP(S) authority with a host. Changing Form.resetKey clears validation errors, not the current field values.
+
+A Table with a valid `sortColumn` is controlled: `onSort` requests a change and the host accepts it by updating the sort props. Omit the column for native sorting. A disabled table ignores header activation and row events.
 
 ### Rich Content & Media
 - `<Text>`, `<Span>`, `<Link href="..." onClick={...}>`, `<Badge>`, `<Kbd>`, `<Icon name="..." size={16} />`
 - `<Doc markdown={md} />` — native CommonMark/GFM + TeX math + Mermaid diagrams
 - `<CodeEditor buffer="editor" language="typescript" />` with a host-registered buffer
-- `<Table>`, `<Tree>`, `<Card>`, `<Avatar>`, `<Skeleton>`
+- `<Table>`, `<Tree>`, `<Card>`, `<Avatar>`, `<Skeleton>`. A table column's `numeric` flag controls comparison and tabular figures independently of column position.
 - `<Image src="..." fit="cover|contain" />`
 - `<Video src="movie.mp4" controls onError={setPlaybackError} />` requires a host media policy and an Etch build with `ETCH_ENABLE_NATIVE_VIDEO=ON`. The Windows and macOS CLI builds enable local MP4 previews. For a [desktop package](QUICKSTART.md#include-local-media-in-a-desktop-app), list the project-relative MP4 path in `inlay.release.json`. The desktop runner reads only bundled media; embedded hosts supply their own policy. On Linux, build from source with GStreamer and the appropriate codecs. The native bar supports play and pause. It adds a seek slider when the duration is known. A fixed height includes the controls. `onError` receives `video-unavailable` if the source cannot open or `audio-unavailable` if audio output fails. A persistent failure emits once, not on every frame.
 - `<Canvas width={...} height={...} onPaint={(ctx, view) => ...} />` — immediate GPU 2D vector drawing
@@ -146,6 +150,15 @@ For Select and Combobox, `items` accepts strings or `{label, disabled?}` entries
 Use `type-display`, `type-title`, `type-heading`, `type-body`, `type-detail`, `type-label`, `type-caption`, `type-metric` or `type-code`. Explicit `lineHeight` wins. Use `bg-wash-accent text-ink-accent` for paired colors, or replace `accent` with `neutral`, `success`, `warning` or `danger`. `material` on a box resolves `inset`, `panel`, `raised`, `floating` or `dialog` from the current theme before local overrides. Shadow presets use theme shadow strength; high contrast relies on borders.
 
 On stable containers use `revealKey={revision}` to reveal new content without a first-mount flash. Use `Presence` for animated removal, `animateLayout`/`animateChildren` for small displacements and `motion="view"` (also `layout`, `feedback`, `overlay`, `notice`) to set the recipe. Retain IDs during motion. `Toast` supports `stackIndex`, `offsetX` and `offsetY` (explicit offsets replace automatic positioning relative to the anchor). Keep notifications clear of the action row. See [Folio](../examples/folio/app.tsx) and its [interaction test](../examples/folio/app.test.js).
+
+### Keyboard and overlay behavior
+
+- Use `<Menu open={open} onOpenChange={setOpen}>` for a controlled menu. In a composable menu, arrow keys skip disabled items and separators; Enter confirms the focused item. Disabling a `BottomTabBar` disables all of its tabs.
+- Open menus respect parent disabled state. The active menu owns arrow navigation, follows keyed entries across reordering, and scrolls to reveal the highlighted row. Registered overlays resolve keyboard ownership by stacking order across popovers, menus, sheets and dialogs.
+- Inline links expose their full label (or explicit ariaLabel) and a single Tab stop even with hoverable child spans. Enter activates the link. The click payload is the original `href` (including an empty string), or `null` when absent.
+- Sibling sheets resolve Escape by z-index, with the later sheet winning ties. A sheet with `dismissOnEscape={false}` keeps Escape from dismissing a lower sheet. Backdrop dismissal is controlled separately by `dismissOnBackdrop`.
+- `fuzzyMatch(pattern, candidate)` returns UTF-16 offsets in `positions` for all matched Unicode scalars.
+
 ## 6. Headless Testing (`inlay:test`)
 
 Use `inlay-dev test . --matrix --json` for six independent viewports and themes. JSON has an `ok` verdict and a `views` array with the regular test report for each run. Add `--reduced-motion` to exercise the native system preference override, or `--renderer vulkan` to select the other backend. To capture a single case use `--width 390 --height 640 --dark --out-png state.png` without `--matrix`.

@@ -86,9 +86,13 @@ inline uint64_t hash_u64_mix(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
+inline bool hidden_child(const InlaySurface* s, uint32_t index) noexcept {
+    return (s->tree.styles[index].flags3 & (Nf3Hidden | Nf3ClassHidden)) != 0u;
+}
+
 inline EtchStr find_subtree_label(const InlaySurface* s, uint32_t first_child) noexcept {
     for (uint32_t at = first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-        if (s->tree.styles[at].flags3 & (Nf3Hidden | Nf3ClassHidden)) continue;
+        if (hidden_child(s, at)) continue;
         if (s->tree.nodes[at].text.length > 0u) return s->tree.nodes[at].text;
     }
     return {};
