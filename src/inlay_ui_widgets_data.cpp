@@ -210,10 +210,14 @@ int compare_table_rows(const InlaySurface* s, const TableSpec& spec,
     return cmp;
 }
 
-uint64_t compute_table_data_hash(const InlaySurface* s, const TableSpec& spec, uint32_t numeric_mask) noexcept {
+uint64_t compute_table_data_hash(const InlaySurface* s, const TableSpec& spec) noexcept {
     uint64_t h = 14695981039346656037ull;
-    const uint32_t hdr[3] = {spec.row_count, spec.col_count, numeric_mask};
+    const uint32_t hdr[] = {spec.row_count, spec.col_count};
     h = inlay_fnv1a_64(hdr, sizeof(hdr), h);
+    for (uint32_t c = 0; c < spec.col_count; ++c) {
+        const bool numeric = s->tree.table_cols[spec.col_offset + c].numeric;
+        h = inlay_fnv1a_64(&numeric, sizeof(numeric), h);
+    }
     const uint32_t total = spec.row_count * spec.col_count;
     for (uint32_t i = 0u; i < total; ++i) {
         const TextSlice sl = s->tree.table_cells[spec.cell_offset + i];
@@ -486,7 +490,6 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
     spec.sort_col = -1;
     spec.zebra = true;
     spec.on_sort_handler = INLAY_UI_NONE;
-    uint32_t numeric_mask = 0u;
 
     if (has_props) {
         inlay_ui_opt_number_prop(s, props, "headerHeight", &spec.header_height_px, false, 18.0, 256.0);
@@ -529,7 +532,7 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
             if (JS_HasException(s->js)) return false;
         }
 
-        // Parse columns (up to ETCH_MAX_TABLE_COLUMNS = 16).
+        // Parse columns up to the native table limit.
         const JSValue cols_v = JS_GetPropertyStr(s->js, props, "columns");
         if (JS_IsArray(cols_v)) {
             uint32_t raw_cols = 0u;
@@ -565,8 +568,7 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
                         if (!cs.title.len) cs.title = cs.key;
                         if (!cs.key.len) cs.key = cs.title;
 
-                        const bool is_num = inlay_ui_bool_prop(s, cv, "numeric");
-                        if (is_num) numeric_mask |= (1u << c);
+                        cs.numeric = inlay_ui_bool_prop(s, cv, "numeric");
 
                         float w = 0.f;
                         if (inlay_ui_opt_number_prop(s, cv, "width", &w, false, 1.0, 4096.0)) {
@@ -585,7 +587,7 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
                             cs.max_width_px = cs.width_px;
                         }
 
-                        EtchAlignX ax = is_num ? ETCH_ALIGN_X_RIGHT : ETCH_ALIGN_X_LEFT;
+                        EtchAlignX ax = cs.numeric ? ETCH_ALIGN_X_RIGHT : ETCH_ALIGN_X_LEFT;
                         peek_str_prop(s, cv, "align", [&](const char* ch, size_t n) noexcept {
                             return parse_align_x_token(ch, n, &ax);
                         });
@@ -683,7 +685,6 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
         }
     }
 
-    spec.numeric_mask = numeric_mask & 0xFFFFu;
     s->tree.table_specs[idx] = spec;
     return true;
 }
@@ -1095,6 +1096,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
                        const EtchTheme& theme, bool use_layer, WidgetEvents* events) {
     if (st.ext_idx == INLAY_UI_NONE || st.ext_idx >= s->tree.table_spec_count) return;
     const TableSpec& spec = s->tree.table_specs[st.ext_idx];
+    const bool disabled = (st.flags & NfDisabled) != 0u;
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
 
     // Composable <Table><TableHeader>...</TableHeader><TableRow><TableCell>...</TableCell></TableRow></Table>
@@ -1302,6 +1304,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             }
             const auto& rst = s->tree.styles[at];
             const ColdVisualStyle* rcold = inlay_ui_get_cold(s, rst);
+            const bool row_disabled = disabled || (rst.flags & NfDisabled);
             const uint32_t rid = etch_id_index(id, s->tree.nodes[at].id);
             const bool is_sel = ((rst.flags2 & Nf2Selected) != 0u) ||
                                 (spec.selected_row >= 0 && int32_t(row_idx) == spec.selected_row);
@@ -1315,7 +1318,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             rbox.background = is_sel
                 ? resolve_ref(spec.selected_row_bg, theme, theme.surface_selected)
                 : ((spec.zebra && (row_idx & 1u) != 0u) ? resolve_ref(spec.zebra_bg, theme, theme.zebra_row) : etch_color_transparent());
-            rbox.hover_background = resolve_ref(spec.hover_row_bg, theme, theme.surface_hover);
+            if (!row_disabled) rbox.hover_background = resolve_ref(spec.hover_row_bg, theme, theme.surface_hover);
             if (s->tree.nodes[at].next_sibling != INLAY_UI_NONE) {
                 rbox.border_sides = {0.f, 0.f, 0.f, 1.f};
                 rbox.border_color = theme.border_line;
@@ -1329,6 +1332,10 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
                 rbox.focusable = true;
             }
             inlay_ui_populate_box_desc(s, rst, theme, rid, rbox, false);
+            if (row_disabled) {
+                rbox.focusable = false;
+                if (etch_focused(rid)) etch_request_focus(0u);
+            }
 
             // Push group hover state if <TableRow cls="group"> is used!
             auto* e = inlay_ui_ext(s);
@@ -1342,10 +1349,10 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             etch_end_box();
             if (pushed_rg) --e->group_depth;
 
-            if (etch_hovered(rid) && (has_event(rst.action, rst.handler) || has_event(st.action, st.handler))) {
+            if (!row_disabled && etch_hovered(rid) && (has_event(rst.action, rst.handler) || has_event(st.action, st.handler))) {
                 etch_set_cursor(ETCH_CURSOR_HAND);
             }
-            if (is_activated(rid)) {
+            if (!row_disabled && is_activated(rid)) {
                 if (has_event(rst.action, rst.handler)) {
                     queue_slice_event(s, events, rst.action, rst.handler, ETCH_STR_LIT("null"), true);
                 }
@@ -1377,7 +1384,6 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         return;
     }
 
-    const uint32_t numeric_mask = spec.numeric_mask & 0xFFFFu;
     EtchTableColumnDesc cols[ETCH_MAX_TABLE_COLUMNS] = {};
     for (uint32_t c = 0u; c < spec.col_count; ++c) {
         const TableColSpec& cs = s->tree.table_cols[spec.col_offset + c];
@@ -1389,8 +1395,8 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         cols[c].min_width = cs.min_width_px;
         cols[c].max_width = cs.max_width_px;
         cols[c].align_x = static_cast<EtchAlignX>(cs.align_x);
-        cols[c].resizable = cs.resizable;
-        cols[c].sortable = cs.sortable;
+        cols[c].resizable = !disabled && cs.resizable;
+        cols[c].sortable = !disabled && cs.sortable;
     }
 
     const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
@@ -1422,11 +1428,16 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
     td.show_scrollbar = true;
     td.show_column_lines = spec.show_column_lines;
     td.horizontal_scroll = spec.horizontal_scroll;
-    td.keyboard_navigation = true;
+    td.keyboard_navigation = !disabled;
+    if (disabled) {
+        if (etch_focused(id)) etch_request_focus(0u);
+        td.hover_row_color = etch_color_transparent();
+    }
     td.scroll_fade_px = 12.f;
     TableSortCache* cache = find_or_add_table_sort_cache(s, id);
     bool synced_controlled_sort = false;
-    if (spec.has_sort && spec.sort_col >= 0 && uint32_t(spec.sort_col) < spec.col_count) {
+    const bool controlled = spec.has_sort && spec.sort_col >= 0 && uint32_t(spec.sort_col) < spec.col_count;
+    if (controlled) {
         const uint32_t want_col = static_cast<uint32_t>(spec.sort_col);
         td.default_sort_column = want_col;
         td.default_sort_descending = spec.sort_desc;
@@ -1445,7 +1456,23 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         cache->last_controlled_desc = false;
     }
 
-    const EtchTableResult res = etch_begin_table(&td);
+    const EtchTableResult request = etch_begin_table(&td);
+    EtchTableResult res = request;
+    if (controlled && (res.sort_column != td.default_sort_column || res.sort_descending != td.default_sort_descending)) {
+        // A header click is a request. Keep displayed rows bound to the props even
+        // if the host declines it, and reconcile native header state next frame.
+        res.sort_column = td.default_sort_column;
+        res.sort_descending = td.default_sort_descending;
+        if (cache) cache->controlled_applied = false;
+        etch_request_redraw(s->etch);
+    }
+    if (disabled) {
+        EtchA11yOverrideDesc aov = {};
+        aov.element_id = id;
+        aov.add_states = ETCH_A11Y_STATE_DISABLED;
+        aov.has_actions_mask = true;
+        etch_set_a11y_override(&aov);
+    }
 
     // Maintain cached index-indirection sort order (0 JS ticks when sorting natively).
     const bool sort_col_valid = res.sort_column < spec.col_count &&
@@ -1459,10 +1486,10 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         if (!same_tree || sort_changed) {
             const uint64_t data_hash = same_tree
                 ? cache->data_hash
-                : compute_table_data_hash(s, spec, numeric_mask);
+                : compute_table_data_hash(s, spec);
             if (cache->data_hash != data_hash || cache->row_count != spec.row_count || sort_changed ||
                 (spec.row_count > 0u && !cache->row_order)) {
-                const bool is_num = sort_col_valid && ((numeric_mask & (1u << res.sort_column)) != 0u);
+                const bool is_num = sort_col_valid && s->tree.table_cols[spec.col_offset + res.sort_column].numeric;
                 rebuild_table_sort_order(s, cache, spec, res.sort_column, is_num, res.sort_descending,
                                          sort_col_valid, data_hash);
             } else {
@@ -1489,7 +1516,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
 
         for (uint32_t c = 0u; c < spec.col_count && etch_table_next_column(); ++c) {
             const TextSlice cell_sl = s->tree.table_cells[spec.cell_offset + orig_row * spec.col_count + c];
-            const bool is_num = (numeric_mask & (1u << c)) != 0u;
+            const bool is_num = s->tree.table_cols[spec.col_offset + c].numeric;
             auto tx = etch_text_desc_default();
             tx.font_size_px = cell_font_px;
             tx.font_id = is_num ? uint16_t(ETCH_FONT_MONO) : base_font;
@@ -1502,23 +1529,23 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         }
 
         const EtchTableRowResult rr = etch_table_row_result(id, disp_row);
-        if (rr.clicked) clicked_orig_row = static_cast<int32_t>(orig_row);
+        if (!disabled && rr.clicked) clicked_orig_row = static_cast<int32_t>(orig_row);
         ++peek_disp;
     }
 
     etch_end_table();
 
-    if (res.sort_changed && !synced_controlled_sort && has_event(spec.on_sort_action, spec.on_sort_handler)) {
-        const EtchStr key = (res.sort_column < spec.col_count)
-            ? inlay_ui_slice(s, s->tree.table_cols[spec.col_offset + res.sort_column].key)
+    if (!disabled && request.sort_changed && !synced_controlled_sort && has_event(spec.on_sort_action, spec.on_sort_handler)) {
+        const EtchStr key = (request.sort_column < spec.col_count)
+            ? inlay_ui_slice(s, s->tree.table_cols[spec.col_offset + request.sort_column].key)
             : EtchStr{};
         auto jb = frame_json_begin(s->etch, frame_json_cap(key.length, 80u));
         frame_json_lit(jb, "{\"column\":");
-        frame_json_u32(jb, res.sort_column);
+        frame_json_u32(jb, request.sort_column);
         frame_json_lit(jb, ",\"key\":");
         frame_json_quoted(jb, key);
         frame_json_lit(jb, ",\"descending\":");
-        frame_json_bool(jb, res.sort_descending);
+        frame_json_bool(jb, request.sort_descending);
         frame_json_lit(jb, "}");
         const EtchStr payload = frame_json_finish(jb);
         if (payload.length > 0u) {

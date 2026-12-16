@@ -182,7 +182,28 @@ bool validate_url_str(const char* val, uint32_t len) noexcept {
     } else {
         return false;
     }
-    if (host_off >= len || val[host_off] == '/' || val[host_off] == '.') return false;
+    uint32_t end = host_off;
+    for (; end < len && val[end] != '/' && val[end] != '?' && val[end] != '#'; ++end) {
+        if (val[end] == '@') host_off = end + 1u;
+        if (val[end] == '\\') return false;
+    }
+    if (host_off >= end || val[host_off] == '.' || val[host_off] == ':') return false;
+    uint32_t port = host_off;
+    if (val[host_off] == '[') {
+        while (port < end && val[port] != ']') ++port;
+        if (port == end || port == host_off + 1u) return false;
+        ++port;
+    } else {
+        while (port < end && val[port] != ':') ++port;
+    }
+    if (port == end) return true;
+    if (val[port++] != ':' || port == end) return false;
+    uint32_t number = 0;
+    for (; port < end; ++port) {
+        if (val[port] < '0' || val[port] > '9') return false;
+        number = number * 10u + uint32_t(val[port] - '0');
+        if (number > 65535u) return false;
+    }
     return true;
 }
 
@@ -205,12 +226,13 @@ bool validate_input_field(const InlaySurface* s, const CoreNodeExtra* extra,
     if (!req && !has_min && !has_max && !has_pat && !has_kind_check) return true;
 
     bool non_ws = false;
-    for (uint32_t i = 0u; i < byte_len; ++i) {
-        const char c = val[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-            non_ws = true;
-            break;
-        }
+    for (size_t pos = 0; pos < byte_len;) {
+        const uint32_t cp = inlay_utf8_next(val, byte_len, &pos);
+        if ((cp >= 9u && cp <= 13u) || cp == 0x20u || cp == 0x85u || cp == 0xa0u || cp == 0x1680u ||
+            (cp >= 0x2000u && cp <= 0x200au) || cp == 0x2028u || cp == 0x2029u || cp == 0x202fu ||
+            cp == 0x205fu || cp == 0x3000u) continue;
+        non_ws = true;
+        break;
     }
     if (req && !non_ws) {
         *out_err_str = inlay_ui_surface_str(s, InlayUiStrFieldRequired, ETCH_STR_LIT("This field is required"));
@@ -1898,6 +1920,7 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
     struct TabItemEntry {
         uint32_t node_idx;
         uint32_t tab_id;
+        int32_t value_index;
         EtchStr label;
         bool disabled;
         bool active;
@@ -1925,9 +1948,15 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
         const EtchStr parent_str_val = parent_has_str_val ? inlay_ui_slice(s, cold->value_str) : EtchStr{};
         double parent_num_val = 0.0;
         const bool parent_has_num_val = !parent_has_str_val && inlay_ui_choice_number(s, st, &parent_num_val);
+        int32_t source_index = -1;
         for (uint32_t at = n.first_child; at != INLAY_UI_NONE && tab_count < tab_cap; at = s->tree.nodes[at].next_sibling) {
             if (s->tree.nodes[at].kind != INLAY_UI_TAB) continue;
+            ++source_index;
             const uint32_t tid = etch_id_index(id, s->tree.nodes[at].id);
+            if (hidden_child(s, at)) {
+                if (etch_focused(tid)) etch_request_focus(0u);
+                continue;
+            }
             const auto& tst = s->tree.styles[at];
             const ColdVisualStyle* tcold = inlay_ui_get_cold(s, tst);
             const bool tdis = disabled || ((tst.flags & NfDisabled) != 0u);
@@ -1941,13 +1970,13 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
                          (tv.length == 0u || std::memcmp(tv.chars, parent_str_val.chars, tv.length) == 0);
             } else if (!parent_has_str_val && !tab_has_str) {
                 const double pv = parent_has_num_val ? parent_num_val : 0.0;
-                active = tab_has_num ? (tab_num_val == pv) : (double(tab_count) == pv);
+                active = tab_has_num ? (tab_num_val == pv) : (double(source_index) == pv);
             }
             if (active && active_tab_idx < 0) active_tab_idx = int32_t(tab_count);
             if (etch_focused(tid)) focused_tab_idx = int32_t(tab_count);
             const auto& tnode = s->tree.nodes[at];
             tabs[tab_count++] = {
-                at, tid,
+                at, tid, source_index,
                 inlay_ui_frame_text(s, tnode.text.length > 0u ? tnode.text : find_subtree_label(s, tnode.first_child)),
                 tdis, active
             };
@@ -1979,7 +2008,7 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
             if (active && active_tab_idx < 0) active_tab_idx = int32_t(i);
             if (etch_focused(tid)) focused_tab_idx = int32_t(i);
             tabs[tab_count++] = {
-                INLAY_UI_NONE, tid,
+                INLAY_UI_NONE, tid, int32_t(i),
                 inlay_ui_frame_text(s, item.label),
                 tdis, active
             };
@@ -2125,7 +2154,7 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
                 }
                 if (!active) {
                     inlay_ui_emit_selection_value(s, events, st, at != INLAY_UI_NONE ? &s->tree.styles[at] : nullptr,
-                                               int32_t(ti));
+                                               te.value_index);
                 }
             }
         }
@@ -2227,6 +2256,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
 
     int32_t active_opt_idx = -1;
     for (uint32_t oi = 0u; oi < opt_count; ++oi) {
+        if (!use_items_pool && hidden_child(s, opt_nodes[oi])) continue;
         bool match = false;
         if (use_items_pool) {
             if (cur_has_str) {
@@ -2295,7 +2325,8 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                 active_val = active_label;
             }
         } else {
-            active_val = active_label;
+            active_val = inlay_ui_format_choice_number(s, double(active_opt_idx));
+            active_val_is_raw_json = true;
         }
     }
 
@@ -2507,6 +2538,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
         const char* fstr = (is_searchable && sslot) ? sslot->filter : nullptr;
         uint32_t vis_count = 0u;
         for (uint32_t oi = 0u; oi < opt_count && vis_count < vis_cap; ++oi) {
+            if (!use_items_pool && hidden_child(s, opt_nodes[oi])) continue;
             if (flen == 0u || ci_contains(option_label(oi), fstr, flen) || ci_contains(option_value_str(oi), fstr, flen)) {
                 vis_opts[vis_count++] = oi;
             }
@@ -2527,12 +2559,15 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
             const auto unavailable = [&](uint32_t vi) { return opt_disabled(vis_opts[vi]); };
             if (!was_open || filter_changed || hl < 0 || hl >= int32_t(vis_count) || unavailable(uint32_t(hl))) {
                 hl = enabled_choice({1, true}, vis_count, 0, unavailable);
-                if (!filter_changed && !flen && active_opt_idx >= 0 && !unavailable(uint32_t(active_opt_idx)))
-                    hl = active_opt_idx;
+                if (!filter_changed && !flen && active_opt_idx >= 0) {
+                    for (uint32_t vi = 0; vi < vis_count; ++vi) {
+                        if (vis_opts[vi] == uint32_t(active_opt_idx) && !unavailable(vi)) hl = int32_t(vi);
+                    }
+                }
                 navigated = true;
             }
             // Enter opens the trigger OR accepts the active item, never both.
-            if (was_open) {
+            if (was_open && etch_overlay_accepts_keyboard(popup_id)) {
                 const bool editing = is_searchable && etch_focused(filter_id);
                 const auto nav = choice_navigation(true, false, editing);
                 const auto delta = etch_pointer_delta();

@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-16
+
+Patch release for Etch 0.2.6. `INLAY_ABI_VERSION` remains `1`.
+
+- Keep menu focus, keyboard selection and activation synchronized across reordering, competing overlays and long lists. Route Escape to the upper layer and restore sheet backdrop dismissal.
+- Respect hidden choices, disabled menu and tab parents, and disabled table interaction. Type `Menu.onOpenChange` in the TSX declarations.
+- Preserve numeric sorting in wide tables, retain every UTF-16 fuzzy match position and handle longer rich paragraphs without losing runs or links.
+- Give inline links one keyboard stop and an accessible name across hoverable spans. Preserve empty string hrefs separately from missing hrefs.
+- Reject hostless HTTP(S) form values and whitespace-only required fields. Keep URL query references live and normalize fragments and relative paths.
+
+**Application changes:** With `sortColumn` set, update the sort props in response to `onSort` to accept a request. For `Select` and `Combobox` using `items`, `Form.onSubmit` now returns the same zero-based index as `onChange`. Use explicit `<Option value="...">` entries for string payloads.
+
 ## [0.2.5] - 2026-12-15
 
 Patch release for Etch 0.2.5. `INLAY_ABI_VERSION` remains `1`.

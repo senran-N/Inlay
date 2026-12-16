@@ -40,6 +40,8 @@ try {
         check(root, 0, /OK \(TypeScript/);
         // Check actual TSX automation entries, not just the app's SDK globals.
         check(path.join(__dirname, "fixtures/choices.test.tsx"), 0, /OK \(TypeScript/);
+        check(path.join(__dirname, "fixtures/interaction_contracts.test.tsx"), 0, /OK \(TypeScript/);
+        check(path.join(__dirname, "fixtures/interaction_edges.test.tsx"), 0, /OK \(TypeScript/);
         check(path.join(__dirname, "../examples/settings"), 0, /OK \(TypeScript/);
         const good = fs.readFileSync(edit, "utf8");
         const designSample = '\uFEFFexport function Counter() {\r\n' +

@@ -1427,13 +1427,27 @@ JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv
         if (cand) JS_FreeCString(js, cand);
         return JS_EXCEPTION;
     }
-    uint32_t pos[64] = {};
+    if (plen > UINT32_MAX || clen > UINT32_MAX || plen > SIZE_MAX / sizeof(uint32_t)) {
+        JS_FreeCString(js, pat);
+        JS_FreeCString(js, cand);
+        return JS_ThrowRangeError(js, "fuzzyMatch input too large");
+    }
+    // One position per scalar at most. Charge spills to the JS memory budget;
+    // this bridge is also called outside a render frame.
+    uint32_t local[64];
+    uint32_t* pos = local;
+    if (plen > 64u && plen <= clen) {
+        pos = static_cast<uint32_t*>(js_malloc(js, plen * sizeof(uint32_t)));
+        if (!pos) {
+            JS_FreeCString(js, pat);
+            JS_FreeCString(js, cand);
+            return JS_EXCEPTION;
+        }
+    }
     const EtchFuzzyMatchResult r = etch_fuzzy_match(
         {pat, static_cast<uint32_t>(plen), false},
-        {cand, static_cast<uint32_t>(clen), false},
-        pos, 64u);
-    const uint32_t n = r.match_count > 64u ? 64u : r.match_count;
-    uint32_t utf16_pos[64] = {};
+        {cand, static_cast<uint32_t>(clen), false}, pos, pos == local ? 64u : static_cast<uint32_t>(plen));
+    const uint32_t n = r.match_count;
     if (r.matched && n > 0u) {
         size_t byte_cur = 0u;
         uint32_t u16_cur = 0u;
@@ -1472,20 +1486,27 @@ JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv
                 byte_cur += step;
                 u16_cur += units;
             }
-            utf16_pos[i] = u16_cur;
+            pos[i] = u16_cur;
         }
     }
     JS_FreeCString(js, pat);
     JS_FreeCString(js, cand);
-    const JSValue obj = JS_NewObject(js);
-    if (JS_IsException(obj)) return obj;
-    JS_SetPropertyStr(js, obj, "matched", JS_NewBool(js, r.matched));
-    JS_SetPropertyStr(js, obj, "score", JS_NewInt32(js, r.score));
     const JSValue arr = JS_NewArray(js);
-    for (uint32_t i = 0u; i < n; ++i) {
-        JS_SetPropertyUint32(js, arr, i, JS_NewUint32(js, utf16_pos[i]));
+    bool ok = !JS_IsException(arr);
+    for (uint32_t i = 0; ok && i < n; ++i)
+        ok = JS_SetPropertyUint32(js, arr, i, JS_NewUint32(js, pos[i])) >= 0;
+    if (pos != local) js_free(js, pos);
+    const JSValue obj = ok ? JS_NewObject(js) : JS_EXCEPTION;
+    if (JS_IsException(obj)) {
+        JS_FreeValue(js, arr);
+        return JS_EXCEPTION;
     }
-    JS_SetPropertyStr(js, obj, "positions", arr);
+    if (JS_SetPropertyStr(js, obj, "positions", arr) < 0 ||
+        JS_SetPropertyStr(js, obj, "matched", JS_NewBool(js, r.matched)) < 0 ||
+        JS_SetPropertyStr(js, obj, "score", JS_NewInt32(js, r.score)) < 0) {
+        JS_FreeValue(js, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -4473,6 +4494,15 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         etch_request_redraw(s->etch);
     }
 
+    // Resolve sibling sheets only after every layer and child has had a turn.
+    if (!ext(s)->inspector_pick_mode && events.escape_sheet && etch_consume_key_pressed(SDLK_ESCAPE, false)) {
+        const auto& sheet = *events.escape_sheet;
+        if (sheet.dismiss_on_escape) {
+            inlay_ui_queue_event(s, &events, inlay_ui_slice(s, sheet.on_close_action),
+                                 sheet.on_close_handler, ETCH_STR_LIT("false"), true);
+            etch_request_redraw(s->etch);
+        }
+    }
     if (!ext(s)->inspector_pick_mode && etch_back_button_pressed(s->etch)) {
         if (events.has_overlay_back && etch_consume_back_button(s->etch)) {
             if (events.overlay_select_id) {

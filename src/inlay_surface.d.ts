@@ -51,7 +51,7 @@ export interface PopoverProps extends CommonProps { open?:_B;onClose?:Ev<_B>; }
 export interface TooltipProps extends CommonProps { tip?:_S; }
 export interface SplitProps extends CommonProps { ratio?:_N0;minRatio?:_N0;maxRatio?:_N0;dividerSize?:_N0;onChange?:Ev<_N0>;onRatioChange?:Ev<_N0>; }
 export interface ScrollProps extends CommonProps { scrollX?:_B;scrollY?:_B; }
-export interface MenuProps extends CommonProps { open?:_B;items?:(_S|{value?:_S;label?:_S;shortcut?:_S;disabled?:_B;danger?:_B;separator?:_B})[];onSelect?:Ev<{index:_N0;value:_S;label:_S}>;onClose?:Ev<_B>; }
+export interface MenuProps extends CommonProps { open?:_B;onOpenChange?:Ev<_B>;items?:(_S|{value?:_S;label?:_S;shortcut?:_S;disabled?:_B;danger?:_B;separator?:_B})[];onSelect?:Ev<{index:_N0;value:_S;label:_S}>;onClose?:Ev<_B>; }
 export interface ToastProps extends Omit<CommonProps, "position"> { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;stackIndex?:_N0;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }
 export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;onToggle?:Ev<_B>; }
 export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }

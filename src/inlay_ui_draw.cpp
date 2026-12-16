@@ -398,6 +398,21 @@ void append_description_text(const RebuildTreePools& tree, uint32_t index, Descr
     }
 }
 
+EtchStr link_label(InlaySurface* s, uint32_t index) noexcept {
+    const auto* extra = get_core_extra(s, index);
+    if (extra && extra->a11y_label.len) return inlay_ui_slice(s, extra->a11y_label);
+    const auto& node = s->tree.nodes[index];
+    if (node.first_child == INLAY_UI_NONE) return node.text;
+    DescriptionText measure = {};
+    append_description_text(s->tree, index, measure);
+    if (!measure.length) return node.text;
+    auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, measure.length, 1u));
+    if (!buf) return node.text;
+    DescriptionText out = {buf, 0u, false};
+    append_description_text(s->tree, index, out);
+    return {buf, out.length, false};
+}
+
 EtchStr resolve_description(InlaySurface* s, EtchStr ids) noexcept {
     const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
     const auto collect = [&](char* data) {
@@ -565,6 +580,7 @@ struct ClickableSpanRef {
     uint32_t node_idx;
     uint32_t click_node_idx;
     bool hoverable;
+    uint32_t focus_id;
 };
 
 struct RichSpanCollectCtx {
@@ -595,11 +611,21 @@ struct InlineStyleState {
     bool disabled;
     uint32_t click_id;
     uint32_t click_node_idx;
+    uint32_t link_ref;
 };
 
+// Each visible inline node contributes at most one run and one interaction.
+// Size both arrays from this paragraph, not the whole surface or a fixed limit.
+uint32_t rich_node_count(const InlaySurface* s, uint32_t first) noexcept {
+    uint32_t count = 0;
+    for (uint32_t at = first; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
+        if (!hidden_child(s, at)) count += 1u + rich_node_count(s, s->tree.nodes[at].first_child);
+    }
+    return count;
+}
+
 void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t parent_eid,
-                            const InlineStyleState& inherited, uint32_t depth) {
-    if (depth > 16u || ctx.span_count >= ctx.span_cap) return;
+                            const InlineStyleState& inherited) {
     const auto& nd = ctx.s->tree.nodes[node_idx];
     const auto& st = ctx.s->tree.styles[node_idx];
     if (st.flags3 & (Nf3Hidden | Nf3ClassHidden)) return;
@@ -655,12 +681,14 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
     const bool is_hoverable = cold && has_event(cold->on_hover_action, cold->on_hover_handler);
     if (is_link) {
         if (!eff_fg.set) cur.color = ctx.theme.accent;
+        if (!cur.disabled && etch_keyboard_focus_visible(cid)) cur.bg = ctx.theme.selection;
         cur.underline = true;
         if (!cur.disabled) {
             cur.hover_bg = {ctx.theme.accent.r, ctx.theme.accent.g, ctx.theme.accent.b, 26u};
         }
     }
     if (!cur.disabled && (is_clickable || is_hoverable)) {
+        if (is_clickable) cur.link_ref = is_link ? ctx.clickable_count : INLAY_UI_NONE;
         cur.click_id = cid;
         if (is_clickable) cur.click_node_idx = node_idx;
         if (!is_link && cold && cold->hover_bg.set) {
@@ -668,10 +696,21 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
         }
         inlay_ui_stamp_drawn(ctx.s, node_idx, cid);
         if (ctx.clickable_count < ctx.clickable_cap) {
-            ctx.clickables[ctx.clickable_count++] = {cid, node_idx, cur.click_node_idx, is_hoverable};
+            ctx.clickables[ctx.clickable_count++] = {cid, node_idx, cur.click_node_idx, is_hoverable, 0u};
         }
     }
 
+    // A hover handler can own every painted run of a link. Assign its single
+    // focus stop to a real run, preferring the link's own ID when available.
+    const auto append = [&](EtchTextSpan sp) {
+        if (!cur.disabled && cur.link_ref != INLAY_UI_NONE) {
+            auto& owner = ctx.clickables[cur.link_ref];
+            if (!owner.focus_id || cur.click_id == owner.span_id) owner.focus_id = cur.click_id;
+            if (etch_keyboard_focus_visible(cur.click_id)) sp.background = ctx.theme.selection;
+        }
+        sp.id = cur.click_id;
+        ctx.spans[ctx.span_count++] = sp;
+    };
     if (nd.kind == INLAY_UI_ICON || nd.kind == INLAY_UI_SVG) {
         const uint16_t icon_id = inlay_ui_resolve_icon_id(ctx.s, st, cold);
         if (icon_id != ETCH_INVALID_ICON && ctx.span_count < ctx.span_cap) {
@@ -689,8 +728,7 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
             sp.padding_x = cur.pad_x;
             sp.padding_y = cur.pad_y;
             sp.bg_radius = cur.bg_radius;
-            sp.id = cur.click_id;
-            ctx.spans[ctx.span_count++] = sp;
+            append(sp);
         }
         return;
     }
@@ -708,8 +746,7 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
             sp.padding_x = (st.flags & NfHasPadding) ? cur.pad_x : 5.f;
             sp.padding_y = (st.flags & NfHasPadding) ? cur.pad_y : 1.f;
             sp.bg_radius = (st.flags & NfRadiusSet) ? cur.bg_radius : 4.f;
-            sp.id = cur.click_id;
-            ctx.spans[ctx.span_count++] = sp;
+            append(sp);
         }
         return;
     }
@@ -730,15 +767,14 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
             sp.padding_x = (st.flags & NfHasPadding) ? cur.pad_x : 6.f;
             sp.padding_y = (st.flags & NfHasPadding) ? cur.pad_y : 1.5f;
             sp.bg_radius = (st.flags & NfRadiusSet) ? cur.bg_radius : 999.f;
-            sp.id = cur.click_id;
-            ctx.spans[ctx.span_count++] = sp;
+            append(sp);
         }
         return;
     }
 
     if (nd.first_child != INLAY_UI_NONE) {
         for (uint32_t at = nd.first_child; at != INLAY_UI_NONE; at = ctx.s->tree.nodes[at].next_sibling) {
-            collect_rich_spans_rec(ctx, at, cid, cur, depth + 1u);
+            collect_rich_spans_rec(ctx, at, cid, cur);
         }
     } else if (nd.text.length > 0u && ctx.span_count < ctx.span_cap) {
         EtchTextSpan sp = etch_text_span_default();
@@ -755,8 +791,7 @@ void collect_rich_spans_rec(RichSpanCollectCtx& ctx, uint32_t node_idx, uint32_t
         sp.padding_x = cur.pad_x;
         sp.padding_y = cur.pad_y;
         sp.bg_radius = cur.bg_radius;
-        sp.id = cur.click_id;
-        ctx.spans[ctx.span_count++] = sp;
+        append(sp);
     }
 }
 
@@ -3252,7 +3287,8 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 if (etch_back_button_pressed(s->etch)) {
                     inlay_ui_set_overlay_back(events, inlay_ui_slice(s, st.action), st.handler, backdrop.z_index);
                 }
-                const bool esc = (modal_desc_consumed & ConsumeEscape) == 0u && etch_consume_key_pressed(SDLK_ESCAPE, false);
+                const bool esc = (modal_desc_consumed & ConsumeEscape) == 0u && etch_key_pressed(SDLK_ESCAPE, false) &&
+                    etch_overlay_accepts_keyboard(backdrop_id) && etch_consume_key_pressed(SDLK_ESCAPE, false);
                 const bool outside_click = (modal_desc_consumed & ConsumeEscape) == 0u &&
                     (modal_desc_consumed & ConsumeClick) == 0u &&
                     etch_clicked(backdrop_id) && !etch_hovered(card_id);
@@ -4107,15 +4143,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
         bool span_clicked = false;
         uint8_t span_bubbled = 0u;
         if ((st.flags2 & Nf2RichInline) != 0u && n.first_child != INLAY_UI_NONE) {
-            constexpr uint32_t kMaxRichSpans = 128u;
-            constexpr uint32_t kMaxClickableSpans = 64u;
+            const uint32_t cap = rich_node_count(s, n.first_child);
             auto* spans = static_cast<EtchTextSpan*>(
-                etch_frame_arena_alloc(s->etch, size_t(kMaxRichSpans) * sizeof(EtchTextSpan), alignof(EtchTextSpan)));
-            ClickableSpanRef clickables[kMaxClickableSpans] = {};
-            if (spans) {
-                RichSpanCollectCtx rctx = {
-                    s, theme, dark, spans, 0u, kMaxRichSpans, clickables, 0u, kMaxClickableSpans
-                };
+                etch_frame_arena_alloc(s->etch, size_t(cap) * sizeof(EtchTextSpan), alignof(EtchTextSpan)));
+            auto* clickables = static_cast<ClickableSpanRef*>(
+                etch_frame_arena_alloc(s->etch, size_t(cap) * sizeof(ClickableSpanRef), alignof(ClickableSpanRef)));
+            if (cap && spans && clickables) {
+                RichSpanCollectCtx rctx = {s, theme, dark, spans, 0u, cap, clickables, 0u, cap};
                 InlineStyleState root_ist = {};
                 root_ist.color = base_col;
                 root_ist.font_size = eff_fs;
@@ -4124,8 +4158,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 root_ist.underline = (n.kind == INLAY_UI_LINK);
                 root_ist.disabled = disabled;
                 root_ist.click_node_idx = INLAY_UI_NONE;
+                root_ist.link_ref = INLAY_UI_NONE;
                 for (uint32_t at = n.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
-                    collect_rich_spans_rec(rctx, at, id, root_ist, 0u);
+                    collect_rich_spans_rec(rctx, at, id, root_ist);
                 }
                 if (rctx.span_count > 0u) {
                     auto rtd = etch_rich_text_desc_default();
@@ -4166,33 +4201,35 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                 etch_set_cursor(ETCH_CURSOR_HAND);
                             }
                         }
-                        if (click_ni != INLAY_UI_NONE && s->tree.nodes[click_ni].kind == INLAY_UI_LINK) {
+                        // Hover runs keep their own pointer ID but do not duplicate the parent Tab stop.
+                        const bool link_owner = click_ni == sp_ni && s->tree.nodes[sp_ni].kind == INLAY_UI_LINK;
+                        if (link_owner) {
                             const auto& cl_st = s->tree.styles[click_ni];
                             const ColdVisualStyle* cl_c = inlay_ui_get_cold(s, cl_st);
                             const EtchStr href = (cl_c && (cl_c->cflags2 & Cf2HasLabelStr) && cl_c->label_str.len > 0u)
                                 ? inlay_ui_slice(s, cl_c->label_str)
                                 : EtchStr{};
-                            EtchStr span_lbl = s->tree.nodes[click_ni].text;
-                            if (!span_lbl.length) {
-                                for (uint32_t si = 0u; si < rctx.span_count; ++si) {
-                                    if (rctx.spans[si].id == sp_id && rctx.spans[si].text.length > 0u) {
-                                        span_lbl = rctx.spans[si].text;
-                                        break;
-                                    }
-                                }
-                            }
+                            const EtchStr span_lbl = link_label(s, click_ni);
                             const uint32_t link_states = sp_clickable ? ETCH_A11Y_STATE_NONE : ETCH_A11Y_STATE_DISABLED;
-                            const uint32_t link_acts = sp_clickable ? etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS) : 0u;
-                            etch_emit_a11y_node(sp_id, ETCH_A11Y_LINK, inlay_ui_frame_text(s, span_lbl),
+                            const auto* link_extra = get_core_extra(s, click_ni);
+                            const bool can_focus = !link_extra || !(link_extra->flags2 & Cef2NotFocusable);
+                            uint32_t link_acts = sp_clickable ? etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS) : 0u;
+                            if (sp_clickable && can_focus) link_acts |= etch_a11y_action_bit(ETCH_A11Y_ACT_FOCUS);
+                            const uint32_t link_id = rctx.clickables[ci].focus_id;
+                            if (!link_id) continue;
+                            if (link_id != sp_id) inlay_ui_stamp_drawn(s, click_ni, link_id);
+                            etch_emit_a11y_node(link_id, ETCH_A11Y_LINK, inlay_ui_frame_text(s, span_lbl),
                                                 inlay_ui_frame_text(s, href), link_states, link_acts, 0.f, {});
                         }
                         if (sp_clickable) {
-                            if (etch_clicked(sp_id) || etch_take_a11y_action(sp_id, ETCH_A11Y_ACT_PRESS, nullptr, nullptr)) {
+                            const bool link_key = link_owner && etch_focused(rctx.clickables[ci].focus_id) &&
+                                (etch_key_pressed(SDLK_RETURN, false) || etch_key_pressed(SDLK_KP_ENTER, false) || etch_key_pressed(SDLK_SPACE, false));
+                            if (link_key || etch_clicked(sp_id)) {
                                 const auto& cl_st = s->tree.styles[click_ni];
                                 const ColdVisualStyle* cl_c = inlay_ui_get_cold(s, cl_st);
                                 if (has_event(cl_st.action, cl_st.handler)) {
                                     EtchStr payload = ETCH_STR_LIT("null");
-                                    if (cl_c && (cl_c->cflags2 & Cf2HasLabelStr) && cl_c->label_str.len > 0u) {
+                                    if (cl_c && (cl_c->cflags2 & Cf2HasLabelStr)) {
                                         const EtchStr href = inlay_ui_slice(s, cl_c->label_str);
                                         payload = inlay_ui_input_json(s->etch, href.chars, href.length);
                                     }
@@ -4237,18 +4274,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             const EtchStr href = (cold && (cold->cflags2 & Cf2HasLabelStr) && cold->label_str.len > 0u)
                 ? inlay_ui_slice(s, cold->label_str)
                 : EtchStr{};
-            EtchStr link_lbl = n.text;
-            if (!link_lbl.length && n.first_child != INLAY_UI_NONE) {
-                DescriptionText m = {nullptr, 0u, false};
-                append_description_text(s->tree, index, m);
-                if (m.length > 0u) {
-                    if (auto* buf = static_cast<char*>(etch_frame_arena_alloc(s->etch, m.length, 1u))) {
-                        DescriptionText out = {buf, 0u, false};
-                        append_description_text(s->tree, index, out);
-                        link_lbl = {buf, out.length, false};
-                    }
-                }
-            }
+            const EtchStr link_lbl = link_label(s, index);
             const uint32_t link_states = disabled ? ETCH_A11Y_STATE_DISABLED : ETCH_A11Y_STATE_NONE;
             const uint32_t link_acts = disabled ? 0u
                 : (etch_a11y_action_bit(ETCH_A11Y_ACT_FOCUS) | etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS));
@@ -4262,7 +4288,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                 (is_activated(id) || ((span_bubbled & ConsumeClick) != 0u)))
             {
                 EtchStr payload = ETCH_STR_LIT("null");
-                if (cold && (cold->cflags2 & Cf2HasLabelStr) && cold->label_str.len > 0u) {
+                if (cold && (cold->cflags2 & Cf2HasLabelStr)) {
                     const EtchStr href = inlay_ui_slice(s, cold->label_str);
                     payload = inlay_ui_input_json(s->etch, href.chars, href.length);
                 }

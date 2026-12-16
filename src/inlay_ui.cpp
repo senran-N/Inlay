@@ -3272,13 +3272,14 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (inlay_ui_bool_prop(s, props, "code")) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) c->cflags2 |= Cf2InlineCode;
         }
-        const TextSlice href = inlay_ui_string_slice_prop(s, props, "href");
-        if (href.len > 0u) {
+        const JSValue href = JS_GetPropertyStr(s->js, props, "href");
+        if (!JS_IsException(href) && !JS_IsNull(href) && !JS_IsUndefined(href) && !inlay_ui_is_reactive_value(s, href)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) {
-                c->label_str = href;
+                c->label_str = inlay_ui_copy_text_slice(s, href);
                 c->cflags2 |= Cf2HasLabelStr;
             }
         }
+        JS_FreeValue(s->js, href);
     } else if (kind == INLAY_UI_MODAL) {
         if (inlay_ui_bool_prop(s, props, "open")) st.flags |= NfOpen;
         if (inlay_ui_bool_prop(s, props, "headless") || inlay_ui_bool_prop(s, props, "bare")) {
