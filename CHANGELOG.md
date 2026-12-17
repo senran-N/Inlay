@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Preserve keyed selection across updates, match implicit Option form values to change events, release disabled focus and redirect invalid radio groups to enabled choices. Reset invalid uncontrolled date ranges after constraints change.
+- Skip hidden table content and sortable targets. Keep model-backed list and tree identities distinct on reorder, disable row activation consistently and virtualize tall trees without a fixed height. Selection events expose unsafe-integer row IDs as decimal strings.
+- Align onSelect declarations and menu documentation with runtime payloads. Share host validation between URL fields and scripts, encode URL components, retain live query iterators, and preserve aliasing in structuredClone.
+
 ## [0.2.6] - 2026-12-16
 
 Patch release for Etch 0.2.6. `INLAY_ABI_VERSION` remains `1`.

@@ -28,6 +28,7 @@ ModelSelectionEntry* find_or_add_model_selection(InlaySurface* s, uint32_t eleme
             }
         }
         entry = &s->model_selections[victim];
+        SDL_free(entry->rows);
     } else {
         return nullptr;
     }
@@ -37,6 +38,75 @@ ModelSelectionEntry* find_or_add_model_selection(InlaySurface* s, uint32_t eleme
     return entry;
 }
 
+
+// Distinct 64-bit keys can still produce the same 32-bit Etch ID. Keep a
+// reverse index for the live slice, including the previous frame's hitboxes.
+uint32_t row_slot(ModelRowIdentity* rows, uint32_t cap, uint32_t id) noexcept {
+    uint32_t slot = id & (cap - 1u);
+    while (rows[slot].id && rows[slot].id != id) slot = (slot + 1u) & (cap - 1u);
+    return slot;
+}
+
+bool reserve_row_ids(ModelSelectionEntry* sel, uint32_t visible, uint64_t frame) noexcept {
+    if (!sel) return false;
+    if (uint64_t(sel->row_count) + visible <= sel->row_cap / 2u) return true;
+    // Leave room for scrolling without rebuilding on every newly visible row.
+    uint64_t live = 2ull * visible;
+    for (uint32_t i = 0; i < sel->row_cap; ++i) {
+        const auto& row = sel->rows[i];
+        if (row.id && row.seen + 1 >= frame) ++live;
+    }
+    uint32_t cap = 16;
+    while (cap / 2u < live) {
+        if (cap >= (1u << 31)) return false;
+        cap *= 2u;
+    }
+    auto* rows = static_cast<ModelRowIdentity*>(SDL_calloc(cap, sizeof(ModelRowIdentity)));
+    if (!rows) return false;
+    sel->row_count = 0;
+    for (uint32_t i = 0; i < sel->row_cap; ++i) {
+        const auto& row = sel->rows[i];
+        if (!row.id || row.seen + 1 < frame) continue;
+        rows[row_slot(rows, cap, row.id)] = row;
+        ++sel->row_count;
+    }
+    SDL_free(sel->rows);
+    sel->rows = rows;
+    sel->row_cap = cap;
+    return true;
+}
+
+uint32_t model_row_id(ModelSelectionEntry& sel, uint64_t key, uint32_t index, uint64_t frame) noexcept {
+    const uint32_t fallback = key ? 0u : index + 1u;
+    uint32_t seed = sel.element_id;
+    if (key >> 32) seed = etch_id_index(seed, uint32_t(key >> 32));
+    else if (!key) seed = etch_id_index(seed, 0u);
+    uint32_t id = etch_id_index(seed, key ? uint32_t(key) : fallback);
+    uint32_t free_id = 0, distance = 0;
+    for (uint32_t probe = 0;; ++probe) {
+        auto& row = sel.rows[row_slot(sel.rows, sel.row_cap, id)];
+        if (row.id && row.key == key && row.fallback == fallback) {
+            row.seen = frame;
+            return id;
+        }
+        if (!row.id && !free_id) { free_id = id; distance = probe; }
+        // A colliding predecessor may have scrolled away since the last rehash.
+        if (free_id && probe >= sel.max_displacement) break;
+        if (++id == 0) id = 1;
+    }
+    sel.max_displacement = std::max(sel.max_displacement, distance);
+    sel.rows[row_slot(sel.rows, sel.row_cap, free_id)] = {key, fallback, free_id, frame};
+    ++sel.row_count;
+    return free_id;
+}
+
+void model_event_key(FrameJsonBuf& json, uint64_t key) noexcept {
+    // Preserve existing numeric callbacks within the JS safe integer range.
+    const bool as_string = key > 9007199254740991ull;
+    if (as_string) frame_json_lit(json, "\"");
+    frame_json_u64(json, key);
+    if (as_string) frame_json_lit(json, "\"");
+}
 
 uint32_t find_vlist_cache_slot(const InlaySurface* s, uint32_t id) noexcept {
     for (uint32_t i = 0u; i < s->vlist_cache_count; ++i) {
@@ -796,7 +866,8 @@ void draw_vlist_standard_row(uint32_t row_id, float row_h, float font_px, uint16
     row.gap = 10.f;
     row.align_y = ETCH_ALIGN_Y_CENTER;
     row.background = is_selected ? theme.surface_selected : EtchColor{};
-    row.hover_background = is_selected ? theme.surface_selected : hover_bg;
+    if (focusable) row.hover_background = is_selected ? theme.surface_selected : hover_bg;
+    else if (etch_focused(row_id)) etch_request_focus(0u);
     row.border_sides = {0.f, 0.f, 0.f, 1.f};
     row.border_color = theme.border_subtle;
     row.focusable = focusable;
@@ -809,7 +880,8 @@ void draw_vlist_standard_row(uint32_t row_id, float row_h, float font_px, uint16
     meta_ft.is_static = true;
     if (emit_a11y) {
         etch_emit_a11y_node(row_id, ETCH_A11Y_LIST_ITEM, label_ft, detail_ft,
-                            is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u, 3u, 0.f, {});
+                            (is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |
+                            (focusable ? 0u : uint32_t(ETCH_A11Y_STATE_DISABLED)), focusable ? 3u : 0u, 0.f, {});
     }
     if (has_content) {
         auto left = etch_box_desc_default();
@@ -952,6 +1024,11 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
         etch_request_redraw(s->etch);
     }
 
+    const bool disabled = (st.flags & NfDisabled) != 0u;
+    if (model_mode && !reserve_row_ids(sel, slice.end_index - slice.first_index, s->frame_counter)) {
+        etch_end_virtual_list();
+        return;
+    }
     if (model_mode || data_mode) {
         const bool dark = inlay_is_dark_theme(theme);
         const EtchColor hover_bg = (cold && cold->hover_bg.set)
@@ -970,16 +1047,14 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
                 const bool is_selected = spec.controlled_selection
                     ? (spec.selected_index >= 0 && static_cast<uint32_t>(spec.selected_index) == i)
                     : (sel && sel->has_selection &&
-                       (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (sel->selected_index == i)));
-                const uint32_t row_key = (has_row && mrow.row_id != 0u)
-                    ? static_cast<uint32_t>(mrow.row_id ^ (mrow.row_id >> 32))
-                    : (0x710000u + i);
-                const uint32_t row_id = etch_id_index(id, row_key);
+                       (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (!sel->selected_row_id && sel->selected_index == i)));
+                const uint32_t row_id = model_row_id(*sel, has_row ? mrow.row_id : 0u, i, s->frame_counter);
                 const EtchStr label_ft = (has_row && mrow.label.length > 0u) ? inlay_ui_frame_text(s, mrow.label) : EtchStr{};
                 const EtchStr detail_ft = (has_row && mrow.detail.length > 0u) ? inlay_ui_frame_text(s, mrow.detail) : EtchStr{};
                 const EtchStr badge_ft = (has_row && mrow.badge.length > 0u) ? inlay_ui_frame_text(s, mrow.badge) : EtchStr{};
                 draw_vlist_standard_row(row_id, vd.item_height_px, font_px, font_id, primary_fg, hover_bg,
-                                        theme, is_selected, true, true, has_row, label_ft, detail_ft, badge_ft, {});
+                                        theme, is_selected, !disabled, true, has_row, label_ft, detail_ft, badge_ft, {});
+                if (disabled) continue;
                 if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
                 if (is_activated(row_id)) {
                     if (!spec.controlled_selection && sel) {
@@ -993,7 +1068,7 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
                         frame_json_lit(jb, "{\"index\":");
                         frame_json_u32(jb, i);
                         frame_json_lit(jb, ",\"rowId\":");
-                        frame_json_u64(jb, has_row ? mrow.row_id : 0u);
+                        model_event_key(jb, has_row ? mrow.row_id : 0u);
                         frame_json_lit(jb, ",\"label\":");
                         frame_json_quoted(jb, label_ft);
                         frame_json_lit(jb, "}");
@@ -1011,7 +1086,8 @@ void draw_virtual_list_widget(InlaySurface* s, const InlayUiNode& node, const No
                     meta_ft = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.table_cells[spec.data_offset + i * 4u + 3u]));
                 }
                 draw_vlist_standard_row(row_id, vd.item_height_px, font_px, font_id, primary_fg, hover_bg,
-                                        theme, false, has_select_ev, false, has_item, label_ft, detail_ft, badge_ft, meta_ft);
+                                        theme, false, !disabled && has_select_ev, false, has_item, label_ft, detail_ft, badge_ft, meta_ft);
+                if (disabled) continue;
                 if (has_select_ev) {
                     if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
                     if (is_activated(row_id)) {
@@ -1123,9 +1199,10 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         } else {
             uint32_t inferred = 0u;
             for (uint32_t r = node.first_child; r != INLAY_UI_NONE && inferred == 0u; r = s->tree.nodes[r].next_sibling) {
+                if (hidden_child(s, r)) continue;
                 if (s->tree.nodes[r].kind == INLAY_UI_TABLE_HEADER || s->tree.nodes[r].kind == INLAY_UI_TABLE_ROW) {
                     for (uint32_t c = s->tree.nodes[r].first_child; c != INLAY_UI_NONE; c = s->tree.nodes[c].next_sibling) {
-                        ++inferred;
+                        if (!hidden_child(s, c)) ++inferred;
                     }
                 }
             }
@@ -1167,6 +1244,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             const auto& rnode = s->tree.nodes[row_node_idx];
             uint32_t ci = 0u;
             for (uint32_t at = rnode.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling, ++ci) {
+                if (inlay_ui_skip_hidden(s, at, row_eid)) continue;
                 const auto& cnode = s->tree.nodes[at];
                 const auto& cst = s->tree.styles[at];
                 const uint32_t cid = etch_id_index(row_eid, cnode.id);
@@ -1246,6 +1324,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
             if (s->tree.nodes[at].kind != INLAY_UI_TABLE_HEADER) continue;
             has_explicit_header = true;
+            if (inlay_ui_skip_hidden(s, at, id)) continue;
             const uint32_t hid = etch_id_index(id, s->tree.nodes[at].id);
             inlay_ui_stamp_drawn(s, at, hid);
             auto hrow = etch_box_desc_default();
@@ -1295,11 +1374,15 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             sc.animate_children = (st.flags3 & Nf3AnimateChildren) != 0u;
             etch_begin_box(&sc);
         }
-        uint32_t row_idx = 0u;
+        uint32_t row_idx = 0u, visible_row = 0u;
         for (uint32_t at = node.first_child; at != INLAY_UI_NONE; at = s->tree.nodes[at].next_sibling) {
             if (s->tree.nodes[at].kind == INLAY_UI_TABLE_HEADER) continue;
             if (s->tree.nodes[at].kind != INLAY_UI_TABLE_ROW) {
                 inlay_ui_draw_node(s, at, id, theme, events);
+                continue;
+            }
+            if (inlay_ui_skip_hidden(s, at, id)) {
+                ++row_idx;
                 continue;
             }
             const auto& rst = s->tree.styles[at];
@@ -1317,9 +1400,12 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
             rbox.align_y = ETCH_ALIGN_Y_CENTER;
             rbox.background = is_sel
                 ? resolve_ref(spec.selected_row_bg, theme, theme.surface_selected)
-                : ((spec.zebra && (row_idx & 1u) != 0u) ? resolve_ref(spec.zebra_bg, theme, theme.zebra_row) : etch_color_transparent());
+                : ((spec.zebra && (visible_row & 1u) != 0u) ? resolve_ref(spec.zebra_bg, theme, theme.zebra_row) : etch_color_transparent());
             if (!row_disabled) rbox.hover_background = resolve_ref(spec.hover_row_bg, theme, theme.surface_hover);
-            if (s->tree.nodes[at].next_sibling != INLAY_UI_NONE) {
+            auto next = s->tree.nodes[at].next_sibling;
+            while (next != INLAY_UI_NONE && (hidden_child(s, next) || s->tree.nodes[next].kind == INLAY_UI_TABLE_HEADER))
+                next = s->tree.nodes[next].next_sibling;
+            if (next != INLAY_UI_NONE) {
                 rbox.border_sides = {0.f, 0.f, 0.f, 1.f};
                 rbox.border_color = theme.border_line;
             }
@@ -1365,6 +1451,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
                 }
             }
             ++row_idx;
+            ++visible_row;
         }
         if (sticky_hdr) etch_end_box();
         etch_end_box();
@@ -1570,6 +1657,7 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
         : empty_tree;
     const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
     const bool model_mode = spec.model_name.len > 0u;
+    const bool disabled = (st.flags & NfDisabled) != 0u;
 
     if (model_mode) {
         const InlayModel* model = nullptr;
@@ -1592,9 +1680,9 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             InlayModelRow mrow = {};
             const bool has_row = model && inlay_ui_model_read(model, i, &mrow);
             const bool is_selected = sel && sel->has_selection &&
-                (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (sel->selected_index == i));
+                (has_row && mrow.row_id != 0u ? (sel->selected_row_id == mrow.row_id) : (!sel->selected_row_id && sel->selected_index == i));
             const uint32_t depth = has_row ? (mrow.depth > 32u ? 32u : mrow.depth) : 0u;
-            const uint32_t row_id = etch_id_index(id, 0x730000u + i);
+            const uint32_t row_id = model_row_id(*sel, has_row ? mrow.row_id : 0u, i, s->frame_counter);
 
             auto row = etch_box_desc_default();
             row.id = row_id;
@@ -1606,16 +1694,18 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             row.align_y = ETCH_ALIGN_Y_CENTER;
             row.radius = etch_corners_all(theme.radius_small_px);
             row.background = is_selected ? theme.surface_selected : EtchColor{};
-            row.hover_background = is_selected ? theme.surface_selected : hov_col;
-            row.focusable = true;
+            if (!disabled) row.hover_background = is_selected ? theme.surface_selected : hov_col;
+            else if (etch_focused(row_id)) etch_request_focus(0u);
+            row.focusable = !disabled;
             etch_begin_box(&row);
 
             const EtchStr label_ft = (has_row && mrow.label.length > 0u) ? inlay_ui_frame_text(s, mrow.label) : EtchStr{};
             const EtchStr detail_ft = (has_row && mrow.detail.length > 0u) ? inlay_ui_frame_text(s, mrow.detail) : EtchStr{};
             const EtchStr badge_ft = (has_row && mrow.badge.length > 0u) ? inlay_ui_frame_text(s, mrow.badge) : EtchStr{};
-            const uint32_t a11y_states = (is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |
+            const uint32_t a11y_states = (disabled ? uint32_t(ETCH_A11Y_STATE_DISABLED) : 0u) |
+                                         (is_selected ? uint32_t(ETCH_A11Y_STATE_SELECTED) : 0u) |
                                          (has_row && mrow.has_children && mrow.expanded ? uint32_t(ETCH_A11Y_STATE_EXPANDED) : 0u);
-            etch_emit_a11y_node(row_id, ETCH_A11Y_TREE_ITEM, label_ft, detail_ft, a11y_states, 3u, 0.f, {});
+            etch_emit_a11y_node(row_id, ETCH_A11Y_TREE_ITEM, label_ft, detail_ft, a11y_states, disabled ? 0u : 3u, 0.f, {});
 
             auto chev = etch_box_desc_default();
             chev.width = etch_sizing_fixed(12.f);
@@ -1666,6 +1756,7 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             }
             etch_end_box();
 
+            if (disabled) return;
             if (etch_hovered(row_id)) etch_set_cursor(ETCH_CURSOR_HAND);
             if (is_activated(row_id)) {
                 if (sel) {
@@ -1680,7 +1771,7 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
                     frame_json_lit(jb, "{\"index\":");
                     frame_json_u32(jb, i);
                     frame_json_lit(jb, ",\"rowId\":");
-                    frame_json_u64(jb, has_row ? mrow.row_id : 0u);
+                    model_event_key(jb, has_row ? mrow.row_id : 0u);
                     frame_json_lit(jb, ",\"depth\":");
                     frame_json_u32(jb, depth);
                     frame_json_lit(jb, ",\"label\":");
@@ -1693,14 +1784,19 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             }
         };
 
-        if (has_explicit_h(s, st, cold)) {
+        // Fit small trees naturally. Larger models scroll even without an explicit height.
+        const float gap = (st.flags & NfHasGap) ? std::fmax(0.f, st.gap) : 1.f;
+        const float viewport = etch_element_bounds(inlay_ui_ext(s)->last_view_id).h;
+        const float auto_height = viewport > 0.f ? viewport : 240.f;
+        const uint32_t tree_state = disabled ? uint32_t(ETCH_A11Y_STATE_DISABLED) : 0u;
+        if (has_explicit_h(s, st, cold) || double(total) * (row_h + gap) + 8.f - gap > auto_height) {
             auto vd = etch_virtual_list_desc_default();
             vd.id = id;
             vd.item_count = total;
             vd.item_height_px = row_h;
-            vd.row_gap_px = (st.flags & NfHasGap) ? std::fmax(0.f, st.gap) : 1.f;
+            vd.row_gap_px = gap;
             vd.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
-            vd.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fixed(240.f));
+            vd.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_grow(std::fmin(240.f, auto_height), auto_height));
             if (st.flags & NfHasPadding) vd.padding = st.padding;
             else vd.padding = etch_padding_all(4.f);
             if (st.bg.set) vd.background = inlay_ui_resolve_color(st.bg, theme, theme.bg_surface);
@@ -1708,8 +1804,10 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             if (st.flags & NfHasBorderWidth) vd.border_width = std::fmax(0.f, st.border_width);
             if (st.flags & NfRadiusSet) vd.radius = inlay_ui_resolve_corners(st, cold, theme, theme.radius_panel_px);
             const EtchVirtualListSlice slice = etch_begin_virtual_list(&vd);
-            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, 0u, 0u, 0.f, {});
-            for (uint32_t i = slice.first_index; i < slice.end_index; ++i) draw_row(i);
+            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, tree_state, 0u, 0.f, {});
+            if (reserve_row_ids(sel, slice.end_index - slice.first_index, s->frame_counter)) {
+                for (uint32_t i = slice.first_index; i < slice.end_index; ++i) draw_row(i);
+            }
             etch_end_virtual_list();
         } else {
             auto box = etch_box_desc_default();
@@ -1720,9 +1818,10 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
             inlay_ui_populate_box_desc(s, st, theme, id, box, use_layer);
             box.axis = ETCH_AXIS_COL;
             etch_begin_box(&box);
-            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, 0u, 0u, 0.f, {});
-            const uint32_t limit = total < 512u ? total : 512u;
-            for (uint32_t i = 0u; i < limit; ++i) draw_row(i);
+            etch_emit_a11y_node(id, ETCH_A11Y_TREE, {}, {}, tree_state, 0u, 0.f, {});
+            if (reserve_row_ids(sel, total, s->frame_counter)) {
+                for (uint32_t i = 0u; i < total; ++i) draw_row(i);
+            }
             etch_end_box();
         }
         return;
@@ -1738,6 +1837,8 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
 
     const bool show_guide = (spec.show_indent_guide >= 0);
     const bool previous = s->hide_tree_guide;
+    const bool parent_disabled = s->tree_disabled;
+    s->tree_disabled = parent_disabled || disabled;
     s->hide_tree_guide = !show_guide;
 
     etch_begin_box(&box);
@@ -1756,6 +1857,7 @@ void draw_tree_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle&
     etch_end_box();
 
     s->hide_tree_guide = previous;
+    s->tree_disabled = parent_disabled;
 }
 
 void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle& st,
@@ -1789,7 +1891,7 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
     if (st.bg.set) td.selected_bg = inlay_ui_resolve_color(st.bg, theme, theme.surface_selected);
     if (cold && cold->hover_bg.set) td.hover_bg = inlay_ui_resolve_color(cold->hover_bg, theme, theme.surface_active);
 
-    const bool disabled = (st.flags & NfDisabled) != 0u;
+    const bool disabled = s->tree_disabled || (st.flags & NfDisabled) != 0u;
     const EtchTreeNodeResult tr = etch_begin_tree_node_ex(&td, disabled);
     if (!disabled && tr.hovered) etch_set_cursor(ETCH_CURSOR_HAND);
 
@@ -1823,6 +1925,7 @@ void draw_tree_item_widget(InlaySurface* s, const InlayUiNode& node, const NodeS
 }
 
 void free_data_widget_caches(InlaySurface* s) noexcept {
+    for (uint32_t i = 0; i < s->model_selection_count; ++i) SDL_free(s->model_selections[i].rows);
     SDL_free(s->model_selections);
     s->model_selections = nullptr;
     s->model_selection_count = 0u;

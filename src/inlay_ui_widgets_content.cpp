@@ -1985,6 +1985,9 @@ void inlay_ui_draw_accordion_widget(InlaySurface* s, const InlayUiNode& node, co
     // Controlled (or disabled) Accordion with animated chevron + etch_begin_collapse.
     const bool is_open = controlled ? ((st.flags & NfOpen) != 0u) : ((st.flags2 & Nf2DefaultOpen) != 0u);
     const uint32_t hdr_id = etch_id_index(id, 0xACC1u);
+    // An uncontrolled accordion uses Etch's collapsible header while enabled.
+    if (disabled && (etch_focused(hdr_id) || etch_focused(etch_id_index(id, 0xC011u))))
+        etch_request_focus(0u);
     const uint32_t body_id = etch_id_index(id, 0xACC2u);
     const float chev_t = std::fmin(1.f, std::fmax(0.f, etch_spring(
         etch_id_index(id, 0xACC3u), is_open ? 1.f : 0.f, etch_spring_spec_snappy())));

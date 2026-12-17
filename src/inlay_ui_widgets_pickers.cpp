@@ -251,7 +251,10 @@ bool inlay_ui_parse_picker(InlaySurface* s, JSValueConst props, InlayUiKind kind
             if (h < 0 || h > 23 || m < 0 || m > 59) JS_ThrowRangeError(s->js, "time requires HH:mm (00:00..23:59)");
             else spec.minutes = h * 60 + m;
         } else if (read_selection(s, val, spec) && !selectable(s, spec, spec.value.start, spec.value.end ? spec.value.end : spec.value.start)) {
-            JS_ThrowRangeError(s->js, "selection contains a disabled date");
+            // A default is only an initial suggestion. Updated constraints can
+            // exclude it long after the user has moved on to another date.
+            if (spec.controlled) JS_ThrowRangeError(s->js, "selection contains a disabled date");
+            else spec.value = {};
         }
     }
     JS_FreeValue(s->js, val);
@@ -543,13 +546,29 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
                 state.cursor = today.year * 10000 + today.month * 100 + today.day;
         }
     }
-    state.cursor = std::clamp(state.cursor, spec.min_day, spec.max_day);
+    // An uncontrolled value may have been chosen before availability changed.
+    // In particular, every completion would otherwise include a blocked start.
+    const auto selected = state.selected;
+    const bool invalidated = !spec.controlled && selected.start &&
+        !selectable(s, spec, selected.start, selected.end ? selected.end : selected.start);
+    if (invalidated) state.selected = {};
+    const int old_cursor = state.cursor;
+    state.cursor = std::clamp(old_cursor, spec.min_day, spec.max_day);
+    if (invalidated && !selectable(s, spec, state.cursor, state.cursor)) {
+        // Move off a newly blocked selection once. Arrow keys can still visit
+        // unavailable days to announce them during ordinary grid navigation.
+        const int first = state.cursor / 100 * 100 + 1;
+        const int last = first + month_length(first / 10000, first / 100 % 100) - 1;
+        for (int day = first; day <= last; ++day) {
+            if (selectable(s, spec, day, day)) { state.cursor = day; break; }
+        }
+    }
     const bool popup = node.kind == INLAY_UI_DATE_PICKER;
     const uint32_t panel_id = etch_id_index(id, 10);
     const uint32_t grid_id = etch_id_index(id, 11);
     const bool sheet = popup && (etch_is_touch_density(s->etch) || (s->last_view_width_px > 0 && s->last_view_width_px < 480));
-    const bool restore_day = state.open && sheet != state.sheet_visible &&
-                             etch_focused(etch_id_index(grid_id, uint32_t(state.cursor)));
+    const bool restore_day = (state.cursor != old_cursor || (state.open && sheet != state.sheet_visible)) &&
+                             etch_focused(etch_id_index(grid_id, uint32_t(old_cursor)));
     bool opened = false;
     auto panel = etch_box_desc_default();
     panel.width = etch_sizing_fixed(296);
@@ -655,7 +674,6 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
             panel.flip_on_overflow = true;
             panel.clamp_to_viewport = true;
             panel.z_index = inlay_ui_floating_z(s, 140, 30, inlay_ui_get_cold(s, st));
-            etch_begin_focus_scope(panel_id, true);
         }
     } else {
         if (spec.headless) { panel.background = {}; panel.border_width = 0; panel.padding = {}; }
@@ -666,7 +684,9 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
     if (popup) semantics(panel.id, ETCH_A11Y_DIALOG, spec.label.len ? inlay_ui_slice(s, spec.label) : etch_str_cstr("Choose date"),
                          {}, false, sheet ? uint32_t(ETCH_A11Y_STATE_MODAL) : 0u, 0);
     const bool active = !popup || state.open;
-    if (sheet && active) etch_begin_focus_scope(panel.id, true);
+    // The trigger stays actionable for immediate reopen, including the frame
+    // after a day commits and when switching between popover and sheet.
+    if (popup && active) etch_begin_focus_scope(id, true);
     const bool committed = draw_calendar(s, (st.flags & NfDisabled) || !active, spec, state,
                                          grid_id, popup ? panel.id : 0, theme, opened || restore_day, events);
     // Drawing nested pickers can grow the persistent state pool.
@@ -677,9 +697,8 @@ void inlay_ui_draw_picker(InlaySurface* s, uint32_t index, uint32_t id, const Et
     s->draw_parent_col = parent_col;
     etch_end_box();
     if (popup) {
-        if (sheet && active) etch_end_focus_scope();
+        if (active) etch_end_focus_scope();
         if (sheet) etch_end_sheet();
-        else etch_end_focus_scope();
         if (committed) {
             s->picker_states[slot].open = false;
             etch_request_focus(id);

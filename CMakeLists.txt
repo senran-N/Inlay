@@ -160,6 +160,7 @@ endforeach()
 set(_inlay_ui_header_deps
  ${_inlay_header_deps}
  "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_ui_internal.h"
+ "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_ui_url.h"
  "${CMAKE_CURRENT_SOURCE_DIR}/src/inlay_ui_widgets_internal.h")
 if(INLAY_ENABLE_NET)
  set(_inlay_net_headers
@@ -585,6 +586,7 @@ endif()
   add_test(NAME inlay_dev_todo_example COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/examples/todo" --json)
   add_test(NAME inlay_todo_narrow COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/examples/todo" --width 440 --height 550 --json)
   add_test(NAME inlay_actionable COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/actionable.test.tsx" --width 390 --height 580 --json)
+  add_test(NAME inlay_selection_contracts COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/selection_contracts.test.tsx" --width 800 --height 600 --json)
   add_test(NAME inlay_choice_scroll COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/choice_scroll.test.tsx" --width 320 --height 310 --json)
   add_test(NAME inlay_choice_interactions COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/choices.test.tsx" --width 390 --height 560 --json)
   add_test(NAME inlay_interaction_contracts COMMAND inlay_dev test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/interaction_contracts.test.tsx" --width 1800 --height 700 --json)

@@ -29,17 +29,24 @@ bool permits_transfer(InlaySurface* s, uint32_t source, uint32_t dst) {
 // the insertion point to oscillate every time two cards exchange places.
 uint32_t insertion_at(InlaySurface* s, uint32_t dst, uint32_t moving, EtchVec2 p) {
     const auto axis = spec_for(s, dst).axis;
-    uint32_t n = 0;
+    const auto& drag = s->sort_drag;
+    uint32_t n = 0, target = dst == drag.source ? drag.from : 0u;
     for (auto i = s->tree.nodes[dst].first_child; i != INLAY_UI_NONE; i = s->tree.nodes[i].next_sibling) {
-        if (i == moving || s->tree.nodes[i].kind != INLAY_UI_SORTABLE_ITEM) continue;
+        if (s->tree.nodes[i].kind != INLAY_UI_SORTABLE_ITEM) continue;
+        const uint32_t rank = n++;
+        if (i == moving || hidden_child(s, i)) continue;
         const auto b = spec_for(s, i).frozen;
         const bool before = axis == SortAxis::Y ? p.y < b.y + b.h * .5f :
             axis == SortAxis::X ? p.x < b.x + b.w * .5f :
             (p.y < b.y || (p.y < b.y + b.h && p.x < b.x + b.w * .5f));
-        if (before) break;
-        ++n;
+        if (before) {
+            if (dst != drag.source || rank < drag.from) return rank;
+            break;
+        }
+        if (dst != drag.source) target = rank + 1;
+        else if (rank > drag.from) target = rank;
     }
-    return n;
+    return target;
 }
 
 // Grid arrow navigation follows the nearest cell on the same row/column,
@@ -53,7 +60,7 @@ uint32_t keyboard_target(InlaySurface* s, uint32_t list, uint32_t item, uint32_t
     for (auto at=s->tree.nodes[list].first_child; at!=INLAY_UI_NONE; at=s->tree.nodes[at].next_sibling) {
         if (s->tree.nodes[at].kind != INLAY_UI_SORTABLE_ITEM) continue;
         const uint32_t n = rank++;
-        if (at == item || (s->tree.styles[at].flags & NfDisabled)) continue;
+        if (at == item || hidden_child(s, at) || (s->tree.styles[at].flags & NfDisabled)) continue;
         if (lane.axis != SortAxis::Grid) {
             if ((dx+dy < 0 && n < from) || (dx+dy > 0 && n > from)) {
                 if (dx+dy > 0) return n;
@@ -95,6 +102,7 @@ bool rebind_capture(InlaySurface* s, const SortableDrag& d) {
     const auto& t = s->tree;
     if (t.sortable_spec_count != d.frozen_count || d.item >= t.node_count || d.source >= t.node_count ||
         t.nodes[d.item].kind != INLAY_UI_SORTABLE_ITEM || t.nodes[d.source].kind != INLAY_UI_SORTABLE ||
+        hidden_child(s, d.item) || hidden_child(s, d.source) ||
         ((t.styles[d.item].flags | t.styles[d.source].flags) & NfDisabled)) return false;
     const auto& source = spec_for(s, d.source);
     if (!has_event(source.action, source.handler)) return false;
@@ -157,7 +165,8 @@ void advance_gesture(InlaySurface* s, WidgetEvents* events) {
         d.target = INLAY_UI_NONE;
         for (uint32_t i = 0; i < s->tree.sortable_spec_count; ++i) {
             const auto& sp = s->tree.sortable_specs[i];
-            if (!sp.container || !contains(sp.frozen, pos) || (s->tree.styles[sp.node].flags & NfDisabled) ||
+            if (!sp.container || !s->sort_slots[i].present || !contains(sp.frozen, pos) ||
+                hidden_child(s, sp.node) || (s->tree.styles[sp.node].flags & NfDisabled) ||
                 !permits_transfer(s, d.source, sp.node) || contains_node(s->tree.nodes, d.item, sp.node)) continue;
             // Prefer the innermost compatible lane where two nested lists overlap.
             if (d.target != INLAY_UI_NONE && !contains_node(s->tree.nodes, d.target, sp.node)) continue;
@@ -245,7 +254,7 @@ void inlay_ui_draw_sortable(InlaySurface* s, uint32_t index, uint32_t id,
             uint32_t ordinal = 0;
             for (auto i = node.first_child; i != INLAY_UI_NONE; i = s->tree.nodes[i].next_sibling) {
                 if (s->tree.nodes[i].kind != INLAY_UI_SORTABLE_ITEM) continue;
-                if (s->tree.styles[i].flags & NfDisabled) { ++ordinal; continue; }
+                if (hidden_child(s, i) || (s->tree.styles[i].flags & NfDisabled)) { ++ordinal; continue; }
                 const uint32_t eid = etch_id_index(id, s->tree.nodes[i].id);
                 if (etch_focused(eid) && (etch_key_mods() & ETCH_MOD_ALT) != 0u) {
                     const bool left = sp.axis != SortAxis::Y && etch_consume_key_pressed(SDLK_LEFT, true);

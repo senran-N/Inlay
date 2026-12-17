@@ -279,6 +279,44 @@ static void parse_value_str_or_num(InlaySurface* s, JSValueConst props, NodeStyl
     JS_FreeValue(s->js, vv);
 }
 
+// An omitted Option value is its source ordinal. A numeric sibling claiming
+// that ordinal would make a controlled update select a different option.
+static void check_option_ordinals(InlaySurface* s, uint32_t parent) {
+    const uint32_t first = s->tree.nodes[parent].first_child;
+    uint32_t count = 0;
+    bool numeric = false, implicit = false;
+    for (auto i = first; i != INLAY_UI_NONE; i = s->tree.nodes[i].next_sibling) {
+        if (s->tree.nodes[i].kind != INLAY_UI_OPTION) continue;
+        ++count;
+        const auto& st = s->tree.styles[i];
+        const auto* cold = inlay_ui_get_cold(s, st);
+        if (cold && (cold->cflags2 & Cf2HasValueStr)) continue;
+        if (inlay_ui_choice_number(s, st, nullptr)) numeric = true;
+        else implicit = true;
+    }
+    if (!numeric || !implicit) return;
+    auto* slots = static_cast<uint8_t*>(js_mallocz(s->js, count));
+    if (!slots) return;
+    uint32_t ordinal = 0;
+    for (auto i = first; i != INLAY_UI_NONE; i = s->tree.nodes[i].next_sibling) {
+        if (s->tree.nodes[i].kind != INLAY_UI_OPTION) continue;
+        const auto& st = s->tree.styles[i];
+        const auto* cold = inlay_ui_get_cold(s, st);
+        const uint32_t index = ordinal++;
+        if (cold && (cold->cflags2 & Cf2HasValueStr)) continue;
+        double value = 0;
+        const bool explicit_value = inlay_ui_choice_number(s, st, &value);
+        if (explicit_value && (value < 0 || value >= count || value != std::trunc(value))) continue;
+        const uint32_t slot = explicit_value ? uint32_t(value) : index;
+        slots[slot] |= explicit_value ? 1u : 2u;
+        if (slots[slot] == 3) {
+            JS_ThrowTypeError(s->js, "Option value %u conflicts with an implicit index; assign unique values", slot);
+            break;
+        }
+    }
+    js_free(s->js, slots);
+}
+
 static void parse_keyed_str_or_num_value(InlaySurface* s, JSValueConst props, NodeStyle& st,
                                          const char* const str_keys[3],
                                          const char* const num_keys[3]) noexcept {
@@ -4310,6 +4348,9 @@ uint32_t build_node(InlaySurface* s, JSValueConst value, uint32_t depth, uint32_
             }
         }
         if (children_owned) JS_FreeValue(s->js, children);
+        if ((kind == INLAY_UI_SELECT || kind == INLAY_UI_COMBOBOX) && !JS_HasException(s->js)) {
+            check_option_ordinals(s, index);
+        }
         if (kind == INLAY_UI_NAVIGATION_STACK) {
             const auto* cx = get_core_extra(s, index);
             if (cx && cx->navigation_actions != INLAY_UI_NONE) {

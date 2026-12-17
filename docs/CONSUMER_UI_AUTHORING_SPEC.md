@@ -209,7 +209,7 @@ Built directly on Etch `0.1.0`'s motion and velocity primitives (`EtchBoxDesc::a
 
 - **Public C99 ABI (`include/inlay/inlay_c.h`)**: Exposes distinct `InlayUiKind` enum entries for consumer micro-primitives & compound widgets (`INLAY_UI_ICON`, `INLAY_UI_SVG`, `INLAY_UI_KBD`, `INLAY_UI_PRESENCE`, `INLAY_UI_TAB`, `INLAY_UI_SELECT`, `INLAY_UI_SELECT_TRIGGER`, `INLAY_UI_OPTION`, `INLAY_UI_MENU_ITEM`, `INLAY_UI_MENU_SEPARATOR`, `INLAY_UI_TABLE_HEADER`, `INLAY_UI_TABLE_ROW`, `INLAY_UI_TABLE_CELL`, `INLAY_UI_INPUT_GROUP`, `INLAY_UI_SPAN`, `INLAY_UI_LINK`) and GPU vector/gesture primitives (`INLAY_UI_CANVAS`, `INLAY_UI_CANVAS_LINE`..`INLAY_UI_CANVAS_ICON`, `INLAY_UI_SWIPEABLE`) while maintaining strict `<stdbool.h>`/`<stddef.h>`/`<stdint.h>`/`<etch/etch_c.h>` C99 header hygiene and `static_assert(sizeof(NodeStyle) == 128)`.
 - **Stacking Semantics for CSS `absolute`**: Elements with `position="absolute"` / `cls="absolute"` default to `z_index = 0` (CSS declaration order alongside flow siblings) unless an explicit `zIndex` / `z-*` / `-z-*` is supplied, so background `heroId` pills declared before content paint behind while trailing corner badges paint above.
-- **Event Payload Consistency**: `<MenuItem onSelect>` dispatches its string `value` (falling back to label text), matching `<Select onChange>` and `<Tabs onChange>`, while parent `<DropdownMenu onSelect>` preserves the `{index, value, label}` payload.
+- **Menu event payloads**: `<MenuItem onSelect>`, `<Menu onSelect>` and `<DropdownMenu onSelect>` receive `{index, value, label}`. Read `event.value` for the command string; it defaults to the label. Select and Tabs use `onChange` for a scalar value.
 - **`.d.ts` Budget & IntelliSense**: `inlay_surface_export_dts` exports strongly-typed `CanvasProps`, `CanvasPaintContext`, `Canvas*Props`, `SheetProps`, `SwipeableProps`, `animateChildren`, global `Canvas` namespace, and all compound/inline/icon types within the test-enforced buffer ceiling.
 - **Verification**: Covered by `tests/ui_tests.cpp`, C99/C++20 consumer checks (`tests/consumer.c`, `tests/consumer.cpp`), CTest suites, `inlay-dev --self-test`, `cmake/check_repo_guardrails.cmake`, and Light/Dark headless renders on both `direct3d12` and `vulkan`.
 
@@ -250,7 +250,8 @@ Concrete pool initial sizes, geometric growth limits, and timeout defaults live 
 ### 14.1 Explicit CSS Grid Placement & Dense Auto-Flow
 - Containers and grid children expose `colStart`, `rowStart`, `colSpan`, `rowSpan`, `gridAutoFlow="dense"`, and `cls` utilities `col-start-*`, `-col-start-*`, `row-start-*`, `-row-start-*`, and `grid-flow-dense`, mapping directly onto Etch's explicit grid starts, dense placement, and `z_index`-ordered overlapping cells.
 
-### 14.2 Native `<Calendar>`, `<DatePicker>` & `<TimeField>` (`src/inlay_ui_widgets_forms.cpp`)
+### 14.2 Native `<Calendar>`, `<DatePicker>` & `<TimeField>` (`src/inlay_ui_widgets_pickers.cpp`)
+- A controlled date or range must satisfy the current constraints. An unavailable default starts empty. Changing constraints clears any invalid uncontrolled selection, including a pending range start, without emitting a user change event.
 - `<Calendar>` and `<DatePicker>` support `mode="single" | "range"`, `value`, `defaultValue`, `defaultMonth`, `min`, `max`, `disabledDates`, `firstDayOfWeek`, and `headless` (on `<Calendar>`), with Gregorian leap-century validation, localized month/weekday catalogs, desktop popover / touch bottom-sheet adaptation, and `ETCH_A11Y_GRID` / `ETCH_A11Y_GRID_CELL` accessibility semantics.
 - `<TimeField>` exposes `value`, `defaultValue`, `onChange`, and `onSubmit` with keyboard segment navigation and validation.
 

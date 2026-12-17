@@ -4630,9 +4630,13 @@ function render(st) {
                     step();
                     step();
                     const double scroll_before = etch_virtual_list_scroll_offset(vl_eid);
-                    const uint64_t row40_id = 0x100000001ull + 40ull;
-                    const uint32_t row40_eid =
-                        etch_id_index(vl_eid, static_cast<uint32_t>(row40_id ^ (row40_id >> 32)));
+                    // Resolve the public semantic ID, not a lossy fold of the host key.
+                    uint32_t row40_eid = 0;
+                    for (uint32_t i = 0; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+                        EtchA11yNode item{};
+                        if (etch_get_a11y_node(i, &item, ctx, nullptr) && item.role == ETCH_A11Y_LIST_ITEM &&
+                            str_eq(item.label, "Row 40")) { row40_eid = item.id; break; }
+                    }
                     EtchA11yNode rn0 = {};
                     ok &= check(scroll_before >= 1199.0 &&
                                     etch_find_a11y_node(row40_eid, &rn0, ctx, nullptr) &&
@@ -4953,6 +4957,93 @@ function render(st) {
         }
     }
 
+    return ok;
+}
+
+bool test_model_row_contracts(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    struct Rows { bool swapped; uint32_t max_read; char text[32]; } rows{};
+    auto* model = inlay_model_create([](uint32_t index, InlayModelRow* out, void* user) {
+        auto& data = *static_cast<Rows*>(user);
+        if (index > data.max_read) data.max_read = index;
+        const uint32_t key = data.swapped && index < 2 ? 1 - index : index;
+        constexpr uint64_t ids[] = {1ull, 4294967296ull, 9007199254740991ull, 9007199254740992ull, 9007199254740993ull};
+        out->row_id = key < 5 ? ids[key] : key + 10ull;
+        std::snprintf(data.text, sizeof(data.text), "Item%u", key);
+        out->label = etch_str_cstr(data.text);
+        return true;
+    }, &rows);
+    if (!model) return false;
+    bool ok = true;
+    for (int mode=0; mode<2; ++mode) {
+        const bool tree = mode != 0;
+        auto* s = inlay_surface_create(ctx, &desc);
+        if (!s) { ok = false; break; }
+        rows = {};
+        inlay_model_set_count(model, 600);
+        ok &= inlay_surface_bind_model(s, ETCH_STR_LIT("rows"), model);
+        char app[640];
+        std::snprintf(app, sizeof(app), R"JS(
+            function render(){
+                const [value,set] = useState('');
+                const [locked,lock] = useState(false);
+                return <Col><Text>{'Result:'+value}</Text><Button onClick={()=>lock(!locked)}>Lock</Button>
+                    <%s id="items" model="rows" disabled={locked} onSelect={e=>set(v=>v+'|'+typeof e.rowId+':'+e.rowId)}/></Col>;
+            })JS", tree ? "Tree" : "VirtualList");
+        ok &= check(inlay_surface_set_script(s, etch_str_cstr(app)), "model row test loads");
+        auto view = inlay_surface_view_desc_default();
+        view.id = etch_id(tree ? "rows.tree" : "rows.list"); view.width_px = 480; view.height_px = 420;
+        auto frame = etch_frame_desc_default(); frame.viewport_w = 480; frame.viewport_h = 420;
+        auto step = [&](uint32_t key=0) {
+            frame.key_pressed_code = key;
+            etch_begin_frame(ctx, &frame); inlay_surface_view(s, &view); etch_end_frame(ctx);
+        };
+        const auto role = tree ? ETCH_A11Y_TREE_ITEM : ETCH_A11Y_LIST_ITEM;
+        auto find = [&](EtchA11yRole kind, const char* label) {
+            for (uint32_t i=0; i<etch_a11y_node_count(ctx,nullptr); ++i) {
+                EtchA11yNode n{};
+                if (etch_get_a11y_node(i,&n,ctx,nullptr) && n.role==kind && str_eq(n.label,label)) return n;
+            }
+            return EtchA11yNode{};
+        };
+        auto press = [&](uint32_t id) { return etch_perform_a11y_action(id,ETCH_A11Y_ACT_PRESS,0,{},ctx,nullptr); };
+        step(); step();
+        const auto a = find(role,"Item0"), b = find(role,"Item1");
+        ok &= check(a.id && b.id && a.id != b.id, "model row keys do not alias");
+        frame.pointer_pos = {b.bounds.x+12, b.bounds.y+10}; frame.pointer_down = true; step();
+        frame.pointer_down = false; step(); step();
+        ok &= check(find(ETCH_A11Y_STATIC_TEXT,"Result:|number:4294967296").id != 0, "one click emits only the target key");
+        rows.swapped = true; inlay_model_notify_move(model,0,1,1); step(); step();
+        const auto moved = find(role,"Item1");
+        ok &= check(moved.id == b.id && (moved.state_flags & ETCH_A11Y_STATE_FOCUSED) &&
+                    (moved.state_flags & ETCH_A11Y_STATE_SELECTED), "focus follows the selected row on move");
+        ok &= press(find(role,"Item2").id); step(); step();
+        ok &= press(find(role,"Item3").id); step(); step();
+        ok &= press(find(role,"Item4").id); step(); step();
+        ok &= check(find(ETCH_A11Y_STATIC_TEXT,"Result:|number:4294967296|number:9007199254740991"
+                        "|string:9007199254740992|string:9007199254740993").id != 0, "JS receives exact 64-bit IDs");
+        ok &= press(find(ETCH_A11Y_BUTTON,"Lock").id); step(); step();
+        const auto locked = find(role,"Item1");
+        ok &= check((locked.state_flags & ETCH_A11Y_STATE_DISABLED) && !locked.actions_mask && !press(locked.id),
+                    "disabled model rows reject Press");
+        ok &= press(find(ETCH_A11Y_BUTTON,"Lock").id); step(); step();
+        ok &= check(press(find(role,"Item1").id), "re-enabled model row accepts Press"); step(); step();
+        ok &= check((find(role,"Item1").state_flags & ETCH_A11Y_STATE_SELECTED) != 0, "model row selected after enabling");
+        if (tree) {
+            uint32_t count = 0;
+            const auto* nodes = inlay_surface_nodes(s,&count);
+            const uint32_t eid = find_surface_eid(nodes,count,view.id,"items");
+            ok &= check(rows.max_read < 100, "auto-height tree virtualizes large models");
+            etch_virtual_list_scroll_to_row(eid,599,29,ETCH_ALIGN_Y_BOTTOM); step(); step();
+            const auto tail = find(role,"Item599");
+            ok &= check(rows.max_read==599 && tail.id && tail.bounds.y >= 0 &&
+                        tail.bounds.y + tail.bounds.h <= frame.viewport_h, "last model tree row fits in the viewport");
+            ok &= press(tail.id); step(); step();
+            ok &= check((find(role,"Item599").state_flags & ETCH_A11Y_STATE_SELECTED) != 0, "last tree row is selectable");
+        }
+        inlay_surface_destroy(s);
+        etch_request_focus(0);
+    }
+    inlay_model_destroy(model);
     return ok;
 }
 
@@ -13372,6 +13463,7 @@ int main(int argc, char **argv) {
     ok &= test_i2_audit_features(context, functional_desc);
     ok &= test_wave2_track_i2(context, functional_desc, argc > 1 ? argv[1] : nullptr);
     ok &= custom_widget_surface_props(context, functional_desc);
+    ok &= test_model_row_contracts(context, functional_desc);
     ok &= test_per_surface_model_selection_isolation(context, functional_desc);
     ok &= test_upgraded_code_editor_capabilities(context, functional_desc);
     ok &= test_f12_surface_inspector(context, functional_desc);

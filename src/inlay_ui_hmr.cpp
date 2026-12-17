@@ -2,6 +2,7 @@
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include "inlay_ui_builtins.h"
 #include "inlay-hook-snapshot.h"
+#include "inlay_ui_url.h"
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_iostream.h>
 #include <atomic>
@@ -695,12 +696,18 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                 const clone = v => {
                     if (v === null || typeof v !== 'object') return v;
                     if (seen.has(v)) return seen.get(v);
-                    if (v instanceof Date) return new Date(v.getTime());
-                    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-                    if (v instanceof ArrayBuffer) return v.slice(0);
-                    if (ArrayBuffer.isView(v)) {
-                        const Ctor = v.constructor;
-                        return new Ctor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+                    if (v instanceof Date || v instanceof RegExp || v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+                        let out;
+                        if (v instanceof Date) out = new Date(v.getTime());
+                        else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
+                        else if (v instanceof ArrayBuffer) out = v.slice(0);
+                        else {
+                            const buffer = clone(v.buffer);
+                            out = v instanceof DataView ? new DataView(buffer, v.byteOffset, v.byteLength)
+                                : new v.constructor(buffer, v.byteOffset, v.length);
+                        }
+                        seen.set(v, out);
+                        return out;
                     }
                     if (v instanceof Map) {
                         const out = new Map();
@@ -714,15 +721,11 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                         for (const x of v) out.add(clone(x));
                         return out;
                     }
-                    if (Array.isArray(v)) {
-                        const out = new Array(v.length);
-                        seen.set(v, out);
-                        for (let i = 0; i < v.length; ++i) out[i] = clone(v[i]);
-                        return out;
-                    }
-                    const out = {};
+                    const out = Array.isArray(v) ? new Array(v.length) : {};
                     seen.set(v, out);
-                    for (const k of Object.keys(v)) out[k] = clone(v[k]);
+                    for (const k of Object.keys(v)) Object.defineProperty(out, k, {
+                        value: clone(v[k]), enumerable: true, writable: true, configurable: true
+                    });
                     return out;
                 };
                 return clone(val);
@@ -841,14 +844,34 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                 }
             };
         }
+)JS" R"JS(
+        const scalarString = value => String(value).replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
         if (typeof G.URLSearchParams !== 'function') {
-            const decQ = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_) { return s; } };
-            const encQ = s => encodeURIComponent(String(s)).replace(/%20/g, '+');
+            function decQ(raw) {
+                const s = raw.replace(/\+/g, ' ');
+                if (!s.includes('%')) return s;
+                try { return decodeURIComponent(s); } catch (_) {
+                    // Invalid escapes remain literal; valid bytes around them still decode.
+                    const bytes = new G.TextEncoder().encode(s);
+                    let out = 0;
+                    const hex = c => c >= 48 && c <= 57 ? c-48 : (c|32) >= 97 && (c|32) <= 102 ? (c|32)-87 : -1;
+                    for (let i=0; i<bytes.length; ++i) {
+                        if (bytes[i] === 37 && i+2 < bytes.length) {
+                            const hi = hex(bytes[i+1]), lo = hex(bytes[i+2]);
+                            if (hi >= 0 && lo >= 0) { bytes[out++] = hi*16 + lo; i += 2; continue; }
+                        }
+                        bytes[out++] = bytes[i];
+                    }
+                    return new G.TextDecoder('utf-8', {ignoreBOM:true}).decode(bytes.subarray(0,out));
+                }
+            }
+            const encQ = s => encodeURIComponent(s).replace(/%20/g, '+').replace(/[!'()~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
             G.URLSearchParams = class URLSearchParams {
                 constructor(init = '') {
                     this._p = [];
                     this._cb = null;
                     if (typeof init === 'string') {
+                        init = scalarString(init);
                         const s = init.startsWith('?') ? init.slice(1) : init;
                         if (s) for (const part of s.split('&')) {
                             if (!part) continue;
@@ -856,39 +879,48 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                             this._p.push(eq >= 0 ? [decQ(part.slice(0, eq)), decQ(part.slice(eq + 1))] : [decQ(part), '']);
                         }
                     } else if (Array.isArray(init)) {
-                        for (const kv of init) if (kv && kv.length >= 2) this._p.push([String(kv[0]), String(kv[1])]);
+                        for (const kv of init) if (kv && kv.length >= 2) this._p.push([scalarString(kv[0]), scalarString(kv[1])]);
                     } else if (init && typeof init === 'object') {
                         if (init instanceof URLSearchParams) {
                             for (const [k, v] of init._p) this._p.push([k, v]);
                         } else {
-                            for (const k of Object.keys(init)) this._p.push([k, String(init[k])]);
+                            for (const k of Object.keys(init)) this._p.push([scalarString(k), scalarString(init[k])]);
                         }
                     }
                 }
                 _sync() { if (this._cb) this._cb(); }
                 get size() { return this._p.length; }
-                append(k, v) { this._p.push([String(k), String(v)]); this._sync(); }
-                delete(k) { const ks = String(k); this._p = this._p.filter(e => e[0] !== ks); this._sync(); }
-                get(k) { const ks = String(k); const e = this._p.find(x => x[0] === ks); return e ? e[1] : null; }
-                getAll(k) { const ks = String(k); return this._p.filter(x => x[0] === ks).map(x => x[1]); }
-                has(k) { const ks = String(k); return this._p.some(x => x[0] === ks); }
+                append(k, v) { this._p.push([scalarString(k), scalarString(v)]); this._sync(); }
+                delete(k) { const ks = scalarString(k); this._p = this._p.filter(e => e[0] !== ks); this._sync(); }
+                get(k) { const ks = scalarString(k); const e = this._p.find(x => x[0] === ks); return e ? e[1] : null; }
+                getAll(k) { const ks = scalarString(k); return this._p.filter(x => x[0] === ks).map(x => x[1]); }
+                has(k) { const ks = scalarString(k); return this._p.some(x => x[0] === ks); }
                 set(k, v) {
-                    const ks = String(k), vs = String(v);
+                    const ks = scalarString(k), vs = scalarString(v);
                     let found = false;
                     this._p = this._p.filter(x => { if (x[0] !== ks) return true; if (!found) { x[1] = vs; found = true; return true; } return false; });
                     if (!found) this._p.push([ks, vs]);
                     this._sync();
                 }
                 sort() { this._p.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); this._sync(); }
-                entries() { return this._p.map(e => [e[0], e[1]])[Symbol.iterator](); }
-                keys() { return this._p.map(e => e[0])[Symbol.iterator](); }
-                values() { return this._p.map(e => e[1])[Symbol.iterator](); }
-                forEach(fn, thisArg) { for (const [k, v] of this._p) fn.call(thisArg, v, k, this); }
+                *entries() { for (let i=0; i<this._p.length; i++) yield this._p[i].slice(); }
+                *keys() { for (let i=0; i<this._p.length; i++) yield this._p[i][0]; }
+                *values() { for (let i=0; i<this._p.length; i++) yield this._p[i][1]; }
+                forEach(fn, thisArg) { for (const [k, v] of this) fn.call(thisArg, v, k, this); }
                 [Symbol.iterator]() { return this.entries(); }
                 toString() { return this._p.map(([k, v]) => encQ(k) + '=' + encQ(v)).join('&'); }
             };
         }
         if (typeof G.URL !== 'function') {
+            const validHost = G.__inlay_valid_host;
+            const defaults = {'https:':'443', 'http:':'80', 'wss:':'443', 'ws:':'80', 'ftp:':'21'};
+            const encodePart = (s, re) => scalarString(s).replace(re, c => c === "'" ? '%27' : encodeURIComponent(c));
+            function parseHost(raw, scheme) {
+                const parts = /^(\[[^\]]+\]|[^:]*)(?::([0-9]*))?$/.exec(raw);
+                if (!parts || !validHost(parts[1]) || +parts[2] > 65535) return null;
+                const port = parts[2] ? String(+parts[2]) : '';
+                return [parts[1].toLowerCase(), port === defaults[scheme] ? '' : port];
+            }
             function normalizedPath(path) {
                 if (!path.startsWith('/')) return path;
                 const parts = path.split('/'), out = [''];
@@ -918,38 +950,64 @@ static constexpr char kBootstrapGlobalsSrc[] = R"JS(
                             }
                         }
                     }
-                    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]+\]|[^:/?#]*)(?::(\d*))?)?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
+                    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
                     if (!m) throw new TypeError('Invalid URL: ' + raw);
                     this.protocol = m[1].toLowerCase();
-                    this.username = m[2] || '';
-                    this.password = m[3] || '';
-                    this.hostname = (m[4] || '').toLowerCase();
-                    this.port = m[5] || '';
-                    this.pathname = normalizedPath(m[6] || (this.hostname ? '/' : ''));
-                    this._search = m[7] || '';
-                    this.hash = m[8] || '';
-                    this.searchParams = new G.URLSearchParams(this._search);
+                    this._authority = m[2] !== undefined;
+                    const authority = m[2] || '', at = authority.lastIndexOf('@');
+                    const login = at < 0 ? '' : authority.slice(0, at), colon = login.indexOf(':');
+                    this.username = colon < 0 ? login : login.slice(0, colon);
+                    this.password = colon < 0 ? '' : login.slice(colon+1);
+                    const host = authority.slice(at+1);
+                    const pair = host ? parseHost(host, this.protocol) : null;
+                    if (!pair && (host || at >= 0 || defaults[this.protocol])) throw new TypeError('Invalid URL host');
+                    this._hostname = pair ? pair[0] : '';
+                    this._port = pair ? pair[1] : '';
+                    this.pathname = m[3] || '';
+                    this.searchParams = new G.URLSearchParams();
+                    this.search = m[4] || '';
+                    this.hash = m[5] || '';
                     this.searchParams._cb = () => { const s = this.searchParams.toString(); this._search = s ? ('?' + s) : ''; };
                 }
-                get host() { return this.port ? (this.hostname + ':' + this.port) : this.hostname; }
-                set host(v) { const s = String(v), c = s.lastIndexOf(':'); if (c >= 0) { this.hostname = s.slice(0, c); this.port = s.slice(c + 1); } else { this.hostname = s; this.port = ''; } }
+                get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
+                set host(v) {
+                    const h = parseHost(String(v), this.protocol);
+                    if (h) [this._hostname, this._port] = h;
+                }
+                get hostname() { return this._hostname; }
+                set hostname(v) { const s = String(v); if (validHost(s)) this._hostname = s.toLowerCase(); }
+                get port() { return this._port; }
+                set port(v) {
+                    const s = String(v);
+                    if (/^\d*$/.test(s) && +s <= 65535) {
+                        const port = s && String(+s);
+                        this._port = port === defaults[this.protocol] ? '' : port;
+                    }
+                }
+                get pathname() { return this._path; }
+                set pathname(v) {
+                    let s = String(v);
+                    if (defaults[this.protocol]) s = s.replace(/\\/g, '/');
+                    if (this._authority && !s.startsWith('/')) s = '/' + s;
+                    this._path = encodePart(normalizedPath(s), /[^!-~]|["#<>?^`{}]/gu);
+                }
                 get origin() { return this.hostname ? (this.protocol + '//' + this.host) : 'null'; }
-                get search() { return this._search; }
+                get search() { return this._search === '?' ? '' : this._search; }
                 set search(v) {
                     const s = String(v);
-                    this._search = s ? (s.startsWith('?') ? s : '?' + s) : '';
-                    // searchParams is a live object. Replace its entries, not the object.
+                    const re = defaults[this.protocol] ? /[^!-~]|["#'<>]/gu : /[^!-~]|["#<>]/gu;
+                    this._search = s ? '?' + encodePart(s.replace(/^\?/, ''), re) : '';
                     this.searchParams._p = new G.URLSearchParams(this._search)._p;
                 }
-                get hash() { return this._hash; }
+                get hash() { return this._hash === '#' ? '' : this._hash; }
                 set hash(v) {
                     const s = String(v);
-                    this._hash = s ? (s.startsWith('#') ? s : '#' + s) : '';
+                    this._hash = s ? '#' + encodePart(s.replace(/^#/, ''), /[^!-~]|["<>`]/gu) : '';
                 }
                 get href() {
                     const auth = this.username ? (this.username + (this.password ? ':' + this.password : '') + '@') : '';
-                    const authHost = this.hostname ? ('//' + auth + this.host) : '';
-                    return this.protocol + authHost + this.pathname + this._search + this.hash;
+                    const authHost = this._authority ? ('//' + auth + this.host) : '';
+                    return this.protocol + authHost + this.pathname + this._search + this._hash;
                 }
                 toString() { return this.href; }
                 toJSON() { return this.href; }
@@ -1003,6 +1061,16 @@ static void publish_shared_bc(SharedBootstrapBc& cache, JSContext* ctx, JSValueC
     cache.state.store(0, std::memory_order_release);
 }
 
+static JSValue js_valid_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (!argc || !JS_IsString(argv[0])) return JS_FALSE;
+    size_t len = 0;
+    const char* host = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!host) return JS_EXCEPTION;
+    const bool ok = inlay_url::valid_host(host, len);
+    JS_FreeCString(ctx, host);
+    return JS_NewBool(ctx, ok);
+}
+
 static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueConst*, int magic) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(ctx));
     auto* stg = s ? ext(s) : nullptr;
@@ -1022,6 +1090,8 @@ static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueC
             }
             JS_FreeAtom(ctx, a);
         }
+        JS_DefinePropertyValueStr(ctx, global, "__inlay_valid_host",
+            JS_NewCFunction(ctx, js_valid_host, "validHost", 1), JS_PROP_CONFIGURABLE);
         bool ran = false;
         const uint8_t* bc_ptr = stg->bootstrap_globals_bc;
         size_t bc_sz = stg->bootstrap_globals_bc_len;
@@ -1046,6 +1116,9 @@ static JSValue js_inlay_lazy_web_get(JSContext* ctx, JSValueConst, int, JSValueC
                 JS_FreeValue(ctx, r);
             }
         }
+        const JSAtom host_atom = JS_NewAtom(ctx, "__inlay_valid_host");
+        JS_DeleteProperty(ctx, global, host_atom, 0);
+        JS_FreeAtom(ctx, host_atom);
     }
     const JSValue out = JS_GetPropertyStr(ctx, global, kLazyWebGlobals[magic]);
     JS_FreeValue(ctx, global);

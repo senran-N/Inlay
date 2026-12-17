@@ -1429,7 +1429,19 @@ struct EditorScrollSlot {
     uint64_t last_used_frame;
 };
 
+// Retain only the visible model window and its previous input targets.
+struct ModelRowIdentity {
+    uint64_t key;
+    uint32_t fallback;
+    uint32_t id;
+    uint64_t seen;
+};
+
 struct ModelSelectionEntry {
+    ModelRowIdentity* rows;
+    uint32_t row_cap;
+    uint32_t row_count;
+    uint32_t max_displacement;
     uint32_t element_id;
     uint64_t selected_row_id;
     uint32_t selected_index;
@@ -1976,6 +1988,7 @@ struct InlaySurface {
     double frequency;
     bool running, drawing, draw_parent_col, timed_out, pending_state, state_dirty, loaded, hmr_file_error;
     bool hide_tree_guide;
+    bool tree_disabled;
     float last_view_width_px;
     float current_container_width_px;
     uint64_t memo_reused_nodes;
@@ -2213,6 +2226,7 @@ struct SelectStateSlot {
     bool open;
     bool reveal_after_layout;
     int32_t highlight_idx;
+    uint32_t highlight_id;
     char filter[128];
     uint32_t filter_len;
     uint64_t last_used_frame;
@@ -3079,6 +3093,7 @@ EtchCorners inlay_ui_resolve_corners(const NodeStyle& st, const ColdVisualStyle*
                                      const EtchTheme& theme, float fallback) noexcept;
 void inlay_ui_populate_box_desc(InlaySurface* s, const NodeStyle& st, const EtchTheme& theme,
                                 uint32_t id, EtchBoxDesc& box, bool use_layer, bool button_shell = false) noexcept;
+bool inlay_ui_skip_hidden(InlaySurface* s, uint32_t index, uint32_t parent) noexcept;
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events);
 void inlay_ui_draw_error_card(InlaySurface* s, const EtchTheme& theme, const char* error, bool reload);

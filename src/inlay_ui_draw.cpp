@@ -2410,9 +2410,17 @@ static bool try_draw_plain_box(InlaySurface* s, uint32_t index, uint32_t id,
     return true;
 }
 
+bool inlay_ui_skip_hidden(InlaySurface* s, uint32_t index, uint32_t parent) noexcept {
+    if (!hidden_child(s, index)) return false;
+    const uint32_t focus = etch_focused_id();
+    if (focus && subtree_matches_eid(s, index, etch_id_index(parent, s->tree.nodes[index].id), focus))
+        etch_request_focus(0u);
+    return true;
+}
+
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events) {
-    if (index == INLAY_UI_NONE || (s->tree.styles[index].flags3 & (Nf3Hidden | Nf3ClassHidden)) != 0u) return;
+    if (index == INLAY_UI_NONE || inlay_ui_skip_hidden(s, index, parent)) return;
     const auto& n = s->tree.nodes[index];
     const auto& st = s->tree.styles[index];
     const uint32_t id = etch_id_index(parent, n.id);
@@ -2470,7 +2478,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     const bool disabled = (st.flags & NfDisabled) != 0u;
     const bool focus_opt_in = extra && (extra->flags2 & Cef2Focusable);
     const bool focus_opt_out = extra && (extra->flags2 & Cef2NotFocusable);
-    if ((focus_opt_out || (disabled && focus_opt_in)) && etch_focused(id)) etch_request_focus(0u);
+    if ((focus_opt_out || disabled) && etch_focused(id)) etch_request_focus(0u);
     const auto box_focusable = [=](bool inferred) noexcept {
         return !disabled && !focus_opt_out && (focus_opt_in || inferred);
     };
@@ -2975,6 +2983,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                                 first_invalid_err = fields[fi].error;
                             }
                             ++invalid_count;
+                            if (!fields[fi].element_id) continue;
                             EtchA11yOverrideDesc inv_ov = {};
                             inv_ov.element_id = fields[fi].element_id;
                             inv_ov.add_states = uint32_t(ETCH_A11Y_STATE_INVALID);

@@ -436,6 +436,8 @@ INLAY_API InlayActionPolicy inlay_action_policy_default(void);
 /* Reusable host-owned row/tree data source for VirtualList & Tree (0 full-JSON marshaling). */
 typedef struct InlayModel InlayModel;
 typedef struct InlayModelRow {
+ /* Use a stable, unique nonzero key; zero uses the current index for identity.
+    JS onSelect.rowId is a number through 2^53-1 and a decimal string above it. */
  uint64_t row_id;
  uint32_t depth;
  bool has_children;

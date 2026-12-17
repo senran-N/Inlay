@@ -67,7 +67,7 @@ export interface DockSpaceProps extends CommonProps { tabBarHeight?:_N0;dividerS
 export interface DockPaneProps extends CommonProps { paneId?:_SN;closable?:_B;pinned?:_B;dirty?:_B;splitSecond?:_B;badgeColor?:_S;iconId?:_N0;onClose?:Ev<_S>; }
 export interface MathProps extends CommonProps { tex?:_S;display?:_B; }
 export interface DiagramProps extends CommonProps { source?:_S; }
-export interface TreeItemProps extends CommonProps { open?:_B;defaultOpen?:_B;expanded?:_B;selected?:_B;icon?:IconName;onToggle?:Ev<_B>; }
+export interface TreeItemProps extends CommonProps { onSelect?:Ev<{label:_S;open:_B}>; open?:_B;defaultOpen?:_B;expanded?:_B;selected?:_B;icon?:IconName;onToggle?:Ev<_B>; }
 export interface IconProps extends CommonProps { name?:IconName;iconId?:_N0;path?:_S;d?:_S;viewBox?:_S|[_N0,_N0,_N0,_N0];strokeWidth?:_N0;filled?:_B;size?:_N0;secondaryColor?:_S; }
 export interface SvgProps extends IconProps {}
 export interface KbdProps extends CommonProps {}
@@ -133,8 +133,10 @@ export interface DiffViewProps extends CommonProps {
   onGutterClick?:Ev<{line:_N0;side:_S;origLine:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B;side:_S}>;
   onChange?:Ev<_S>;onHunkAction?:Ev<{hunkIndex:_N0;actionId:_S;oldStart:_N0;oldCount:_N0;newStart:_N0;newCount:_N0}>;
 }
-export interface VirtualListProps extends CommonProps { model?:ModelName;count?:_N0;itemHeight?:_N0;estimatedItemHeight?: number;variableHeight?: boolean;rowGap?:_N0;overscan?:_N0;stickToBottom?:_B;showScrollbar?:_B;items?:unknown[];renderItem?:(i:_N0)=>InlayNode;onRange?:Ev<{first:_N0;end:_N0}>; }
-export interface TreeProps extends CommonProps { model?:ModelName;showIndentGuide?:_B;rowHeight?:_N0;indent?:_N0; }
+/** Model keys beyond Number.MAX_SAFE_INTEGER are emitted as exact decimal strings. */
+export interface ModelSelection { index:_N0;rowId:_N0|_S;label:_S; }
+export interface VirtualListProps extends CommonProps { model?:ModelName;onSelect?:Ev<{index:_N0;rowId?:_N0|_S;label?:_S}>;count?:_N0;itemHeight?:_N0;estimatedItemHeight?: number;variableHeight?: boolean;rowGap?:_N0;overscan?:_N0;stickToBottom?:_B;showScrollbar?:_B;items?:unknown[];renderItem?:(i:_N0)=>InlayNode;onRange?:Ev<{first:_N0;end:_N0}>; }
+export interface TreeProps extends CommonProps { model?:ModelName;onSelect?:Ev<ModelSelection & {depth:_N0;expanded:_B}>;showIndentGuide?:_B;rowHeight?:_N0;indent?:_N0; }
 
 type _FileDlgOpts = {defaultLocation?:_S;multiple?:_B;filters?:{name:_S;pattern:_S}[]};
 type _FileDlgRes = Promise<{cancelled:_B;error:_B;selectedFilter?:_N0;paths:_S[]}>;

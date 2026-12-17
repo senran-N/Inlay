@@ -1,4 +1,5 @@
 #include "inlay_ui_widgets_internal.h"
+#include "inlay_ui_url.h"
 
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 
@@ -196,6 +197,7 @@ bool validate_url_str(const char* val, uint32_t len) noexcept {
     } else {
         while (port < end && val[port] != ':') ++port;
     }
+    if (!inlay_url::valid_host(val + host_off, port - host_off)) return false;
     if (port == end) return true;
     if (val[port++] != ':' || port == end) return false;
     uint32_t number = 0;
@@ -548,6 +550,7 @@ int32_t group_navigation(const InlaySurface* s, uint32_t id, uint32_t first, uin
 }
 
 void choice_semantics(uint32_t id, EtchA11yRole role, EtchStr label, bool selected, bool disabled) noexcept {
+    if (disabled && etch_focused(id)) etch_request_focus(0u);
     EtchA11yOverrideDesc ov{};
     ov.element_id = id;
     ov.role = role;
@@ -610,7 +613,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
     wrap.axis = spec.horizontal ? ETCH_AXIS_ROW : ETCH_AXIS_COL;
     etch_begin_box(&wrap);
 
-    uint32_t first_rid = id;
+    uint32_t first_rid = 0;
     for (uint32_t i = 0u; i < spec.item_cnt; ++i) {
         const ChoiceItemSpec& item = s->tree.choice_items[spec.item_off + i];
         const EtchStr iv = inlay_ui_slice(s, item.value);
@@ -619,8 +622,7 @@ void inlay_ui_draw_radio_group_widget(InlaySurface* s, const NodeStyle& st, uint
                               (!cur_val.length || std::memcmp(cur_val.chars, iv.chars, cur_val.length) == 0);
         const bool dis = item.disabled || ((st.flags & NfDisabled) != 0u);
         const uint32_t rid = etch_id_index(id, 0xA100u + i);
-        if (dis && etch_focused(rid)) etch_request_focus(0u);
-        if (i == 0u) first_rid = rid;
+        if (!dis && !first_rid) first_rid = rid;
 
         auto row = etch_box_desc_default();
         row.id = rid;
@@ -2016,7 +2018,7 @@ void inlay_ui_draw_tabs_widget(InlaySurface* s, uint32_t index, uint32_t id,
     }
 
     int32_t kbd_select_idx = -1;
-    if (focused_tab_idx >= 0 && tab_count > 1u) {
+    if (focused_tab_idx >= 0 && !tabs[focused_tab_idx].disabled && tab_count > 1u) {
         const auto nav = choice_navigation(false, inlay_ui_ext(s)->draw_is_rtl);
         kbd_select_idx = enabled_choice(nav, tab_count, uint32_t(focused_tab_idx),
                                         [&](uint32_t at) { return tabs[at].disabled; });
@@ -2322,7 +2324,8 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                 active_val = inlay_ui_format_choice_number(s, opt_num);
                 active_val_is_raw_json = true;
             } else {
-                active_val = active_label;
+                active_val = inlay_ui_format_choice_number(s, double(active_opt_idx));
+                active_val_is_raw_json = true;
             }
         } else {
             active_val = inlay_ui_format_choice_number(s, double(active_opt_idx));
@@ -2434,6 +2437,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
             sslot->filter[0] = '\0';
             sslot->filter_len = 0u;
             sslot->highlight_idx = -1;
+            sslot->highlight_id = 0;
             sslot->reveal_after_layout = false;
         }
         auto ci_contains = [](EtchStr hay, const char* needle, uint32_t nlen) noexcept -> bool {
@@ -2554,9 +2558,27 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                                   : etch_id_index(id, s->tree.nodes[opt_nodes[oi]].id);
         };
         bool navigated = false;
+        bool reordered = false;
+        const bool keyboard_owner = is_open && !pop_inactive && etch_overlay_accepts_keyboard(popup_id);
+        if (!vis_count && sslot) {
+            if (sslot->highlight_id && etch_focused(sslot->highlight_id)) etch_request_focus(0);
+            sslot->highlight_id = 0;
+            sslot->highlight_idx = -1;
+        }
         if (is_open && !pop_inactive && vis_count > 0u && sslot) {
             auto& hl = sslot->highlight_idx;
             const auto unavailable = [&](uint32_t vi) { return opt_disabled(vis_opts[vi]); };
+            // Retain the highlighted option, including while the search editor owns focus.
+            const uint32_t old_id = sslot->highlight_id;
+            if (was_open && !filter_changed && old_id &&
+                (hl < 0 || hl >= int32_t(vis_count) || option_id(vis_opts[hl]) != old_id)) {
+                hl = -1;
+                for (uint32_t vi = 0; vi < vis_count; ++vi) {
+                    if (option_id(vis_opts[vi]) == old_id) { hl = int32_t(vi); break; }
+                }
+                reordered = navigated = true;
+            }
+            const bool lost = old_id && (hl < 0 || hl >= int32_t(vis_count) || unavailable(uint32_t(hl)));
             if (!was_open || filter_changed || hl < 0 || hl >= int32_t(vis_count) || unavailable(uint32_t(hl))) {
                 hl = enabled_choice({1, true}, vis_count, 0, unavailable);
                 if (!filter_changed && !flen && active_opt_idx >= 0) {
@@ -2566,8 +2588,24 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                 }
                 navigated = true;
             }
+            if (was_open && keyboard_owner && !filter_changed && !navigated && !etch_focused(filter_id)) {
+                // Assistive Focus need not be accompanied by a Tab key.
+                const uint32_t focus = etch_focused_id();
+                if (focus && focus != old_id) {
+                    for (uint32_t vi = 0; vi < vis_count; ++vi) {
+                        if (!unavailable(vi) && option_id(vis_opts[vi]) == focus) {
+                            hl = int32_t(vi);
+                            navigated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (lost && !filter_changed && etch_focused(old_id) && (hl < 0 || is_searchable)) {
+                etch_request_focus(is_searchable ? filter_id : 0u);
+            }
             // Enter opens the trigger OR accepts the active item, never both.
-            if (was_open && etch_overlay_accepts_keyboard(popup_id)) {
+            if (was_open && keyboard_owner) {
                 const bool editing = is_searchable && etch_focused(filter_id);
                 const auto nav = choice_navigation(true, false, editing);
                 const auto delta = etch_pointer_delta();
@@ -2581,22 +2619,23 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
                         const auto oid = option_id(vis_opts[vi]);
                         if (!unavailable(vi) && (tab ? etch_focused(oid) : etch_hovered(oid))) {
                             hl = int32_t(vi);
-                            navigated = tab;
+                            navigated = tab || !editing;
                             break;
                         }
                     }
                 }
-                if (hl >= 0 && (filter_submitted || (!editing &&
+                if (hl >= 0 && (!lost || filter_changed) && (filter_submitted || (!editing &&
                         (etch_consume_key_pressed(SDLK_RETURN, false) || etch_consume_key_pressed(SDLK_KP_ENTER, false) ||
                          etch_consume_key_pressed(SDLK_SPACE, false))))) {
                     commit_opt_idx = int32_t(vis_opts[hl]);
                 }
             }
+            sslot->highlight_id = hl >= 0 ? option_id(vis_opts[hl]) : 0u;
         }
 
         const bool reveal = sslot && sslot->reveal_after_layout;
         if (sslot) {
-            sslot->reveal_after_layout = navigated && (!was_open || filter_changed);
+            sslot->reveal_after_layout = navigated && (!was_open || filter_changed || reordered);
             if (sslot->reveal_after_layout) etch_request_redraw(s->etch);
         }
         if (vis_count == 0u) {
@@ -2646,7 +2685,7 @@ void inlay_ui_draw_select_widget(InlaySurface* s, uint32_t index, uint32_t id,
             etch_begin_box(&row);
             choice_semantics(oid, ETCH_A11Y_LIST_ITEM, inlay_ui_frame_text(s, option_label(oi)), oactive, odis || pop_inactive);
             if (ohl && !pop_inactive) {
-                if (navigated && !is_searchable) etch_request_focus(oid);
+                if (keyboard_owner && navigated && (!is_searchable || !etch_focused(filter_id))) etch_request_focus(oid);
                 if (reveal || (navigated && was_open && !filter_changed)) etch_scroll_into_view(list.id, oid, 0.f);
             }
 
