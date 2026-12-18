@@ -2035,7 +2035,7 @@ bool resolve_project_entry(const char* arg, bool force_demo, ProjectWatcher* out
     return true;
 }
 
-int cmd_check(const char* target, bool design, bool fix) noexcept {
+int cmd_check(const char* target, bool design, bool fix, bool quiet = false) noexcept {
     ProjectWatcher project{};
     bool disk = false;
     char display[kPathCap];
@@ -2096,6 +2096,13 @@ int cmd_check(const char* target, bool design, bool fix) noexcept {
             for (bool dark : {false, true}) {
                 const auto c = inlay_design_contrast(p + 1, size_t(fg - p - 1), fg + 1, size_t(bg - fg - 1),
                                                      bg + 1, std::strlen(bg + 1), dark);
+                if (SDL_getenv("INLAY_CONTRAST_REPORT"))
+                    std::fprintf(stderr, "%s: %s %.3f:1 min %.1f %.*s %.*s %s\n", location, dark ? "dark" : "light",
+                        double(c.ratio), double(c.minimum), int(fg - p - 1), p + 1, int(bg - fg - 1), fg + 1, bg + 1);
+                if (!(c.minimum > 0 && c.ratio > 0)) {
+                    std::fprintf(stderr,"%s: unchecked contrast: unresolved native paint (%s)\n",location,dark?"dark":"light");
+                    continue;
+                }
                 if (c.ratio >= c.minimum) continue;
                 std::fprintf(stderr, "%s: error INLAY105: %s text contrast %.2f:1 below %.1f:1; use text-fg on bg-surface, "
                              "text-on-accent on bg-accent or a matching wash/ink pair\n",
@@ -2108,7 +2115,7 @@ int cmd_check(const char* target, bool design, bool fix) noexcept {
         }
         p += len + 1;
     }
-    if (status == 0 && !fix) std::printf("inlay-dev check: OK (TypeScript %s%s)\n", result, design ? ", design" : "");
+    if (status == 0 && !fix && !quiet) std::printf("inlay-dev check: OK (TypeScript %s%s)\n", result, design ? ", design" : "");
     SDL_free(result);
     return status;
 }
@@ -2861,6 +2868,9 @@ void dev_set_local_media(InlaySurface* surface, const char* root, SDL_GPUDevice*
 struct HostOptions {
     const char* target_arg;
     const char* headless_png;
+    const char* record_session;
+    const char* replay_session;
+    bool record_text;
     const char* gpu_driver;
     uint32_t width;
     uint32_t height;
@@ -2875,7 +2885,7 @@ struct HostOptions {
 
 bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     *host = {};
-    host->headless = (opts.headless_png != nullptr);
+    host->headless = opts.headless_png || opts.replay_session;
     host->light_mode = opts.light_mode;
     host->show_toolbar = !opts.chromeless;
     host->borderless = inlay_chrome::enabled(opts.frame_mode, host->headless);
@@ -2957,7 +2967,7 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
     dev_set_local_media(host->surface, host->watcher.project_root, host->ctx ? etch::gpu_device(host->ctx) : nullptr);
 
     // Wire localStorage: disk-backed for interactive local projects, in-memory for --demo / --headless.
-    if (host->watch_disk && !host->headless) {
+    if (host->watch_disk && !host->headless && !opts.record_session) {
         host->storage.persist_to_disk = true;
         (void)join_path(host->watcher.project_root, ".inlay", host->storage.dir_path, sizeof(host->storage.dir_path));
         (void)join_path(host->storage.dir_path, "storage.json", host->storage.file_path, sizeof(host->storage.file_path));
@@ -3285,6 +3295,8 @@ void shutdown_host(DevHost* host) noexcept {
     SDL_Quit();
 }
 
+#include "inlay_dev_journal.h"
+
 int run_host(const HostOptions& opts) noexcept {
     DevHost host = {};
     if (!init_host(&host, opts)) {
@@ -3292,8 +3304,24 @@ int run_host(const HostOptions& opts) noexcept {
         return 1;
     }
 
+    if (opts.replay_session) {
+        const int code=journal_play(host,opts.replay_session,opts.headless_png);
+        shutdown_host(&host);return code;
+    }
+    DevJournal journal{};
+    if (opts.record_session) {
+        SDL_PathInfo info{};
+        if (SDL_GetPathInfo(opts.record_session, &info) || !(journal.file=SDL_IOFromFile(opts.record_session,"wb"))) {
+            std::fprintf(stderr,"inlay-dev: recording requires a new writable path\n");shutdown_host(&host);return 2;
+        }
+        journal.text=opts.record_text;
+        journal_write(journal,"INLAY1\n",7);
+        etch::set_trace_enabled(host.ctx,true);
+        etch::set_trace_cause_sink(host.ctx,journal_cause,&journal);
+    }
     if (host.headless) {
         for (uint32_t frame = 0u; frame < 60u; ++frame) {
+            journal_begin(journal,host,1.f/60.f,opts.dpi);
             etch::begin_frame(host.ctx, {
                 .viewport_w = host.viewport_w,
                 .viewport_h = host.viewport_h,
@@ -3302,6 +3330,8 @@ int run_host(const HostOptions& opts) noexcept {
             });
             build_dev_frame(&host);
             etch::end_frame(host.ctx);
+            journal_end(journal,host,true);
+            if (journal.file && (journal.failed || inlay_surface_stats(host.surface).has_error)) break;
             if (frame >= 11u && !etch::needs_redraw(host.ctx)) break;
         }
 
@@ -3316,7 +3346,7 @@ int run_host(const HostOptions& opts) noexcept {
             std::fprintf(stderr, "inlay-dev headless error: %.*s\n",
                          static_cast<int>(err.length), err.chars ? err.chars : "");
         }
-        const bool ok = png_ok && !sstats.has_error && fstats.draw_call_count > 0u;
+        const bool ok = journal_close(journal) && png_ok && !sstats.has_error && fstats.draw_call_count > 0u;
         std::printf("inlay-dev headless: %s (%ux%u, nodes=%u, dc=%u) -> %s\n",
                     ok ? "PASS" : "FAIL", host.viewport_w, host.viewport_h,
                     sstats.node_count, fstats.draw_call_count, opts.headless_png);
@@ -3342,6 +3372,7 @@ int run_host(const HostOptions& opts) noexcept {
         if (!first_frame && etch::wait_events(host.ctx, &ev, wait_ms)) {
             do {
                 if (!handle_host_sdl_event(&host, ev, &running)) {
+                    journal_event(journal,host,ev);
                     etch::process_event(host.ctx, ev);
                 }
             } while (SDL_PollEvent(&ev));
@@ -3364,10 +3395,12 @@ int run_host(const HostOptions& opts) noexcept {
         }
 
         if (host.image_loader && inlay_image_loader_poll(host.image_loader, 4u) > 0u) {
+            etch::trace_cause(host.ctx,etch::RedrawMedia);
             etch::request_redraw(host.ctx);
         }
 
         if (inlay_surface_next_timer_ms(host.surface) == 0) {
+            etch::trace_cause(host.ctx,etch::RedrawTimer);
             etch::request_redraw(host.ctx);
         }
 
@@ -3381,11 +3414,21 @@ int run_host(const HostOptions& opts) noexcept {
         if (dt_d < (1.0 / 240.0)) dt_d = 1.0 / 240.0;
         if (dt_d > (1.0 / 15.0)) dt_d = 1.0 / 15.0;
 
+        if (inlay_surface_inspector_open(host.surface)) etch::set_trace_enabled(host.ctx,true);
+        journal_begin(journal,host,static_cast<float>(dt_d),1.f);
         etch::begin_window_frame(host.ctx, host.window, static_cast<float>(dt_d));
         build_dev_frame(&host);
         etch::end_window_frame(host.ctx);
-        if (!etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas) ||
-            (first_frame && !SDL_ShowWindow(host.window))) {
+        const bool presented=etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas);
+        journal_end(journal,host,presented);
+        if (journal.file && (journal.failed || inlay_surface_stats(host.surface).has_error)) {
+            const auto reason=inlay_surface_error(host.surface);
+            std::fprintf(stderr,"inlay-dev: capture stopped at frame %u: %.*s\n", journal.frames,
+                int(reason.length),reason.chars?reason.chars:"");
+            journal_close(journal);shutdown_host(&host);return 1;
+        }
+        if (!presented || (first_frame && !SDL_ShowWindow(host.window))) {
+            journal_close(journal);
             std::fprintf(stderr, "inlay-dev: cannot present window: %s\n", SDL_GetError());
             shutdown_host(&host);
             return 1;
@@ -3396,8 +3439,9 @@ int run_host(const HostOptions& opts) noexcept {
         }
     }
 
+    const bool saved=journal_close(journal);
     shutdown_host(&host);
-    return 0;
+    return saved ? 0 : 1;
 }
 
 // ============================================================================
@@ -3981,12 +4025,15 @@ void print_usage() noexcept {
         "  inlay-dev keygen <new-private-key-file>\n"
         "  inlay-dev sign <bundle> --key <private-key> --app-id <id> --version <number> --out <output> [--delta-from <signed-base>]\n"
         "  inlay-dev types [dir-or-entry]           Sync .inlay/inlay-env.d.ts & tsconfig.json\n"
-        "  inlay-dev test <entry-or-dir> [--matrix | --width px --height px --light|--dark] [--reduced-motion] [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
+        "  inlay-dev test <entry-or-dir> [--design [--fix]] [--matrix | --width px --height px --light|--dark] [--reduced-motion] [--trace] [--json] [--out-trace path] [--out-png path] [--renderer name]\n"
         "  inlay-dev --self-test <dir>              Run headless CLI/ESM/HMR self-test\n"
         "\n"
         "Options:\n"
         "  --demo                    Run built-in interactive playground\n"
         "  --light | --dark          Select initial color theme (default: dark)\n"
+        "  --record-session <file>   Capture desktop inputs and frame checks to a new file (in-memory storage)\n"
+        "  --record-text             Include non-password typing in capture; synthetic data only\n"
+        "  --replay-session <file>   Check recorded inputs headlessly; optional --headless out.png\n"
         "  --inspect                 Open F12 Declarative Node Inspector at startup\n"
         "  --borderless              Use the integrated title bar (default for desktop windows)\n"
         "  --system-frame            Use the operating system's window frame\n"
@@ -4029,6 +4076,14 @@ const char* normalize_renderer_arg(const char* name) noexcept {
 }
 
 } // namespace
+
+int dev_check_test_design(const char* target, bool fix) noexcept {
+    if (fix) {
+        const int result = cmd_check(target, true, true, true);
+        if (result != 0) return result;
+    }
+    return cmd_check(target, true, false, true);
+}
 
 int cmd_test(int argc, char** argv) noexcept;
 int cmd_package(int argc, char** argv) noexcept;
@@ -4173,6 +4228,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
             self_test_dir = argv[++i];
+        } else if (!std::strcmp(a,"--record-session") && i+1<argc) {
+            opts.record_session=argv[++i];
+        } else if (!std::strcmp(a,"--record-text")) {
+            opts.record_text=true;
+        } else if (!std::strcmp(a,"--replay-session") && i+1<argc) {
+            opts.replay_session=argv[++i];
         } else if (std::strcmp(a, "--headless") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "inlay-dev: --headless requires <out.png>\n");
@@ -4232,6 +4293,12 @@ int main(int argc, char** argv) {
     if (!opts.headless_png && opts.dpi != 1.f) {
         std::fprintf(stderr, "inlay-dev: --dpi is only available with --headless\n");
         return 1;
+    }
+    if ((opts.record_session && opts.replay_session) || (opts.record_text && !opts.record_session)) {
+        std::fprintf(stderr,"inlay-dev: select one session mode; --record-text requires --record-session\n");return 2;
+    }
+    if(opts.record_session || opts.replay_session){
+        opts.no_types=true;opts.frame_mode=inlay_chrome::Mode::System;
     }
     return run_host(opts);
 }

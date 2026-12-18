@@ -2,6 +2,8 @@
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include "inlay_ui_builtins.h"
 #include "inlay-hook-snapshot.h"
+#include "inlay_grid.h"
+#include "inlay_rich.h"
 #include "inlay_ui_url.h"
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_iostream.h>
@@ -154,12 +156,14 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
         return nullptr;
     }
     const RegisteredModule* mod = find_registered_module(stg, module_name, std::strlen(module_name));
-    if (!mod || !mod->source) {
+    const char* builtin = !std::strcmp(module_name, "inlay:grid") ? inlay_grid_module :
+                          !std::strcmp(module_name, "inlay:rich") ? inlay_rich_module : nullptr;
+    if (!builtin && (!mod || !mod->source)) {
         JS_ThrowReferenceError(ctx, "Module not registered: %s", module_name);
         return nullptr;
     }
-    const char* src = mod->source;
-    size_t src_len = mod->length;
+    const char* src = builtin ? builtin : mod->source;
+    size_t src_len = builtin ? std::strlen(builtin) : mod->length;
     if (module_name_is_json(module_name)) {
         const JSValue parsed = JS_ParseJSON(ctx, src, src_len, module_name);
         if (JS_IsException(parsed)) return nullptr;
@@ -176,7 +180,7 @@ JSModuleDef* inlay_ui_module_loader_cb(JSContext* ctx, const char* module_name, 
     }
     char* jsx_tmp = nullptr;
     size_t jsx_cap = 0u;
-    if (!mod->pretranspiled && !s->desc.disable_jsx && src_len > 0u) {
+    if (!builtin && !mod->pretranspiled && !s->desc.disable_jsx && src_len > 0u) {
         char jsx_err[512] = {};
         size_t jsx_len = 0u;
         if (!inlay_jsx_transpile(src, src_len, module_name, &jsx_tmp, &jsx_cap, &jsx_len,
@@ -1393,14 +1397,14 @@ bool inlay_ui_init_vm_context(InlaySurface* s, const char** out_err) {
         "if(i>=a.length){const seed=G.__inlay_hmr_seed&&G.__inlay_hmr_seed[k];"
         "saved[i]=a[i]=seed&&i in seed?seed[i]:(typeof init==='function'?init():init);}"
         "return[a[i],v=>{const n=typeof v==='function'?v(a[i]):v;"
-        "if(!Object.is(a[i],n)){saved[i]=a[i]=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}}];};"
+        "if(!Object.is(a[i],n)){G.__inlay_trace_write(k,i);saved[i]=a[i]=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}}];};"
         "G.useReducer=(reducer,initArg,init)=>{const[a,i]=slot();"
         "const frame=G.__inlay_stk[G.__inlay_stk.length-1],owner=frame&&frame.memo,k=frame?frame.k:'__root';"
         "let saved=hmrState[k];if(!saved)saved=hmrState[k]=Object.create(null);"
         "if(i>=a.length){const seed=G.__inlay_hmr_seed&&G.__inlay_hmr_seed[k];"
         "const st=seed&&i in seed?seed[i]:(typeof init==='function'?init(initArg):initArg);"
         "saved[i]=st;const cell={s:st,r:reducer,d:null};"
-        "cell.d=act=>{const n=cell.r(cell.s,act);if(!Object.is(cell.s,n)){saved[i]=cell.s=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}};"
+        "cell.d=act=>{const n=cell.r(cell.s,act);if(!Object.is(cell.s,n)){G.__inlay_trace_write(k,i);saved[i]=cell.s=n;for(let m=owner;m;m=m.parent)m.dirty=true;G.__inlay_dirty=true;}};"
         "a[i]=cell;}else{a[i].r=reducer;}return[a[i].s,a[i].d];};"
         "G.useRef=init=>{const[a,i]=slot();if(i>=a.length)a[i]={current:init};return a[i];};"
         "G.useMemo=(fn,deps)=>{const[a,i]=slot();"

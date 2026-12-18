@@ -963,10 +963,17 @@ INLAY_API bool inlay_card_host_attach_doc_view(InlayCardHost* host, const InlayD
 
 INLAY_API bool inlay_card_host_bind_surface(InlayCardHost* host, InlaySurface* surface,
                                             const InlayDoc* doc) {
+#if INLAY_ENABLE_SCRIPT
     if (!host || !surface) return false;
     host->doc = doc;
     inlay_surface_set_doc_fence_hooks(surface, card_fence_estimate, card_fence_render, host);
     return true;
+#else
+    (void)host;
+    (void)surface;
+    (void)doc;
+    return false;
+#endif
 }
 
 INLAY_API void inlay_card_host_clear(InlayCardHost* host) {

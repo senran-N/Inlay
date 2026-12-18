@@ -50,9 +50,9 @@ static bool read_c99_model_row(uint32_t index,InlayModelRow* out_row,void* user)
  return true;
 }
 int main(void) {
- if(inlay_abi_version()!=1u || inlay_abi_version()!=INLAY_ABI_VERSION ||
-    etch_abi_version()!=1u || etch_abi_version()!=ETCH_ABI_VERSION ||
-    strcmp(INLAY_VERSION_STRING,"0.2.7")!=0)return 1;
+ if(inlay_abi_version()!=2u || inlay_abi_version()!=INLAY_ABI_VERSION ||
+    etch_abi_version()!=2u || etch_abi_version()!=ETCH_ABI_VERSION ||
+    strcmp(INLAY_VERSION_STRING,"0.3.0")!=0)return 1;
  {
   InlayInbox* inbox=inlay_inbox_create(NULL);
   InlayInboxMessage message={0};
@@ -61,10 +61,10 @@ int main(void) {
   inlay_inbox_destroy(inbox);
   if(!ok)return 1;
  }
-#if INLAY_VERSION_MAJOR != 0 || INLAY_VERSION_MINOR != 2 || INLAY_VERSION_PATCH != 7
+#if INLAY_VERSION_MAJOR != 0 || INLAY_VERSION_MINOR != 3 || INLAY_VERSION_PATCH != 0
 #error "Unexpected Inlay version"
 #endif
-#if INLAY_ABI_VERSION != 1u || ETCH_ABI_VERSION != 1u
+#if INLAY_ABI_VERSION != 2u || ETCH_ABI_VERSION != 2u
 #error "Unexpected ABI version"
 #endif
  {
@@ -247,6 +247,8 @@ int main(void) {
  if(inlay_doc_stream_status(doc)!=INLAY_DOC_STREAM_READY ||
     inlay_doc_view_find_text(doc,0,ETCH_STR_LIT("missing"),0).active ||
     inlay_surface_poll_async_action(NULL).kind!=INLAY_ASYNC_ACTION_NONE)return 1;
+ const InlaySurfaceActivity activity=inlay_surface_activity(NULL);
+ if(activity.event_callbacks || activity.list_refills)return 1;
  const InlaySurfaceDesc surface=inlay_surface_desc_default();
  if(surface.struct_size!=(uint32_t)sizeof(InlaySurfaceDesc) ||
     surface.disable_jsx || surface.max_state_bytes!=262144u ||

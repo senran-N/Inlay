@@ -1212,7 +1212,7 @@ void parse_opentype_props(InlaySurface* s, JSValueConst props, NodeStyle& st) {
     }
 }
 
-void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
+void parse_items_prop(InlaySurface* s, JSValueConst props, const char* component,
                       NodeStyle& st) {
     const JSValue arr = JS_GetPropertyStr(s->js, props, "items");
     if (JS_IsArray(arr)) {
@@ -1220,8 +1220,10 @@ void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
         uint32_t count = 0u;
         JS_ToUint32(s->js, &count, lv);
         JS_FreeValue(s->js, lv);
-        if (count > max_items) count = max_items;
-        if (count > 0u) {
+        if (count > kMaxChoiceItems) {
+            JS_ThrowRangeError(s->js, "%s has %u items (limit %u). Use a VirtualList for large sets",
+                               component, count, kMaxChoiceItems);
+        } else if (count > 0u) {
             const uint32_t max_nodes_eff = s->desc.max_nodes > 0u ? s->desc.max_nodes : kDefaultMaxNodes;
             const uint32_t hard_cap = max_nodes_eff <= 65536u ? max_nodes_eff * 16u : 1048576u;
             const uint32_t off = inlay_ui_alloc_pool(s, s->tree.item_pool, s->tree.item_pool_count,
@@ -1231,6 +1233,7 @@ void parse_items_prop(InlaySurface* s, JSValueConst props, uint32_t max_items,
                 uint32_t written = 0u;
                 for (uint32_t i = 0u; i < count && !JS_HasException(s->js); ++i) {
                     const JSValue el = JS_GetPropertyUint32(s->js, arr, i);
+                    if (JS_IsException(el)) break;
                     EtchStr label = {};
                     bool is_disabled = false;
                     if (JS_IsObject(el) && !JS_IsNull(el)) {
@@ -1345,8 +1348,9 @@ void parse_dnd_and_keys(InlaySurface* s, JSValueConst props, NodeStyle& st) {
             cold->on_key_handler = key_h;
             cold->global_keys = inlay_ui_bool_prop(s, props, "globalKeys");
             cold->consume_keys = inlay_ui_bool_prop(s, props, "consumeKeys");
+            // A global shortcut observer must not create an unnamed Tab stop.
+            if (!cold->global_keys) st.flags |= NfClickable;
         }
-        st.flags |= NfClickable;
     }
     TextSlice txt_act = {};
     uint32_t txt_h = INLAY_UI_NONE;
@@ -1355,8 +1359,8 @@ void parse_dnd_and_keys(InlaySurface* s, JSValueConst props, NodeStyle& st) {
             cold->on_text_action = txt_act;
             cold->on_text_handler = txt_h;
             if (!cold->global_keys) cold->global_keys = inlay_ui_bool_prop(s, props, "globalKeys");
+            if (!cold->global_keys) st.flags |= NfClickable;
         }
-        st.flags |= NfClickable;
     }
     if (JS_HasException(s->js)) return;
     const bool draggable = inlay_ui_bool_prop(s, props, "draggable");
@@ -2364,7 +2368,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
     }
     if ((pm & PmDndKeys) &&
         (kind == INLAY_UI_BOX || kind == INLAY_UI_CARD || kind == INLAY_UI_BUTTON ||
-         kind == INLAY_UI_SCROLL || kind == INLAY_UI_INPUT || kind == INLAY_UI_CODE_EDITOR ||
+         kind == INLAY_UI_TABLE || kind == INLAY_UI_SCROLL || kind == INLAY_UI_INPUT || kind == INLAY_UI_CODE_EDITOR ||
          kind == INLAY_UI_TERMINAL || kind == INLAY_UI_TREE_ITEM || kind == INLAY_UI_DOCK_PANE ||
          kind == INLAY_UI_INPUT_GROUP || kind == INLAY_UI_MODAL)) {
         parse_dnd_and_keys(s, props, st);
@@ -2448,6 +2452,7 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             espec.on_gutter_click_handler = INLAY_UI_NONE;
             espec.on_gutter_range_handler = INLAY_UI_NONE;
             espec.on_cursor_handler = INLAY_UI_NONE;
+            espec.on_visible_handler = INLAY_UI_NONE;
             espec.on_completion_accept_handler = INLAY_UI_NONE;
             espec.on_completion_dismiss_handler = INLAY_UI_NONE;
             bool any_rich = false;
@@ -2462,6 +2467,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (inlay_ui_opt_bool_prop(s, props, "showDiagnosticTooltips", &espec.diag_tooltips)) {
                 espec.has_diag_tooltips = true; any_rich = true;
             }
+            if (inlay_ui_opt_uint_prop(s, props, "revealLine", UINT32_MAX, &espec.reveal_line)) any_rich = true;
+            if (inlay_ui_parse_event_prop(s, props, "onVisibleRangeChange", &espec.on_visible_action, &espec.on_visible_handler)) any_rich = true;
             if (inlay_ui_parse_event_prop(s, props, "onCursorChange", &espec.on_cursor_action, &espec.on_cursor_handler)) {
                 any_rich = true;
             }
@@ -2794,10 +2801,17 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         }
         if (!JS_HasException(s->js)) {
             InputRichSpec ispec = {};
+            bool escape_blurs = true;
+            inlay_ui_opt_bool_prop(s,props,"escapeBlurs",&escape_blurs);
+            ispec.keep_focus_on_escape = !escape_blurs;
             ispec.on_accept_ghost_handler = INLAY_UI_NONE;
             ispec.on_paste_image_handler = INLAY_UI_NONE;
             ispec.on_caret_handler = INLAY_UI_NONE;
-            bool any_rich = false;
+            ispec.edit_handler = INLAY_UI_NONE;
+            ispec.can_undo = inlay_ui_bool_prop(s,props,"canUndo");
+            ispec.can_redo = inlay_ui_bool_prop(s,props,"canRedo");
+            ispec.replace_handler=INLAY_UI_NONE;
+            bool any_rich = ispec.keep_focus_on_escape;
             ispec.ghost_text = inlay_ui_string_slice_prop(s, props, "ghostText");
             if (ispec.ghost_text.len > 0u) any_rich = true;
             if (parse_color_prop(s, props, "ghostColor", &ispec.ghost_color)) any_rich = true;
@@ -2805,28 +2819,50 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (inlay_ui_parse_event_prop(s, props, "onAcceptGhost", &ispec.on_accept_ghost_action, &ispec.on_accept_ghost_handler)) any_rich = true;
             if (inlay_ui_parse_event_prop(s, props, "onPasteImage", &ispec.on_paste_image_action, &ispec.on_paste_image_handler)) any_rich = true;
             if (inlay_ui_parse_event_prop(s, props, "onCaret", &ispec.on_caret_action, &ispec.on_caret_handler)) any_rich = true;
+            if (inlay_ui_parse_event_prop(s,props,"onEditCommand",&ispec.edit_action,&ispec.edit_handler)) any_rich=true;
+            if (inlay_ui_parse_event_prop(s,props,"onReplace",&ispec.replace_action,&ispec.replace_handler)) {
+                if(ispec.edit_handler==INLAY_UI_NONE && !ispec.edit_action.len) {
+                    JS_ThrowTypeError(s->js,"Input: onReplace requires onEditCommand to own clipboard and history");return;
+                }
+                any_rich=true;
+            }
             const JSValue hl_arr = JS_GetPropertyStr(s->js, props, "highlights");
             if (JS_IsArray(hl_arr)) {
                 const JSValue lv = JS_GetPropertyStr(s->js, hl_arr, "length");
                 uint32_t n = 0u;
                 (void)JS_ToUint32(s->js, &n, lv);
                 JS_FreeValue(s->js, lv);
-                if (n > 128u) n = 128u;
                 if (n > 0u) {
-                    const uint32_t off = inlay_ui_alloc_pool(s, s->tree.input_highlights, s->tree.input_highlight_count, s->tree.input_highlight_cap, n, 4096u);
+                    const uint32_t off = inlay_ui_alloc_pool(s, s->tree.input_highlights, s->tree.input_highlight_count, s->tree.input_highlight_cap, n, kInputBufHardCap);
+                    if (off == INLAY_UI_NONE) {
+                        JS_FreeValue(s->js, hl_arr);
+                        if (!JS_HasException(s->js)) JS_ThrowRangeError(s->js, "Input: too many highlights; reduce the highlighted range");
+                        return;
+                    }
                     if (off != INLAY_UI_NONE) {
                         ispec.hl_offset = off; ispec.hl_count = n; any_rich = true;
                         for (uint32_t i = 0u; i < n; ++i) {
                             InputHighlightItem item = {};
                             const JSValue el = JS_GetPropertyUint32(s->js, hl_arr, i);
                             if (JS_IsObject(el) && !JS_IsNull(el)) {
-                                inlay_ui_opt_uint_prop(s, el, "offset", 65536u, &item.offset);
-                                inlay_ui_opt_uint_prop(s, el, "length", 65536u, &item.length);
+                                inlay_ui_opt_uint_prop(s, el, "offset", kInputBufHardCap, &item.offset);
+                                inlay_ui_opt_uint_prop(s, el, "length", kInputBufHardCap, &item.length);
                                 parse_color_prop(s, el, "color", &item.color);
                                 parse_color_prop(s, el, "bg", &item.bg);
                                 parse_color_prop(s, el, "borderColor", &item.border_color);
                                 inlay_ui_opt_number_prop(s, el, "radius", &item.radius, false, 0.0, 32.0);
                                 item.atomic = inlay_ui_bool_prop(s, el, "atomic");
+                                if (inlay_ui_bool_prop(s,el,"bold")) item.style|=ETCH_INPUT_BOLD;
+                                if (inlay_ui_bool_prop(s,el,"italic")) item.style|=ETCH_INPUT_ITALIC;
+                                if (inlay_ui_bool_prop(s,el,"underline")) item.style|=ETCH_INPUT_UNDERLINE;
+                                if (inlay_ui_bool_prop(s,el,"strikethrough")) item.style|=ETCH_INPUT_STRIKE;
+                                if (inlay_ui_bool_prop(s,el,"code")) item.style|=ETCH_INPUT_CODE;
+                                if (inlay_ui_bool_prop(s,el,"object")) item.style|=ETCH_INPUT_OBJECT;
+                                if (inlay_ui_bool_prop(s,el,"remoteCaret")) item.style|=ETCH_INPUT_REMOTE_CARET;
+                                uint32_t level=0;
+                                if (inlay_ui_opt_uint_prop(s,el,"heading",2u,&level) && level)
+                                    item.style|=level==1?ETCH_INPUT_TITLE:ETCH_INPUT_HEADING;
+                                if (!JS_HasException(s->js)) inlay_ui_opt_int_prop(s,el,"marker",-4,INT32_MAX,&item.marker);
                             }
                             JS_FreeValue(s->js, el);
                             s->tree.input_highlights[off + i] = item;
@@ -2902,7 +2938,39 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (parse_color_prop(s, props, "trackColor", &tc)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) c->track_color = tc;
         }
-        if (inlay_ui_opt_number_prop(s, props, "value", &st.value, true)) st.flags2 |= Nf2HasValue;
+        if (kind == INLAY_UI_SLIDER && inlay_ui_bool_prop(s, props, "range")) {
+            const JSValue pair = JS_GetPropertyStr(s->js, props, "value");
+            float low = 0.f, high = 0.f;
+            bool valid = false;
+            if (JS_IsArray(pair)) {
+                const auto length = JS_GetPropertyStr(s->js, pair, "length");
+                uint32_t count = 0;
+                JS_ToUint32(s->js, &count, length);
+                JS_FreeValue(s->js, length);
+                if (count == 2u) {
+                    const auto a = JS_GetPropertyUint32(s->js, pair, 0);
+                    const auto b = JS_GetPropertyUint32(s->js, pair, 1);
+                    valid = JS_IsNumber(a) && JS_IsNumber(b) &&
+                        read_float_val(s, a, "value[0]", &low, 0., 0., true) &&
+                        read_float_val(s, b, "value[1]", &high, 0., 0., true) && low <= high;
+                    JS_FreeValue(s->js, a);
+                    JS_FreeValue(s->js, b);
+                }
+            }
+            JS_FreeValue(s->js, pair);
+            if (!valid) {
+                if (!JS_HasException(s->js)) JS_ThrowTypeError(s->js, "Slider range: supply value={[lower, upper]} with ordered finite numbers");
+                return;
+            }
+            auto* cx = ensure_core_extra(s, node_index);
+            if (!cx) return;
+            cx->slider_range = true;
+            cx->aux_f1 = high;
+            cx->lower_label = inlay_ui_string_slice_prop(s, props, "lowerLabel");
+            cx->upper_label = inlay_ui_string_slice_prop(s, props, "upperLabel");
+            st.value = low;
+            st.flags2 |= Nf2HasValue;
+        } else if (inlay_ui_opt_number_prop(s, props, "value", &st.value, true)) st.flags2 |= Nf2HasValue;
         double mv = 0.0;
         if (read_number_prop(s, props, "min", &mv, true)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) { c->min_val = mv; st.flags2 |= Nf2HasMin; }
@@ -2944,9 +3012,13 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             const bool req = inlay_ui_bool_prop(s, props, "required");
             bool show_value = true;
             inlay_ui_opt_bool_prop(s, props, "showValue", &show_value);
-            if (has_def || fname.len > 0u || req || !show_value) {
+            TextSlice end_action{};
+            uint32_t end_handler = INLAY_UI_NONE;
+            const bool has_end = inlay_ui_parse_event_prop(s, props, "onChangeEnd", &end_action, &end_handler);
+            if (has_def || fname.len > 0u || req || !show_value || has_end) {
                 if (auto* cx = ensure_core_extra(s, node_index)) {
                     if (!show_value) cx->flags2 |= Cef2SliderHideValue;
+                    if (has_end) { cx->submit_action = end_action; cx->submit_handler = end_handler; }
                     if (has_def) { cx->aux_f0 = def_v; cx->flags2 |= Cef2HasDefaultVal; }
                     if (fname.len > 0u) cx->field_name = fname;
                     if (req) cx->flags |= CefInputRequired;
@@ -3016,7 +3088,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             return true;
         });
     } else if (kind == INLAY_UI_TABS) {
-        parse_items_prop(s, props, 4096u, st);
+        parse_items_prop(s, props, "Tabs", st);
+        if (JS_HasException(s->js)) return;
         bool tabs_underline = false;
         peek_str_prop(s, props, "variant", [&](const char* c, size_t n) noexcept {
             if (inlay_ui_str_eq(c, n, "underline") || inlay_ui_str_eq(c, n, "line")) {
@@ -3068,7 +3141,8 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             if (pm & PmClick) parse_clickable_events(s, props, st, node_index);
         }
     } else if (kind == INLAY_UI_COMBOBOX || kind == INLAY_UI_SELECT) {
-        parse_items_prop(s, props, 65536u, st);
+        parse_items_prop(s, props, kind == INLAY_UI_SELECT ? "Select" : "Combobox", st);
+        if (JS_HasException(s->js)) return;
         bool open_v = false;
         if (inlay_ui_opt_bool_prop(s, props, "open", &open_v)) {
             st.flags2 |= Nf2HasOpen;
@@ -3090,6 +3164,16 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
                 c->on_text_handler = oc_h;
             }
         }
+        TextSlice query_action{};
+        uint32_t query_handler = INLAY_UI_NONE;
+        const bool has_query = inlay_ui_parse_event_prop(s, props, "onQueryChange", &query_action, &query_handler);
+        const bool loading = inlay_ui_bool_prop(s, props, "loading");
+        bool filterable = true;
+        inlay_ui_opt_bool_prop(s, props, "filterable", &filterable);
+        const auto error = inlay_ui_string_slice_prop(s, props, "errorText");
+        const auto empty = inlay_ui_string_slice_prop(s, props, "emptyText");
+        const auto pending = inlay_ui_string_slice_prop(s, props, "loadingText");
+        if (JS_HasException(s->js)) return;
         uint16_t sel_f2 = Cef2None;
         bool srch_v = false;
         if (inlay_ui_opt_bool_prop(s, props, "searchable", &srch_v)) {
@@ -3114,9 +3198,20 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
             }
             JS_FreeValue(s->js, dv);
         }
-        if (sel_f2 || fname.len > 0u || req) {
+        if (has_query && !(sel_f2 & Cef2NotSearchable)) sel_f2 |= Cef2Searchable;
+        if (has_query && (sel_f2 & Cef2NotSearchable)) {
+            JS_ThrowTypeError(s->js, "Select/Combobox: onQueryChange requires a searchable control; remove searchable={false}");
+            return;
+        }
+        if (sel_f2 || fname.len > 0u || req || loading || !filterable || error.len || empty.len || pending.len) {
             if (auto* cx = ensure_core_extra(s, node_index)) {
                 cx->flags2 |= sel_f2;
+                cx->select_loading = loading;
+                cx->select_external = !filterable;
+                cx->field_error = error;
+                cx->select_empty = empty;
+                cx->select_pending = pending;
+                if (has_query) { cx->submit_action = query_action; cx->submit_handler = query_handler; }
                 if (def_sl.len > 0u) cx->default_val_str = def_sl;
                 if (sel_f2 & Cef2DefaultNum) cx->default_val_num = def_num;
                 if (fname.len > 0u) cx->field_name = fname;
@@ -5012,6 +5107,7 @@ INLAY_API void inlay_surface_view(InlaySurface*, const InlaySurfaceViewDesc*) {}
 INLAY_API bool inlay_surface_set_video_policy(InlaySurface*, const InlayVideoPolicy*) { return false; }
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface*) { return -1; }
 INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface*) { return {}; }
+INLAY_API InlaySurfaceActivity inlay_surface_activity(const InlaySurface*) { return {}; }
 INLAY_API EtchStr inlay_surface_error(const InlaySurface*) { return {}; }
 INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface*, uint32_t* count) {
     if (count) *count = 0u;

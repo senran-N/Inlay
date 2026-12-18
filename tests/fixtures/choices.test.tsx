@@ -85,9 +85,9 @@ test("keyboard, pointer and accessibility agree on the current choice", async t 
   await t.click({ role: "Button", text: "List" });
   await t.key("ArrowRight");
   expect((await t.get({ role: "Button", text: "Board" })).selected).toBeTruthy();
-  await t.click({ role: "Button", text: "Left" });
+  await t.click({ role: "Radio", text: "Left" });
   await t.key("End");
-  expect((await t.get({ role: "Button", text: "Right" })).selected).toBeTruthy();
+  expect((await t.get({ role: "Radio", text: "Right" })).selected).toBeTruthy();
   await t.click({ id: "check" });
   await t.click({ id: "sync" });
   expect((await t.get({ id: "check" })).checked).toBeTruthy();

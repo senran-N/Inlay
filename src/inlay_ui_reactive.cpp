@@ -783,6 +783,11 @@ JSValue patch_binding(InlaySurface* s, uint32_t slot, JSValueConst value) {
     JSContext* js = s->js;
     auto& b = s->tree.bindings[slot];
     auto& st = s->tree.styles[b.node];
+    if (!s->rendering_script && etch_trace_enabled(s->etch)) {
+        const auto* ext = inlay_ui_ext(s);
+        const uint32_t id = ext->node_drawn_ids && b.node < ext->node_drawn_cap ? ext->node_drawn_ids[b.node] : 0u;
+        etch_trace_cause(s->etch, ETCH_REDRAW_SIGNAL, id, 0);
+    }
     switch (b.kind) {
         case SigBindText:
         case SigBindValue:

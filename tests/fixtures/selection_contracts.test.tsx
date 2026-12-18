@@ -12,8 +12,8 @@ export function render() {
     <Row>{['pick','table','radio','dates','move','urls','layers','menu','lock'].map(m =>
       <Button id={m} key={m} onClick={() => {show(m); change(false); set('');}}>{m}</Button>)}</Row>
     {mode === 'pick' && <Col>
-      <Select id="field" onChange={set}>{options}</Select>
-      <Combobox id="search" onChange={set}>{options}</Combobox>
+      <Select id="field" onChange={v => set(String(v))}>{options}</Select>
+      <Combobox id="search" onChange={v => set(String(v))}>{options}</Combobox>
       <Form onSubmit={v => set(JSON.stringify(v))}>
         <Select id="implicit" name="index"><Option label="Paris"/><Option label="北京"/></Select>
         <Button type="submit">Submit</Button>
@@ -81,7 +81,7 @@ test('hidden table sections remove children, not source indices', async t => {
 
 test('required radio group focuses its first available option', async t => {
   await t.click('radio'); await t.click('Confirm'); await t.frame(5);
-  expect((await t.get({role:'Button',text:'Fast'})).focused).toBeTruthy();
+  expect((await t.get({role:'Radio',text:'Fast'})).focused).toBeTruthy();
 });
 
 test('range can restart when the pending start becomes unavailable', async t => {

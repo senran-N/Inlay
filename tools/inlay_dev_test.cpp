@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
+int dev_check_test_design(const char* target, bool fix) noexcept;
 bool dev_register_test_entry(InlaySurface*, const char* path) noexcept;
 char* dev_decode_json_string(EtchStr, size_t* pos) noexcept;
 
@@ -56,7 +57,71 @@ async function get(q) {
   return node;
 }
 async function target(q) { return (await get(q)).bounds; }
+const replayOps = ['click','move','hover','key','scroll','drag','type','preedit','frame','settle','expectAudit'];
 const driver = {
+  async audit(checks) {
+    if (!Array.isArray(checks) || !checks.length) throw Error('audit requires a nonempty list of checks');
+    const issues = [];
+    const view = await call('viewport');
+    for (const {query:q, minSize, contrast} of checks) {
+      if (!q || (minSize !== undefined && !(Number.isFinite(minSize) && minSize > 0)) ||
+          (contrast !== undefined && !(Number.isFinite(contrast) && contrast >= 1 && contrast <= 21)))
+        throw Error('invalid audit query or threshold');
+      const n = await driver.find(q);
+      const issue = (code, fix, measured) => issues.push({query:q, code, fix, measured, bounds:n.bounds, id:n.id});
+      if (!n.found) { issue('missing', 'Check mounting and the accessible name or id'); continue; }
+      if (n.count !== 1) { issue('ambiguous', 'Use a unique id', n.count); continue; }
+      const b = n.bounds;
+      if (!(b.w>0 && b.h>0 && b.x>=0 && b.y>=0 && b.x+b.w<=view.width+.01 && b.y+b.h<=view.height+.01)) {
+        issue('viewport', 'Check parent width, wrapping and scroll position'); continue;
+      }
+      const g = await call('geometry', n.id);
+      if (g && (g.w+.01 < g.width || g.h+.01 < g.height || g.opacity<=0))
+        issue('clipped', 'Inspect ancestor clips and opacity in F12');
+      if (contrast !== undefined) {
+        if (Math.ceil(b.x) >= Math.floor(b.x+b.w) || Math.ceil(b.y) >= Math.floor(b.y+b.h))
+          issue('size', 'Give this measurement a whole pixel inside the target');
+        else {
+          const ratio = await driver.contrast({id:n.id});
+          if (ratio < contrast) issue('contrast', 'Increase ink contrast on the actual surface', ratio);
+        }
+      }
+      if (minSize !== undefined) {
+        if (n.disabled) issue('disabled', 'Enable the action before testing');
+        if (!n.label.trim()) issue('unnamed', 'Give this action an accessible name');
+        if (Math.min(b.w,b.h) < minSize) issue('size', 'Increase both target dimensions to at least '+minSize, Math.min(b.w,b.h));
+        if (!n.disabled) {
+          const hit = await call('probe', n.id, b.x+b.w/2, b.y+b.h/2);
+          if (!hit.ok) issue('blocked', 'Check pointer passthrough and the topmost element', hit.top);
+        }
+      }
+    }
+    return issues;
+  },
+  async expectAudit(checks) {
+    const issues = await driver.audit(checks);
+    if (issues.length) throw Error('render audit: '+show(issues));
+  },
+  async replay(steps) {
+    if (!Array.isArray(steps)) throw Error('replay expects a list');
+    for (let i=0; i<steps.length; ++i) {
+      const step = steps[i];
+      if (!Array.isArray(step) || !replayOps.includes(step[0])) throw Error('unsupported replay step '+(i+1));
+      try { await driver[step[0]](...step.slice(1)); }
+      catch (e) { throw Error('step '+(i+1)+' '+step[0]+': '+(e?.message ?? String(e))); }
+    }
+  },
+  async record(fn) {
+    const steps = [];
+    const capture = {};
+    for (const op of replayOps) capture[op] = async (...args) => {
+      const copy = JSON.parse(JSON.stringify([op,...args]));
+      steps.push(copy);
+      return driver[op](...args);
+    };
+    await fn(capture);
+    return steps;
+  },
   get,
   frame: (count = 1, dt = 1 / 60) => call('frame', count, dt),
   settle: (maxFrames = 120) => call('settle', maxFrames),
@@ -78,23 +143,59 @@ const driver = {
     if (!hit) throw Error(show(q) + ' clipped, obscured or not a pointer target at ' + show(b));
     return b;
   },
+  async expectTarget(q, minSize = 24) {
+    if (!Number.isFinite(minSize) || minSize <= 0) throw Error('expected a positive target size');
+    const b = await driver.expectActionable(q);
+    if (b.w < minSize || b.h < minSize) throw Error(show(q) + ' smaller than ' + minSize + 'px: ' + show(b));
+    return b;
+  },
+  async contrast(q) {
+    const b = await driver.expectInViewport(q);
+    // Outward rounding can include a single column of a contrasting ancestor
+    // and turn unreadable text into a passing maximum-contrast measurement.
+    const left = Math.ceil(b.x), top = Math.ceil(b.y);
+    const right = Math.floor(b.x + b.w), bottom = Math.floor(b.y + b.h);
+    if (left >= right || top >= bottom) throw Error(show(q) + ' contains no whole pixels');
+    return call('contrast', left, top, right, bottom);
+  },
+  async expectContrast(q, minimum = 4.5) {
+    if (!Number.isFinite(minimum) || minimum < 1 || minimum > 21) throw Error('contrast threshold must be 1..21');
+    const ratio = await driver.contrast(q);
+    if (ratio < minimum) throw Error(show(q) + ' maximum rendered contrast ' + ratio.toFixed(2) + ':1 below ' + minimum + ':1');
+    return ratio;
+  },
+  async drag(q, from, to, steps = 8) {
+    if (!Number.isInteger(steps) || steps < 1 || steps > 1000) throw Error('drag steps must be 1..1000');
+    const b = await driver.expectInViewport(q);
+    const coords = point => {
+      if (!Array.isArray(point) || point.length !== 2 || !point.every(v => Number.isFinite(v) && v >= 0 && v <= 1))
+        throw Error('drag expects normalized [x,y] coordinates');
+      return [b.x + point[0] * Math.max(0,b.w - 1), b.y + point[1] * Math.max(0,b.h - 1)];
+    };
+    return call('drag', ...coords(from), ...coords(to), steps);
+  },
   move: (x, y) => call('move', x, y),
   async hover(q) {
     const b = await target(q);
     return driver.move(b.x + b.w / 2, b.y + b.h / 2);
   },
-  async click(q) {
+  async click(q, mods = {}) {
     const b = await target(q);
-    return call('click', b.x + b.w / 2, b.y + b.h / 2);
+    return call('click', b.x + b.w / 2, b.y + b.h / 2, (mods.shift?1:0)|(mods.ctrl?2:0)|(mods.alt?4:0)|(mods.super?8:0),mods.double?2:1);
   },
+  preedit: (text, start = -1, length = 0) => call('preedit', text, start, length),
   async type(q, text) {
     if (q != null) await driver.click(q);
     return call('type', text);
   },
   key: (name, mods = {}) => call('key', name, (mods.ctrl ? 1 : 0) | (mods.shift ? 2 : 0) | (mods.alt ? 4 : 0) | (mods.super ? 8 : 0)),
   async scroll(q, dx, dy, frames = 1) {
-    const b = await target(q);
-    return call('scroll', b.x + b.w / 2, b.y + b.h / 2, dx, dy, frames);
+    const {id, bounds:b} = await get(q);
+    return call('scroll', b.x + b.w / 2, b.y + b.h / 2, dx, dy, frames, id);
+  },
+  setEditorText: text => {
+    if (typeof text !== 'string' || text.includes('\0')) throw Error('editor text must be a string without NUL');
+    return call('editorText', text);
   },
   stats: () => call('stats')
 };
@@ -149,11 +250,13 @@ constexpr uint32_t kMaxSteps = 10000;
 struct Host {
     EtchContext* ctx;
     InlaySurface* surface;
+    EtchTextBuffer* editor;
     EtchRenderTargetDesc target;
     InlaySurfaceViewDesc view;
     EtchFrameDesc frame;
-    uint32_t frames, steps, passed, failed;
+    uint32_t frames, steps, passed, failed, driver_requests;
     uint64_t idle_ticks, ticks, slow_ticks;
+    InlaySurfaceActivity activity;
     uint32_t nodes, last_draw_calls;
     SDL_IOStream* results;
     bool done, json;
@@ -228,7 +331,7 @@ bool find(Host& h, char** args, SDL_IOStream* io, bool all) {
     EtchAutomationQuery query = {};
     query.label_contains = str(args[2]);
     if (*args[1]) {
-        for (int i = 1; i <= ETCH_A11Y_GRID_CELL; ++i) {
+        for (int i = 1; i <= ETCH_A11Y_RADIO_GROUP; ++i) {
             auto role = static_cast<EtchA11yRole>(i);
             if (!SDL_strcasecmp(etch_a11y_role_name(role), args[1])) { query.role = role; break; }
         }
@@ -265,12 +368,18 @@ bool find(Host& h, char** args, SDL_IOStream* io, bool all) {
             SDL_IOprintf(io, "%s{\"found\":true,\"count\":%u,\"id\":%u,\"role\":", i ? "," : "", count, node.id) &&
             json_string(io, str(etch_a11y_role_name(node.role))) && SDL_IOprintf(io, ",\"label\":") && json_string(io, node.label) &&
             SDL_IOprintf(io, ",\"value\":") && json_string(io, node.value_text) &&
-            SDL_IOprintf(io, ",\"focused\":%s,\"selected\":%s,\"checked\":%s,\"expanded\":%s,\"disabled\":%s,\"invalid\":%s",
+            ((node.role != ETCH_A11Y_SLIDER && node.role != ETCH_A11Y_SPIN_BUTTON && node.role != ETCH_A11Y_PROGRESS_BAR) ||
+             !std::isfinite(node.value_num) || !std::isfinite(node.min_value) || !std::isfinite(node.max_value) ||
+             SDL_IOprintf(io, ",\"valueNum\":%.9g,\"minValue\":%.9g,\"maxValue\":%.9g",
+                          node.value_num, node.min_value, node.max_value)) &&
+            SDL_IOprintf(io, ",\"focused\":%s,\"selected\":%s,\"checked\":%s,\"mixed\":%s,\"expanded\":%s,\"disabled\":%s,\"busy\":%s,\"invalid\":%s",
                 (node.state_flags & ETCH_A11Y_STATE_FOCUSED) ? "true" : "false",
                 (node.state_flags & ETCH_A11Y_STATE_SELECTED) ? "true" : "false",
                 (node.state_flags & ETCH_A11Y_STATE_CHECKED) ? "true" : "false",
+                (node.state_flags & ETCH_A11Y_STATE_MIXED) ? "true" : "false",
                 (node.state_flags & ETCH_A11Y_STATE_EXPANDED) ? "true" : "false",
                 (node.state_flags & ETCH_A11Y_STATE_DISABLED) ? "true" : "false",
+                (node.state_flags & ETCH_A11Y_STATE_BUSY) ? "true" : "false",
                 (node.state_flags & ETCH_A11Y_STATE_INVALID) ? "true" : "false") &&
             SDL_IOprintf(io, ",\"bounds\":{\"x\":%.8g,\"y\":%.8g,\"w\":%.8g,\"h\":%.8g}}",
                 node.bounds.x, node.bounds.y, node.bounds.w, node.bounds.h);
@@ -289,14 +398,64 @@ SDL_Keycode key_code(const char* name) {
     return SDL_GetKeyFromName(name);
 }
 
+// Deliberately report a measured upper bound, not an inferred text colour:
+// other paint inside the crop can raise the ratio. A low maximum is decisive.
+struct PixelSample {
+    double low = 1., high = 0.;
+    bool opaque = true;
+};
+bool sample_pixels(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* data) {
+    auto& result = *static_cast<PixelSample*>(data);
+    double linear[256];
+    for (int i = 0; i < 256; ++i) {
+        const double c = i / 255.;
+        linear[i] = c <= .04045 ? c / 12.92 : std::pow((c + .055) / 1.055, 2.4);
+    }
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* p = rgba + size_t(y) * pitch;
+        for (uint32_t x = 0; x < w; ++x, p += 4) {
+            if (p[3] != 255) result.opaque = false;
+            const double l = .2126 * linear[p[0]] + .7152 * linear[p[1]] + .0722 * linear[p[2]];
+            if (l < result.low) result.low = l;
+            if (l > result.high) result.high = l;
+        }
+    }
+    return true;
+}
+
 bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
     auto is = [&](const char* op, unsigned n) { return argc == n && !std::strcmp(a[0], op); };
     uint32_t count = 0;
     double x = 0, y = 0, dx = 0, dy = 0, dt = 0;
     const uint64_t before = inlay_surface_stats(h.surface).js_ticks;
+    const auto start_activity = inlay_surface_activity(h.surface);
     const uint32_t start_frame = h.frames;
     if (is("viewport", 1)) return SDL_IOprintf(io, "{\"width\":%u,\"height\":%u}", h.frame.viewport_w, h.frame.viewport_h) > 0;
-    if (is("hit", 4) && integer(a[1], 1, UINT32_MAX, count) && number(a[2], x) && number(a[3], y)) {
+    if (is("contrast", 5)) {
+        auto desc = etch_read_pixels_desc_default();
+        desc.frame_width = h.frame.viewport_w;
+        desc.frame_height = h.frame.viewport_h;
+        uint32_t right, bottom;
+        if (!integer(a[1], 0, desc.frame_width, desc.x) || !integer(a[2], 0, desc.frame_height, desc.y) ||
+            !integer(a[3], desc.x + 1, desc.frame_width, right) || !integer(a[4], desc.y + 1, desc.frame_height, bottom))
+            return SDL_SetError("contrast expects a nonempty crop inside the viewport");
+        desc.width = right - desc.x;
+        desc.height = bottom - desc.y;
+        desc.clear_color = h.target.clear_color;
+        PixelSample sample{};
+        desc.receive = sample_pixels;
+        desc.user_data = &sample;
+        if (!etch_render_headless_pixels(h.ctx, &desc)) return false;
+        if (!sample.opaque) return SDL_SetError("contrast needs an opaque background");
+        return SDL_IOprintf(io, "%.9g", (sample.high + .05) / (sample.low + .05)) > 0;
+    }
+    if (is("geometry", 2) && integer(a[1], 1, UINT32_MAX, count)) {
+        EtchElementGeometry g{};
+        if (!etch_element_geometry(count, &g)) return SDL_IOprintf(io, "null") > 0;
+        return SDL_IOprintf(io, "{\"width\":%.8g,\"height\":%.8g,\"w\":%.8g,\"h\":%.8g,\"opacity\":%.8g}",
+            g.bounds.w, g.bounds.h, g.visible_bounds.w, g.visible_bounds.h, g.opacity) > 0;
+    }
+    if ((is("hit", 4) || is("probe", 4)) && integer(a[1], 1, UINT32_MAX, count) && number(a[2], x) && number(a[3], y)) {
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
         EtchElementGeometry geometry{};
@@ -304,10 +463,14 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
         const auto& visible = geometry.visible_bounds;
         const bool inside = has_box && geometry.opacity > 0.f && visible.w > 0.f && visible.h > 0.f &&
             x >= visible.x && x < visible.x + visible.w && y >= visible.y && y < visible.y + visible.h;
-        return SDL_IOprintf(io, "%s", inside && etch_hovered(count) ? "true" : "false") > 0;
+        const char* hit = inside && etch_hovered(count) ? "true" : "false";
+        if (is("probe", 4)) return SDL_IOprintf(io, "{\"ok\":%s,\"top\":%u}", hit, etch_topmost_hovered_id()) > 0;
+        return SDL_IOprintf(io, "%s", hit) > 0;
     }
     if (is("find", 5) || is("all", 5)) return find(h, a, io, !std::strcmp(a[0], "all"));
-    if (is("settle", 2)) {
+    if (is("editorText", 2)) {
+        if (!etch_text_buffer_set(h.editor, str(a[1])) || !step(h)) return false;
+    } else if (is("settle", 2)) {
         if (!integer(a[1], 2, kMaxSteps, count)) return SDL_SetError("settle expects a frame budget of at least 2");
         // A closing surface can hand off to another animation on the next
         // layout pass. Require two quiet frames; don't wait for future timers.
@@ -326,20 +489,61 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
     } else if (is("move", 3) && number(a[1], x) && number(a[2], y)) {
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
-    } else if (is("click", 3) && number(a[1], x) && number(a[2], y)) {
+    } else if (is("click", 5) && number(a[1], x) && number(a[2], y) && integer(a[3],0,15,count) &&
+               (!std::strcmp(a[4],"1") || !std::strcmp(a[4],"2"))) {
+        h.frame.key_mods=static_cast<uint16_t>(count);
+        h.frame.pointer_clicks=static_cast<uint8_t>(a[4][0]-'0');
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
         h.frame.pointer_down = true;
         if (!step(h)) return false;
         h.frame.pointer_down = false;
+        if (!step(h)) return false;
+        h.frame.key_mods=0;h.frame.pointer_clicks=0;
+        if (!step(h)) return false;
+    } else if (is("drag", 6) && number(a[1], x) && number(a[2], y) && number(a[3], dx) &&
+               number(a[4], dy) && integer(a[5], 1, 1000, count)) {
+        h.frame.pointer_pos = {float(x), float(y)};
+        if (!step(h)) return false;
+        h.frame.pointer_down = true;
+        for (uint32_t i = 0; i <= count; ++i) {
+            const double f = double(i) / count;
+            h.frame.pointer_pos = {float(x + (dx - x) * f), float(y + (dy - y) * f)};
+            if (!step(h)) { h.frame.pointer_down = false; return false; }
+        }
+        h.frame.pointer_down = false;
         if (!step(h) || !step(h)) return false;
-    } else if (is("scroll", 6) && number(a[1], x) && number(a[2], y) &&
+    } else if (is("scroll", 7) && number(a[1], x) && number(a[2], y) &&
                number(a[3], dx) && number(a[4], dy) && integer(a[5], 1, kMaxSteps, count)) {
+        // The center of a wide list can lie outside its scrolling viewport.
+        uint32_t id;
+        EtchElementGeometry geometry{};
+        if (integer(a[6], 1, UINT32_MAX, id) && etch_element_geometry(id, &geometry)) {
+            const auto& visible = geometry.visible_bounds;
+            if (visible.w > 0 && visible.h > 0) {
+                x = visible.x + visible.w * .5;
+                y = visible.y + visible.h * .5;
+            }
+        }
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
         h.frame.scroll_delta = {float(dx), float(dy)};
         for (uint32_t i = 0; i < count; ++i) if (!step(h)) return false;
         h.frame.scroll_delta = {};
+        if (!step(h)) return false;
+    } else if (is("preedit", 4)) {
+        SDL_Event ev{};
+        ev.type = SDL_EVENT_TEXT_EDITING;
+        ev.edit.text = a[1];
+        const int chars = static_cast<int>(SDL_utf8strlen(a[1]));
+        uint32_t start = 0, length = 0;
+        const bool at_end = !std::strcmp(a[2], "-1");
+        if ((!at_end && !integer(a[2], 0, uint32_t(chars), start)) ||
+            !integer(a[3], 0, at_end ? 0 : uint32_t(chars) - start, length))
+            return SDL_SetError("preedit: invalid selection in Unicode code points");
+        ev.edit.start = at_end ? -1 : int(start);
+        ev.edit.length = int(length);
+        etch_process_event(h.ctx, &ev);
         if (!step(h)) return false;
     } else if (is("type", 2)) {
         const char* p = a[1];
@@ -380,11 +584,13 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
     } else if (!is("stats", 1)) return SDL_SetError("invalid test action or arguments");
 
     const InlaySurfaceStats s = inlay_surface_stats(h.surface);
+    const auto activity = inlay_surface_activity(h.surface);
     const EtchFrameStats f = etch_frame_stats(h.ctx);
     return SDL_IOprintf(io, "{\"frames\":%u,\"jsTicks\":%llu,\"idleJsTicks\":%llu,\"slowTicks\":%llu,\"nodeCount\":%u,"
-        "\"primCount\":%u,\"drawCalls\":%u,\"layoutMs\":%.6f,\"animations\":%u,\"nextTimerMs\":%d}", h.frames - start_frame, static_cast<unsigned long long>(s.js_ticks),
+        "\"eventCallbacks\":%llu,\"listRefills\":%llu,\"primCount\":%u,\"drawCalls\":%u,\"layoutMs\":%.6f,\"animations\":%u,\"nextTimerMs\":%d}", h.frames - start_frame, static_cast<unsigned long long>(s.js_ticks),
         static_cast<unsigned long long>(s.js_ticks - before), static_cast<unsigned long long>(s.slow_ticks),
-        s.node_count, f.prim_count, f.draw_call_count, f.layout_ms, f.active_animations, inlay_surface_next_timer_ms(h.surface)) != 0;
+        s.node_count, static_cast<unsigned long long>(activity.event_callbacks - start_activity.event_callbacks),
+        static_cast<unsigned long long>(activity.list_refills - start_activity.list_refills), f.prim_count, f.draw_call_count, f.layout_ms, f.active_animations, inlay_surface_next_timer_ms(h.surface)) != 0;
 }
 
 bool run_case_file(Host& h, const char* entry, bool trace) {
@@ -412,14 +618,15 @@ bool run_case_file(Host& h, const char* entry, bool trace) {
         }
         waiting = 0;
         if (ev.kind == INLAY_ASYNC_ACTION_CANCEL) continue;
+        ++h.driver_requests;
         // Copy the borrowed payload before advancing frames or completing any request.
-        char* a[6] = {};
+        char* a[7] = {};
         unsigned argc = 0;
         size_t p = 0;
         EtchStr json = ev.payload_json;
         bool valid = json.length >= 3 && json.chars[p++] == '[';
         while (valid && p < json.length && json.chars[p] != ']') {
-            if (argc == 6 || (argc && json.chars[p++] != ',')) { valid = false; break; }
+            if (argc == SDL_arraysize(a) || (argc && json.chars[p++] != ',')) { valid = false; break; }
             a[argc] = dev_decode_json_string(json, &p);
             valid = a[argc++] != nullptr;
         }
@@ -431,6 +638,11 @@ bool run_case_file(Host& h, const char* entry, bool trace) {
         if (ok) {
             EtchStr response = {static_cast<const char*>(stream_data(reply)), static_cast<uint32_t>(SDL_GetIOSize(reply)), false};
             ok = inlay_surface_complete_async_action(h.surface, ev.request_id, true, response);
+        } else if (inlay_surface_stats(h.surface).has_error) {
+            // Preserve the original handler exception for run_case_file's caller.
+            // Resolving the driver's promise runs another JS tick and clears it.
+            SDL_CloseIO(reply);
+            return false;
         } else {
             const char* why = valid ? SDL_GetError() : "invalid test action payload";
             std::fprintf(stderr, "inlay-dev test: %s\n", why);
@@ -530,7 +742,9 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
             h.view.id = etch_id_index(etch_id("inlay-dev:test"), static_cast<uint32_t>(i));
             h.surface = inlay_surface_create(h.ctx, nullptr);
             SDL_ClearError();
-            if (!h.surface || !run_case_file(h, entry, opts.trace)) {
+            h.editor = etch_create_text_buffer({}, 0u);
+            if (!h.surface || !h.editor || !inlay_surface_bind_text_buffer(h.surface, ETCH_STR_LIT("editor"), h.editor) ||
+                !run_case_file(h, entry, opts.trace)) {
                 EtchStr err = h.surface ? inlay_surface_error(h.surface) : EtchStr{};
                 const char* msg = SDL_GetError();
                 char* script_error = err.length ? SDL_strndup(err.chars, err.length) : nullptr;
@@ -542,9 +756,13 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
                 record(h, opts.png, false, SDL_GetError());
             if (h.surface) {
                 const auto stats = inlay_surface_stats(h.surface);
+                const auto activity = inlay_surface_activity(h.surface);
+                h.activity.event_callbacks += activity.event_callbacks;
+                h.activity.list_refills += activity.list_refills;
                 h.ticks += stats.js_ticks; h.slow_ticks += stats.slow_ticks; h.nodes = stats.node_count;
                 inlay_surface_destroy(h.surface);
             }
+            if (h.editor) etch_destroy_text_buffer(h.editor);
             SDL_free(full_path);
         }
         if (dir && paths && !found_entry && !h.failed)
@@ -565,13 +783,14 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
         const bool wrote = report && SDL_IOprintf(report,
             "{\"width\":%u,\"height\":%u,\"theme\":\"%s\",\"reduced_motion\":%s,"
             "\"ok\":%s,\"renderer\":\"%s\",\"passed\":%u,\"failed\":%u,\"total_frames\":%u,"
-            "\"js_ticks\":%llu,\"idle_js_ticks\":%llu,\"slow_ticks\":%llu,\"node_count\":%u,\"draw_call_count\":%u,"
+            "\"event_callbacks\":%llu,\"list_refills\":%llu,\"driver_requests\":%u,\"js_ticks\":%llu,\"idle_js_ticks\":%llu,\"slow_ticks\":%llu,\"node_count\":%u,\"draw_call_count\":%u,"
             "\"layout_p50_us\":%.3f,\"layout_p95_us\":%.3f,\"layout_p99_us\":%.3f,"
             "\"gpu_p50_us\":%.3f,\"gpu_p95_us\":%.3f,\"gpu_p99_us\":%.3f,"
             "\"peak_working_set_bytes\":%llu,\"peak_vram_bytes\":%llu,\"tests\":[",
             width, height, light ? "light" : "dark", opts.reduced ? "true" : "false",
             ok ? "true" : "false", driver, h.passed, h.failed, h.frames,
-            static_cast<unsigned long long>(h.ticks), static_cast<unsigned long long>(h.idle_ticks),
+            static_cast<unsigned long long>(h.activity.event_callbacks), static_cast<unsigned long long>(h.activity.list_refills),
+            h.driver_requests, static_cast<unsigned long long>(h.ticks), static_cast<unsigned long long>(h.idle_ticks),
             static_cast<unsigned long long>(h.slow_ticks), h.nodes, h.last_draw_calls, pct.layout_p50_us, pct.layout_p95_us, pct.layout_p99_us,
             pct.gpu_p50_us, pct.gpu_p95_us, pct.gpu_p99_us, static_cast<unsigned long long>(pct.peak_working_set_bytes),
             static_cast<unsigned long long>(pct.peak_vram_bytes)) &&
@@ -597,7 +816,7 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
 int cmd_test(int argc, char** argv) noexcept {
     TestOptions opts = {};
     TestView single = {1024u, 768u, false};
-    bool matrix = false;
+    bool matrix = false, design = false, fix = false;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--matrix")) matrix = true;
         if (!std::strcmp(argv[i], "--json")) opts.json = true;
@@ -611,7 +830,9 @@ int cmd_test(int argc, char** argv) noexcept {
             std::fprintf(stderr, "inlay-dev test: --matrix sets view size and theme; use a single view for %s\n", a);
             return 2;
         }
-        if (!std::strcmp(a, "--reduced-motion")) opts.reduced = true;
+        if (!std::strcmp(a, "--design")) design = true;
+        else if (!std::strcmp(a, "--fix")) fix = true;
+        else if (!std::strcmp(a, "--reduced-motion")) opts.reduced = true;
         else if (!std::strcmp(a, "--trace")) opts.trace = true;
         else if (!std::strcmp(a, "--light")) single.light = true;
         else if (!std::strcmp(a, "--dark")) single.light = false;
@@ -632,7 +853,11 @@ int cmd_test(int argc, char** argv) noexcept {
         } else if (a[0] != '-' && !opts.path) opts.path = a;
         else setup_error = "unexpected argument or missing option value";
     }
-    if (!opts.path && !setup_error) setup_error = "usage: inlay-dev test <entry-or-dir> [--width px] [--height px] [--trace] [--json]";
+    if (!opts.path && !setup_error) setup_error = "usage: inlay-dev test <entry-or-dir> [--design [--fix]] [--width px] [--height px] [--trace] [--json]";
+    // Run once before any GPU initialization. Keep stdout reserved for the test report.
+    if (!setup_error && fix && !design) setup_error = "--fix requires --design";
+    if (!setup_error && design && dev_check_test_design(opts.path, fix) != 0)
+        setup_error = "design check failed; see stderr for source diagnostics";
     if (!setup_error && !inlay_select_cli_renderer(opts.renderer)) setup_error = "could not select requested renderer";
 
     EtchContextDesc desc = etch_context_desc_default();

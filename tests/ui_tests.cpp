@@ -8733,7 +8733,7 @@ export function render(st) {
         nodes = inlay_surface_nodes(s, &cnt);
         // Click uncontrolled RadioGroup first option ("Free") -> mutates uncontrolled value from "pro" to "free"
         const uint32_t rg_eid = find_surface_eid(nodes, cnt, view.id, "rg_plan");
-        const uint32_t rg_opt0 = etch_id_index(rg_eid, 0xA100u);
+        const uint32_t rg_opt0 = etch_id_index(rg_eid, etch_id("free"));
         const auto rg_b = etch_element_bounds(rg_opt0);
         click_pt(s, rg_b.x + rg_b.w * 0.5f, rg_b.y + rg_b.h * 0.5f);
         const uint32_t speed = find_surface_eid(nodes, cnt, view.id, "s_speed");
@@ -10298,7 +10298,7 @@ bool test_wave4_p2_caps_and_fastpath(EtchContext *ctx, const InlaySurfaceDesc &d
             uint32_t cnt = 0u;
             const auto *nodes = inlay_surface_nodes(s, &cnt);
             const uint32_t tg_eid = find_surface_eid(nodes, cnt, view.id, "tg40");
-            const uint32_t seg36 = etch_id_index(tg_eid, 0xB200u + 36u);
+            const uint32_t seg36 = etch_id_index(tg_eid, etch_id("v36"));
             const EtchRect b36 = etch_element_bounds(seg36);
             ok &= check(b36.w > 0.f && b36.h > 0.f, "W4P2-3 <ToggleGroup> renders item #36 past 32 cap");
             if (b36.w > 0.f) {
@@ -12653,6 +12653,23 @@ export function render(st) {
         inlay_surface_destroy(s);
     }
 
+    // Invalid grouped choices must fail before they can overwrite another member's identity.
+    {
+        auto* s = inlay_surface_create(ctx, &desc);
+        const auto reject = [&](EtchStr script, const char* reason) {
+            const bool loaded = inlay_surface_set_script(s, script);
+            const auto err = inlay_surface_error(s);
+            ok &= check(!loaded && err.chars && std::strstr(err.chars, reason), reason);
+        };
+        reject(ETCH_STR_LIT("export function render(){return <RadioGroup items={['City','City']}/>;}"),
+               "RadioGroup items[0] and items[1] have duplicate values");
+        reject(ETCH_STR_LIT("export function render(){return <ToggleGroup items={[{label:'A',value:'x'},{label:'B',value:'x'}]}/>;}"),
+               "ToggleGroup items[0] and items[1] have duplicate values");
+        reject(ETCH_STR_LIT("export function render(){return <RadioGroup items={new Array(65537)}/>;}"), "Use a VirtualList");
+        reject(ETCH_STR_LIT("export function render(){return <Tabs items={new Array(65537)}/>;}"), "Use a VirtualList");
+        inlay_surface_destroy(s);
+    }
+
     // 2. RadioGroup removed option clears stale value and blocks required Form submit
     {
         auto* s = inlay_surface_create(ctx, &desc);
@@ -12671,7 +12688,7 @@ export function render(st) {
         step(s); step(s);
         uint32_t cnt = 0; const auto* nodes = inlay_surface_nodes(s, &cnt);
         const uint32_t rg_id = find_surface_eid(nodes, cnt, view.id, "rg");
-        const auto east_b = etch_element_bounds(etch_id_index(rg_id, 0xA100u));
+        const auto east_b = etch_element_bounds(etch_id_index(rg_id, etch_id("East")));
         click_pt(s, east_b.x + east_b.w * 0.5f, east_b.y + east_b.h * 0.5f);
         // Remove 'East' from items and submit
         ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"gone\":true}")), "update RadioGroup items");

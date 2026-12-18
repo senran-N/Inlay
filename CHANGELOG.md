@@ -8,6 +8,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Developer preview for Etch 0.3.0 (`INLAY_ABI_VERSION = 2`, `ETCH_ABI_VERSION = 2`). Rebuild the SDK and host together. Rich archives and peers must use schema 3.
+
+- Edit formatted paragraphs directly in RichEditor, with selection-aware tools, checklists, search and replace, rich clipboard, object inspection and anchored undo. Replace externalHistory with onEditCommand and onReplace. Use a single schema 3 for rich archives and packets. Replace duplicated text and scalar IDs with runs and intervals, send individual transactions, and retain gaps in reconnect inventories. Older rich archives are rejected. Index long immutable text in QuickJS-owned buffers and reuse offsets across edits.
+
+- Add optional QuickJS grid and rich document imports, selectable rectangles, editable cells, transactions, replicated edits, presence, source fixtures and the Editorial workspace. Expose Input selection endpoints and programmatic selection.
+- Record and replay real window sessions with ordered redraw causes, callback sources, hook-slot tokens and explicit gaps for sensitive inputs. Resolve finite contrast branches across JSX use sites, slots, transparent controls, dialogs and list rows. Report unresolved native paints.
+
+- Add safe-area padding, simulated temperature readings and a search reset to Sensor Monitor.
+- Window fixed-width Table body cells horizontally through Etch. Add Up/Down, Home/End and activation to declarative trees. Expose CodeEditor document positioning and change-tracked visible ranges.
+- Report clipping ancestors and pointer targets in the inspector. Add test-driver audit, explicit recording, replay and native editor buffer setup. Fix severe contrast on eligible literal text pairs with explicit design fix mode. Combine edits, recheck and rendering via `test --design --fix --matrix`. Sample only whole interior pixels to exclude contrasting neighbors at fractional edges.
+- Initialize split and unified diff metadata explicitly for strict Android Clang builds.
+
+- Support two-thumb Slider ranges, vertical rails and Tabs, page adjustments and once-per-gesture `onChangeEnd`. Restore keyboard position on dynamic choice removal and keep global key observers out of the Tab order. Infer numeric callback arguments for indexed JSX choices.
+- Add external Combobox filtering, busy/error/empty states, editable queries beyond the original inline buffer, frozen Table columns and source-aware cell clicks. Reject oversized row payloads and support pinning on either side.
+- Add DiffView source-line reveal, subscription-based visible ranges for both sides, and dynamically allocated actions and annotations. Report exhausted diff storage.
+- Read rendered contrast in the test driver, simulate composition and dragging, validate target size, and resolve inherited literal backgrounds in design checks. Show clipped dimensions, parent layout, keyboard focus and activity counters in the inspector. Add the Review example.
+
+- Restore linking a C99 card consumer with scripting disabled. Expose semantic numeric values and limits in automation queries.
+- Run static checks before GPU tests with `inlay-dev test --design`. Report unchecked dynamic spreads and text contrast cases. Refresh embedded test declarations on incremental builds.
+- Keep focus attached to radio and toggle values across reordering. Tab crosses a choice group in one step. Reject duplicate values and excessive item sets with diagnostics; preserve explicit empty strings and prevent duplicate field name overwrites. Retain live controls when their state pool grows, and diagnose oversized form submissions.
+- Align grouped selection events with TypeScript, clamp slider form values on range changes, and show fine steps. Expose Radio, RadioGroup, mixed checkboxes and invalid choice states through matching Etch headers and the test driver.
+- Track only active hover and focus transitions. Keep script failures in test reports and report event callbacks, list refill batches and driver requests separately. Review literal JSX spreads and unnamed controls. Typography and panel-density diagnostics are advisory.
+- Fit the sensor monitor and task entry to narrow windows. Development builds require matching Etch sources or SDK.
+
 ## [0.2.7] - 2026-12-17
 
 Patch release for Etch 0.2.7. `INLAY_ABI_VERSION` remains `1`.

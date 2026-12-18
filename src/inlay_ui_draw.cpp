@@ -1,6 +1,7 @@
 #include "inlay_ui_widgets_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include <SDL3/SDL_keycode.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -163,52 +164,40 @@ SplitSyncEntry* find_or_add_split_sync(InlaySurface* s, uint32_t element_id, flo
     return slot;
 }
 
-HoverTrackEntry* find_or_add_hover_track(InlaySurface* s, uint32_t element_id) noexcept {
-    auto* e = ext(s);
-    for (uint32_t i = 0u; i < e->hover_track_count; ++i) {
-        if (e->hover_track[i].element_id == element_id) {
-            e->hover_track[i].last_used_frame = s->frame_counter;
-            return &e->hover_track[i];
-        }
-    }
-    HoverTrackEntry* slot = nullptr;
-    if (e->hover_track_count < 32u) {
-        slot = &e->hover_track[e->hover_track_count++];
-    } else {
-        uint32_t victim = 0u;
-        for (uint32_t i = 1u; i < 32u; ++i) {
-            if (e->hover_track[i].last_used_frame < e->hover_track[victim].last_used_frame) victim = i;
-        }
-        slot = &e->hover_track[victim];
-    }
-    *slot = {element_id, false, false, s->frame_counter};
-    return slot;
-}
-
+// Only active edges need history. Keeping a slot for every cold subscriber
+// used to evict a still-hovered row and synthesize a new enter every frame.
 void dispatch_hover_focus(InlaySurface* s, const ColdVisualStyle* cold,
                           uint32_t id, WidgetEvents* events) {
     if (!cold) return;
     const bool want_hover = has_event(cold->on_hover_action, cold->on_hover_handler);
     const bool want_focus = has_event(cold->on_focus_action, cold->on_focus_handler);
     if (!want_hover && !want_focus) return;
-    auto* tr = find_or_add_hover_track(s, id);
-    if (want_hover) {
-        const bool hovered = etch_hovered(id);
-        if (tr->hovered != hovered) {
-            tr->hovered = hovered;
-            inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_hover_action),
-                                 cold->on_hover_handler,
-                                 hovered ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
+    const bool hovered = want_hover && etch_hovered(id);
+    const bool focused = want_focus && etch_focused(id);
+    auto* e = ext(s);
+    uint32_t i = 0;
+    while (i < e->hover_track_count && e->hover_track[i].element_id != id) ++i;
+    const bool tracked = i < e->hover_track_count;
+    const auto old = tracked ? e->hover_track[i] : HoverTrackEntry{};
+    if (hovered || focused) {
+        if (!tracked) {
+            if (!inlay_grow_pod(e->hover_track, e->hover_track_cap, i + 1u, 8u, kHardMaxNodes)) {
+                inlay_ui_record_error(s, "Cannot track active hover/focus handlers");
+                return;
+            }
+            ++e->hover_track_count;
         }
+        e->hover_track[i] = {id, hovered, focused, s->frame_counter};
+    } else if (tracked) {
+        e->hover_track[i] = e->hover_track[--e->hover_track_count];
     }
-    if (want_focus) {
-        const bool focused = etch_focused(id);
-        if (tr->focused != focused) {
-            tr->focused = focused;
-            inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_focus_action),
-                                 cold->on_focus_handler,
-                                 focused ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
-        }
+    if (want_hover && old.hovered != hovered) {
+        inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_hover_action), cold->on_hover_handler,
+                             hovered ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
+    }
+    if (want_focus && old.focused != focused) {
+        inlay_ui_queue_event(s, events, inlay_ui_slice(s, cold->on_focus_action), cold->on_focus_handler,
+                             focused ? ETCH_STR_LIT("true") : ETCH_STR_LIT("false"));
     }
 }
 
@@ -231,7 +220,10 @@ FormStateEntry* find_or_add_form_state(InlaySurface* s, uint32_t element_id) noe
             if (e->form_states[i].last_used_frame < e->form_states[victim].last_used_frame) victim = i;
         }
         slot = &e->form_states[victim];
-    } else {
+        if (slot->last_used_frame + 1u >= s->frame_counter) slot = nullptr;
+    }
+    if (!slot) {
+        inlay_ui_record_error(s, "Form: cannot retain validation state; reduce the number of active forms");
         return nullptr;
     }
     *slot = {element_id, 0u, false, s->frame_counter};
@@ -247,13 +239,13 @@ struct ArenaJsonWriter {
 };
 
 ArenaJsonWriter arena_json_begin(EtchContext* ctx, uint32_t cap) noexcept {
-    if (cap > 262144u) cap = 262144u;
+    if (cap > kDefaultMaxStateBytes) cap = kDefaultMaxStateBytes;
     char* mem = static_cast<char*>(etch_frame_arena_alloc(ctx, cap, 1u));
     return {mem, 0u, mem ? cap : 0u, mem == nullptr};
 }
 
 void arena_json_raw(ArenaJsonWriter& w, const char* s, uint32_t n) noexcept {
-    if (n == 0u) return;
+    if (n == 0u || w.overflow) return;
     if (!w.data || n > w.cap - w.len) {
         w.overflow = true;
         return;
@@ -265,7 +257,7 @@ void arena_json_raw(ArenaJsonWriter& w, const char* s, uint32_t n) noexcept {
 void arena_json_quoted(ArenaJsonWriter& w, EtchStr str) noexcept {
     constexpr char hex[] = "0123456789abcdef";
     arena_json_raw(w, "\"", 1u);
-    for (uint32_t i = 0u; i < str.length; ++i) {
+    for (uint32_t i = 0u; i < str.length && !w.overflow; ++i) {
         const uint8_t c = static_cast<uint8_t>(str.chars[i]);
         switch (c) {
             case '"':  arena_json_raw(w, "\\\"", 2u); break;
@@ -291,6 +283,38 @@ void arena_json_quoted(ArenaJsonWriter& w, EtchStr str) noexcept {
 
 EtchStr arena_json_finish(const ArenaJsonWriter& w) noexcept {
     return (w.data && !w.overflow) ? EtchStr{w.data, w.len, false} : EtchStr{};
+}
+
+// Form.onSubmit is a single-valued record. Check the live fields only when
+// submitting: conditionally hidden fields and nested forms are separate scopes.
+bool unique_field_names(InlaySurface* s, const ActiveFormField* fields, uint32_t count) {
+    if (count < 2u) return true;
+    uint32_t capacity = 8u;
+    while (capacity < count * 2u) capacity *= 2u;
+    const size_t bytes = size_t(capacity) * sizeof(uint32_t);
+    auto* slots = static_cast<uint32_t*>(etch_frame_arena_alloc(s->etch, bytes, alignof(uint32_t)));
+    if (!slots) {
+        inlay_ui_record_error(s, "Form: cannot allocate field index; submission cancelled");
+        return false;
+    }
+    std::memset(slots, 0, bytes);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto name = fields[i].name;
+        uint32_t slot = inlay_fnv1a_32(name.chars, name.length) & (capacity - 1u);
+        while (slots[slot]) {
+            const uint32_t prev = slots[slot] - 1u;
+            const auto other = fields[prev].name;
+            if (other.length == name.length && !std::memcmp(other.chars, name.chars, name.length)) {
+                char error[192];
+                std::snprintf(error, sizeof(error), "Form: duplicate field name at indices %u and %u; assign unique names", prev, i);
+                inlay_ui_record_error(s, error);
+                return false;
+            }
+            slot = (slot + 1u) & (capacity - 1u);
+        }
+        slots[slot] = i + 1u;
+    }
+    return true;
 }
 
 constexpr int kSliderMaxPlaces = 45;
@@ -1823,20 +1847,21 @@ SelectStateSlot* inlay_ui_find_or_add_select_state(InlaySurface* s, uint32_t ele
         }
     }
     SelectStateSlot* slot = nullptr;
-    if (e->select_state_count < kSelectStateHardCap &&
-        inlay_grow_pod(e->select_states, e->select_state_cap, e->select_state_count + 1u,
-                       kSelectStateInitCap, kSelectStateHardCap)) {
-        slot = &e->select_states[e->select_state_count++];
-    } else if (e->select_state_count > 0u) {
-        uint32_t victim = 0u;
-        for (uint32_t i = 1u; i < e->select_state_count; ++i) {
-            if (e->select_states[i].last_used_frame < e->select_states[victim].last_used_frame) {
-                victim = i;
-            }
+    if (e->select_state_count >= kSelectStateSoftCap) {
+        for (uint32_t i = 0; i < e->select_state_count; ++i) {
+            auto& candidate = e->select_states[i];
+            if (slot_inactive_before_previous_frame(candidate.last_used_frame, s->frame_counter) &&
+                (!slot || candidate.last_used_frame < slot->last_used_frame)) slot = &candidate;
         }
-        slot = &e->select_states[victim];
-    } else {
-        return nullptr;
+    }
+    if (slot) SDL_free(slot->filter);
+    else {
+        if (!inlay_grow_pod(e->select_states, e->select_state_cap, e->select_state_count + 1u,
+                            kSelectStateInitCap, s->desc.max_nodes)) {
+            inlay_ui_record_error(s, "Select: cannot allocate menu state; reduce active menus or raise max_nodes");
+            return nullptr;
+        }
+        slot = &e->select_states[e->select_state_count++];
     }
     *slot = {};
     slot->element_id = element_id;
@@ -2418,7 +2443,17 @@ bool inlay_ui_skip_hidden(InlaySurface* s, uint32_t index, uint32_t parent) noex
     return true;
 }
 
+static void draw_node_contents(InlaySurface* s, uint32_t index, uint32_t parent,
+                               const EtchTheme& theme, WidgetEvents* events);
 void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
+                        const EtchTheme& theme, WidgetEvents* events) {
+    if (index == INLAY_UI_NONE) return;
+    const auto previous = events->source;
+    events->source = etch_id_index(parent,s->tree.nodes[index].id);
+    draw_node_contents(s,index,parent,theme,events);
+    events->source = previous;
+}
+static void draw_node_contents(InlaySurface* s, uint32_t index, uint32_t parent,
                         const EtchTheme& theme, WidgetEvents* events) {
     if (index == INLAY_UI_NONE || inlay_ui_skip_hidden(s, index, parent)) return;
     const auto& n = s->tree.nodes[index];
@@ -2947,7 +2982,7 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         invalid_bytes += fields[fi].name.length * 6u + 4u;
                     }
                 }
-                if (all_valid) {
+                if (all_valid && !s->stats.has_error && unique_field_names(s, fields, fcnt)) {
                     if (form_state) form_state->show_errors = false;
                     if (has_event(st.action, st.handler)) {
                         auto jw = arena_json_begin(s->etch, est_bytes);
@@ -2964,11 +2999,13 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         }
                         arena_json_raw(jw, "}", 1u);
                         const EtchStr payload = arena_json_finish(jw);
-                        if (payload.length > 0u) {
+                        if (!payload.length) {
+                            inlay_ui_record_error(s, "Form: cannot encode payload within the frame budget; split the form or shorten values");
+                        } else {
                             inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, payload, true);
                         }
                     }
-                } else {
+                } else if (!s->stats.has_error) {
                     if (form_state) form_state->show_errors = true;
                     etch_request_redraw(s->etch);
                     uint32_t first_invalid_id = 0u;
@@ -3032,7 +3069,9 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
                         }
                         arena_json_raw(jw, "]", 1u);
                         const EtchStr payload = arena_json_finish(jw);
-                        if (payload.length > 0u) {
+                        if (!payload.length) {
+                            inlay_ui_record_error(s, "Form: cannot encode payload within the frame budget; split the form or shorten values");
+                        } else {
                             inlay_ui_queue_event(s, events, inlay_ui_slice(s, extra->field_error),
                                                  extra->invalid_handler, payload, false);
                         }
@@ -3789,7 +3828,11 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
     } else if (n.kind == INLAY_UI_SLIDER) {
         auto sl = etch_slider_desc_default();
         const auto m = inlay_ui_control_metrics(s, st);
-        sl.height_px = m.height;
+        sl.vertical = (st.flags & NfColumn) != 0u;
+        sl.height_px = sl.vertical ? m.height * 5.f : m.height;
+        if (sl.vertical) sl.width = etch_sizing_fixed(m.height);
+        bool ended = false;
+        sl.change_ended = &ended;
         sl.thumb_size_px = m.indicator - 4.f;
         sl.show_value = !(extra && (extra->flags2 & Cef2SliderHideValue));
         sl.min_value = ((st.flags2 & Nf2HasMin) && cold) ? float(cold->min_val) : 0.f;
@@ -3802,10 +3845,29 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             sl_us->num_val = (extra && (extra->flags2 & Cef2HasDefaultVal)) ? extra->aux_f0 : sl.min_value;
         }
         float val = sl_ctrl ? st.value : (sl_us ? sl_us->num_val : sl.min_value);
+        // A changed range also constrains retained defaults. Do this before
+        // dispatch so correcting stale state cannot emit a synthetic onChange.
+        val = std::clamp(val, sl.min_value, sl.max_value);
+        if (sl_us && val != sl_us->num_val) {
+            sl_us->num_val = val;
+            sl_us->slider_snapped = false;
+        }
         sl.id = id;
         sl.label = inlay_ui_frame_text(s, n.text);
         sl.value = &val;
+        float upper = 0.f;
+        if (extra && extra->slider_range) {
+            upper = extra->aux_f1;
+            sl.upper_value = &upper;
+            sl.lower_label = inlay_ui_frame_text(s, inlay_ui_slice(s, extra->lower_label));
+            sl.upper_label = inlay_ui_frame_text(s, inlay_ui_slice(s, extra->upper_label));
+        }
         sl.step = ((st.flags2 & Nf2HasStep) && cold && cold->step >= 0.f) ? float(cold->step) : 0.f;
+        if (sl.show_value && sl.step > 0.f) {
+            const int places = std::max(slider_decimal(cold->step).places, slider_decimal(cold->min_val).places);
+            static constexpr const char* formats[] = {"%.2f", "%.2f", "%.2f", "%.3f", "%.4f", "%.5f", "%.6f"};
+            sl.format = places <= 6 ? formats[places] : "%.9g";
+        }
         sl.disabled = disabled;
         if (has_explicit_w(s, st, cold)) {
             sl.width = inlay_ui_resolve_sizing(s, st, cold, false, sl.width);
@@ -3827,13 +3889,27 @@ void inlay_ui_draw_node(InlaySurface* s, uint32_t index, uint32_t parent,
             ext(s)->child_consumed_mask |= ConsumeClick;
         }
         const bool notify = changed && has_event(st.action, st.handler);
+        const bool commit = ended && extra && has_event(extra->submit_action, extra->submit_handler);
         auto* form = (!disabled && extra && extra->field_name.len) ? ext(s)->active_form : nullptr;
-        if ((notify || form) && std::isfinite(val)) {
-            const auto value = slider_number(sl, cold, changed || (sl_us && sl_us->slider_snapped));
+        if ((notify || commit || form) && std::isfinite(val)) {
+            const auto value = slider_number(sl, cold, changed || commit || (sl_us && sl_us->slider_snapped));
             char buf[kSliderNumberBytes];
             const int len = slider_json(buf, value);
-            const auto number = inlay_ui_frame_text(s, {buf, uint32_t(len), false});
+            auto number = inlay_ui_frame_text(s, {buf, uint32_t(len), false});
+            if (sl.upper_value) {
+                sl.value = &upper;
+                char high[kSliderNumberBytes];
+                const int high_len = slider_json(high, slider_number(sl, cold, changed || commit));
+                auto pair = arena_json_begin(s->etch, uint32_t(len + high_len + 4));
+                arena_json_raw(pair, "[", 1u);
+                arena_json_raw(pair, buf, uint32_t(len));
+                arena_json_raw(pair, ",", 1u);
+                arena_json_raw(pair, high, uint32_t(high_len));
+                arena_json_raw(pair, "]", 1u);
+                number = arena_json_finish(pair);
+            }
             if (notify) inlay_ui_queue_event(s, events, inlay_ui_slice(s, st.action), st.handler, number);
+            if (commit) inlay_ui_queue_event(s, events, inlay_ui_slice(s, extra->submit_action), extra->submit_handler, number);
             if (form) {
                 (void)inlay_ui_form_push_field(s, form, {
                     id, inlay_ui_frame_text(s, inlay_ui_slice(s, extra->field_name)), number, EtchStr{}, true, true

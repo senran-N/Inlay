@@ -44,6 +44,10 @@ try {
         check(path.join(__dirname, "fixtures/interaction_edges.test.tsx"), 0, /OK \(TypeScript/);
         check(path.join(__dirname, "../examples/settings"), 0, /OK \(TypeScript/);
         const good = fs.readFileSync(edit, "utf8");
+        for (const name of ['frontier_controls','frontier_audit','choice_identity','remote_choices','interaction_depth','pixel_audit','review_range','wide_table','range_slider','review_capacity','grid_edit','rich_edit'])
+            check(path.join(__dirname, 'fixtures', name + '.test.tsx'), 0, /OK \(TypeScript/);
+        fs.writeFileSync(edit, good.replace(/  return .+;/, '  return <RadioGroup items={["A"]} onChange={v=>v.toFixed(2)}/>;'));
+        check(root, 1, /toFixed/);
         const designSample = '\uFEFFexport function Counter() {\r\n' +
             '  return <Row cls="w-full"><Col cls="flex-1"><Text cls="type-body text-fg bg-surface">文章</Text></Col>' +
             '<Button icon="download" tooltip="保存" /></Row>;\r\n}\r\n';
@@ -84,9 +88,67 @@ try {
             '<Modal open={false}><Card><Text>D</Text></Card></Modal></Card><Card><Text>E</Text></Card></Col>;');
         fs.writeFileSync(edit, panels);
         const nested = review('--fix');
-        assert.equal(nested.status, 1, nested.text);
+        assert.equal(nested.status, 0, nested.text);
+        assert.match(nested.text, /warning INLAY107/);
         assert.equal(nested.text.match(/INLAY107/g)?.length, 4, nested.text);
         assert.equal(fs.readFileSync(edit, 'utf8'), panels);
+        fs.writeFileSync(edit, good);
+        fs.writeFileSync(edit, good.replace(/  return .+;/, '  return <Text fontSize={9}>Dense</Text>;'));
+        const dense = review();
+        assert.equal(dense.status, 0, dense.text);
+        assert.match(dense.text, /warning INLAY103/);
+        fs.writeFileSync(edit, good.replace(/  return .+;/, '  return <Button {...{icon:"trash" as const}}/>;'));
+        const unnamed = review();
+        assert.equal(unnamed.status, 1, unnamed.text);
+        assert.match(unnamed.text, /error INLAY101/);
+        fs.writeFileSync(edit, good.replace(/  return .+;/, '  return <Col><Checkbox/><Slider showValue={false}/></Col>;'));
+        const missingLabels = review();
+        assert.equal(missingLabels.status, 1, missingLabels.text);
+        assert.equal(missingLabels.text.match(/error INLAY101/g)?.length, 2);
+        const blocked = run(['test', root, '--design', '--json']);
+        assert.equal(blocked.status, 1, blocked.text);
+        assert.match(blocked.text, /design check failed/);
+        assert.match(blocked.text, /error INLAY101/);
+        fs.writeFileSync(edit, good.replace(/  return .+;/,
+            '  return <Box bg="#ffffff"><Text color="#dddddd">Inherited</Text></Box>;'));
+        const inherited = review();
+        const inheritedSource = fs.readFileSync(edit, 'utf8');
+        assert.equal(inherited.status, 1, inherited.text);
+        assert.match(inherited.text, /INLAY105: .*1\.36:1/);
+        assert.equal(review('--fix').status, 1);
+        assert.equal(fs.readFileSync(edit, 'utf8'), inheritedSource);
+        fs.writeFileSync(edit, good.replace(/  return .+;/,
+            '  return <Text bg="#ffffff" color="#dddddd">Repair</Text>;'));
+        const noDesign = run(['test', root, '--fix', '--json']);
+        assert.equal(noDesign.status, 1, noDesign.text);
+        assert.match(noDesign.text, /--fix requires --design/);
+        assert.match(fs.readFileSync(edit, 'utf8'), /color="#dddddd"/);
+        const repaired = review('--fix');
+        assert.equal(repaired.status, 0, repaired.text);
+        assert.match(fs.readFileSync(edit, 'utf8'), /color="#767676"/);
+        assert.equal(review().status, 0);
+        fs.writeFileSync(edit, good.replace(/  return .+;/,
+            '  return <Box bg={String("#fff")}><Text color="#dddddd">Dynamic</Text></Box>;'));
+        assert.match(review().text, /unchecked: .*1 text contrast/);
+        // Branches include a transparent ghost, a component slot, a template and a mixed fill.
+        const branch = [
+          'function Slot(p:{children:JSX.Element}){return <Button variant="ghost">{p.children}</Button>}',
+          'export function Counter(){const [on]=useState(false);const ink=on?"#000000":"#dddddd";',
+          'return <Col bg="#ffffff"><Box cls={on?"bg-surface":""}><Slot><Text color={`${ink}`}>Mixed</Text></Slot></Box></Col>}'
+        ].join('\n');
+        fs.writeFileSync(edit,branch);
+        const conditional=review();
+        assert.equal(conditional.status,1,conditional.text);
+        assert.match(conditional.text,/INLAY105: .*1\.36:1/);
+        fs.writeFileSync(edit,branch.replace('on?"#000000":"#dddddd"','String("#121212")'));
+        assert.match(review().text,/unchecked contrast/);
+        fs.writeFileSync(edit,good.replace(/  return .+;/,'  return <Text bg="#FFFFFF88" color="#222222">Alpha</Text>;'));
+        assert.match(review().text,/unchecked contrast/);
+        for(const name of ['counter','palette','todo','settings','review','folio','workbench','sensor-monitor']){
+            const official=run(['check',path.join(__dirname,'../examples',name),'--design']);
+            assert.equal(official.status,0,official.text);
+            assert.doesNotMatch(official.text,/unchecked contrast|unchecked:|INLAY105/);
+        }
         fs.writeFileSync(edit, good);
         const folio = run(['check', path.join(__dirname, '../examples/folio'), '--design']);
         assert.equal(folio.status, 0, folio.text);

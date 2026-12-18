@@ -79,7 +79,16 @@ uint32_t write(Visit bindings, const void* owner, char* out_buf, uint32_t cap) n
     // JSX resolves capitalized tags as values. Describe the actual string globals,
     // then associate each wire tag with the props already declared for its builtin.
     w.put("declare global {\n");
-#define INLAY_TAG(n, wire, kind, defaults, factory) w.put("  const " #n ": '" wire "';\n");
+    const auto tag = [&](const char* name, const char* wire) {
+        w.put("  const "); w.put(name); w.put(": ");
+        const bool tabs = !std::strcmp(wire, "tabs");
+        const bool choice = tabs || !std::strcmp(wire, "select") || !std::strcmp(wire, "combobox");
+        if (choice) w.put("_ChoiceTag<");
+        w.put_ts_str(wire);
+        if (choice) w.put(tabs ? ", TabsProps>" : ", SelectProps>");
+        w.put(";\n");
+    };
+#define INLAY_TAG(n, wire, kind, defaults, factory) tag(#n, wire);
 #define INLAY_CHOICE(n, wire, kind, handler) INLAY_TAG(n, #wire, kind, Plain, Factory)
 #define INLAY_RAW(wire, target)
 #define INLAY_EXTRA(n, target) w.put("  const " #n ": typeof " #target ";\n");

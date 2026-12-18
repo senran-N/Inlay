@@ -1337,8 +1337,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         const auto& st = s->tree.styles[sel];
         const ColdVisualStyle* cold = inlay_ui_get_cold(s, st);
         const uint32_t eid = get_drawn_id(stg, sel);
-        EtchRect nb = {};
-        const bool has_bounds = eid != 0u && (resolve_node_rect(eid, &nb, nullptr) || (nb.w > 0.f || nb.h > 0.f));
+        EtchRect nb = {}, visible = {};
+        const bool has_bounds = eid != 0u && (resolve_node_rect(eid, &nb, &visible) || (nb.w > 0.f || nb.h > 0.f));
         const EtchPadding pad = effective_padding(s, sel);
         const EtchPadding mar = effective_margin(cold);
         const EtchPadding brd = bare_input(s, sel) && !(st.flags & NfHasBorderWidth)
@@ -1390,6 +1390,49 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         }
         draw_kv_row(ETCH_STR_LIT("Bounds"), fmt_arena(s->etch, buf, n), theme);
 
+        if (has_bounds) {
+            const bool clipped = visible.w + .01f < nb.w || visible.h + .01f < nb.h;
+            n = std::snprintf(buf, sizeof(buf), "%.0f x %.0f%s", double(visible.w), double(visible.h),
+                              clipped ? " (clipped)" : "");
+            draw_kv_row(ETCH_STR_LIT("Visible area"), fmt_arena(s->etch, buf, n), theme);
+            if (clipped && meta.parents) {
+                // Report the nearest *declared* clipping surface crossing the
+                // selection. Sibling occlusion needs a separate hit test.
+                for (uint32_t p = meta.parents[sel]; p < s->tree.node_count; p = meta.parents[p]) {
+                    const auto& ancestor = s->tree.styles[p];
+                    if (!(ancestor.flags & (NfClipChildren | NfScrollX | NfScrollY)) &&
+                        s->tree.nodes[p].kind != INLAY_UI_SCROLL) continue;
+                    EtchRect r{};
+                    resolve_node_rect(get_drawn_id(stg, p), &r, nullptr);
+                    if (r.w <= 0 || r.h <= 0) continue;
+                    const float dx = std::fmax(0.f, std::fmax(r.x - nb.x, nb.x + nb.w - r.x - r.w));
+                    const float dy = std::fmax(0.f, std::fmax(r.y - nb.y, nb.y + nb.h - r.y - r.h));
+                    if (dx <= .01f && dy <= .01f) continue;
+                    n = std::snprintf(buf, sizeof(buf), "#%u %s  x:%.0f y:%.0f", p,
+                                      node_tag_name(s->tree.nodes[p].kind, ancestor), double(dx), double(dy));
+                    draw_kv_row(ETCH_STR_LIT("Clip ancestor"), fmt_arena(s->etch, buf, n), theme);
+                    break;
+                }
+            }
+            if (const auto top = etch_topmost_hovered_id()) {
+                n = std::snprintf(buf, sizeof(buf), "0x%08X%s", top, top == eid ? " (this node)" : "");
+                draw_kv_row(ETCH_STR_LIT("Pointer target"), fmt_arena(s->etch, buf, n), theme);
+            }
+        }
+        const auto focus = etch_focused_id();
+        if (focus) {
+            n = std::snprintf(buf, sizeof(buf), "0x%08X%s", focus, focus == eid ? " (this node)" : "");
+            draw_kv_row(ETCH_STR_LIT("Keyboard focus"), fmt_arena(s->etch, buf, n), theme);
+        }
+        if (meta.parents && meta.parents[sel] < s->tree.node_count) {
+            const uint32_t parent_index = meta.parents[sel];
+            const auto& parent_style = s->tree.styles[parent_index];
+            n = std::snprintf(buf, sizeof(buf), "#%u %s / %s", parent_index,
+                              node_tag_name(s->tree.nodes[parent_index].kind, parent_style),
+                              (parent_style.flags & NfColumn) ? "column" : "row");
+            draw_kv_row(ETCH_STR_LIT("Parent layout"), fmt_arena(s->etch, buf, n), theme);
+        }
+
         // 4. Sizing
         char sw_s[48] = {}, sh_s[48] = {};
         format_sizing_axis(st, cold, false, sw_s, sizeof(sw_s));
@@ -1397,7 +1440,8 @@ void render_elements_tab(InlaySurface* s, const EtchTheme& theme, bool dark,
         const bool selector = nd.kind == INLAY_UI_SELECT || nd.kind == INLAY_UI_COMBOBOX;
         const auto metrics = control ? inlay_ui_control_metrics(s, st) : EtchControlMetrics{};
         if (control && !(st.flags2 & Nf2HExplicit))
-            std::snprintf(sh_s, sizeof(sh_s), "Row(%.0f)", double(metrics.height));
+            std::snprintf(sh_s, sizeof(sh_s), "Auto(%.0f)",
+                double(nd.kind == INLAY_UI_SLIDER && (st.flags & NfColumn) ? metrics.height * 5.f : metrics.height));
         else format_sizing_axis(st, cold, true, sh_s, sizeof(sh_s));
         n = std::snprintf(buf, sizeof(buf), "W: %s  H: %s", sw_s, sh_s);
         draw_kv_row(ETCH_STR_LIT("Sizing"), fmt_arena(s->etch, buf, n), theme);
@@ -1854,6 +1898,12 @@ void render_perf_tab(InlaySurface* s, const EtchTheme& theme, bool dark, uint32_
     begin_card(ETCH_STR_LIT("SCRIPT & HMR"));
     n = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(stats.js_ticks));
     draw_perf_row(ETCH_STR_LIT("JS Ticks"), fmt_arena(s->etch, buf, n), theme);
+    const auto activity = inlay_surface_activity(s);
+    n = std::snprintf(buf, sizeof(buf), "%llu / %llu", static_cast<unsigned long long>(activity.event_callbacks),
+                      static_cast<unsigned long long>(activity.list_refills));
+    draw_perf_row(ETCH_STR_LIT("Callbacks / Refills"), fmt_arena(s->etch, buf, n), theme);
+    n = std::snprintf(buf, sizeof(buf), "%u", fstats.active_animations);
+    draw_perf_row(ETCH_STR_LIT("Active animations"), fmt_arena(s->etch, buf, n), theme);
     n = std::snprintf(buf, sizeof(buf), "%.3f ms", stats.last_tick_ms);
     draw_perf_row(ETCH_STR_LIT("Last Tick"), fmt_arena(s->etch, buf, n), theme);
     n = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(stats.reloads));
@@ -1890,6 +1940,30 @@ void render_perf_tab(InlaySurface* s, const EtchTheme& theme, bool dark, uint32_
 
     // Section 4: Etch Frame
     begin_card(ETCH_STR_LIT("ETCH GPU FRAME"));
+    EtchFrameTraceSample last{};
+    const uint32_t samples = etch_trace_sample_count(s->etch);
+    if (samples && etch_trace_get_sample(s->etch, samples - 1u, &last)) {
+        n = std::snprintf(buf, sizeof(buf), "#%llu  flags 0x%X", static_cast<unsigned long long>(last.frame_index),last.reasons);
+        draw_perf_row(ETCH_STR_LIT("Redraw"), fmt_arena(s->etch,buf,n),theme);
+        n = std::snprintf(buf, sizeof(buf), "%08X / %u",last.source,last.handler);
+        draw_perf_row(ETCH_STR_LIT("Source / handler"),fmt_arena(s->etch,buf,n),theme);
+        n = std::snprintf(buf, sizeof(buf), "%08X > %08X",last.focus_before,last.focus_after);
+        draw_perf_row(ETCH_STR_LIT("Focus"),fmt_arena(s->etch,buf,n),theme);
+        n = std::snprintf(buf,sizeof(buf),"%llu (+%u)",static_cast<unsigned long long>(last.state_revision),last.state_writes);
+        draw_perf_row(ETCH_STR_LIT("State revision"),fmt_arena(s->etch,buf,n),theme);
+        uint32_t shown=0;
+        for(uint32_t i=samples;i && shown<4;--i){
+            EtchFrameTraceSample item{};
+            if(!etch_trace_get_sample(s->etch,i-1,&item) || !(item.callbacks || item.state_writes || item.binding ||
+                (item.reasons & (ETCH_REDRAW_TIMER|ETCH_REDRAW_REFILL|ETCH_REDRAW_MEDIA))))continue;
+            const char* reason=item.binding?"Signal":item.state_writes?"State":item.callbacks?"Callback":
+                (item.reasons & ETCH_REDRAW_REFILL)?"Refill":(item.reasons & ETCH_REDRAW_TIMER)?"Timer":"Media";
+            n=std::snprintf(buf,sizeof(buf),"#%llu  h%u  %08X",static_cast<unsigned long long>(item.frame_index),item.handler,
+                item.binding?item.binding:item.state_slot?item.state_slot:item.source);
+            draw_perf_row({reason,uint32_t(std::strlen(reason)),false},fmt_arena(s->etch,buf,n),theme);
+            ++shown;
+        }
+    }
     n = std::snprintf(buf, sizeof(buf), "%u DCs", fstats.draw_call_count);
     draw_perf_row(ETCH_STR_LIT("Draw Calls"), fmt_arena(s->etch, buf, n), theme);
     n = std::snprintf(buf, sizeof(buf), "%u prims", fstats.prim_count);

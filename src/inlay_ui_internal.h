@@ -25,6 +25,7 @@ inline constexpr double kSoftTickBudgetMs = 4.0;
 inline constexpr float kMaxTickMsHardCap = 5000.0f;
 inline constexpr uint32_t kDefaultMaxNodes = 32768u;
 inline constexpr uint32_t kHardMaxNodes = 262144u;
+inline constexpr uint32_t kMaxChoiceItems = 65536u;
 inline constexpr uint32_t kDefaultMaxTextBytes = 1024u * 1024u;
 inline constexpr uint32_t kHardMaxTextBytes = 16u * 1024u * 1024u;
 inline constexpr uint32_t kInitTextBytes = 8192u;
@@ -583,9 +584,17 @@ struct InputHighlightItem {
     ColorRef border_color;
     float radius;
     bool atomic;
+    uint16_t style;
+    int32_t marker;
 };
 
 struct InputRichSpec {
+    bool can_undo, can_redo;
+    TextSlice edit_action;
+    uint32_t edit_handler;
+    bool keep_focus_on_escape;
+    TextSlice replace_action;
+    uint32_t replace_handler;
     uint32_t hl_offset;
     uint32_t hl_count;
     TextSlice ghost_text;
@@ -647,6 +656,8 @@ struct EditorViewZoneItem {
 };
 
 struct CodeEditorRichSpec {
+    uint32_t reveal_line, on_visible_handler;
+    TextSlice on_visible_action;
     bool auto_height;
     bool show_overview_ruler;
     bool has_show_line_numbers;
@@ -797,7 +808,9 @@ struct VirtualListSpec {
     uint32_t on_range_handler;
 };
 
+struct TableCellRange { uint32_t top, bottom, left, right; };
 struct TableColSpec {
+    int8_t pin;
     TextSlice title;
     TextSlice key;
     float width_px;
@@ -811,6 +824,7 @@ struct TableColSpec {
 };
 
 struct TableSpec {
+    uint32_t active_row, active_col, range_count, range_offset;
     uint32_t col_offset;
     uint32_t col_count;
     uint32_t cell_offset; // Row-major TextSlice array in table_cells (row_count * col_count)
@@ -832,6 +846,11 @@ struct TableSpec {
     ColorRef selected_row_bg;
     TextSlice on_sort_action;
     uint32_t on_sort_handler;
+    uint32_t frozen_columns;
+    TextSlice on_cell_action;
+    uint32_t on_cell_handler;
+    TextSlice on_drag_action;
+    uint32_t on_drag_handler;
 };
 
 struct TreeSpec {
@@ -1156,6 +1175,7 @@ struct HoverCardSpec {
 };
 
 struct ChoiceItemSpec {
+    uint32_t key;
     TextSlice label;
     TextSlice value;
     TextSlice description;
@@ -1189,6 +1209,7 @@ struct ToggleGroupSpec {
     uint32_t item_cnt;
     TextSlice value;
     bool multiple;
+    bool has_value;
     bool outline;
     TextSlice on_change_action;
     uint32_t on_change_handler;
@@ -1295,7 +1316,7 @@ struct DiffViewSpec {
     bool has_font_size;
     uint32_t ann_off;
     uint32_t ann_cnt;
-    DiffHunkActionItem hunk_actions[8];
+    uint32_t hunk_action_off;
     uint32_t hunk_action_cnt;
     TextSlice on_gutter_click_action;
     uint32_t on_gutter_click_handler;
@@ -1305,11 +1326,16 @@ struct DiffViewSpec {
     uint32_t on_change_handler;
     TextSlice on_hunk_action;
     uint32_t on_hunk_handler;
+    TextSlice visible_action;
+    uint32_t visible_handler;
+    uint32_t reveal_line;
+    bool reveal_old;
 };
 
 struct DiffLineMeta {
     int8_t kind; // 0=same, 1=add, -1=del, 2=pad
     uint32_t orig_line;
+    uint32_t context_old; // old line for an unchanged unified row
 };
 
 struct DiffHunk {
@@ -1323,7 +1349,14 @@ struct DiffHunk {
     uint32_t new_count;
 };
 
+struct DiffVisibleRange {
+    uint32_t old_start, old_end, new_start, new_end;
+    bool operator==(const DiffVisibleRange&) const = default;
+};
 struct DiffViewCacheEntry {
+    DiffVisibleRange visible;
+    bool reported_visible, revealed_old, overview;
+    uint32_t revealed_line;
     uint32_t element_id;
     uint64_t diff_hash;
     uint8_t mode;
@@ -1411,6 +1444,8 @@ struct EditorScrollSlot {
     bool had_prop_x, had_prop_y;
     uint32_t last_cursor_byte, last_anchor_byte;
     bool has_cursor_state;
+    uint32_t revealed_line, range_start, range_end;
+    bool range_reported;
     // Change-tracked native CodeEditor sync state (0 redundant calls on idle frames)
     uint64_t last_ghost_hash;
     uint32_t last_ghost_len;
@@ -1507,6 +1542,11 @@ struct VirtualListWinEntry {
 };
 
 struct TableSortCache {
+    uint32_t reveal_row, reveal_col;
+    uint32_t drag_owner, drag_origin_row, drag_origin_col, drag_row, drag_col;
+    bool drag_started;
+    uint32_t double_press;
+    bool revealed;
     uint32_t element_id;
     uint32_t* row_order;
     uint32_t row_count;
@@ -1603,6 +1643,7 @@ struct WidgetEvent {
     EtchStr payload;
     uint32_t handler;
     bool is_click;
+    uint32_t source = 0;
 };
 
 struct MobileWidgetState {
@@ -1616,6 +1657,7 @@ struct MobileWidgetState {
 };
 
 struct WidgetEvents {
+    uint32_t source;
     WidgetEvent* first;
     WidgetEvent* last;
     bool vlist_refill;
@@ -1712,8 +1754,11 @@ struct CoreNodeExtra {
     TextSlice rclick_action;
     uint32_t rclick_handler;
     TextSlice password_text;
-    TextSlice submit_action;
+    TextSlice submit_action; // Input submit, Slider change end or Select query change
     uint32_t submit_handler;
+    TextSlice select_empty, select_pending;
+    bool select_loading, select_external, slider_range;
+    TextSlice lower_label, upper_label;
     TextSlice field_name;
     TextSlice form_reset_key;
     TextSlice editor_ghost_text;
@@ -1815,6 +1860,7 @@ struct SignalBinding {
     X(DocWidgetSpec,        doc_specs,           doc_spec_count,           doc_spec_cap) \
     X(TermWidgetSpec,       term_specs,          term_spec_count,          term_spec_cap) \
     X(VirtualListSpec,      vlist_specs,         vlist_spec_count,         vlist_spec_cap) \
+    X(TableCellRange,       cell_ranges,         cell_range_count,         cell_range_cap) \
     X(TableSpec,            table_specs,         table_spec_count,         table_spec_cap) \
     X(TableColSpec,         table_cols,          table_col_count,          table_col_cap) \
     X(TextSlice,            table_cells,         table_cell_count,         table_cell_cap) \
@@ -1849,6 +1895,7 @@ struct SignalBinding {
     X(ColorPickerSpec,      color_picker_specs,  color_picker_spec_count,  color_picker_spec_cap) \
     X(PortalWidgetSpec,     portal_specs,        portal_spec_count,        portal_spec_cap) \
     X(DiffViewSpec,         diff_specs,          diff_spec_count,          diff_spec_cap) \
+    X(DiffHunkActionItem,   diff_actions,        diff_action_count,        diff_action_cap) \
     X(DiffAnnotationItem,   diff_annotations,    diff_annotation_count,    diff_annotation_cap) \
     X(CanvasSpec,           canvas_specs,        canvas_spec_count,        canvas_spec_cap) \
     X(CanvasCmd,            canvas_cmds,         canvas_cmd_count,         canvas_cmd_cap) \
@@ -1989,6 +2036,9 @@ struct InlaySurface {
     bool running, drawing, draw_parent_col, timed_out, pending_state, state_dirty, loaded, hmr_file_error;
     bool hide_tree_guide;
     bool tree_disabled;
+    struct TreeTraversal {
+        uint32_t first, last, before, after, focused;
+    } tree_traversal;
     float last_view_width_px;
     float current_container_width_px;
     uint64_t memo_reused_nodes;
@@ -1996,6 +2046,7 @@ struct InlaySurface {
     JSValue rejection_reasons[32];
     uint32_t rejection_count;
     InlaySurfaceStats stats;
+    InlaySurfaceActivity activity;
 };
 
 struct SplitSyncEntry {
@@ -2196,7 +2247,7 @@ static constexpr uint32_t kMaxGroupStack      = 16u;
 static constexpr uint32_t kMaxTextInherit     = 32u;
 static constexpr uint32_t kMaxFocusWithinStk  = 32u;
 static constexpr uint32_t kSelectStateInitCap = 16u;
-static constexpr uint32_t kSelectStateHardCap = 1024u;
+static constexpr uint32_t kSelectStateSoftCap = 1024u;
 static constexpr uint32_t kMaxFocusWithinSlot = 128u;
 
 struct PresenceSnapshotSlot {
@@ -2227,8 +2278,8 @@ struct SelectStateSlot {
     bool reveal_after_layout;
     int32_t highlight_idx;
     uint32_t highlight_id;
-    char filter[128];
-    uint32_t filter_len;
+    char* filter;
+    uint32_t filter_len, filter_cap;
     uint64_t last_used_frame;
 };
 
@@ -2341,8 +2392,8 @@ struct SurfaceStorage {
     uint32_t split_sync_count;
     IndetPhaseSlot indet_slots[16];
     uint32_t indet_slot_count;
-    HoverTrackEntry hover_track[32];
-    uint32_t hover_track_count;
+    HoverTrackEntry* hover_track;
+    uint32_t hover_track_count, hover_track_cap;
     AsyncActionName* async_action_names;
     uint32_t async_action_name_count, async_action_name_cap;
     AsyncActionSlot* async_actions;
@@ -2511,6 +2562,8 @@ struct SurfaceStorage {
     InlayDirMode          staged_dir_mode;
     bool                  build_is_rtl;
     bool                  draw_is_rtl;
+    uint32_t              choice_group, choice_member, choice_index;
+    uint64_t              choice_frame;
     bool                  pending_effects;
     uint64_t              pending_effects_tree_rev;
     uint64_t              drawn_tree_rev;
@@ -3120,7 +3173,7 @@ bool inlay_ui_current_group_state(const InlaySurface* s, uint32_t target_hash,
 const InheritedTextStyle* inlay_ui_current_text_inherit(const InlaySurface* s) noexcept;
 SelectStateSlot* inlay_ui_find_or_add_select_state(InlaySurface* s, uint32_t element_id) noexcept;
 UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint32_t element_id) noexcept;
-void inlay_ui_uncontrolled_set_str(UncontrolledControlSlot* slot, EtchStr val) noexcept;
+void inlay_ui_uncontrolled_set_str(InlaySurface* s, UncontrolledControlSlot* slot, EtchStr val) noexcept;
 void inlay_ui_free_uncontrolled_slots(InlaySurface* s) noexcept;
 bool inlay_ui_form_push_field(InlaySurface* s, ActiveFormCtx* ctx, const ActiveFormField& field) noexcept;
 bool inlay_ui_pattern_match(EtchStr pattern, EtchStr value) noexcept;

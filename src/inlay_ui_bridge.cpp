@@ -653,7 +653,7 @@ uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueCons
     return s->desc.sandbox ? 0u : raw_id;
 }
 
-enum class ViewOperation { Focus, Scroll, Bottom, IntoView };
+enum class ViewOperation { Focus, Scroll, Bottom, IntoView, Selection };
 
 struct ViewEffect {
     ViewOperation operation;
@@ -669,6 +669,9 @@ void apply_view_effect(InlaySurface* live, const ViewEffect& effect) {
     etch_set_current_context(live->etch);
     const uint32_t id = effect.id;
     switch (effect.operation) {
+        case ViewOperation::Selection:
+            etch_set_text_selection(id,uint32_t(effect.x),uint32_t(effect.y));
+            break;
         case ViewOperation::Focus:
             etch_request_focus(id);
             break;
@@ -739,6 +742,76 @@ JSValue js_route_changed(JSContext* js, JSValueConst, int argc, JSValueConst* ar
     s->route_changed(s, {href, uint32_t(len), false}, index, static_cast<InlayRouteChange>(kind), s->route_user);
     JS_FreeCString(js, href);
     return JS_UNDEFINED;
+}
+
+// Build scalar offsets directly into QuickJS-owned storage. No pointers to the
+// input or output survive this call. The two optional columns are omitted for
+// ASCII / BMP-only runs, respectively. The last column lists line breaks.
+static JSValue js_rich_offsets(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc!=1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(js,"RichEditor: expected a text run");
+    size_t count=0;
+    const uint16_t* text=JS_ToCStringLenUTF16(js,&count,argv[0]);
+    if (!text) return JS_EXCEPTION;
+    if (count>=kInputBufHardCap) {
+        JS_FreeCStringUTF16(js,text);
+        return JS_ThrowRangeError(js,"RichEditor: split large text into smaller runs");
+    }
+    const uint32_t units=uint32_t(count);
+    uint32_t length=0,breaks=0,bytes=0;
+    for (uint32_t i=0;i<units;++i) {
+        const uint16_t c=text[i];
+        if (!c || (c>=0xd800u && c<=0xdfffu && (c>=0xdc00u || i+1u>=units ||
+            text[i+1u]<0xdc00u || text[i+1u]>0xdfffu))) {
+            JS_FreeCStringUTF16(js,text);
+            return JS_ThrowRangeError(js,"RichEditor: invalid Unicode scalar");
+        }
+        if (c>=0xd800u && c<0xdc00u) {bytes+=4u;++i;}
+        else bytes+=c<128u?1u:c<2048u?2u:3u;
+        if (c=='\n')++breaks;
+        ++length;
+    }
+    const uint32_t size=2u+breaks+(bytes!=length?length+1u:0u)+(units!=length?length+1u:0u);
+    JSValue arg=JS_NewUint32(js,size);
+    JSValue result=JS_NewTypedArray(js,1,&arg,JS_TYPED_ARRAY_UINT32);
+    JS_FreeValue(js,arg);
+    if (JS_IsException(result)) {JS_FreeCStringUTF16(js,text);return JS_EXCEPTION;}
+    const JSValue buffer=JS_GetTypedArrayBuffer(js,result,nullptr,nullptr,nullptr);
+    size_t storage=0;
+    auto* data=JS_IsException(buffer)?nullptr:reinterpret_cast<uint32_t*>(JS_GetArrayBuffer(js,&storage,buffer));
+    if (!data || storage!=sizeof(uint32_t)*size) {
+        JS_FreeValue(js,buffer);JS_FreeValue(js,result);JS_FreeCStringUTF16(js,text);
+        return JS_HasException(js)?JS_EXCEPTION:JS_ThrowInternalError(js,"RichEditor: failed to create offset index");
+    }
+    data[0]=length;data[1]=bytes;
+    auto* u8=bytes!=length?data+2:nullptr;
+    auto* u16=units!=length?data+2+length+1u:nullptr;
+    auto* lines=data+size-breaks;
+    uint32_t pos=0,byte=0;
+    for (uint32_t i=0;i<units;) {
+        const uint16_t c=text[i++];
+        if (c=='\n')*lines++=pos;
+        if (c>=0xd800u && c<0xdc00u) {byte+=4u;++i;}
+        else byte+=c<128u?1u:c<2048u?2u:3u;
+        ++pos;
+        if (u8)u8[pos]=byte;
+        if (u16)u16[pos]=i;
+    }
+    JS_FreeValue(js,buffer);JS_FreeCStringUTF16(js,text);
+    return result;
+}
+
+JSValue js_select_input(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s=static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if(argc<3)return JS_ThrowTypeError(js,"selectInput expects id and two UTF-8 offsets");
+    InlayUiKind kind{};
+    const auto id=resolve_js_element_id(s,js,argv[0],&kind);
+    if(JS_HasException(js))return JS_EXCEPTION;
+    if(!id || kind!=INLAY_UI_INPUT)return JS_FALSE;
+    double a=0,b=0;
+    if(JS_ToFloat64(js,&a,argv[1])||JS_ToFloat64(js,&b,argv[2]))return JS_EXCEPTION;
+    if(!(a>=0 && a<=kInputBufHardCap && b>=0 && b<=kInputBufHardCap && a==std::floor(a) && b==std::floor(b)))
+        return JS_ThrowRangeError(js,"selectInput: invalid byte range");
+    return submit_view_effect(s,{ViewOperation::Selection,id,kind,0,a,b})?JS_TRUE:JS_EXCEPTION;
 }
 
 JSValue js_focus_element(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -1510,6 +1583,50 @@ JSValue js_fuzzy_match(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     return obj;
 }
 
+JSValue js_trace_write(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (argc != 2 || !etch_trace_enabled(s->etch) || !JS_IsString(argv[0]) || !JS_IsNumber(argv[1])) return JS_UNDEFINED;
+    uint32_t slot = 0; size_t len = 0;
+    if (JS_ToUint32(js,&slot,argv[1])) return JS_EXCEPTION;
+    const char* key = JS_ToCStringLen(js,&len,argv[0]);
+    if (!key) return JS_EXCEPTION;
+    const uint32_t token = etch_id_index(inlay_fnv1a_32(key,len,2166136261u),slot);
+    JS_FreeCString(js,key);
+    etch_trace_cause(s->etch,ETCH_REDRAW_STATE,token,0);
+    return JS_UNDEFINED;
+}
+
+JSValue js_clipboard_write_rich(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s=static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (ext(s)->host_surface) return unavailable_during_load(js,"clipboardWriteRich");
+    if (argc!=2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]))
+        return JS_ThrowTypeError(js,"clipboardWriteRich expects plain text and an HTML fragment");
+    size_t n=0,h=0;
+    const auto* plain=JS_ToCStringLen(js,&n,argv[0]);
+    if (!plain)return JS_EXCEPTION;
+    const auto* html=JS_ToCStringLen(js,&h,argv[1]);
+    if(!html){JS_FreeCString(js,plain);return JS_EXCEPTION;}
+    const bool valid=n && n<kInputBufHardCap && h && h<=16u*kInputBufHardCap &&
+        !std::memchr(plain,0,n) && !std::memchr(html,0,h);
+    bool ok=false;
+    if(valid){
+        const EtchMimeDragEntry entries[]={
+            {ETCH_STR_LIT("text/plain;charset=utf-8"),reinterpret_cast<const uint8_t*>(plain),uint32_t(n)},
+            {ETCH_STR_LIT("text/html"),reinterpret_cast<const uint8_t*>(html),uint32_t(h)}
+        };
+        ok=etch_set_clipboard_mime(entries,2);
+    }
+    JS_FreeCString(js,plain);JS_FreeCString(js,html);
+    if (!valid)return JS_ThrowRangeError(js,"Rich clipboard: select a shorter, nonempty fragment without NULs");
+    return JS_NewBool(js,ok);
+}
+JSValue js_clipboard_read_html(JSContext* js, JSValueConst, int, JSValueConst*) {
+    const auto data=etch_get_clipboard_mime(ETCH_STR_LIT("text/html"),nullptr);
+    if (!data.bytes || !data.size_bytes)return JS_NULL;
+    if (data.size_bytes>16u*kInputBufHardCap)
+        return JS_ThrowRangeError(js,"Rich clipboard: fragment exceeds 16 MiB; paste plain text or split it");
+    return JS_NewStringLen(js,reinterpret_cast<const char*>(data.bytes),data.size_bytes);
+}
 JSValue js_clipboard_write(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_NewBool(js, false);
     const char* txt = JS_ToCString(js, argv[0]);
@@ -1525,9 +1642,7 @@ JSValue js_clipboard_write(JSContext* js, JSValueConst, int argc, JSValueConst* 
 }
 
 JSValue js_clipboard_read(JSContext* js, JSValueConst, int, JSValueConst*) {
-    char scratch[16384];
-    EtchArena arena = etch_arena_from_buffer(scratch, sizeof(scratch));
-    const EtchStr s = etch_get_clipboard_text(&arena);
+    const EtchStr s = etch_get_clipboard_text(nullptr);
     return JS_NewStringLen(js, s.chars ? s.chars : "", s.length);
 }
 
@@ -2967,6 +3082,8 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                       JS_NewCFunction(s->js, js_fuzzy_match, "fuzzyMatch", 2));
     JS_SetPropertyStr(s->js, global, "getUiZoom",
                       JS_NewCFunction(s->js, js_get_ui_zoom, "getUiZoom", 0));
+    JS_SetPropertyStr(s->js, global, "__inlay_rich_offsets", JS_NewCFunction(s->js, js_rich_offsets, "__inlay_rich_offsets", 1));
+    JS_SetPropertyStr(s->js, global, "selectInput", JS_NewCFunction(s->js, js_select_input, "selectInput", 3));
     JS_SetPropertyStr(s->js, global, "focusElement",
                       JS_NewCFunction(s->js, js_focus_element, "focusElement", 1));
     JS_SetPropertyStr(s->js, global, "blurElement",
@@ -2994,6 +3111,7 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
         JS_SetPropertyStr(s->js, cry, "getRandomValues", JS_NewCFunction(s->js, js_crypto_get_random_values, "getRandomValues", 1));
         JS_SetPropertyStr(s->js, global, "crypto", cry);
     }
+    JS_SetPropertyStr(s->js, global, "__inlay_trace_write", JS_NewCFunction(s->js, js_trace_write, "__inlay_trace_write", 2));
     JS_SetPropertyStr(s->js, global, "btoa", JS_NewCFunction(s->js, js_btoa, "btoa", 1));
     JS_SetPropertyStr(s->js, global, "atob", JS_NewCFunction(s->js, js_atob, "atob", 1));
     if (!s->desc.sandbox) {
@@ -3023,6 +3141,10 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
                           JS_NewCFunction(s->js, js_clipboard_write, "clipboardWrite", 1));
         JS_SetPropertyStr(s->js, global, "clipboardRead",
                           JS_NewCFunction(s->js, js_clipboard_read, "clipboardRead", 0));
+        JS_SetPropertyStr(s->js, global, "clipboardWriteRich",
+                          JS_NewCFunction(s->js, js_clipboard_write_rich, "clipboardWriteRich", 2));
+        JS_SetPropertyStr(s->js, global, "clipboardReadHTML",
+                          JS_NewCFunction(s->js, js_clipboard_read_html, "clipboardReadHTML", 0));
         JS_SetPropertyStr(s->js, global, "clipboardReadImage",
                           JS_NewCFunction(s->js, js_clipboard_read_image, "clipboardReadImage", 0));
         JS_SetPropertyStr(s->js, global, "setUiZoom",
@@ -3706,6 +3828,7 @@ static bool try_trip_error_boundary(InlaySurface* s, JSValueConst global, TextSl
 
 static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const WidgetEvent& ev, bool& local) {
     if (ev.handler != INLAY_UI_NONE) {
+        etch_trace_cause(s->etch, ETCH_REDRAW_CALLBACK, ev.source, ev.handler + 1u);
         if (ev.handler >= s->tree.handler_count) return true;
         const JSValue fn = JS_DupValue(s->js, s->tree.handlers[ev.handler]);
         const JSValue state = JS_GetPropertyStr(s->js, global, "state");
@@ -3715,6 +3838,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
         inlay_ui_signal_tick_begin(s, global);
         if (bare_click) {
             JSValue args[] = {state};
+            ++s->activity.event_callbacks;
             result = JS_Call(s->js, fn, global, 1, args);
         } else {
             const uint32_t st_lim = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
@@ -3722,6 +3846,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             const JSValue parsed = inlay_ui_parse_json(s, ev.payload, ev_lim);
             if (!JS_IsException(parsed)) {
                 JSValue args[] = {parsed, state};
+                ++s->activity.event_callbacks;
                 result = JS_Call(s->js, fn, global, 2, args);
             }
             JS_FreeValue(s->js, parsed);
@@ -3741,6 +3866,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
         return true;
     }
     if (!ev.name.length) return true;
+    etch_trace_cause(s->etch, ETCH_REDRAW_CALLBACK, ev.source, 0);
     const uint32_t st_lim = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
     const uint32_t ev_lim = st_lim > kInputBufHardCap * 2u ? st_lim : kInputBufHardCap * 2u;
     const JSValue parsed = inlay_ui_parse_json(s, ev.payload, ev_lim);
@@ -3754,6 +3880,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             };
             if (!JS_IsException(args[1])) {
                 inlay_ui_signal_tick_begin(s, global);
+                ++s->activity.event_callbacks;
                 const JSValue result = JS_Call(s->js, handler, global, 3, args);
                 local = local && inlay_ui_signal_can_stay_local(s, global, result);
                 JS_FreeValue(s->js, result);
@@ -3786,6 +3913,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
 bool inlay_ui_commit_event_update(InlaySurface* s, JSValueConst global, bool local) {
     if (local && !s->pending_state && !JS_IsJobPending(s->runtime) &&
         !inlay_ui_bool_prop(s, global, "__inlay_dirty")) return true;
+    etch_trace_cause(s->etch, ETCH_REDRAW_LAYOUT | (s->pending_state ? uint32_t(ETCH_REDRAW_STATE) : 0u), 0, 0);
     return inlay_ui_rebuild(s, false);
 }
 
@@ -4011,7 +4139,7 @@ void inlay_ui_queue_event(InlaySurface* s, WidgetEvents* events, EtchStr name, u
         copy = inlay_ui_frame_text(s, name);
         if (!copy.chars) return;
     }
-    *event = {nullptr, copy, payload, handler, is_click};
+    *event = {nullptr, copy, payload, handler, is_click, events->source};
     if (ext(s)->draw_eb_key.len > 0u && ext(s)->event_eb_tag_count < kMaxEventBoundaryTags) {
         ext(s)->event_eb_tags[ext(s)->event_eb_tag_count++] = {event, ext(s)->draw_eb_key};
     }
@@ -4041,6 +4169,9 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     storage->form_states = nullptr;
     storage->form_state_count = 0u;
     storage->form_state_cap = 0u;
+    SDL_free(storage->hover_track);
+    storage->hover_track = nullptr;
+    storage->hover_track_count = storage->hover_track_cap = 0u;
     SDL_free(storage->form_field_pool);
     storage->form_field_pool = nullptr;
     storage->form_field_pool_used = 0u;
@@ -4050,6 +4181,7 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
     storage->container_widths = nullptr;
     storage->container_width_count = 0u;
     storage->container_width_cap = 0u;
+    for (uint32_t i = 0; i < storage->select_state_count; ++i) SDL_free(storage->select_states[i].filter);
     SDL_free(storage->select_states);
     storage->select_states = nullptr;
     storage->select_state_count = 0u;
@@ -4468,6 +4600,12 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
             ext(s)->safe_area_top_depth = 0u;
             ext(s)->draw_is_rtl = inlay_ui_effective_is_rtl(s);
             inlay_ui_draw_node(s, 0u, input.id, theme, &events);
+            // Drop active handlers that disappeared along with their subtree.
+            auto* stg = ext(s);
+            for (uint32_t i = stg->hover_track_count; i-- > 0;) {
+                if (stg->hover_track[i].last_used_frame != s->frame_counter)
+                    stg->hover_track[i] = stg->hover_track[--stg->hover_track_count];
+            }
             s->drawing = false;
             ext(s)->drawn_tree_rev = s->tree_revision;
             ext(s)->drawn_frame = s->frame_counter;
@@ -4521,8 +4659,11 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
         !s->stats.has_error && etch_back_button_pressed(s->etch);
     inlay_ui_trim_document_cache(s);
     const WidgetEvent* dispatch_first = ext(s)->inspector_pick_mode ? nullptr : events.first;
-    if ((dispatch_first || dispatch_back || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
+    if (!s->stats.has_error && (dispatch_first || dispatch_back || s->pending_state || events.vlist_refill || ext(s)->needs_container_rebuild) &&
         s->js && s->loaded && !s->running) {
+        if (events.vlist_refill) ++s->activity.list_refills;
+        if (events.vlist_refill) etch_trace_cause(s->etch, ETCH_REDRAW_REFILL, 0, 0);
+        if (ext(s)->needs_container_rebuild) etch_trace_cause(s->etch, ETCH_REDRAW_LAYOUT, 0, 0);
         const bool layout_changed = events.vlist_refill || ext(s)->needs_container_rebuild;
         ext(s)->needs_container_rebuild = false;
         run_batch(s, dispatch_first, dispatch_back, layout_changed);
@@ -4566,6 +4707,10 @@ INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface* s) {
     if (rem <= 0.0) return 0;
     const double ceiled = std::ceil(rem);
     return ceiled >= double(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(ceiled);
+}
+
+INLAY_API InlaySurfaceActivity inlay_surface_activity(const InlaySurface* s) {
+    return s ? s->activity : InlaySurfaceActivity{};
 }
 
 INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface* s) {

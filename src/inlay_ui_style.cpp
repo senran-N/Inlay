@@ -1,4 +1,5 @@
 #include "inlay_ui_internal.h"
+#include <algorithm>
 #include "inlay_utility.h"
 #include "inlay_ui_builtins.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
@@ -3601,39 +3602,43 @@ UncontrolledControlSlot* inlay_ui_find_or_add_uncontrolled(InlaySurface* s, uint
         }
     }
     constexpr uint32_t kUncontrolledInitCap = 16u;
-    constexpr uint32_t kUncontrolledHardCap = 1024u;
+    // Keep both the previous and current frame live. Otherwise a full pool can
+    // evict an edited field just before its next draw in a reordered form.
     UncontrolledControlSlot* slot = nullptr;
-    if (e->uncontrolled_count < kUncontrolledHardCap &&
-        inlay_grow_pod(e->uncontrolled_slots, e->uncontrolled_cap, e->uncontrolled_count + 1u,
-                       kUncontrolledInitCap, kUncontrolledHardCap)) {
-        slot = &e->uncontrolled_slots[e->uncontrolled_count++];
-        *slot = {};
-    } else if (e->uncontrolled_count > 0u) {
-        uint32_t victim = 0u;
-        for (uint32_t i = 1u; i < e->uncontrolled_count; ++i) {
-            if (e->uncontrolled_slots[i].last_used_frame < e->uncontrolled_slots[victim].last_used_frame) {
-                victim = i;
-            }
+    constexpr uint32_t kRetainedControlCount = 1024u;
+    const uint32_t limit = std::max(kRetainedControlCount, 2u * s->desc.max_nodes);
+    if (e->uncontrolled_count == e->uncontrolled_cap && e->uncontrolled_count >= kRetainedControlCount) {
+        for (uint32_t i = 0u; i < e->uncontrolled_count; ++i) {
+            auto& candidate = e->uncontrolled_slots[i];
+            if (candidate.last_used_frame + 1u < s->frame_counter &&
+                (!slot || candidate.last_used_frame < slot->last_used_frame)) slot = &candidate;
         }
-        slot = &e->uncontrolled_slots[victim];
-        SDL_free(slot->str_val);
-        *slot = {};
-    } else {
-        return nullptr;
     }
+    if (slot) {
+        SDL_free(slot->str_val);
+    } else {
+        if (!inlay_grow_pod(e->uncontrolled_slots, e->uncontrolled_cap, e->uncontrolled_count + 1u,
+                            kUncontrolledInitCap, limit)) {
+            inlay_ui_record_error(s, "Cannot retain field state; reduce the number of controls or use controlled values");
+            return nullptr;
+        }
+        slot = &e->uncontrolled_slots[e->uncontrolled_count++];
+    }
+    *slot = {};
     slot->element_id = element_id;
     slot->last_used_frame = s->frame_counter;
     return slot;
 }
 
-void inlay_ui_uncontrolled_set_str(UncontrolledControlSlot* slot, EtchStr val) noexcept {
+void inlay_ui_uncontrolled_set_str(InlaySurface* s, UncontrolledControlSlot* slot, EtchStr val) noexcept {
     if (!slot) return;
+    if (val.length >= kInputBufHardCap ||
+        !inlay_grow_pod(slot->str_val, slot->str_cap, val.length + 1u, 64u, kInputBufHardCap)) {
+        inlay_ui_record_error(s, "Cannot retain field value; use a shorter string or a controlled value");
+        return;
+    }
     slot->has_str_val = true;
     slot->has_num_val = false;
-    const uint32_t need = val.length + 1u;
-    if (need > slot->str_cap) {
-        if (!inlay_grow_pod(slot->str_val, slot->str_cap, need, 64u, kInputBufHardCap)) return;
-    }
     if (val.length > 0u && val.chars) std::memcpy(slot->str_val, val.chars, val.length);
     if (slot->str_val) slot->str_val[val.length] = '\0';
     slot->str_len = val.length;
@@ -3658,6 +3663,7 @@ bool inlay_ui_form_push_field(InlaySurface* s, ActiveFormCtx* ctx, const ActiveF
     constexpr uint32_t kFormFieldHardCap = 16384u;
     if (!inlay_grow_pod(e->form_field_pool, e->form_field_pool_cap, e->form_field_pool_used + 1u,
                         kFormFieldInitCap, kFormFieldHardCap)) {
+        inlay_ui_record_error(s, "Form: field budget exhausted; split the form before submitting");
         return false;
     }
     e->form_field_pool[e->form_field_pool_used++] = field;

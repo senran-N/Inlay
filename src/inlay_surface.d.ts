@@ -42,7 +42,10 @@ export interface ButtonProps extends CommonProps { size?:ControlSize;variant?:Bu
 export interface ToggleProps extends CommonProps { checked?:Reactive<_B>;defaultChecked?:_B;name?:_S;required?:_B;size?:ControlSize;onColor?:_S;offColor?:_S;thumbColor?:_S;trackWidth?:_N0;trackHeight?:_N0;trackRadius?:_N0;thumbRadius?:_N0;thumbPadding?:_N0;onChange?:Ev<_B>;action?:ActionName; }
 export interface CheckboxProps extends CommonProps { size?:ControlSize;checked?:Reactive<_B>;defaultChecked?:_B;indeterminate?:_B;name?:_S;required?:_B;onChange?:Ev<_B>;action?:ActionName; }
 export interface ProgressProps extends CommonProps { value?:Reactive<_N0>;progress?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);bindProgress?:ReadSignal<_N0>|(()=>_N0);min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
-export interface SliderProps extends CommonProps { size?:ControlSize;showValue?:_B;value?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);defaultValue?:_N0;min?:_N0;max?:_N0;step?:_N0;trackColor?:_S;name?:_S;required?:_B;onChange?:Ev<_N0>;action?:ActionName; }
+export type SliderProps = CommonProps & {
+  size?:ControlSize;showValue?:boolean;min?:number;max?:number;step?:number;trackColor?:string;name?:string;required?:boolean;action?:ActionName;
+} & ({range?:false;value?:Reactive<number>;bindValue?:ReadSignal<number>|(()=>number);defaultValue?:number;onChange?:Ev<number>;onChangeEnd?:Ev<number>} |
+     {range:true;value:readonly [number,number];lowerLabel?:string;upperLabel?:string;onChange?:Ev<[number,number]>;onChangeEnd?:Ev<[number,number]>});
 export interface TextProps extends CommonProps {}
 export interface BadgeProps extends TextProps { variant?:'default'|'secondary'|'accent'|'primary'|'success'|'warning'|'warn'|'danger'|'error'|'info'|'outline';dot?:_B; }
 export interface VideoProps extends CommonProps { src:_S;playing?:boolean;muted?:boolean;volume?:number;loop?:boolean;controls?:boolean;playbackRate?:number;currentTime?:number;onTimeUpdate?:Ev<_N0>;onEnded?:Ev<null>;onError?:Ev<'video-unavailable'|'audio-unavailable'>; }
@@ -55,8 +58,10 @@ export interface MenuProps extends CommonProps { open?:_B;onOpenChange?:Ev<_B>;i
 export interface ToastProps extends Omit<CommonProps, "position"> { open?:_B;description?:_S;actionLabel?:_S;variant?:'info'|'success'|'warning'|'danger';position?:'bottom-right'|'bottom-left'|'bottom-center'|'top-right'|'top-left'|'top-center';dismissible?:_B;stackIndex?:_N0;durationMs?:_N0;onAction?:Ev<null>;onDismiss?:Ev<_B>; }
 export interface AccordionProps extends CommonProps { open?:_B;defaultOpen?:_B;onToggle?:Ev<_B>; }
 export interface SkeletonProps extends CommonProps { shape?:'rect'|'circle'|'text';animated?:_B;lines?:_N0; }
-export interface RadioGroupProps extends CommonProps { size?:ControlSize;items?:_Ch<{description?:_S}>[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<any>; }
-export interface ToggleGroupProps extends CommonProps { size?:ControlSize;variant?:'outline';items?:_Ch<{iconId?:_N0}>[];value?:_S;values?:_S[];multiple?:_B;onChange?:Ev<any>; }
+export interface RadioGroupProps extends CommonProps { size?:ControlSize;items?:_Ch<{description?:_S}>[];value?:_SN;defaultValue?:_SN;orientation?:'vertical'|'horizontal';name?:_S;required?:_B;onChange?:Ev<string>; }
+export type ToggleGroupProps = CommonProps & { size?:ControlSize;variant?:'outline';items?:_Ch<{iconId?:_N0}>[]; } & (
+  {multiple?:false;value?:_S;values?:never;onChange?:Ev<string>} |
+  {multiple:true;value?:never;values?:_S[];onChange?:Ev<string[]>});
 export interface DateRange { start:string;end:string|null; }
 export type DatePickerProps = CommonProps & { defaultMonth?:string;min?:string;max?:string;disabledDates?:string[];firstDayOfWeek?:number; } & ({ mode?:'single';value?:string|null;defaultValue?:string;onChange?:Ev<string>; } | { mode:'range';value?:DateRange|null;defaultValue?:DateRange;onChange?:Ev<DateRange>; });
 export type CalendarProps = DatePickerProps & { headless?:boolean; };
@@ -67,24 +72,29 @@ export interface DockSpaceProps extends CommonProps { tabBarHeight?:_N0;dividerS
 export interface DockPaneProps extends CommonProps { paneId?:_SN;closable?:_B;pinned?:_B;dirty?:_B;splitSecond?:_B;badgeColor?:_S;iconId?:_N0;onClose?:Ev<_S>; }
 export interface MathProps extends CommonProps { tex?:_S;display?:_B; }
 export interface DiagramProps extends CommonProps { source?:_S; }
-export interface TreeItemProps extends CommonProps { onSelect?:Ev<{label:_S;open:_B}>; open?:_B;defaultOpen?:_B;expanded?:_B;selected?:_B;icon?:IconName;onToggle?:Ev<_B>; }
+export interface TreeItemProps extends CommonProps { label?:_S;leaf?:_B;onSelect?:Ev<{label:_S;open:_B}>; open?:_B;defaultOpen?:_B;expanded?:_B;selected?:_B;icon?:IconName;onToggle?:Ev<_B>; }
 export interface IconProps extends CommonProps { name?:IconName;iconId?:_N0;path?:_S;d?:_S;viewBox?:_S|[_N0,_N0,_N0,_N0];strokeWidth?:_N0;filled?:_B;size?:_N0;secondaryColor?:_S; }
 export interface SvgProps extends IconProps {}
 export interface KbdProps extends CommonProps {}
 export interface PresenceProps extends CommonProps { open?:_B;show?:_B;mounted?:_B;exitScale?:_N0;exitY?:_N0; }
-export interface TabsProps extends CommonProps { size?:ControlSize;variant?:'pill'|'underline';value?:_SN;active?:_SN;selected?:_SN;items?:_IndexedChoice[];onChange?:Ev<any>; }
+type ChoiceChange = {items:_IndexedChoice[];onChange?:Ev<number>} |
+  {items?:undefined;onChange?:Ev<string|number>};
+export type TabsProps = CommonProps & ChoiceChange & { size?:ControlSize;variant?:'pill'|'underline';value?:_SN;active?:_SN;selected?:_SN; };
 export interface TabProps extends CommonProps { value?:_SN;icon?:IconName;iconId?:_N0;badge?:_SN; }
-export interface SelectProps extends CommonProps { size?:ControlSize;value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;name?:_S;required?:_B;items?:_IndexedChoice[];onChange?:Ev<any>;onOpenChange?:Ev<_B>; }
+export type SelectProps = CommonProps & ChoiceChange & { size?:ControlSize;value?:_SN;defaultValue?:_SN;selected?:_SN;placeholder?:_S;open?:_B;searchable?:_B;
+  /** Keep the search field but let the application provide filtered results. */
+  filterable?:_B;onQueryChange?:Ev<string>;loading?:_B;loadingText?:_S;emptyText?:_S;errorText?:_S;
+  name?:_S;required?:_B;onOpenChange?:Ev<_B>; };
 export interface OptionProps extends CommonProps { value?:_SN; }
 export interface MenuItemProps extends CommonProps { value?:_S;shortcut?:_S;icon?:IconName;iconId?:_N0;checked?:_B;danger?:_B;destructive?:_B;onSelect?:Ev<{index:_N0;value:_S;label:_S}>; }
-export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;sortColumn?:_N0;sortCol?:_N0;sortDesc?:_B;sortDescending?:_B;stickyHeader?:_B;striped?:_B;zebra?:_B;showColumnLines?:_B;columnLines?:_B;horizontalScroll?:_B;headerBg?:_S;zebraBg?:_S;hoverRowBg?:_S;selectedRowBg?:_S;onSort?:Ev<{column:_N0;key:_S;descending:_B}>;onRowClick?:Ev<{row:_N0}>; }
+export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B;fixed?:_B|'left'|'right'})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;sortColumn?:_N0;sortCol?:_N0;sortDesc?:_B;sortDescending?:_B;stickyHeader?:_B;striped?:_B;zebra?:_B;showColumnLines?:_B;columnLines?:_B;horizontalScroll?:_B;headerBg?:_S;zebraBg?:_S;hoverRowBg?:_S;selectedRowBg?:_S;onSort?:Ev<{column:_N0;key:_S;descending:_B}>;onRowClick?:Ev<{row:_N0}>;cellRanges?:{top:number;left:number;right:number;bottom:number}[];activeRow?:number;activeColumn?:number;onCellDrag?:Ev<{fromRow:number;fromColumn:number;first:boolean;row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>;onCellClick?:Ev<{row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>; }
 export interface TableRowProps extends CommonProps { selected?:_B; }
 export interface TableCellProps extends CommonProps { align?:'left'|'center'|'right';numeric?:_B; }
 export interface ModalProps extends CommonProps { open?:_B;headless?:_B;bare?:_B;onClose?:Ev<_B>; }
 export interface AvatarProps extends CommonProps { name?:_S;initials?:_S;src?:_S;spriteId?:_N0;size?:_N0|'xs'|'sm'|'md'|'lg'|'xl'|'2xl';shape?:'circle'|'squircle'|'rounded';status?:'online'|'busy'|'away'|'offline'|'none';statusColor?:_S;ring?:_B;ringColor?:_S; }
 export interface SpanProps extends CommonProps { bold?:_B;italic?:_B;underline?:_B;strikethrough?:_B;code?:_B; }
 export interface LinkProps extends Omit<SpanProps, "onClick"> { href?:_S;to?:_S;replace?:_B;onClick?:Ev<_S|null>; }
-export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0>>;onInvalid?:Ev<_S[]>; }
+export interface FormProps extends CommonProps { resetKey?:_S;onSubmit?:Ev<Record<_S,_S|_B|_N0|[number,number]>>;onInvalid?:Ev<_S[]>; }
 export type InputKind = 'text'|'email'|'number'|'phone'|'tel'|'url'|'search'|'password';
 export interface InputProps extends CommonProps {
   size?:ControlSize;
@@ -92,9 +102,11 @@ export interface InputProps extends CommonProps {
   type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;
   name?:_S;value?:Reactive<_S>;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;
   leadingIcon?:IconName|_N0;trailingIcon?:IconName|_N0;required?:_B;minLength?:_N0;maxLength?:_N0;error?:_S;
-  password?:_B;multiline?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;
-  highlights?:{offset:_N0;length:_N0;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0;atomic?:_B}[];ghostText?:_S;ghostColor?:_S;acceptGhostOnTab?:_B;
-  onAcceptGhost?:Ev<_S>;onPasteImage?:Ev<_B>;onCaret?:Ev<{cursor:_N0;x:_N0;y:_N0;w:_N0;h:_N0}>;onChange?:Ev<_S>;onSubmit?:Ev<_S>;
+  password?:_B;escapeBlurs?:_B;multiline?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;
+  onReplace?:Ev<{start:number;end:number;text:string}>;
+  canUndo?:boolean;canRedo?:boolean;onEditCommand?:Ev<{command:'copy'|'cut'|'paste'|'pastePlain'|'undo'|'redo'|'toggleTask';anchor:number;cursor:number}>;
+  highlights?:{offset:_N0;length:_N0;bold?:boolean;italic?:boolean;underline?:boolean;strikethrough?:boolean;code?:boolean;heading?:1|2;marker?:number;object?:boolean;remoteCaret?:boolean;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0;atomic?:_B}[];ghostText?:_S;ghostColor?:_S;acceptGhostOnTab?:_B;
+  onAcceptGhost?:Ev<_S>;onPasteImage?:Ev<_B>;onCaret?:Ev<{cursor:_N0;anchor:_N0;x:_N0;y:_N0;w:_N0;h:_N0}>;onChange?:Ev<_S>;onSubmit?:Ev<_S>;
 }
 export interface SlotProps extends CommonProps { name:SlotName;props?:unknown; }
 export interface PortalProps extends CommonProps {
@@ -117,6 +129,8 @@ export interface TerminalProps extends CommonProps {
   onInput?:Ev<{text:_S;keyCode:_N0;mods:_N0;repeat:_B;vt:_S}>;onPaste?:Ev<{text:_S}>;onMouse?:Ev<{button:_N0;col:_N0;row:_N0;down:_B;released:_B;moved:_B;sgr:_S}>;
 }
 export interface CodeEditorProps extends CommonProps {
+  /** One-based inclusive document lines. Set revealLine to 0 to re-arm the same destination. */
+  revealLine?:number;onVisibleRangeChange?:Ev<{startLine:number;endLine:number}>;
   buffer:BufferName;language?:_S;highlightBrackets?:_B;showIndentGuides?:_B;showDiagnosticTooltips?:_B;readOnly?:_B;wordWrap?:_B;autoHeight?:_B;
   showOverviewRuler?:_B;showMinimap?: boolean;minimap?:_B;showLineNumbers?:_B;lineNumbers?:_B;fontSize?:_N0;stickyHeader?:_S;ghostText?:_S;inlineCompletion?:_S;
   searchQuery?:_S;searchCaseSensitive?:_B;scrollX?:_N0;scrollY?:_N0;
@@ -127,7 +141,10 @@ export interface CodeEditorProps extends CommonProps {
   onScroll?:Ev<{x:_N0;y:_N0}>;onCursorChange?:Ev<{cursorByte:_N0;anchorByte:_N0;line:_N0;col:_N0;cursorCount:_N0}>;
   onCompletionAccept?:Ev<_S>;onCompletionDismiss?:Ev<_B>;onGutterClick?:Ev<{line:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B}>;
 }
+/** One-based inclusive source lines; both bounds are zero for an empty side. */
+export interface DiffVisibleRange { oldStart:number;oldEnd:number;newStart:number;newEnd:number; }
 export interface DiffViewProps extends CommonProps {
+  revealLine?:number;revealSide?:'old'|'new';onVisibleRangeChange?:Ev<DiffVisibleRange>;
   oldText:_S;newText:_S;language?:_S;filePath?:_S;mode?:'split'|'unified';contextLines?:_N0;collapseUnchanged?:_B;wordDiff?:_B;showOverviewRuler?:_B;showLineNumbers?:_B;editable?:_B;
   hunkActions?:{id:_S;label:_S}[];annotations?:{line:_N0;side?:'old'|'new';height?:_N0;author?:_S;body:_S;color?:_S}[];
   onGutterClick?:Ev<{line:_N0;side:_S;origLine:_N0}>;onGutterRange?:Ev<{startLine:_N0;endLine:_N0;dragging:_B;side:_S}>;
@@ -276,6 +293,12 @@ declare namespace JSX {
   }
 }
 
+// JSX needs separate call signatures to contextually type inline callbacks.
+// Keep the wire literal for h() and native tag comparisons.
+type _ChoiceTag<W extends string, P> = W & {
+  (p: Extract<P, {items:_IndexedChoice[]}>): InlayNode;
+  (p: Extract<P, {items?:undefined}>): InlayNode;
+};
 type _InlayUiApi = typeof ui;
 type _InlayJsxIntrinsicElements = JSX.IntrinsicElements;
 type _InlayTextEncoder = TextEncoder; type _InlayTextEncoderCtor = typeof TextEncoder;
@@ -358,9 +381,9 @@ declare global {
   function btoa(d:_S):_S;function atob(d:_S):_S;function queueMicrotask(fn:()=>void):void;function structuredClone<T>(v:T):T;
   function openFileDialog(o?:_FileDlgOpts):_FileDlgRes;function openFolderDialog(o?:{defaultLocation?:_S;multiple?:_B}):Promise<{cancelled:_B;error:_B;paths:_S[]}>;function saveFileDialog(o?:{defaultLocation?:_S;filters?:{name:_S;pattern:_S}[]}):_FileDlgRes;
   function registerCommand(d:_CmdDesc):_B;function unregisterCommand(id:_SN):_B;function dispatchCommand(id:_SN):_B;function pushCommandScope(id:_SN):void;function popCommandScope():void;
-  function measureElement(id:_SN):_ElemRect;function focusElement(id:_SN):_B;function blurElement():void;
+  function measureElement(id:_SN):_ElemRect;function focusElement(id:_SN):_B;function selectInput(id:_SN,anchorByte:number,cursorByte:number):boolean;function blurElement():void;
   function scrollTo(id:_SN,x:_N0,y:_N0):_B;function scrollToBottom(id:_SN):_B;function scrollIntoView(s:_SN,i:_SN,m?:_N0):_B;
-  function clipboardWrite(t:_S):_B;function clipboardRead():_S;function clipboardReadImage():{mime:_S;sizeBytes:_N0;base64:_S}|null;
+  function clipboardWrite(t:_S):_B;function clipboardRead():_S;function clipboardWriteRich(text:string,html:string):boolean;function clipboardReadHTML():string|null;function clipboardReadImage():{mime:_S;sizeBytes:_N0;base64:_S}|null;
   function fuzzyMatch(p:_S,c:_S):{matched:_B;score:_N0;positions:_N0[]};function openUrl(u:_S):_B;
   function notifyDesktop(t:_S,b?:_S,o?:{tag?:_N0;silent?:_B}):_B;
   function saveDockLayout(id:_SN):_S;function loadDockLayout(id:_SN,j:_S):_B;function detachDockPane(d:_SN,p:_SN):_B;

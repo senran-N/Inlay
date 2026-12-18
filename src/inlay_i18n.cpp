@@ -1106,6 +1106,7 @@ bool inlay_ui_parse_a11y_role(const char* name, size_t len, EtchA11yRole* out) n
         {"text", ETCH_A11Y_STATIC_TEXT}, {"statictext", ETCH_A11Y_STATIC_TEXT},
         {"button", ETCH_A11Y_BUTTON},
         {"checkbox", ETCH_A11Y_CHECKBOX},
+        {"radio", ETCH_A11Y_RADIO}, {"radiogroup", ETCH_A11Y_RADIO_GROUP},
         {"switch", ETCH_A11Y_SWITCH},
         {"slider", ETCH_A11Y_SLIDER},
         {"spinbutton", ETCH_A11Y_SPIN_BUTTON},

@@ -1,4 +1,6 @@
 #include "inlay_release_graph.h"
+#include "inlay_grid.h"
+#include "inlay_rich.h"
 #include "../src/inlay_bundle_format.h"
 #include <inlay/inlay_c.h>
 #include <SDL3/SDL.h>
@@ -10,11 +12,17 @@
 namespace {
 constexpr size_t cap = inlay_bundle::max_name_bytes + 1;
 using Inputs = InlayReleaseInputs;
+const char* builtin_source(const char* spec) {
+    if(!std::strcmp(spec,"inlay:grid"))return inlay_grid_module;
+    if(!std::strcmp(spec,"inlay:rich"))return inlay_rich_module;
+    return nullptr;
+}
 
 // Match the runtime's project-relative ESM names, including its exact-before-extension ordering.
 // No shell, Node resolver or evaluation of the app is involved.
 char* resolve(JSContext* ctx, const char* base, const char* spec, void* opaque) {
     auto& in = *static_cast<Inputs*>(opaque);
+    if(builtin_source(spec))return js_strdup(ctx,spec);
     char path[cap]{};
     const bool relative = !std::strncmp(spec, "./", 2) || !std::strncmp(spec, "../", 3);
     size_t n = 0;
@@ -60,6 +68,12 @@ char* resolve(JSContext* ctx, const char* base, const char* spec, void* opaque) 
 int json_init(JSContext*, JSModuleDef*) { return 0; }
 JSModuleDef* load(JSContext* ctx, const char* name, void* opaque) {
     auto& in = *static_cast<Inputs*>(opaque);
+    if(const char* source=builtin_source(name)){
+        const JSValue def=JS_Eval(ctx,source,std::strlen(source),name,JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        if(JS_IsException(def))return nullptr;
+        auto* module=static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(def));
+        JS_FreeValue(ctx,def);return module;
+    }
     char* bytes = nullptr;
     size_t size = 0;
     if (in.record(in.owner, name) != inlay_bundle::RecordModule || !in.read(in.owner, name, &bytes, &size)) {

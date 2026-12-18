@@ -423,13 +423,15 @@ void free_diff_cache_entry(DiffViewCacheEntry& e) noexcept {
     SDL_free(e.folds);        e.folds = nullptr;        e.fold_count = 0u;
     SDL_free(e.hunks);        e.hunks = nullptr;        e.hunk_count = 0u;
     e.active_hunk = 0u;
+    e.revealed_line = 0u;
+    e.reported_visible = false;
     e.split_line_count = 0u;
     e.unified_line_count = 0u;
     e.added_lines = 0u;
     e.removed_lines = 0u;
 }
 
-void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text,
+bool build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text,
                       const DiffViewSpec& spec, bool dark) {
     free_diff_cache_entry(ce);
     struct LineView { const char* ptr; uint32_t len; uint64_t hash; };
@@ -458,6 +460,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     LineView* new_l = nullptr; uint32_t n_new = 0u;
     split_lines(old_text, old_l, n_old);
     split_lines(new_text, new_l, n_new);
+    bool complete = (!old_text.length || old_l) && (!new_text.length || new_l);
 
     auto line_eq = [](const LineView& a, const LineView& b) noexcept -> bool {
         return a.hash == b.hash && a.len == b.len && (a.len == 0u || std::memcmp(a.ptr, b.ptr, a.len) == 0);
@@ -467,6 +470,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     const uint32_t max_ops = n_old + n_new + 4u;
     auto* ops = static_cast<DiffOp*>(SDL_malloc(size_t(max_ops) * sizeof(DiffOp)));
     uint32_t op_cnt = 0u;
+    if (!ops) complete = false;
     if (ops) {
         uint32_t pref = 0u;
         while (pref < n_old && pref < n_new && line_eq(old_l[pref], new_l[pref])) ++pref;
@@ -508,7 +512,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
                     }
                 }
                 SDL_free(dp);
-            }
+            } else complete = false;
         } else {
             uint32_t i = 0u, j = 0u;
             while (i < mo || j < mn) {
@@ -538,10 +542,12 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     }
 
     struct StrBuf {
+        bool failed = false;
         char* data = nullptr; uint32_t len = 0u; uint32_t cap = 0u;
         void push(const char* p, uint32_t n) {
             if (n == 0u) return;
-            if (!inlay_grow_pod(data, cap, len + n + 1u, 256u, 8u * 1024u * 1024u)) return;
+            if (failed) return;
+            if (!inlay_grow_pod(data, cap, len + n + 1u, 256u, 8u * 1024u * 1024u)) { failed = true; return; }
             std::memcpy(data + len, p, n);
             len += n;
             data[len] = '\0';
@@ -557,10 +563,10 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     const EtchColor ov_del_col = dark ? etch_rgba8(248, 113, 113, 210) : etch_rgba8(220, 38, 38, 195);
     const EtchColor ov_add_col = dark ? etch_rgba8(74, 222, 128, 210) : etch_rgba8(22, 163, 74, 195);
 
-    auto push_hl = [](EtchCodeInlineHighlight*& arr, uint32_t& cnt, uint32_t& cap,
+    auto push_hl = [&](EtchCodeInlineHighlight*& arr, uint32_t& cnt, uint32_t& cap,
                       uint32_t line, uint32_t sc, uint32_t ec, EtchColor bg) {
         if (ec <= sc) return;
-        if (!inlay_grow_pod(arr, cap, cnt + 1u, 16u, 16384u)) return;
+        if (!inlay_grow_pod(arr, cap, cnt + 1u, 16u, 16384u)) { complete = false; return; }
         EtchCodeInlineHighlight h = etch_code_inline_highlight_default();
         h.line_index = line;
         h.start_col_byte = sc;
@@ -569,9 +575,10 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
         h.radius_px = 2.f;
         arr[cnt++] = h;
     };
-    auto push_marker = [](EtchCodeOverviewMarker*& arr, uint32_t& cnt, uint32_t& cap,
+    auto push_marker = [&](EtchCodeOverviewMarker*& arr, uint32_t& cnt, uint32_t& cap,
                           uint32_t line, EtchColor col, uint8_t lane) {
-        if (!inlay_grow_pod(arr, cap, cnt + 1u, 16u, 16384u)) return;
+        if (!spec.show_overview_ruler) return;
+        if (!inlay_grow_pod(arr, cap, cnt + 1u, 16u, 4096u)) { complete = false; return; }
         EtchCodeOverviewMarker m = etch_code_overview_marker_default();
         m.line_index = line;
         m.color = col;
@@ -619,16 +626,15 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
         if (ops[p].op == 0) {
             const auto& lv = old_l[ops[p].oi];
             const uint32_t si = ce.split_line_count;
-            if (grow_split_meta(si + 1u)) {
-                ce.left_meta[si] = {0, ops[p].oi + 1u};
-                ce.right_meta[si] = {0, ops[p].ni + 1u};
-                lb.push_line(lv.ptr, lv.len, si > 0u);
-                rb.push_line(lv.ptr, lv.len, si > 0u);
-                ++ce.split_line_count;
-            }
+            if (!grow_split_meta(si + 1u)) { complete = false; break; }
+            ce.left_meta[si] = {0, ops[p].oi + 1u, 0u};
+            ce.right_meta[si] = {0, ops[p].ni + 1u, 0u};
+            lb.push_line(lv.ptr, lv.len, si > 0u);
+            rb.push_line(lv.ptr, lv.len, si > 0u);
+            ++ce.split_line_count;
             const uint32_t ui = ce.unified_line_count;
             if (inlay_grow_pod(ce.unified_meta, uni_cap, ui + 1u, 32u, 262144u)) {
-                ce.unified_meta[ui] = {0, ops[p].ni + 1u};
+                ce.unified_meta[ui] = {0, ops[p].ni + 1u, ops[p].oi + 1u};
                 ub.push_line(lv.ptr, lv.len, ui > 0u);
                 ++ce.unified_line_count;
             }
@@ -655,23 +661,23 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
 
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t si = ce.split_line_count;
-            if (!grow_split_meta(si + 1u)) break;
+            if (!grow_split_meta(si + 1u)) { complete = false; break; }
             if (r < dc) {
                 const auto& dl = old_l[ops[del_start + r].oi];
-                ce.left_meta[si] = {-1, ops[del_start + r].oi + 1u};
+                ce.left_meta[si] = {-1, ops[del_start + r].oi + 1u, 0u};
                 lb.push_line(dl.ptr, dl.len, si > 0u);
                 if (spec.mode == 0u) push_marker(ce.markers, ce.marker_count, mk_cap, si, ov_del_col, 0u);
             } else {
-                ce.left_meta[si] = {2, 0u};
+                ce.left_meta[si] = {2, 0u, 0u};
                 lb.push_line("", 0u, si > 0u);
             }
             if (r < ac) {
                 const auto& al = new_l[ops[add_start + r].ni];
-                ce.right_meta[si] = {1, ops[add_start + r].ni + 1u};
+                ce.right_meta[si] = {1, ops[add_start + r].ni + 1u, 0u};
                 rb.push_line(al.ptr, al.len, si > 0u);
                 if (spec.mode == 0u) push_marker(ce.markers, ce.marker_count, mk_cap, si, ov_add_col, 1u);
             } else {
-                ce.right_meta[si] = {2, 0u};
+                ce.right_meta[si] = {2, 0u, 0u};
                 rb.push_line("", 0u, si > 0u);
             }
             if (spec.word_diff && r < dc && r < ac) {
@@ -690,7 +696,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
             const uint32_t ui = ce.unified_line_count;
             if (!inlay_grow_pod(ce.unified_meta, uni_cap, ui + 1u, 32u, 262144u)) break;
             const auto& dl = old_l[ops[del_start + r].oi];
-            ce.unified_meta[ui] = {-1, ops[del_start + r].oi + 1u};
+            ce.unified_meta[ui] = {-1, ops[del_start + r].oi + 1u, 0u};
             ub.push_line(dl.ptr, dl.len, ui > 0u);
             if (spec.mode == 1u) push_marker(ce.markers, ce.marker_count, mk_cap, ui, ov_del_col, 0u);
             ++ce.unified_line_count;
@@ -700,7 +706,7 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
             const uint32_t ui = ce.unified_line_count;
             if (!inlay_grow_pod(ce.unified_meta, uni_cap, ui + 1u, 32u, 262144u)) break;
             const auto& al = new_l[ops[add_start + r].ni];
-            ce.unified_meta[ui] = {1, ops[add_start + r].ni + 1u};
+            ce.unified_meta[ui] = {1, ops[add_start + r].ni + 1u, 0u};
             ub.push_line(al.ptr, al.len, ui > 0u);
             if (spec.mode == 1u) push_marker(ce.markers, ce.marker_count, mk_cap, ui, ov_add_col, 1u);
             ++ce.unified_line_count;
@@ -716,13 +722,13 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
                 if (al.len > cp + cs) push_hl(ce.unified_hls, ce.unified_hl_count, uni_hl_cap, uni_add_base + r, cp, al.len - cs, word_add_bg);
             }
         }
-        if (inlay_grow_pod(ce.hunks, hunk_cap, ce.hunk_count + 1u, 16u, 4096u)) {
+        if (inlay_grow_pod(ce.hunks, hunk_cap, ce.hunk_count + 1u, 16u, 262144u)) {
             ce.hunks[ce.hunk_count++] = {
                 hunk_split_start, ce.split_line_count,
                 hunk_uni_start, ce.unified_line_count,
                 hunk_old_start, dc, hunk_new_start, ac
             };
-        }
+        } else complete = false;
     }
 
     if (spec.collapse_unchanged) {
@@ -736,7 +742,8 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
                 while (j < total && meta[j].kind == 0) ++j;
                 const uint32_t fs = (i == 0u) ? 0u : (i + spec.context_lines);
                 const uint32_t fe = (j == total) ? (j > 0u ? j - 1u : 0u) : (j > spec.context_lines + 1u ? j - spec.context_lines - 1u : 0u);
-                if (fe > fs + 1u && inlay_grow_pod(ce.folds, fcap, ce.fold_count + 1u, 8u, 512u)) {
+                if (fe > fs + 1u) {
+                    if (!inlay_grow_pod(ce.folds, fcap, ce.fold_count + 1u, 8u, 262144u)) { complete = false; break; }
                     ce.folds[ce.fold_count++] = {fs, fe, true};
                 }
                 i = j;
@@ -756,6 +763,12 @@ void build_diff_cache(DiffViewCacheEntry& ce, EtchStr old_text, EtchStr new_text
     SDL_free(ops);
     SDL_free(old_l);
     SDL_free(new_l);
+    if (!complete || lb.failed || rb.failed || ub.failed || ce.unified_line_count != op_cnt ||
+        !ce.left_buf || !ce.right_buf || !ce.unified_buf) {
+        free_diff_cache_entry(ce);
+        return false;
+    }
+    return true;
 }
 
 void retheme_diff_cache_colors(DiffViewCacheEntry& ce, bool dark) noexcept {
@@ -2198,6 +2211,7 @@ bool inlay_ui_parse_diff_view_widget(InlaySurface* s, JSValueConst props, bool h
     spec.on_gutter_range_handler = INLAY_UI_NONE;
     spec.on_change_handler = INLAY_UI_NONE;
     spec.on_hunk_handler = INLAY_UI_NONE;
+    spec.visible_handler = INLAY_UI_NONE;
 
     if (has_props) {
         spec.old_text = inlay_ui_string_slice_prop(s, props, "oldText");
@@ -2238,12 +2252,26 @@ bool inlay_ui_parse_diff_view_widget(InlaySurface* s, JSValueConst props, bool h
         inlay_ui_parse_event_prop(s, props, "onHunkAction", &spec.on_hunk_action, &spec.on_hunk_handler);
         if (JS_HasException(s->js)) return false;
 
+        inlay_ui_parse_event_prop(s, props, "onVisibleRangeChange", &spec.visible_action, &spec.visible_handler);
+        if (JS_HasException(s->js)) return false;
+        inlay_ui_opt_uint_prop(s, props, "revealLine", UINT32_MAX, &spec.reveal_line);
+        if (JS_HasException(s->js)) return false;
+        peek_str_prop(s, props, "revealSide", [&](const char* c, size_t n) noexcept {
+            spec.reveal_old = inlay_ui_str_eq(c, n, "old");
+            return true;
+        });
         const JSValue ha_v = JS_GetPropertyStr(s->js, props, "hunkActions");
         if (JS_IsArray(ha_v)) {
             uint32_t raw_len = 0u;
             if (read_array_length(s, ha_v, &raw_len) && raw_len > 0u) {
-                const uint32_t take = raw_len > 8u ? 8u : raw_len;
-                for (uint32_t i = 0u; i < take; ++i) {
+                spec.hunk_action_off = inlay_ui_alloc_pool(s, s->tree.diff_actions, s->tree.diff_action_count,
+                    s->tree.diff_action_cap, raw_len, s->desc.max_nodes);
+                if (spec.hunk_action_off == INLAY_UI_NONE) {
+                    JS_FreeValue(s->js, ha_v);
+                    JS_ThrowRangeError(s->js, "DiffView: cannot allocate hunkActions; reduce the action count");
+                    return false;
+                }
+                for (uint32_t i = 0u; i < raw_len; ++i) {
                     const JSValue el = JS_GetPropertyUint32(s->js, ha_v, i);
                     if (JS_IsObject(el) && !JS_IsNull(el)) {
                         TextSlice aid = inlay_ui_string_slice_prop(s, el, "id");
@@ -2251,7 +2279,7 @@ bool inlay_ui_parse_diff_view_widget(InlaySurface* s, JSValueConst props, bool h
                         if (!lbl.len) lbl = aid;
                         if (!aid.len) aid = lbl;
                         if (aid.len > 0u) {
-                            spec.hunk_actions[spec.hunk_action_cnt++] = {aid, lbl};
+                            s->tree.diff_actions[spec.hunk_action_off + spec.hunk_action_cnt++] = {aid, lbl};
                         }
                     }
                     JS_FreeValue(s->js, el);
@@ -2265,10 +2293,14 @@ bool inlay_ui_parse_diff_view_widget(InlaySurface* s, JSValueConst props, bool h
         if (JS_IsArray(ann_v)) {
             uint32_t raw_len = 0u;
             if (read_array_length(s, ann_v, &raw_len) && raw_len > 0u) {
-                const uint32_t take = raw_len > 64u ? 64u : raw_len;
+                const uint32_t take = raw_len;
                 const uint32_t off = inlay_ui_alloc_pool(s, s->tree.diff_annotations, s->tree.diff_annotation_count,
-                                                         s->tree.diff_annotation_cap, take, 2048u);
-                if (off == INLAY_UI_NONE) { JS_FreeValue(s->js, ann_v); return false; }
+                                                         s->tree.diff_annotation_cap, take, s->desc.max_nodes);
+                if (off == INLAY_UI_NONE) {
+                    JS_FreeValue(s->js, ann_v);
+                    JS_ThrowRangeError(s->js, "DiffView: cannot allocate annotations; reduce the annotation count");
+                    return false;
+                }
                 spec.ann_off = off;
                 spec.ann_cnt = take;
                 for (uint32_t i = 0u; i < take; ++i) {
@@ -2348,13 +2380,20 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             }
         }
     }
-    if (!ce) return;
+    if (!ce) {
+        inlay_ui_record_error(s, "DiffView: cache allocation failed; reduce simultaneous views");
+        return;
+    }
     ce->last_used_frame = s->frame_counter;
-    if (!ce->left_buf || ce->diff_hash != dh || ce->mode != spec.mode ||
+    if (!ce->left_buf || ce->overview != spec.show_overview_ruler || ce->diff_hash != dh || ce->mode != spec.mode ||
         ce->collapse_unchanged != spec.collapse_unchanged || ce->word_diff != spec.word_diff ||
         ce->context_lines != spec.context_lines) {
-        build_diff_cache(*ce, old_s, new_s, spec, dark);
+        if (!build_diff_cache(*ce, old_s, new_s, spec, dark)) {
+            inlay_ui_record_error(s, "DiffView: insufficient capacity for the full diff; split the documents into smaller sections");
+            return;
+        }
         ce->diff_hash = dh;
+        ce->overview = spec.show_overview_ruler;
         ce->mode = spec.mode;
         ce->collapse_unchanged = spec.collapse_unchanged;
         ce->word_diff = spec.word_diff;
@@ -2366,6 +2405,62 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
     const uint32_t uni_ed_id = etch_id_index(id, 0xDF10u);
     const uint32_t left_id = etch_id_index(id, 0xDF01u);
     const uint32_t right_id = etch_id_index(id, 0xDF02u);
+    // One-based source line numbers. Padding and the opposite side of a
+    // unified insertion/deletion have no source coordinate (zero).
+    const auto source_line = [&](uint32_t row, bool old) -> uint32_t {
+        if (spec.mode == 1u) {
+            const auto& m = ce->unified_meta[row];
+            if (old) return m.kind == 0 ? m.context_old : m.kind < 0 ? m.orig_line : 0u;
+            return m.kind < 0 ? 0u : m.orig_line;
+        }
+        return (old ? ce->left_meta : ce->right_meta)[row].orig_line;
+    };
+    const uint32_t row_count = spec.mode ? ce->unified_line_count : ce->split_line_count;
+    if (spec.reveal_line && (spec.reveal_line != ce->revealed_line || spec.reveal_old != ce->revealed_old)) {
+        uint32_t row = 0;
+        while (row < row_count && source_line(row, spec.reveal_old) != spec.reveal_line) ++row;
+        if (row < row_count) {
+            for (uint32_t i = 0; i < ce->fold_count; ++i) {
+                auto& fold = ce->folds[i];
+                if (row > fold.start && row <= fold.end) fold.collapsed = false;
+            }
+            if (spec.mode) etch_code_editor_scroll_to_line(uni_ed_id, row, ETCH_ALIGN_Y_CENTER);
+            else {
+                etch_code_editor_scroll_to_line(left_id, row, ETCH_ALIGN_Y_CENTER);
+                etch_code_editor_scroll_to_line(right_id, row, ETCH_ALIGN_Y_CENTER);
+            }
+        }
+    }
+    ce->revealed_line = spec.reveal_line;
+    ce->revealed_old = spec.reveal_old;
+    const auto emit_visible = [&](const EtchCodeEditorResult& left, const EtchCodeEditorResult& right) {
+        if (!events || !has_event(spec.visible_action, spec.visible_handler)) {
+            ce->reported_visible = false;
+            return;
+        }
+        DiffVisibleRange range{};
+        const auto collect = [&](const EtchCodeEditorResult& view, bool old, uint32_t& start, uint32_t& end) {
+            const uint32_t limit = std::min(row_count, view.end_visible_line);
+            for (uint32_t row = view.first_visible_line; row < limit; ++row) {
+                if (const auto line = source_line(row, old)) { start = line; break; }
+            }
+            for (uint32_t row = limit; row > view.first_visible_line; --row) {
+                if (const auto line = source_line(row - 1u, old)) { end = line; break; }
+            }
+        };
+        collect(left, true, range.old_start, range.old_end);
+        collect(right, false, range.new_start, range.new_end);
+        if (ce->reported_visible && range == ce->visible) return;
+        ce->visible = range;
+        ce->reported_visible = true;
+        char json[144];
+        const int n = std::snprintf(json, sizeof(json),
+            "{\"oldStart\":%u,\"oldEnd\":%u,\"newStart\":%u,\"newEnd\":%u}",
+            range.old_start, range.old_end, range.new_start, range.new_end);
+        if (n > 0) queue_slice_event(s, events, spec.visible_action, spec.visible_handler,
+            inlay_ui_frame_text(s, {json, uint32_t(n), false}), false);
+    };
+
 
     auto outer = etch_box_desc_default();
     outer.axis = ETCH_AXIS_COL;
@@ -2388,6 +2483,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
         hdr.axis = ETCH_AXIS_ROW;
         hdr.width = etch_sizing_grow(0.f, 0.f);
         hdr.height = etch_sizing_fixed(32.f);
+        hdr.scroll_x = hdr.clip_children = true;
         hdr.padding = etch_padding_xy(12.f, 0.f);
         hdr.gap = 8.f;
         hdr.align_y = ETCH_ALIGN_Y_CENTER;
@@ -2474,12 +2570,12 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             for (uint32_t ai = 0u; ai < spec.hunk_action_cnt; ++ai) {
                 auto abtn = etch_button_desc_default();
                 abtn.id = etch_id_index(id, 0xDF30u + ai);
-                abtn.label = inlay_ui_frame_text(s, inlay_ui_slice(s, spec.hunk_actions[ai].label));
+                abtn.label = inlay_ui_frame_text(s, inlay_ui_slice(s, s->tree.diff_actions[spec.hunk_action_off + ai].label));
                 abtn.font_size_px = 11.f;
                 abtn.padding = etch_padding_xy(7.f, 2.f);
                 if (etch_button(&abtn) && events && has_event(spec.on_hunk_action, spec.on_hunk_handler)) {
                     const auto& hk = ce->hunks[ce->active_hunk];
-                    const EtchStr aid = inlay_ui_slice(s, spec.hunk_actions[ai].id);
+                    const EtchStr aid = inlay_ui_slice(s, s->tree.diff_actions[spec.hunk_action_off + ai].id);
                     auto jb = frame_json_begin(s->etch, frame_json_cap(aid.length, 160u));
                     char p1[64];
                     const int n1 = std::snprintf(p1, sizeof(p1), "{\"hunkIndex\":%u,\"actionId\":", ce->active_hunk);
@@ -2597,9 +2693,14 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             etch_code_editor_clear_view_zones(ed_id);
             return;
         }
-        EtchCodeViewZone zones[64] = {};
+        auto* zones = static_cast<EtchCodeViewZone*>(etch_frame_arena_alloc(s->etch,
+            sizeof(EtchCodeViewZone) * spec.ann_cnt, alignof(EtchCodeViewZone)));
+        if (!zones) {
+            inlay_ui_record_error(s, "DiffView: annotation storage exhausted; reduce the annotation count");
+            return;
+        }
         uint32_t zcnt = 0u;
-        for (uint32_t ai = 0u; ai < spec.ann_cnt && zcnt < 64u; ++ai) {
+        for (uint32_t ai = 0u; ai < spec.ann_cnt; ++ai) {
             const auto& an = s->tree.diff_annotations[spec.ann_off + ai];
             if (!any_side && an.is_new_side != want_new_side) continue;
             EtchCodeViewZone z = etch_code_view_zone_default();
@@ -2609,8 +2710,8 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
             z.fill_color = an.color.set ? inlay_ui_resolve_color(an.color, theme, theme.bg_elevated) : theme.bg_elevated;
             zones[zcnt++] = z;
         }
-        if (zcnt > 0u) etch_code_editor_set_view_zones(ed_id, zones, zcnt);
-        else etch_code_editor_clear_view_zones(ed_id);
+        if (!etch_code_editor_set_view_zones(ed_id, zones, zcnt))
+            inlay_ui_record_error(s, "DiffView: editor rejected annotations; reduce the annotation count");
     };
 
     auto draw_annotation_zones = [&](uint32_t ed_id, bool want_new_side, bool any_side) {
@@ -2680,6 +2781,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
         }
         apply_annotations(ed_id, true, true);
         const EtchCodeEditorResult er = etch_code_editor(&ed);
+        emit_visible(er, er);
         draw_annotation_zones(ed_id, true, true);
         emit_gutter_events(er, ce->unified_meta, ce->unified_line_count, "unified");
     } else {
@@ -2773,6 +2875,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
         }
         apply_annotations(right_id, true, false);
         const EtchCodeEditorResult rer = etch_code_editor(&red);
+        emit_visible(ler, rer);
         draw_annotation_zones(right_id, true, false);
         emit_gutter_events(rer, ce->right_meta, ce->split_line_count, "new");
         if (spec.editable && rer.changed && events && has_event(spec.on_change_action, spec.on_change_handler)) {
@@ -2807,6 +2910,7 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
                 first_out = false;
             }
             SDL_free(lbuf);
+            bool dispatched = false;
             if (flat_ok) {
                 const EtchStr edited = {flat ? flat : "", flen, false};
                 uint32_t exact_cap = 2u;
@@ -2824,11 +2928,13 @@ void inlay_ui_draw_diff_view_widget(InlaySurface* s, const NodeStyle& st, uint32
                         const EtchStr payload = frame_json_finish(jb);
                         if (payload.length > 0u) {
                             queue_slice_event(s, events, spec.on_change_action, spec.on_change_handler, payload);
+                            dispatched = true;
                         }
                     }
                 }
             }
             SDL_free(flat);
+            if (!dispatched) inlay_ui_record_error(s, "DiffView: cannot encode the complete edit; reduce document size");
         }
 
         etch_end_box();

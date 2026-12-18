@@ -27,7 +27,7 @@ the [workbench example](examples/workbench/README.md).
 
 ## Architecture Overview
 
-Inlay turns TSX/JSX into native trees. Etch handles idle frames, hover effects, scrolling and animations in C++ with **zero idle QuickJS ticks**. A `<VirtualList>` calls `renderItem` when scrolling exposes rows outside the prefetched window.
+Inlay turns TSX/JSX into native trees. Etch handles idle frames, hover effects, scrolling and animations in C++ with **zero idle QuickJS ticks**. Explicit hover listeners run on entry and exit. A `<VirtualList>` calls `renderItem` when scrolling exposes rows outside the prefetched window.
 
 ```mermaid
 flowchart TB
@@ -109,7 +109,7 @@ Preview and packaged apps use an integrated borderless title bar by default. See
 
 ## Build From Source & Verify
 
-Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.2.7** or a compatible newer package. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
+Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.3.0** with ABI 2. If an older installed SDK is selected, configure with `-DCMAKE_DISABLE_FIND_PACKAGE_Etch=ON` to use the matching sibling checkout. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
 
 For the Windows release configuration, run these commands from an x64 developer shell with Git and HarfBuzz available. Reuse the same SDK if you built Etch first. Pass your vcpkg toolchain to the Inlay configure step if needed.
 
@@ -156,7 +156,7 @@ Include `<inlay/inlay_c.h>` from pure C99 or `<inlay/inlay.h>` from C++20:
 cmake_minimum_required(VERSION 3.24)
 project(my_app LANGUAGES C CXX)
 
-# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.2 CONFIG REQUIRED)
+# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.3 CONFIG REQUIRED)
 add_subdirectory(external/Inlay)
 
 add_executable(my_app main.cpp)

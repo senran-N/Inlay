@@ -92,7 +92,7 @@ export function render() {
         <Button id="launcher" variant="ghost" icon="command" tooltip="快速操作 (Ctrl+K)" ariaLabel="快速操作" onClick={showCommands}>Ctrl K</Button>
       </Row>
       <Box cls="w-full md:hidden"><Tabs id="sections" cls="w-full" items={sections.map(s => s.label)}
-        active={sections.findIndex(s => s.id === section)} onChange={i => navigate(sections[i].id)} /></Box>
+        active={sections.findIndex(s => s.id === section)} onChange={(i: number) => navigate(sections[i].id)} /></Box>
       <Input id="filter" ariaLabel="搜索文章" cls="w-full" leadingIcon="search" value={query}
         placeholder="搜索标题、作者或主题" onChange={v => { setQuery(v); setOpened(false); }} />
       <Col id="collection" revealKey={section} cls="w-full flex-1 min-h-0">

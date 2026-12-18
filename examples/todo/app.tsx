@@ -48,7 +48,7 @@ export function render() {
   );
   const tools = (
     <Row cls="w-full gap-2 items-center">
-      <Input id="new-task" ariaLabel="New task" placeholder="Add a task and press Enter..."
+      <Input id="new-task" ariaLabel="New task" placeholder="Add a task" ariaDescription="Press Enter to add"
         size="lg" cls="flex-1 min-w-0 rounded-lg bg-canvas" value={draft}
         submitOnEnter onChange={setDraft} onSubmit={addTask} />
       <Button id="add-task" variant="primary" icon="plus" size="lg" cls="rounded-lg"

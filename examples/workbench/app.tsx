@@ -21,7 +21,7 @@ const INITIAL_TASKS: TaskItem[] = [
 ];
 
 const COLUMNS = [
-  { key: 'id',      title: 'ID',      width: 82 },
+  { key: 'id',      title: 'ID',      width: 82, fixed: true },
   { key: 'title',   title: 'Work Item', minWidth: 200 },
   { key: 'owner',   title: 'Area',    width: 96 },
   { key: 'status',  title: 'Status',  width: 88, align: 'right' as const }

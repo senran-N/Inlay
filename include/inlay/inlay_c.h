@@ -5,12 +5,12 @@
 #include <stdint.h>
 #include <etch/etch_c.h>
 #define INLAY_VERSION_MAJOR 0
-#define INLAY_VERSION_MINOR 2
-#define INLAY_VERSION_PATCH 7
+#define INLAY_VERSION_MINOR 3
+#define INLAY_VERSION_PATCH 0
 #define INLAY_STRING_DETAIL(x) #x
 #define INLAY_STRING(x) INLAY_STRING_DETAIL(x)
 #define INLAY_VERSION_STRING INLAY_STRING(INLAY_VERSION_MAJOR) "." INLAY_STRING(INLAY_VERSION_MINOR) "." INLAY_STRING(INLAY_VERSION_PATCH)
-#define INLAY_ABI_VERSION 1u
+#define INLAY_ABI_VERSION 2u
 #ifndef INLAY_API
 #if defined(_WIN32) || defined(__CYGWIN__)
 #if defined(INLAY_SHARED)
@@ -400,6 +400,11 @@ typedef struct InlaySurfaceStats {
  uint64_t document_cache_misses;
  uint64_t slow_ticks; /* Ticks exceeding the 4.0 ms soft frame budget without aborting the UI tree. */
 } InlaySurfaceStats;
+/* Cumulative widget JS calls (inline handlers and onEvent) and batches triggered
+   by VirtualList prefetch misses. One tick can include both kinds of work. */
+typedef struct InlaySurfaceActivity {
+ uint64_t event_callbacks, list_refills;
+} InlaySurfaceActivity;
 /* Callbacks may set state, but must not destroy or recursively dispatch the surface.
    The host calls poll_hmr periodically while idle; timers advance when view is built. */
 typedef void (*InlayActionFn)(InlaySurface*,EtchStr payload_json,void* user_data);
@@ -583,6 +588,7 @@ INLAY_API void inlay_surface_view(InlaySurface*,const InlaySurfaceViewDesc*);
 /* Milliseconds until the next scheduled JS timer expires, 0 if due now, or -1 if none. */
 INLAY_API int32_t inlay_surface_next_timer_ms(const InlaySurface*);
 INLAY_API InlaySurfaceStats inlay_surface_stats(const InlaySurface*);
+INLAY_API InlaySurfaceActivity inlay_surface_activity(const InlaySurface*);
 INLAY_API EtchStr inlay_surface_error(const InlaySurface*);
 /* Native nodes/text survive until the next script/state/event evaluation. */
 INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface*,uint32_t* count);

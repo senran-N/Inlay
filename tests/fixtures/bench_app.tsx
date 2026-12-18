@@ -1,5 +1,6 @@
 import {test, expect} from 'inlay:test';
 
+let renderedRows = 0;
 const rows = Array.from({length: 10000}, (_, i) => 'Row ' + i);
 export function render() {
   const [filter, setFilter] = useState('');
@@ -23,7 +24,7 @@ export function render() {
     <Badge>{String(visible.length) + ' records'}</Badge>
     <Button id="new" width={140} height={32} onClick={() => setOpen(true)}>New Item</Button>
     {tab === 0 ? <VirtualList id="rows" width={450} height={340} count={visible.length}
-      itemHeight={26} renderItem={i => <Text height={26}>{visible[i]}</Text>}/> : <Text>Summary</Text>}
+      itemHeight={26} renderItem={i => { ++renderedRows; return <Text height={26}>{visible[i]}</Text>; }}/> : <Text>Summary</Text>}
     <Modal id="modal" open={open} title="New Item" onClose={() => setOpen(false)}>
       <Col width={280} gap={8}>
         <Input id="draft" ariaLabel="Item name" width={240} height={34} value={draft}
@@ -50,11 +51,21 @@ test('create a record through the dialog', async t => {
 
 test('scroll to different virtual rows', async t => {
   const before = await t.get({text:'Row 0',role:'StaticText'});
-  await t.scroll({id:'rows'}, 0, -2, 30);
+  const initial = renderedRows;
+  const scroll = await t.scroll({id:'rows'}, 0, -2, 30);
+  expect(scroll.listRefills).toBeGreaterThan(0);
+  expect(scroll.eventCallbacks).toBe(0);
+  expect(renderedRows).toBeGreaterThan(initial);
+  expect(renderedRows - initial).toBeLessThan(rows.length);
   expect((await t.find({id:before.id})).found).toBeFalsy();
 });
 
 test('idle frames execute zero JS ticks', async t => {
   await t.frame(30);
-  expect((await t.frame(30)).idleJsTicks).toBe(0);
+  // Resolving the async driver request rebuilds the test component itself.
+  // The returned delta is sampled before that resolution.
+  const quiet = await t.frame(30);
+  expect(quiet.idleJsTicks).toBe(0);
+  expect(quiet.listRefills).toBe(0);
+  expect(quiet.eventCallbacks).toBe(0);
 });

@@ -56,7 +56,7 @@ don't need Node. `inlay-dev types my-app` refreshes the editor declarations.
 
 ### 3. Verify the first screen
 
-Start with one page surface. Use aligned columns, headings, space and an occasional hairline. Keep rows and sections flat. For an example compare the queue and guide in [Workbench](../examples/workbench); `check --design` flags nested cards and framed containers.
+Start with one page surface. Use aligned columns, headings, space and an occasional hairline. Keep rows and sections flat. For an example compare the queue and guide in [Workbench](../examples/workbench); `check --design` warns about nested cards and framed containers. These warnings allow intentional dense layouts.
 
 Try an unsupported utility such as `cls="bg-red-500"` on a built-in tag. `inlay-dev check my-app` reports `INLAY001` at the token. Replace it with `bg-danger` (theme color) or `bg="#DC4C46"` (explicit color). Literal class branches are checked; composed strings still need a preview.
 
@@ -79,7 +79,13 @@ For preferences, run `inlay-dev init prefs --template settings` and `inlay-dev r
 
 The interactive preview stores values in `.inlay/storage.json`. Tests and headless previews use memory. For durable packaged storage supply `--app-data` with an existing private directory when launching the app.
 
-To try a larger data set, run `inlay-dev examples/sensor-monitor`. Click **Receive sample** to increment the sequence, then filter for `09998` to isolate one of 10,000 generated probes. The sample uses `useState`, `useMemo`, and a `VirtualList`; no external signals library or device is needed. Run `inlay-dev test examples/sensor-monitor` for its interaction test.
+To try a larger data set, run `inlay-dev examples/sensor-monitor`. Click **Receive sample** to increment the sequence, then filter for `09998` to isolate one of 10,000 generated probes. Each click generates deterministic simulated temperatures. The sample uses `p-safe` around the content, `useState`, `useMemo` and a `VirtualList`. Clear an empty search with **Show all probes**. No sensor hardware is needed. Run `inlay-dev test examples/sensor-monitor` for its interaction test.
+
+For a project with test entries, run `inlay-dev test . --design --fix --matrix --trace --json` to apply eligible source edits, recheck the project and run each viewport. Review the diff even on failure: fixes persist if a later assertion fails. Omit `--fix` for read-only checks. Include explicit pixel and target assertions in your tests.
+
+Run `inlay-dev run examples/editorial` for a data grid and two editable replicas. Disconnect, make changes in both tabs and reconnect. See [editing and session recording](EDITING.md) for model APIs, serialization, transport and replay checks.
+
+Try [Review](../examples/review/app.tsx) with `inlay-dev run examples/review`. Drag either end of the range, search for a color and switch between the compact list, wide table and code diff. Run `inlay-dev test examples/review --matrix --trace --json` to verify the flow in both themes.
 
 ### Desktop windows and feedback
 
