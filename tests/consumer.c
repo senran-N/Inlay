@@ -53,8 +53,8 @@ static bool read_c99_model_row(uint32_t index,InlayModelRow* out_row,void* user)
 int main(void) {
  if(inlay_surface_set_plugin_host(NULL,NULL) || inlay_surface_resolve_element_id(NULL,"missing")) return 1;
  if(inlay_abi_version()!=2u || inlay_abi_version()!=INLAY_ABI_VERSION ||
-    etch_abi_version()!=2u || etch_abi_version()!=ETCH_ABI_VERSION ||
-    strcmp(INLAY_VERSION_STRING,"0.3.0")!=0)return 1;
+    etch_abi_version()!=3u || etch_abi_version()!=ETCH_ABI_VERSION ||
+    strcmp(INLAY_VERSION_STRING,"0.3.1")!=0)return 1;
  {
   InlayInbox* inbox=inlay_inbox_create(NULL);
   InlayInboxMessage message={0};
@@ -63,10 +63,10 @@ int main(void) {
   inlay_inbox_destroy(inbox);
   if(!ok)return 1;
  }
-#if INLAY_VERSION_MAJOR != 0 || INLAY_VERSION_MINOR != 3 || INLAY_VERSION_PATCH != 0
+#if INLAY_VERSION_MAJOR != 0 || INLAY_VERSION_MINOR != 3 || INLAY_VERSION_PATCH != 1
 #error "Unexpected Inlay version"
 #endif
-#if INLAY_ABI_VERSION != 2u || ETCH_ABI_VERSION != 2u
+#if INLAY_ABI_VERSION != 2u || ETCH_ABI_VERSION != 3u
 #error "Unexpected ABI version"
 #endif
  {

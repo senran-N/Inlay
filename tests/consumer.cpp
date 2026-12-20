@@ -15,10 +15,10 @@ void render_cpp_slot(inlay::Surface*,uint32_t,float width_px,float height_px,Etc
 
 int main() {
  if(inlay::abi_version()!=2u || inlay::abi_version()!=INLAY_ABI_VERSION ||
-    etch_abi_version()!=2u || etch_abi_version()!=ETCH_ABI_VERSION ||
-    std::strcmp(INLAY_VERSION_STRING,"0.3.0")!=0)return 1;
- static_assert(INLAY_VERSION_MAJOR==0 && INLAY_VERSION_MINOR==3 && INLAY_VERSION_PATCH==0);
- static_assert(INLAY_ABI_VERSION==2u && ETCH_ABI_VERSION==2u);
+    etch_abi_version()!=3u || etch_abi_version()!=ETCH_ABI_VERSION ||
+    std::strcmp(INLAY_VERSION_STRING,"0.3.1")!=0)return 1;
+ static_assert(INLAY_VERSION_MAJOR==0 && INLAY_VERSION_MINOR==3 && INLAY_VERSION_PATCH==1);
+ static_assert(INLAY_ABI_VERSION==2u && ETCH_ABI_VERSION==3u);
  static_assert(INLAY_UI_DOC>INLAY_UI_SLOT && INLAY_UI_TERMINAL>INLAY_UI_DOC &&
                INLAY_UI_VIRTUAL_LIST>INLAY_UI_TERMINAL && INLAY_UI_TABLE>INLAY_UI_VIRTUAL_LIST &&
                INLAY_UI_TREE>INLAY_UI_TABLE && INLAY_UI_TREE_ITEM>INLAY_UI_TREE &&

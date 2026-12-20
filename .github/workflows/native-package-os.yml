@@ -12,7 +12,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     env:
-      ETCH_SHA: 1efec9de72cb9de1f1443b951c609aa1825b5c33
+      ETCH_SHA: b6039ec2c47b359a7d8cc136b403e70de149b357
       SDL_SHA: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

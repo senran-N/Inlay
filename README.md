@@ -99,7 +99,7 @@ Preview and packaged apps use an integrated borderless title bar by default. See
 
 ## Build From Source & Verify
 
-Use CMake 3.24 or newer and Ninja. This preview requires Etch ABI 2 with `etch_table_begin_span_cell` and `EtchWindowRenderResult`. The desktop and iOS checks use Etch `1efec9d`. Rebuild clients with the matching headers and library. CMake looks for an installed SDK first, then the sibling `../Etch`. Set `-DCMAKE_DISABLE_FIND_PACKAGE_Etch=ON` to use the sibling checkout explicitly.
+Use CMake 3.24 or newer and Ninja. This preview requires [Etch v0.3.1](https://github.com/senran-N/Etch/releases/tag/v0.3.1) (ABI 3) with `etch_table_begin_span_cell` and `EtchWindowRenderResult`. Rebuild clients with the matching headers and library. CMake looks for an installed SDK first, then the sibling `../Etch`. Set `-DCMAKE_DISABLE_FIND_PACKAGE_Etch=ON` to use the sibling checkout explicitly.
 
 For the Windows release configuration, run these commands from an x64 developer shell with Git and HarfBuzz available. Reuse the same SDK if you built Etch first. Pass your vcpkg toolchain to the Inlay configure step if needed.
 
@@ -146,7 +146,7 @@ Include `<inlay/inlay_c.h>` from pure C99 or `<inlay/inlay.h>` from C++20:
 cmake_minimum_required(VERSION 3.24)
 project(my_app LANGUAGES C CXX)
 
-# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.3 CONFIG REQUIRED)
+# Subproject mode (discovers sibling ../Etch automatically) or find_package(Inlay 0.3.1 CONFIG REQUIRED)
 add_subdirectory(external/Inlay)
 
 add_executable(my_app main.cpp)

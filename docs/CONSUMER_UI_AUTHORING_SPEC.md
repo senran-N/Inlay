@@ -1,6 +1,6 @@
 # Inlay UI authoring specification
 
-Inlay maps TSX controls to Etch through the public C99 API. [inlay_c.h](../include/inlay/inlay_c.h) defines `INLAY_ABI_VERSION` as `2`. The [Etch UI kernel](../../Etch/docs/CONSUMER_UI_SPEC.md) uses ABI 2.
+Inlay maps TSX controls to Etch through the public C99 API. [inlay_c.h](../include/inlay/inlay_c.h) defines `INLAY_ABI_VERSION` as `2`. The [Etch UI kernel](../../Etch/docs/CONSUMER_UI_SPEC.md) uses ABI 3.
 See [the TypeScript declarations](../src/inlay_surface.d.ts) for props and `src/inlay_ui*.cpp` for the runtime. `tools/inlay_dev.cpp` implements the development CLI. `tests/ui_tests.cpp` covers the runtime.
 
 ---

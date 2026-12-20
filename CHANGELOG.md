@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+Developer preview for Etch 0.3.1 (`INLAY_ABI_VERSION = 2`, `ETCH_ABI_VERSION = 3`). Rebuild native hosts with both SDKs. Rich archives and peers must use schema 6.
+
 - The preview uses a single three-slot update manifest. A store with the old two-slot format fails to open. The updater leaves the files intact. Keep app data separate and provision a new store for this preview.
 - Use Etch with table spans and window render results. Desktop releases acknowledge a trial only after submitting a drawable frame. Native plugin calls require string arguments. Omitted or null input still sends zero bytes.
 - The live surface owns host action bindings, policies and audit hooks. Each script VM owns its queued requests. Use string action names; embedded NUL bytes no longer match a shorter name.
