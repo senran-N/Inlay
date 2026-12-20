@@ -164,7 +164,7 @@ bool run(App& app) {
         inlay_surface_view(app.surface, &view);
         etch_end_window_frame(app.context);
         const auto theme = etch_get_theme(app.context);
-        if (!etch_render_window(app.context, theme.bg_canvas, app.window)) { uninstall_navigation(); return false; }
+        if (etch_render_window(app.context, theme.bg_canvas, app.window) == ETCH_WINDOW_RENDER_FAILED) { uninstall_navigation(); return false; }
         if (first) {
             did_present();
             first = false;

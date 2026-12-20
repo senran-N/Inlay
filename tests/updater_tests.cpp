@@ -1,3 +1,6 @@
+#if defined(INLAY_TEST_RELEASE_HOST)
+#include "../tools/inlay_release_services.h"
+#endif
 #include <inlay/inlay_updater_c.h>
 #include "../src/inlay_bundle_format.h"
 #include "monocypher-ed25519.h"
@@ -118,6 +121,25 @@ int main(int argc, char** argv) {
     inlay_update_store_close(s);
     s = inlay_update_store_open(dir, &trust, nullptr, 0);
     CHECK(s && inlay_update_begin_ex(s, &v) == INLAY_UPDATE_SELECTION_TRIAL && v.version == 2);
+#if defined(INLAY_TEST_RELEASE_HOST)
+    {
+        release_services::AppState data;
+        auto* pending = &data;
+        CHECK(data.open(dir, trust));
+        CHECK(release_services::finish_startup(ETCH_WINDOW_RENDER_SKIPPED, s, pending));
+        CHECK(s && pending && data.provisional);
+        CHECK(!release_services::finish_startup(ETCH_WINDOW_RENDER_FAILED, s, pending));
+        CHECK(s && pending && data.provisional);
+        data.fault = true;
+        CHECK(!release_services::finish_startup(ETCH_WINDOW_RENDER_SUBMITTED, s, pending));
+        CHECK(s && pending && data.provisional);
+        data.fault = false;
+        CHECK(release_services::finish_startup(ETCH_WINDOW_RENDER_SUBMITTED, s, pending));
+        CHECK(!s && !pending && !data.provisional);
+    }
+    s = inlay_update_store_open(dir, &trust, nullptr, 0);
+    CHECK(s && inlay_update_begin_ex(s, &v) == INLAY_UPDATE_SELECTION_STABLE && v.version == 2);
+#endif
     CHECK(inlay_update_confirm(s) && inlay_update_confirm(s));
     CHECK(!inlay_update_stage(s, a, total) && !inlay_update_stage(s, b, total));
     CHECK(inlay_update_stage(s, c, total));

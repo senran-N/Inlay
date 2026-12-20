@@ -200,7 +200,7 @@ struct BenchHost {
         if (windowed) {
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) etch_process_event(ctx, &ev);
-            return etch_render_window(ctx, th.bg_canvas, window);
+            return etch_render_window(ctx, th.bg_canvas, window) == ETCH_WINDOW_RENDER_SUBMITTED;
         }
         EtchReadPixelsDesc rd = etch_read_pixels_desc_default();
         rd.frame_width = w;

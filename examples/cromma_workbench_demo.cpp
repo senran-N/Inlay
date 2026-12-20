@@ -879,7 +879,7 @@ function onEvent(name, payload, s) {
         SDL_StartTextInput(window);
       } else
         SDL_StopTextInput(window);
-      ok &= render_window(ctx, theme(ctx).bg_canvas);
+      ok &= render_window(ctx, theme(ctx).bg_canvas) != etch::WindowRenderResult::Failed;
     }
     if (headless && ++frames == 12u) {
       const bool png_ok = render_headless_png(ctx, 1440u, 800u, out_png,

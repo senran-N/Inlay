@@ -9,7 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 - The preview uses a single three-slot update manifest. A store with the old two-slot format fails to open. The updater leaves the files intact. Keep app data separate and provision a new store for this preview.
-- Use the Etch checkout with table spans. Configuration checks for `etch_table_begin_span_cell` when scripting is enabled. Native plugin calls require string arguments. Omitted or null input still sends zero bytes.
+- Use Etch with table spans and window render results. Desktop releases acknowledge a trial only after submitting a drawable frame. Native plugin calls require string arguments. Omitted or null input still sends zero bytes.
+- The live surface owns host action bindings, policies and audit hooks. Each script VM owns its queued requests. Use string action names; embedded NUL bytes no longer match a shorter name.
+- Validate replacement and tree runs once per operation. Long documents use native Unicode and NUL checks, including incoming edits.
 - Preserve literal list prefixes and leading spaces in Markdown paragraphs. Preserve empty clipboard rows, slider labels and Select status text. Resolve a HoverCard ID to its drawn trigger. Send initial editor and diff ranges once to each replacement script.
 - Submit bracketed terminal paste in one write. After the synchronized output timeout, the next frame captures the current screen.
 - Install the CLI in a dedicated directory. Upgrades check the installer ownership marker before replacing package files.

@@ -117,19 +117,6 @@ bool capture_frame(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t pitch
     return ok;
 }
 
-bool confirm_startup(InlayUpdateStore*& store, release_services::AppState* storage) {
-    // Both acknowledgements occur only after a successfully rendered frame.
-    // A storage failure must not confirm a trial. Application data is separate:
-    // the updater never rewinds successful application-defined writes.
-    if (storage && !storage->ack())
-        return SDL_SetError("Failed to persist application state");
-    if (!store) return true;
-    const bool ok = inlay_update_confirm(store);
-    inlay_update_store_close(store);
-    store = nullptr;
-    return ok || SDL_SetError("Could not confirm rendered release");
-}
-
 bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& capture, InlayUpdateStore*& store,
          release_services::AppState* storage, const char* title, bool borderless) {
     auto view = inlay_surface_view_desc_default();
@@ -146,7 +133,7 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
         root.axis = ETCH_AXIS_COL;
         root.width = root.height = etch_sizing_grow(0, 0);
         etch_begin_box(&root);
-        if (inlay_chrome::begin(window, title)) inlay_chrome::end(window);
+        if (inlay_chrome::begin(window, title, theme.bg_surface)) inlay_chrome::end(window);
         inlay_surface_view(surface, &view);
         etch_end_box();
     };
@@ -165,7 +152,7 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
         pixels.user_data = &capture;
         pixels.clear_color = theme.bg_canvas;
         if (!etch_render_headless_pixels(ctx, &pixels) || inlay_surface_stats(surface).has_error) return false;
-        if (!confirm_startup(store, storage))
+        if (!release_services::finish_startup(ETCH_WINDOW_RENDER_SUBMITTED, store, storage))
             return false;
         EtchFrameTraceSample sample{};
         etch_trace_get_sample(ctx, 0u, &sample);
@@ -186,14 +173,12 @@ bool run(EtchContext* ctx, InlaySurface* surface, SDL_Window* window, Capture& c
             etch_begin_window_frame(ctx, window, &frame);
             draw(0);
             etch_end_window_frame(ctx);
-            if (inlay_surface_stats(surface).has_error || !etch_render_window(ctx, theme.bg_canvas, window)) return false;
-            if (first) {
-                if (!SDL_ShowWindow(window)) return false;
-                if (!confirm_startup(store, storage))
-                    return false;
-                etch_request_redraw(ctx);
-                first = false;
-            }
+            if (inlay_surface_stats(surface).has_error) return false;
+            if (first && !SDL_ShowWindow(window)) return false;
+            first = false;
+            const auto result = etch_render_window(ctx, theme.bg_canvas, window);
+            if (!release_services::finish_startup(result, store, storage)) return false;
+            if (result == ETCH_WINDOW_RENDER_SKIPPED) etch_request_redraw(ctx);
         }
         SDL_Event event{};
         if (etch_wait_events(ctx, &event, inlay_surface_next_timer_ms(surface))) {

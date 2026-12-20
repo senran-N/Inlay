@@ -32,10 +32,10 @@ inline void install(SDL_Window* window) noexcept {
     etch_set_window_chrome(&desc, window);
     if (window) etch_set_desktop_window_min_size(window, 300, 200);
 }
-inline bool begin(SDL_Window* window, const char* title) noexcept {
+inline bool begin(SDL_Window* window, const char* title, EtchColor background) noexcept {
     auto bar = etch_title_bar_desc_default();
     bar.window = window;
-    bar.background = etch_get_theme(etch_current_context()).bg_surface;
+    bar.background = background;
     bar.show_bottom_border = false;
     bar.padding.left = 16.f;
     if (!etch_begin_title_bar(&bar)) return false;

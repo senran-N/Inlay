@@ -110,7 +110,7 @@ Script loading and hot reload evaluate the candidate before publishing host writ
 
 `dispatchCommand(id)` returns `false` for an unknown/disabled command or when the surface already has eight callbacks pending. A capacity refusal does not update native command history. A later frame frees space; retry only if your application still wants the operation. During candidate evaluation, admission also accounts for callbacks already pending on the live surface.
 
-Run `openUrl`, `notifyDesktop`, `clipboardWrite`, `loadDockLayout`, `detachDockPane`, `pushFocusRestorePoint`, `popFocusRestorePoint`, and calls to `action` or `request` that invoke a host audit hook from callbacks on the committed surface. Their synchronous results depend on live host effects, so calling them during candidate evaluation raises a script error. Storage getters can supply values during candidate evaluation. Action and slot binding changes and action policy updates return `false` during evaluation. Staged actions use the host binding and policy in effect when each action commits.
+Run `openUrl`, `notifyDesktop`, `clipboardWrite`, `loadDockLayout`, `detachDockPane`, `pushFocusRestorePoint`, `popFocusRestorePoint`, and calls to `action` or `request` that invoke a host audit hook from callbacks on the committed surface. Their synchronous results depend on live host effects, so calling them during candidate evaluation raises a script error. Storage getters can supply values during candidate evaluation. Action and slot binding changes and action policy updates return `false` during evaluation. Staged actions use the host binding and policy in effect when each action commits. Pass a string name to `action`. Names match by their full byte length. A callback replaced during payload serialization is no longer invoked.
 
 When writing a native host in C, C++, Rust, or Zig, bind C callbacks to `action(name, payload)` and stream UTF-8 chunks directly into `InlayDoc`:
 
@@ -202,12 +202,11 @@ int main() {
             inlay::surface_view(surface, &view);
         }
         etch::end_window_frame(ctx);
-        if (!etch::render_window(ctx, bg)) break;
-        if (first) {
-            if (!SDL_ShowWindow(win)) break;
-            first = false;
-            etch::request_redraw(ctx);
-        }
+        if (first && !SDL_ShowWindow(win)) break;
+        first = false;
+        const auto result = etch::render_window(ctx, bg);
+        if (result == etch::WindowRenderResult::Failed) break;
+        if (result == etch::WindowRenderResult::Skipped) etch::request_redraw(ctx);
     }
 
     inlay_surface_bind_document(surface, etch_str_cstr("report"), nullptr);

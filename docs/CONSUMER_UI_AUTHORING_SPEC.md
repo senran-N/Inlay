@@ -312,6 +312,6 @@ In debug builds, the mobile host checks `INLAY_DEV_SERVER_URL` once at startup. 
 ### 14.9 Signing, updates, and app data
 
 - Generate a key pair with `inlay-dev keygen`. Sign a bundle with `inlay-dev sign` or pass `--key`, `--app-id`, and `--version` to `inlay-dev package`. Signing uses Ed25519 through Monocypher. Use `--delta-from` with `sign` for a delta patch.
-- `<inlay/inlay_updater_c.h>` and `inlay-release` manage a three-slot update store. Set `--update-store` to a private directory. Use `--stage-update` for a local signed bundle or `--update-port` for a loopback port. The updater tracks the highest accepted version, handles native version changes, and can replace a staged update whose file is missing. The host confirms startup after the first rendered frame.
+- `<inlay/inlay_updater_c.h>` and `inlay-release` manage a three-slot update store. Set `--update-store` to a private directory. Use `--stage-update` for a local signed bundle or `--update-port` for a loopback port. The updater tracks the highest accepted version, handles native version changes, and can replace a staged update whose file is missing. The desktop host confirms startup on `ETCH_WINDOW_RENDER_SUBMITTED`. A skipped or failed frame leaves the trial unconfirmed.
 - Pass an existing private directory to `--app-data` for persistent `localStorage`. The updater provides no internet transport or general JavaScript filesystem access.
 

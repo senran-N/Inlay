@@ -426,4 +426,17 @@ struct AppState {
         return n;
     }
 };
+
+// Storage stays provisional until the host submits its first drawable frame.
+// The caller owns both objects; clear pending acknowledgements exactly once.
+inline bool finish_startup(EtchWindowRenderResult result, InlayUpdateStore*& store, AppState*& storage) {
+    if (result != ETCH_WINDOW_RENDER_SUBMITTED) return result == ETCH_WINDOW_RENDER_SKIPPED;
+    if (storage && !storage->ack()) return SDL_SetError("Failed to persist application state");
+    storage = nullptr;
+    if (!store) return true;
+    const bool ok = inlay_update_confirm(store);
+    inlay_update_store_close(store);
+    store = nullptr;
+    return ok || SDL_SetError("Could not confirm rendered release");
+}
 } // namespace release_services

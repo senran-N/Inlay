@@ -2684,7 +2684,8 @@ void build_dev_frame(DevHost* host) noexcept {
     begin_box({.axis=Axis::Col, .width=Sizing::grow(), .height=Sizing::grow(), .background=t.bg_canvas});
     const char* title = host->display_label[0] ? host->display_label : "inlay-dev";
     if (host->borderless && !is_window_fullscreen(host->ctx, host->window)) {
-        if (inlay_chrome::begin(host->window, title)) {
+        const auto bg = t.bg_surface;
+        if (inlay_chrome::begin(host->window, title, {bg.r, bg.g, bg.b, bg.a})) {
             if (host->show_toolbar) draw_dev_tools(host, insp_open, pick_active, width - 146.f);
             inlay_chrome::end(host->window);
         }
@@ -3327,15 +3328,17 @@ int run_host(const HostOptions& opts) noexcept {
         etch::begin_window_frame(host.ctx, host.window, static_cast<float>(dt_d));
         build_dev_frame(&host);
         etch::end_window_frame(host.ctx);
-        const bool presented=etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas);
-        journal_end(journal,host,presented);
+        const auto result = first_frame && !SDL_ShowWindow(host.window)
+            ? etch::WindowRenderResult::Failed
+            : etch::render_window(host.ctx, etch::theme(host.ctx).bg_canvas);
+        journal_end(journal,host,result != etch::WindowRenderResult::Failed);
         if (journal.file && (journal.failed || inlay_surface_stats(host.surface).has_error)) {
             const auto reason=inlay_surface_error(host.surface);
             std::fprintf(stderr,"inlay-dev: capture stopped at frame %u: %.*s\n", journal.frames,
                 int(reason.length),reason.chars?reason.chars:"");
             journal_close(journal);shutdown_host(&host);return 1;
         }
-        if (!presented || (first_frame && !SDL_ShowWindow(host.window))) {
+        if (result == etch::WindowRenderResult::Failed) {
             journal_close(journal);
             std::fprintf(stderr, "inlay-dev: cannot present window: %s\n", SDL_GetError());
             shutdown_host(&host);
