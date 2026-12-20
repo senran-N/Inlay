@@ -330,8 +330,7 @@ struct InlayTerminal {
     int32_t sync_cursor_row;
     EtchTerminalCursorShape sync_cursor_shape;
     bool sync_cursor_visible;
-    bool sync_active;
-    uint64_t sync_start_ms;
+    uint64_t sync_deadline_ms;
 
     // Cursor, scroll margins, tabs & pen state
     uint32_t cursor_col;
@@ -629,6 +628,10 @@ bool copy_viewport(const InlayTerminal* t, ViewportBuffer& buffer) noexcept {
     return true;
 }
 
+bool sync_active(const InlayTerminal* t) noexcept {
+    return t->sync_deadline_ms != 0u && SDL_GetTicks() < t->sync_deadline_ms;
+}
+
 void capture_sync_snapshot(InlayTerminal* t) noexcept {
     if (!copy_viewport(t, t->sync)) return;
     if (t->alt_screen) {
@@ -642,8 +645,7 @@ void capture_sync_snapshot(InlayTerminal* t) noexcept {
         t->sync_cursor_visible = t->mode_cursor_visible && (vr < int32_t(t->rows));
     }
     t->sync_cursor_shape = t->cursor_shape;
-    t->sync_active = true;
-    t->sync_start_ms = SDL_GetTicks();
+    t->sync_deadline_ms = SDL_GetTicks() + kSyncWatchdogMs;
 }
 
 uint32_t intern_hyperlink(InlayTerminal* t, const char* uri, uint32_t len) noexcept {
@@ -1023,10 +1025,10 @@ void dispatch_dec_private_mode(InlayTerminal* t, bool enable) noexcept {
             case 2004u: t->mode_bracketed_paste = enable; break;
             case 2026u:
                 if (enable) {
-                    if (!t->sync_active) capture_sync_snapshot(t);
-                    else t->sync_start_ms = SDL_GetTicks();
+                    if (!sync_active(t)) capture_sync_snapshot(t);
+                    else t->sync_deadline_ms = SDL_GetTicks() + kSyncWatchdogMs;
                 } else {
-                    t->sync_active = false;
+                    t->sync_deadline_ms = 0u;
                 }
                 break;
             default: break;
@@ -1404,7 +1406,7 @@ void soft_reset_state(InlayTerminal* t) noexcept {
     t->scrollback_count = 0u;
     t->viewport_offset = 0u;
     t->alt_screen = false;
-    t->sync_active = false;
+    t->sync_deadline_ms = 0u;
     t->cursor_col = 0u;
     t->cursor_row = 0u;
     t->pending_wrap = false;
@@ -1830,14 +1832,14 @@ INLAY_API bool inlay_terminal_paste(InlayTerminal* term, const char* utf8, size_
     static constexpr char kC1End[]   = "\xc2\x9b" "201~";
     // Compact into a stack/heap scratch buffer with stack-rewind matching so nested
     // payloads like "\x1b[\x1b[201~201~" cannot reconstruct a live terminator.
+    constexpr size_t kStartLen = sizeof(kStart) - 1u;
+    constexpr size_t kEndLen = sizeof(kEnd) - 1u;
+    if (len > SIZE_MAX - kStartLen - kEndLen) return false;
+    const size_t capacity = kStartLen + len + kEndLen;
     char stack_buf[4096];
-    char* out = stack_buf;
-    char* heap_buf = nullptr;
-    if (len > sizeof(stack_buf)) {
-        heap_buf = static_cast<char*>(SDL_malloc(len));
-        if (!heap_buf) return false;
-        out = heap_buf;
-    }
+    char* frame = capacity <= sizeof(stack_buf) ? stack_buf : static_cast<char*>(SDL_malloc(capacity));
+    if (!frame) return false;
+    char* out = frame + kStartLen;
     size_t out_len = 0u;
     for (size_t i = 0u; i < len; ++i) {
         out[out_len++] = utf8[i];
@@ -1851,10 +1853,11 @@ INLAY_API bool inlay_terminal_paste(InlayTerminal* term, const char* utf8, size_
             }
         }
     }
-    bool ok = inlay_terminal_write(term, kStart, sizeof(kStart) - 1u);
-    if (ok && out_len > 0u) ok = inlay_terminal_write(term, out, out_len);
-    if (ok) ok = inlay_terminal_write(term, kEnd, sizeof(kEnd) - 1u);
-    SDL_free(heap_buf);
+    // Let the PTY queue accept or reject both markers and the payload together.
+    std::memcpy(frame, kStart, kStartLen);
+    std::memcpy(out + out_len, kEnd, kEndLen);
+    const bool ok = inlay_terminal_write(term, frame, kStartLen + out_len + kEndLen);
+    if (frame != stack_buf) SDL_free(frame);
     return ok;
 }
 
@@ -1975,7 +1978,7 @@ INLAY_API bool inlay_terminal_resize(InlayTerminal* term, uint32_t columns, uint
     term->view = {};
     term->view_revision = 0u;
     term->sync = {};
-    term->sync_active = false;
+    term->sync_deadline_ms = 0u;
 
     if (term->graphic.col + term->graphic.width > new_cols || (term->alt_screen && term->cursor_row >= new_rows)) {
         term->graphic.col = kMaxCols;
@@ -2047,7 +2050,7 @@ INLAY_API void inlay_terminal_modes(const InlayTerminal* term, InlayTerminalMode
     out_modes->mouse_sgr = term->mode_mouse_sgr;
     out_modes->alt_screen = term->alt_screen;
     out_modes->cursor_visible = term->mode_cursor_visible;
-    out_modes->synchronized_output = term->sync_active;
+    out_modes->synchronized_output = sync_active(term);
     out_modes->auto_wrap = term->mode_auto_wrap;
     out_modes->origin_mode = term->mode_origin;
     out_modes->cursor_shape = term->cursor_shape;
@@ -2212,9 +2215,7 @@ INLAY_API bool inlay_terminal_snapshot(const InlayTerminal* term, InlayTerminalS
     if (!term || !out_snapshot) return false;
     *out_snapshot = inlay_terminal_snapshot_default();
 
-    const bool use_sync = term->sync_active && (SDL_GetTicks() - term->sync_start_ms) < kSyncWatchdogMs;
-
-    if (use_sync) {
+    if (sync_active(term)) {
         out_snapshot->cells = term->sync.cells;
         out_snapshot->cell_count = size_t(term->cols) * term->rows;
         out_snapshot->columns = term->cols;

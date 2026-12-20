@@ -404,6 +404,21 @@ void test_selection_search_queries_paste_sync_resize() {
     inlay_terminal_snapshot(t, &s_after);
     check(cell_at(s_after, 0u, 0u).codepoint == uint32_t('!'), "aux: DEC 2026 release exposes new frame");
 
+    feed_str(t, "\x1b[?2026h\r?");
+    inlay_terminal_modes(t, &modes);
+    check(modes.synchronized_output, "aux: DEC 2026 reports active before timeout");
+    SDL_Delay(300u); // Let the DEC 2026 watchdog expire without an explicit release.
+    inlay_terminal_modes(t, &modes);
+    check(!modes.synchronized_output, "aux: DEC 2026 reports inactive after timeout");
+    inlay_terminal_snapshot(t, &s_after);
+    check(cell_at(s_after, 0u, 0u).codepoint == uint32_t('?'), "aux: timeout exposes the live frame");
+    feed_str(t, "\x1b[?2026h\r#");
+    inlay_terminal_snapshot(t, &s_frozen);
+    check(cell_at(s_frozen, 0u, 0u).codepoint == uint32_t('?'), "aux: re-enable freezes the latest frame");
+    feed_str(t, "\x1b[?2026l");
+    inlay_terminal_snapshot(t, &s_after);
+    check(cell_at(s_after, 0u, 0u).codepoint == uint32_t('#'), "aux: release exposes the next frame");
+
     // Reversible resize: fill 6 rows -> shrink to 3 -> grow back to 6; content & cursor preserved!
     inlay_terminal_reset(t);
     feed_str(t, "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
@@ -498,9 +513,11 @@ void test_selection_search_queries_paste_sync_resize() {
         struct PasteCapture {
             char buf[256];
             size_t len;
+            size_t writes;
         } pcap{};
         auto on_paste_write = [](const char* data, size_t len, void* ud) {
             auto* c = static_cast<PasteCapture*>(ud);
+            ++c->writes;
             const size_t avail = sizeof(c->buf) - c->len;
             const size_t n = len < avail ? len : avail;
             if (n > 0u) std::memcpy(c->buf + c->len, data, n);
@@ -515,6 +532,7 @@ void test_selection_search_queries_paste_sync_resize() {
             feed_str(pt, "\x1b[?2004h");
             const char nested[] = "ok\x1b[\x1b[201~201~evil\xc2\x9b\xc2\x9b" "201~201~end";
             check(inlay_terminal_paste(pt, nested, sizeof(nested) - 1u), "paste-sec: nested paste succeeds");
+            check(pcap.writes == 1u, "paste-sec: both markers and sanitized text arrive in one write");
             const char expected[] = "\x1b[200~okevilend\x1b[201~";
             check(pcap.len == sizeof(expected) - 1u && std::memcmp(pcap.buf, expected, pcap.len) == 0,
                   "paste-sec: nested ESC[201~ and C1 CSI 201~ cannot reconstruct terminator");
