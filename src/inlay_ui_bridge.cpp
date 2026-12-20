@@ -97,9 +97,7 @@ bool peek_str_prop(InlaySurface* s, JSValueConst object, const char* name, Fn&& 
     return matched;
 }
 
-} // namespace
-
-void inlay_ui_release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool notify_host) noexcept {
+void release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool notify_host) noexcept {
     JS_FreeValue(s->js, slot.settle[0]);
     JS_FreeValue(s->js, slot.settle[1]);
     SDL_free(slot.payload);
@@ -112,19 +110,19 @@ void inlay_ui_release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool 
     }
 }
 
-void inlay_ui_retire_async_actions(InlaySurface* s) noexcept {
+void retire_async_actions(InlaySurface* s) noexcept {
     auto* storage = ext(s);
     if (auto* slots = storage->async_actions) {
         for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
             auto& slot = slots[i];
             if (slot.phase == AsyncActionPhase::Queued || slot.phase == AsyncActionPhase::Started) {
-                inlay_ui_release_async_action(s, slot, true);
+                release_async_action(s, slot, true);
             }
         }
     }
 }
 
-AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexcept {
+AsyncActionSlot* find_async_action(InlaySurface* s, uint32_t id) noexcept {
     auto* storage = ext(s);
     if (auto* slots = storage->async_actions) {
         for (uint32_t i = 0u; i < storage->async_action_cap; ++i) {
@@ -134,26 +132,29 @@ AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexce
     return nullptr;
 }
 
+const SurfaceStorage* host_owner(const SurfaceStorage* storage) noexcept {
+    return storage->host_surface ? ext(storage->host_surface) : storage;
+}
 
-
-// ============================================================================
-// Action Permission Policy, Audit Gate & JS Host Globals
-// ============================================================================
-
-namespace {
-
-// ============================================================================
-// Action Permission Policy & Audit Gate
-// ============================================================================
-
-const ActionPolicyEntry* find_action_policy(const InlaySurface* s, EtchStr name) noexcept {
-    const auto* storage = ext(s);
-    for (uint32_t i = 0u; i < storage->action_policy_count; ++i) {
-        if (inlay_ui_equal(name, storage->action_policies[i].name)) {
-            return &storage->action_policies[i];
-        }
+uint32_t action_index(const HostActions& actions, EtchStr name) noexcept {
+    for (uint32_t i = 0u; i < actions.count; ++i) {
+        if (inlay_ui_equal(name, actions.bindings[i].name)) return i;
     }
-    return nullptr;
+    return actions.count;
+}
+
+uint32_t policy_index(const HostActions& actions, EtchStr name) noexcept {
+    for (uint32_t i = 0u; i < actions.policy_count; ++i) {
+        if (inlay_ui_equal(name, actions.policies[i].name)) return i;
+    }
+    return actions.policy_count;
+}
+
+uint32_t async_name_index(const HostActions& actions, EtchStr name) noexcept {
+    for (uint32_t i = 0u; i < actions.async_count; ++i) {
+        if (inlay_ui_equal(name, actions.async_names[i].value)) return i;
+    }
+    return actions.async_count;
 }
 
 bool json_object_has_key(EtchStr payload, const char* key, size_t key_len) noexcept {
@@ -236,25 +237,19 @@ bool payload_satisfies_required_keys(const char* csv, EtchStr payload) noexcept 
     return true;
 }
 
-bool check_action_authorized_impl(InlaySurface* s, EtchStr name, EtchStr payload) {
-    const ActionPolicyEntry* pol = find_action_policy(s, name);
+bool action_allowed(InlaySurface* s, const HostActions& actions, EtchStr name, EtchStr payload) {
+    const uint32_t i = policy_index(actions, name);
+    const auto* pol = i < actions.policy_count ? &actions.policies[i] : nullptr;
     const InlayActionPermission perm = pol ? pol->permission : INLAY_ACTION_READ;
     const bool req_approval = pol ? pol->require_approval : false;
-    if (pol && pol->required_keys_csv[0] != '\0') {
-        if (!payload_satisfies_required_keys(pol->required_keys_csv, payload)) {
-            return false;
-        }
+    if (pol && !payload_satisfies_required_keys(pol->required_keys_csv, payload)) return false;
+    const auto* storage = ext(s);
+    if (storage->host_surface) {
+        if (!storage->staged_audit_required) return !req_approval;
+        unavailable_during_load(s->js, "A synchronous action audit");
+        return false;
     }
-    auto* storage = ext(s);
-    if (storage->audit_fn) {
-        if (storage->host_surface) {
-            unavailable_during_load(s->js, "A synchronous action audit");
-            return false;
-        }
-        return storage->audit_fn(s, name, perm, req_approval, payload, storage->audit_user);
-    }
-    if (req_approval) return false;
-    return true;
+    return actions.audit_fn ? actions.audit_fn(s, name, perm, req_approval, payload, actions.audit_user) : !req_approval;
 }
 
 JSValue js_invoke_native_plugin(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
@@ -331,30 +326,25 @@ struct ActionEffect {
 };
 
 void apply_action(InlaySurface* live, const ActionEffect& effect) {
-    if (!check_action_authorized_impl(live, effect.name, effect.payload)) return;
-    for (uint32_t i = 0u; i < live->action_count; ++i) {
-        const ActionBinding& binding = live->actions[i];
-        if (inlay_ui_equal(effect.name, binding.name)) {
-            binding.callback(live, effect.payload, binding.user);
-            return;
-        }
-    }
+    const auto& actions = ext(live)->host_actions;
+    const uint32_t i = action_index(actions, effect.name);
+    if (i == actions.count || !action_allowed(live, actions, effect.name, effect.payload)) return;
+    // The audit hook can rebind actions and grow the table.
+    const auto& binding = actions.bindings[i];
+    binding.callback(live, effect.payload, binding.user);
 }
 
 JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
-    if (argc < 1) return JS_ThrowTypeError(js, "action requires a name");
-    const char* name = JS_ToCString(js, argv[0]);
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(js, "action requires a string name");
+    size_t name_bytes = 0;
+    const char* name = JS_ToCStringLen(js, &name_bytes, argv[0]);
     if (!name) return JS_EXCEPTION;
-    ActionBinding binding{};
-    for (uint32_t i = 0u; i < s->action_count; ++i) {
-        if (!std::strcmp(name, s->actions[i].name)) {
-            binding = s->actions[i];
-            break;
-        }
-    }
+    const auto& actions = host_owner(ext(s))->host_actions;
+    const auto name_length = static_cast<uint32_t>(name_bytes);
+    const uint32_t i = action_index(actions, {name, name_length, false});
     JS_FreeCString(js, name);
-    if (!binding.callback) return JS_ThrowTypeError(js, "Action is not bound");
+    if (i == actions.count) return JS_ThrowTypeError(js, "Action is not bound");
     const JSValue json =
         JS_JSONStringify(js, argc > 1 ? argv[1] : JS_NULL, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json)) return json;
@@ -364,9 +354,11 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     bool allowed = false;
     const uint32_t max_payload = s->desc.max_state_bytes ? s->desc.max_state_bytes : kDefaultMaxStateBytes;
     if (payload && length <= max_payload) {
-        const EtchStr name_str = {binding.name, static_cast<uint32_t>(std::strlen(binding.name)), false};
+        // JSON conversion and the audit may both replace a binding or grow the table.
+        const ActionBinding binding = actions.bindings[i];
+        const EtchStr name_str = {binding.name, name_length, false};
         const EtchStr payload_str = {payload, static_cast<uint32_t>(length), false};
-        if (check_action_authorized_impl(s, name_str, payload_str)) {
+        if (action_allowed(s, actions, name_str, payload_str)) {
             if (ext(s)->host_surface) {
                 auto* effect = stage_effect<ActionEffect, apply_action>(s, name_str.length + length + 2u);
                 if (effect) {
@@ -377,7 +369,8 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
                 }
             } else {
                 allowed = true;
-                binding.callback(s, payload_str, binding.user);
+                const auto& current = actions.bindings[i];
+                current.callback(s, payload_str, current.user);
             }
         }
     } else if (payload) {
@@ -391,7 +384,7 @@ JSValue js_action(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
 JSValue settle_async_action(InlaySurface* s, AsyncActionSlot& slot, JSValueConst result,
                            bool success, bool notify_host) {
     JSValue function = JS_DupValue(s->js, slot.settle[success ? 0 : 1]);
-    inlay_ui_release_async_action(s, slot, notify_host);
+    release_async_action(s, slot, notify_host);
     JSValue completed = JS_Call(s->js, function, JS_UNDEFINED, 1, &result);
     JS_FreeValue(s->js, function);
     return completed;
@@ -401,7 +394,7 @@ JSValue js_cancel_async_action(JSContext* js, JSValueConst, int, JSValueConst*, 
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     uint32_t id = 0u;
     if (JS_ToUint32(js, &id, data[0]) < 0) return JS_EXCEPTION;
-    auto* slot = inlay_ui_find_async_action(s, id);
+    auto* slot = find_async_action(s, id);
     if (!slot || slot->phase == AsyncActionPhase::Cancelled) return JS_NewBool(js, false);
     const JSValue error = JS_NewError(js);
     if (JS_IsException(error)) return error;
@@ -421,18 +414,15 @@ JSValue js_request_async_action(JSContext* js, JSValueConst, int argc, JSValueCo
     auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
     auto* storage = ext(s);
     if (s->stats.has_error) return JS_ThrowTypeError(js, "Surface has an error");
-    if (storage->async_actions_closed) return JS_ThrowTypeError(js, "Async actions are closed");
+    const auto& actions = host_owner(storage)->host_actions;
+    if (actions.async_closed) return JS_ThrowTypeError(js, "Async actions are closed");
     if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(js, "request requires an action name");
     size_t name_length = 0u;
     const char* name = JS_ToCStringLen(js, &name_length, argv[0]);
     if (!name) return JS_EXCEPTION;
-    uint32_t name_index = 0u;
-    for (; name_index < storage->async_action_name_count; ++name_index) {
-        const char* allowed = storage->async_action_names[name_index].value;
-        if (name_length == std::strlen(allowed) && std::memcmp(name, allowed, name_length) == 0) break;
-    }
+    const uint32_t name_index = async_name_index(actions, {name, static_cast<uint32_t>(name_length), false});
     JS_FreeCString(js, name);
-    if (name_index == storage->async_action_name_count) {
+    if (name_index == actions.async_count) {
         return JS_ThrowTypeError(js, "Async action is not allowed");
     }
 
@@ -448,10 +438,10 @@ JSValue js_request_async_action(JSContext* js, JSValueConst, int argc, JSValueCo
         return JS_ThrowTypeError(js, "Async action payload exceeds 16 MiB");
     }
     {
-        const char* allowed_name = storage->async_action_names[name_index].value;
-        const EtchStr name_str = {allowed_name, static_cast<uint32_t>(std::strlen(allowed_name)), true};
+        const char* allowed_name = actions.async_names[name_index].value;
+        const EtchStr name_str = {allowed_name, static_cast<uint32_t>(name_length), true};
         const EtchStr payload_str = {payload, static_cast<uint32_t>(payload_length), false};
-        if (!check_action_authorized_impl(s, name_str, payload_str)) {
+        if (!action_allowed(s, actions, name_str, payload_str)) {
             JS_FreeCString(js, payload);
             return JS_HasException(js) ? JS_EXCEPTION : JS_ThrowTypeError(js, "Async action blocked by policy");
         }
@@ -492,7 +482,7 @@ JSValue js_request_async_action(JSContext* js, JSValueConst, int argc, JSValueCo
     JSValue id = JS_NewUint32(js, slot->id);
     const JSValue cancel = JS_NewCFunctionData(js, js_cancel_async_action, 0, 0, 1, &id);
     if (JS_IsException(cancel) || JS_DefinePropertyValueStr(js, promise, "cancel", cancel, 0) < 0) {
-        inlay_ui_release_async_action(s, *slot, false);
+        release_async_action(s, *slot, false);
         JS_FreeValue(js, promise);
         return JS_EXCEPTION;
     }
@@ -1990,10 +1980,6 @@ static JSValue js_atob(JSContext* js, JSValueConst, int argc, JSValueConst* argv
     return res;
 }
 
-static SurfaceStorage* ls_owner(SurfaceStorage* storage) noexcept {
-    return storage->host_surface ? ext(storage->host_surface) : storage;
-}
-
 static void ls_clear_mirror(SurfaceStorage* storage) {
     for (uint32_t i = 0u; i < storage->ls_count; ++i) {
         SDL_free(storage->ls_entries[i].key);
@@ -2028,7 +2014,7 @@ static bool ls_prepare_mirror(JSContext* js, SurfaceStorage* stage, const Surfac
     return false;
 }
 
-static bool ls_apply_host(SurfaceStorage* owner, EtchStr key, EtchStr value) {
+static bool ls_apply_host(const SurfaceStorage* owner, EtchStr key, EtchStr value) {
     if (value.chars) {
         return !owner->storage_set_fn || owner->storage_set_fn(key, value, owner->storage_user);
     }
@@ -2039,7 +2025,7 @@ static void apply_storage_mutation(InlaySurface* live, const LocalStorageMutatio
     (void)ls_apply_host(ext(live), mutation.key, mutation.value);
 }
 
-static bool ls_mutate(JSContext* js, SurfaceStorage* stage, SurfaceStorage* owner, EtchStr key, EtchStr value) {
+static bool ls_mutate(JSContext* js, SurfaceStorage* stage, const SurfaceStorage* owner, EtchStr key, EtchStr value) {
     if (stage == owner) {
         if (!ls_apply_host(owner, key, value)) {
             JS_ThrowPlainError(js, "localStorage persistence failed");
@@ -2074,7 +2060,7 @@ static void discard_effects(JSContext* js, SurfaceStorage* stage, HostEffect* ke
 static JSValue js_ls_get_item(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
     auto* stage = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
     if (argc < 1) return JS_NULL;
-    auto* owner = ls_owner(stage);
+    const auto* owner = host_owner(stage);
     size_t klen = 0u;
     const char* key = JS_ToCStringLen(js, &klen, argv[0]);
     if (!key) return JS_EXCEPTION;
@@ -2126,7 +2112,7 @@ static JSValue js_ls_set_item(JSContext* js, JSValueConst, int argc, JSValueCons
         JS_FreeCString(js, val);
         return JS_ThrowRangeError(js, "localStorage entry exceeds limit or contains NUL");
     }
-    auto* owner = ls_owner(stg);
+    const auto* owner = host_owner(stg);
     if (!ls_prepare_mirror(js, stg, owner)) {
         JS_FreeCString(js, key);
         JS_FreeCString(js, val);
@@ -2181,7 +2167,7 @@ static JSValue js_ls_remove_item(JSContext* js, JSValueConst, int argc, JSValueC
     size_t klen = 0u;
     const char* key = JS_ToCStringLen(js, &klen, argv[0]);
     if (!key) return JS_EXCEPTION;
-    auto* owner = ls_owner(stg);
+    const auto* owner = host_owner(stg);
     if (!ls_prepare_mirror(js, stg, owner) || !ls_mutate(js, stg, owner, {key, uint32_t(klen), false}, {})) {
         JS_FreeCString(js, key);
         return JS_EXCEPTION;
@@ -2200,7 +2186,7 @@ static JSValue js_ls_remove_item(JSContext* js, JSValueConst, int argc, JSValueC
 
 static JSValue js_ls_clear(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* stg = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
-    auto* owner = ls_owner(stg);
+    const auto* owner = host_owner(stg);
     if (!ls_prepare_mirror(js, stg, owner)) return JS_EXCEPTION;
     auto* keep = stg->ls_mutations;
     auto* effects = stg->host_effects;
@@ -2231,13 +2217,13 @@ static JSValue js_ls_key(JSContext* js, JSValueConst, int argc, JSValueConst* ar
     if (argc < 1) return JS_NULL;
     uint32_t idx = 0u;
     if (JS_ToUint32(js, &idx, argv[0]) != 0) return JS_EXCEPTION;
-    const auto* mirror = stage->ls_entries ? stage : ls_owner(stage);
+    const auto* mirror = stage->ls_entries ? stage : host_owner(stage);
     return idx < mirror->ls_count ? JS_NewString(js, mirror->ls_entries[idx].key) : JS_NULL;
 }
 
 static JSValue js_ls_length(JSContext* js, JSValueConst, int, JSValueConst*) {
     auto* stage = ext(static_cast<InlaySurface*>(JS_GetContextOpaque(js)));
-    const auto* mirror = stage->ls_entries ? stage : ls_owner(stage);
+    const auto* mirror = stage->ls_entries ? stage : host_owner(stage);
     return JS_NewUint32(js, mirror->ls_count);
 }
 
@@ -2331,10 +2317,6 @@ void inlay_ui_commit_host_effects(InlaySurface* live, InlaySurface* stage) {
 
 void inlay_ui_discard_host_effects(InlaySurface* stage) {
     discard_effects(stage->js, ext(stage), nullptr);
-}
-
-bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload) {
-    return check_action_authorized_impl(s, name, payload);
 }
 
 enum MobileHelper {
@@ -3273,37 +3255,32 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
 
 extern "C" {
 INLAY_API bool inlay_surface_bind_action(InlaySurface* s, EtchStr name, InlayActionFn fn, void* user) {
-    if (!s || ext(s)->validating_candidate || !name.chars || !name.length || name.length >= 64u || !fn ||
-        std::memchr(name.chars, 0, name.length)) {
+    if (!s || ext(s)->validating_candidate || !fn || !name.chars || !name.length ||
+        name.length >= sizeof(ActionBinding::name) || std::memchr(name.chars, 0, name.length)) {
         return false;
     }
-    for (uint32_t i = 0u; i < s->action_count; ++i) {
-        if (inlay_ui_equal(name, s->actions[i].name)) {
-            s->actions[i].callback = fn;
-            s->actions[i].user = user;
-            return true;
-        }
+    auto& actions = ext(s)->host_actions;
+    const uint32_t i = action_index(actions, name);
+    if (i == actions.count) {
+        if (!inlay_grow_pod(actions.bindings, actions.cap, i + 1u, 16u, 512u)) return false;
+        auto& added = actions.bindings[actions.count++];
+        std::memcpy(added.name, name.chars, name.length);
+        added.name[name.length] = '\0';
     }
-    if (!inlay_grow_pod(s->actions, s->action_cap, s->action_count + 1u, 16u, 512u)) return false;
-    auto& a = s->actions[s->action_count++];
-    std::memcpy(a.name, name.chars, name.length);
-    a.name[name.length] = '\0';
-    a.callback = fn;
-    a.user = user;
+    actions.bindings[i].callback = fn;
+    actions.bindings[i].user = user;
     return true;
 }
 
 INLAY_API bool inlay_surface_allow_async_action(InlaySurface* s, EtchStr name) {
     if (!s || s->running || s->drawing || !name.chars || !name.length ||
         name.length >= sizeof(AsyncActionName::value) || std::memchr(name.chars, 0, name.length)) return false;
-    auto* storage = ext(s);
-    if (storage->async_actions_closed) return false;
-    for (uint32_t i = 0u; i < storage->async_action_name_count; ++i) {
-        if (inlay_ui_equal(name, storage->async_action_names[i].value)) return true;
-    }
-    if (!inlay_grow_pod(storage->async_action_names, storage->async_action_name_cap,
-                        storage->async_action_name_count + 1u, 8u, kAsyncActionHardCap)) return false;
-    auto& allowed = storage->async_action_names[storage->async_action_name_count++];
+    auto& actions = ext(s)->host_actions;
+    if (actions.async_closed) return false;
+    if (async_name_index(actions, name) < actions.async_count) return true;
+    if (!inlay_grow_pod(actions.async_names, actions.async_cap,
+                        actions.async_count + 1u, 8u, kAsyncActionHardCap)) return false;
+    auto& allowed = actions.async_names[actions.async_count++];
     std::memcpy(allowed.value, name.chars, name.length);
     allowed.value[name.length] = '\0';
     return true;
@@ -3326,7 +3303,7 @@ INLAY_API InlayAsyncActionEvent inlay_surface_poll_async_action(InlaySurface* s)
         *next = {};
     } else {
         event.kind = INLAY_ASYNC_ACTION_START;
-        const char* name = storage->async_action_names[next->name_index].value;
+        const char* name = storage->host_actions.async_names[next->name_index].value;
         event.name = {name, static_cast<uint32_t>(std::strlen(name)), true};
         event.payload_json = {next->payload, next->payload_length, false};
         next->phase = AsyncActionPhase::Started;
@@ -3337,7 +3314,7 @@ INLAY_API InlayAsyncActionEvent inlay_surface_poll_async_action(InlaySurface* s)
 INLAY_API bool inlay_surface_complete_async_action(InlaySurface* s, uint32_t id, bool success, EtchStr json) {
     if (!s || !s->loaded || s->stats.has_error || s->running || s->drawing ||
         !id || !json.chars || !json.length || json.length > kAsyncPayloadLimit) return false;
-    auto* slot = inlay_ui_find_async_action(s, id);
+    auto* slot = find_async_action(s, id);
     if (!slot || slot->phase != AsyncActionPhase::Started) return false;
     const JSValue result = inlay_ui_parse_json(s, json, static_cast<uint32_t>(kAsyncPayloadLimit));
     if (JS_IsException(result)) {
@@ -3358,8 +3335,8 @@ INLAY_API bool inlay_surface_complete_async_action(InlaySurface* s, uint32_t id,
 
 INLAY_API void inlay_surface_close_async_actions(InlaySurface* s) {
     if (!s || s->running || s->drawing) return;
-    ext(s)->async_actions_closed = true;
-    inlay_ui_retire_async_actions(s);
+    ext(s)->host_actions.async_closed = true;
+    retire_async_actions(s);
 }
 
 INLAY_API bool inlay_surface_bind_slot_ex(InlaySurface* s, EtchStr name, InlaySlotRenderFn fn,
@@ -3411,17 +3388,11 @@ INLAY_API bool inlay_surface_set_action_policy(InlaySurface* s, EtchStr name, co
         std::memchr(name.chars, 0, name.length)) {
         return false;
     }
-    auto* storage = ext(s);
-    uint32_t found = storage->action_policy_count;
-    for (uint32_t i = 0u; i < storage->action_policy_count; ++i) {
-        if (inlay_ui_equal(name, storage->action_policies[i].name)) {
-            found = i;
-            break;
-        }
-    }
+    auto& actions = ext(s)->host_actions;
+    const uint32_t found = policy_index(actions, name);
     if (!policy_in) {
-        if (found < storage->action_policy_count) {
-            storage->action_policies[found] = storage->action_policies[--storage->action_policy_count];
+        if (found < actions.policy_count) {
+            actions.policies[found] = actions.policies[--actions.policy_count];
         }
         return true;
     }
@@ -3433,14 +3404,11 @@ INLAY_API bool inlay_surface_set_action_policy(InlaySurface* s, EtchStr name, co
          std::memchr(policy.required_keys_csv.chars, 0, policy.required_keys_csv.length))) {
         return false;
     }
-    if (found == storage->action_policy_count) {
-        if (!inlay_grow_pod(storage->action_policies, storage->action_policy_cap,
-                            storage->action_policy_count + 1u, 8u, 128u)) {
-            return false;
-        }
-        ++storage->action_policy_count;
+    if (found == actions.policy_count) {
+        if (!inlay_grow_pod(actions.policies, actions.policy_cap, found + 1u, 8u, 128u)) return false;
+        ++actions.policy_count;
     }
-    auto& dst = storage->action_policies[found];
+    auto& dst = actions.policies[found];
     dst = {};
     std::memcpy(dst.name, name.chars, name.length);
     dst.name[name.length] = '\0';
@@ -3455,8 +3423,9 @@ INLAY_API bool inlay_surface_set_action_policy(InlaySurface* s, EtchStr name, co
 
 INLAY_API void inlay_surface_set_action_audit_hook(InlaySurface* s, InlayActionAuditFn fn, void* user_data) {
     if (!s) return;
-    ext(s)->audit_fn = fn;
-    ext(s)->audit_user = user_data;
+    auto& actions = ext(s)->host_actions;
+    actions.audit_fn = fn;
+    actions.audit_user = user_data;
 }
 
 static bool bind_content(InlaySurface* s, EtchStr name, InlayUiKind kind, void* resource) {
@@ -3493,11 +3462,11 @@ INLAY_API uint32_t inlay_surface_export_dts(const InlaySurface* s, char* out_buf
     }
     return inlay_dts::write([](const void* owner, inlay_dts::Kind group, inlay_dts::Name put, void* out) {
         const auto* surface = static_cast<const InlaySurface*>(owner);
-        const auto* storage = ext(surface);
+        const auto& actions = ext(surface)->host_actions;
         using namespace inlay_dts;
         switch (group) {
-        case Action: for (uint32_t i=0; i<surface->action_count; ++i) put(out,surface->actions[i].name); break;
-        case AsyncAction: for (uint32_t i=0; i<storage->async_action_name_count; ++i) put(out,storage->async_action_names[i].value); break;
+        case Action: for (uint32_t i=0; i<actions.count; ++i) put(out,actions.bindings[i].name); break;
+        case AsyncAction: for (uint32_t i=0; i<actions.async_count; ++i) put(out,actions.async_names[i].value); break;
         case Slot: for (uint32_t i=0; i<surface->slot_count; ++i) put(out,surface->slots[i].name); break;
         case Terminal: for (uint32_t i=0; i<surface->terminal_count; ++i) put(out,surface->terminals[i].name); break;
         default: {
@@ -3762,7 +3731,7 @@ JSValue inlay_ui_parse_json(InlaySurface* s, EtchStr json, uint32_t max_bytes) {
 
 void inlay_ui_record_error(InlaySurface* s, const char* message) {
     if (s->stats.has_error && !std::strcmp(s->error, message)) return;
-    inlay_ui_retire_async_actions(s);
+    retire_async_actions(s);
     std::snprintf(s->error, sizeof(s->error), "%s", message);
     s->stats.has_error = true;
     if (!ext(s)->host_surface) etch_request_redraw(s->etch);
@@ -3962,14 +3931,7 @@ static bool dispatch_one_event(InlaySurface* s, JSValueConst global, const Widge
             for (auto arg : args) JS_FreeValue(s->js, arg);
         } else {
             local = false;
-            for (uint32_t i = 0u; i < s->action_count; ++i) {
-                if (inlay_ui_equal(ev.name, s->actions[i].name)) {
-                    if (inlay_ui_check_action_authorized(s, ev.name, ev.payload)) {
-                        s->actions[i].callback(s, ev.payload, s->actions[i].user);
-                    }
-                    break;
-                }
-            }
+            apply_action(s, {ev.name, ev.payload});
         }
         JS_FreeValue(s->js, handler);
     }
@@ -4057,7 +4019,7 @@ static bool run_update(InlaySurface* s, EtchStr name, EtchStr payload) {
 void inlay_ui_clear_context(InlaySurface* s) {
     inlay_ui_clear_memo_cache(s);
     if (s->js) {
-        inlay_ui_retire_async_actions(s);
+        retire_async_actions(s);
         if (s->back_handler_count) JS_FreeValue(s->js, s->back_handlers);
         s->back_handler_count = 0u;
         s->reads_mobile_insets = 0u;
@@ -4343,7 +4305,6 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     inlay_net_shutdown(s);
 #endif
     auto* storage = ext(s);
-    SDL_free(s->actions);
     SDL_free(s->slots);
     SDL_free(s->content);
     SDL_free(s->terminals);
@@ -4358,12 +4319,13 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     }
     SDL_free(storage->modules);
     inlay_ui_clear_context(s);
-    SDL_free(storage->action_policies);
+    SDL_free(storage->host_actions.bindings);
+    SDL_free(storage->host_actions.policies);
+    SDL_free(storage->host_actions.async_names);
     SDL_free(storage->async_actions);
     SDL_free(storage->element_aliases);
     storage->element_aliases = nullptr;
     storage->element_alias_count = storage->element_alias_cap = 0u;
-    SDL_free(storage->async_action_names);
     SDL_free(storage->bootstrap_bc);
     SDL_free(storage->bootstrap_globals_bc);
     if (s->runtime) JS_FreeRuntime(s->runtime);

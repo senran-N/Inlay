@@ -2046,8 +2046,6 @@ struct InlaySurface {
     char* source;
     uint32_t source_capacity, state_size, state_capacity;
     char error[1024], path[1024];
-    ActionBinding* actions;
-    uint32_t action_count, action_cap;
     SlotBinding* slots;
     uint32_t slot_count, slot_cap;
     ContentBinding* content;
@@ -2433,8 +2431,22 @@ struct StaticPropsCacheEntry {
 
 struct ElementAliasEntry { uint32_t hash; uint32_t eid; };
 
+// The live surface owns registrations. Each VM owns its pending calls and effects.
+struct HostActions {
+    ActionBinding* bindings;
+    uint32_t count, cap;
+    AsyncActionName* async_names;
+    uint32_t async_count, async_cap;
+    ActionPolicyEntry* policies;
+    uint32_t policy_count, policy_cap;
+    InlayActionAuditFn audit_fn;
+    void* audit_user;
+    bool async_closed;
+};
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
+    HostActions host_actions;
     InlayPluginHost* plugin_host = nullptr;
     double last_hmr_check_ms;
     SplitSyncEntry split_sync[16];
@@ -2445,20 +2457,12 @@ struct SurfaceStorage {
     uint32_t indet_slot_count;
     HoverTrackEntry* hover_track;
     uint32_t hover_track_count, hover_track_cap;
-    AsyncActionName* async_action_names;
-    uint32_t async_action_name_count, async_action_name_cap;
     AsyncActionSlot* async_actions;
     uint32_t async_action_cap;
     uint32_t next_async_action;
-    bool async_actions_closed;
     bool reload_error;
     bool has_dev_source_map;
     bool runtime_error;
-    ActionPolicyEntry* action_policies;
-    uint32_t action_policy_count;
-    uint32_t action_policy_cap;
-    InlayActionAuditFn audit_fn;
-    void* audit_user;
     MemoNativeEntry* memo_cache;
     uint32_t memo_cache_cap;
     uint32_t memo_cache_clock;
@@ -2519,6 +2523,7 @@ struct SurfaceStorage {
     struct InlayNet* net;
 #endif
     bool validating_candidate;
+    bool staged_audit_required;
     HostEffect* host_effects;
     CommandEffect* staged_commands;
     float staged_zoom;
@@ -3090,10 +3095,6 @@ inline int16_t inlay_ui_next_overlay_base(int16_t prev_base, int16_t host_z) noe
 }
 
 // Host bridge, action policy, async actions, JS globals & .d.ts export (src/inlay_ui_bridge.cpp)
-void inlay_ui_release_async_action(InlaySurface* s, AsyncActionSlot& slot, bool notify_host) noexcept;
-void inlay_ui_retire_async_actions(InlaySurface* s) noexcept;
-AsyncActionSlot* inlay_ui_find_async_action(InlaySurface* s, uint32_t id) noexcept;
-bool inlay_ui_check_action_authorized(InlaySurface* s, EtchStr name, EtchStr payload);
 void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global);
 #if defined(INLAY_ENABLE_NET)
 bool inlay_net_install(InlaySurface*, JSValueConst global);

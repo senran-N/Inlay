@@ -1930,29 +1930,13 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     st->last_view_width_px = s->last_view_width_px;
     st->current_container_width_px = s->last_view_width_px;
     st->next_timer = s->next_timer;
-    st->image_resolver_fn = s->image_resolver_fn;
-    st->image_resolver_user_data = s->image_resolver_user_data;
-    st->code_tok_fn = s->code_tok_fn;
-    st->code_tok_user_data = s->code_tok_user_data;
-    st->doc_hl_fn = s->doc_hl_fn;
-    st->doc_hl_user_data = s->doc_hl_user_data;
-    st->doc_fence_est = s->doc_fence_est;
-    st->doc_fence_ren = s->doc_fence_ren;
-    st->doc_fence_user_data = s->doc_fence_user_data;
     staged->last_view_id = live_ext->last_view_id;
     std::memcpy(st->path, s->path, sizeof(st->path));
-    st->actions = s->actions;
-    st->action_count = s->action_count;
-    st->action_cap = s->action_cap;
-    st->slots = s->slots;
-    st->slot_count = s->slot_count;
-    st->slot_cap = s->slot_cap;
 
     staged->host_surface = s;
     staged->has_view_width = live_ext->has_view_width;
-    staged->audit_fn = live_ext->audit_fn;
-    staged->audit_user = live_ext->audit_user;
-    staged->async_actions_closed = live_ext->async_actions_closed;
+    // Storage getters can replace the live hook. Validation keeps its initial audit requirement.
+    staged->staged_audit_required = live_ext->host_actions.audit_fn != nullptr;
     staged->next_async_action = live_ext->next_async_action;
     // A staged callback must reserve space alongside commands already acknowledged to the host.
     staged->commands.count = live_ext->commands.count;
@@ -1966,12 +1950,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     }
 
     // Borrow shared/read-only buffers from live surface (always restored & nulled before teardown).
-    st->content = s->content;
-    st->content_count = s->content_count;
-    st->content_cap = s->content_cap;
-    st->terminals = s->terminals;
-    st->terminal_count = s->terminal_count;
-    st->terminal_cap = s->terminal_cap;
     staged->modules = bundle ? bundle->modules : live_ext->modules;
     staged->module_count = bundle ? bundle->count : live_ext->module_count;
     staged->module_cap = bundle ? bundle->cap : live_ext->module_cap;
@@ -1982,12 +1960,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     st->cls_cache_strs = s->cls_cache_strs;
     st->cls_cache_str_used = s->cls_cache_str_used;
     st->cls_cache_clock = s->cls_cache_clock;
-    staged->action_policies = live_ext->action_policies;
-    staged->action_policy_count = live_ext->action_policy_count;
-    staged->action_policy_cap = live_ext->action_policy_cap;
-    staged->async_action_names = live_ext->async_action_names;
-    staged->async_action_name_count = live_ext->async_action_name_count;
-    staged->async_action_name_cap = live_ext->async_action_name_cap;
     staged->bootstrap_bc = live_ext->bootstrap_bc;
     staged->bootstrap_bc_len = live_ext->bootstrap_bc_len;
     staged->bootstrap_globals_bc = live_ext->bootstrap_globals_bc;
@@ -2026,18 +1998,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
             live_ext->bootstrap_globals_bc = staged->bootstrap_globals_bc;
             live_ext->bootstrap_globals_bc_len = staged->bootstrap_globals_bc_len;
         }
-        st->actions = nullptr;
-        st->action_count = 0u;
-        st->action_cap = 0u;
-        st->slots = nullptr;
-        st->slot_count = 0u;
-        st->slot_cap = 0u;
-        st->content = nullptr;
-        st->content_count = 0u;
-        st->content_cap = 0u;
-        st->terminals = nullptr;
-        st->terminal_count = 0u;
-        st->terminal_cap = 0u;
         staged->modules = nullptr;
         staged->module_count = 0u;
         staged->module_cap = 0u;
@@ -2046,12 +2006,6 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         st->vlist_cache_cap = 0u;
         st->cls_cache = nullptr;
         st->cls_cache_strs = nullptr;
-        staged->action_policies = nullptr;
-        staged->action_policy_count = 0u;
-        staged->action_policy_cap = 0u;
-        staged->async_action_names = nullptr;
-        staged->async_action_name_count = 0u;
-        staged->async_action_name_cap = 0u;
         staged->bootstrap_bc = nullptr;
         staged->bootstrap_bc_len = 0u;
         staged->bootstrap_globals_bc = nullptr;
@@ -2071,20 +2025,8 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
         inlay_ui_discard_storage_stage(st);
         inlay_ui_discard_host_effects(st);
         SDL_free(staged->command_names);
-        if (staged->async_actions) {
-            if (st->js) {
-                for (uint32_t i = 0u; i < staged->async_action_cap; ++i) {
-                    auto& slot = staged->async_actions[i];
-                    if (slot.phase == AsyncActionPhase::Queued || slot.phase == AsyncActionPhase::Started) {
-                        inlay_ui_release_async_action(st, slot, false);
-                    }
-                }
-            }
-            SDL_free(staged->async_actions);
-            staged->async_actions = nullptr;
-            staged->async_action_cap = 0u;
-        }
         inlay_ui_clear_context(st);
+        SDL_free(staged->async_actions);
         if (st->runtime) {
             JS_FreeRuntime(st->runtime);
             st->runtime = nullptr;

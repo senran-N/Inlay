@@ -76,19 +76,38 @@ int main() {
     auto* bare = inlay_surface_create(ctx, nullptr);
     State bare_state{};
     ok &= check(bare && inlay_surface_bind_action(bare, {"report", 6u, false}, report_cb, &bare_state), "bare surface");
-    const char* detached =
+    const char* probe_script =
         "let shown='';function render(){return ui.text({id:'plugin-result'},shown);}function onEvent(){"
         "try{shown=invokeNativePlugin('echo','write','render.card','hello');}catch(e){shown=e.message;}"
         "action('report',shown);}";
-    ok &= check(run_script(bare, detached, bare_state), "detached script");
+    ok &= check(run_script(bare, probe_script, bare_state), "detached script");
     ok &= check(std::strstr(bare_state.report, "not attached") != nullptr, "missing host is explicit");
+    ok &= check(inlay_surface_set_plugin_host(surface, nullptr) && run_script(surface, probe_script, state) &&
+                std::strstr(state.report, "not attached"), "detached host stays absent across script replacement");
+    auto* replacement = inlay_plugin_host_create(1u, 64u, 64u, INLAY_PLUGIN_PERM_WRITE);
+    ok &= check(replacement && inlay_plugin_register(replacement, &desc, INLAY_PLUGIN_PERM_WRITE) == INLAY_PLUGIN_OK &&
+                inlay_surface_set_plugin_host(surface, replacement), "attach replacement host to running script");
     ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
-        "invokeNativePlugin('echo','write','x'); throw Error('abort');")), "discard failed load");
+        "action('report','candidate');invokeNativePlugin('echo','write','x');"
+        "function render(){return ui.text('candidate');}")) && state.reports == 1 &&
+        inlay_surface_error(surface).chars && std::strstr(inlay_surface_error(surface).chars, "requires committed UI execution"),
+        "plugin call rejects the candidate without publishing its queued action");
+    ok &= check(inlay_surface_dispatch(surface, ETCH_STR_LIT("test"), ETCH_STR_LIT("null")) &&
+                state.reports == 2 && std::strcmp(state.report, "\"echo:hello\"") == 0,
+                "retained script calls the replacement host");
+    ok &= check(run_script(surface, probe_script, state) && state.reports == 1 &&
+                std::strcmp(state.report, "\"echo:hello\"") == 0, "replacement host survives a successful load");
+    ok &= check(inlay_surface_set_plugin_host(surface, nullptr) &&
+                inlay_surface_dispatch(surface, ETCH_STR_LIT("test"), ETCH_STR_LIT("null")) &&
+                state.reports == 2 && std::strstr(state.report, "not attached"), "running script sees host detach");
     InlayPluginStats stats{}; stats.struct_size = sizeof(stats);
+    ok &= check(inlay_plugin_stats(replacement, &stats) == INLAY_PLUGIN_OK && stats.calls == 2u && stats.succeeded == 2u,
+                "only committed events reached the replacement host");
     ok &= check(inlay_plugin_stats(host, &stats) == INLAY_PLUGIN_OK, "stats");
     ok &= check(stats.calls == 4u && stats.succeeded == 4u && stats.denied == 1u, "native call audit through JS");
     if(bare) inlay_surface_destroy(bare);
     inlay_surface_destroy(surface);
+    inlay_plugin_host_destroy(replacement);
     inlay_plugin_host_destroy(host);
     etch_destroy_context(ctx);
     if(ok) std::puts("PASS native C plugin boundary dispatched through QuickJS and RichEditor host context");

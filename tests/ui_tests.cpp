@@ -1258,6 +1258,18 @@ function onCommand(n,s){s.command=n;}
     etch_end_frame(ctx);
     ok &= check(str_eq(inlay_surface_state_json(surface), "{\"allowed\":false,\"command\":390121}"),
                 "command dispatched during load reaches the committed script");
+    auto detach_audit = [](EtchStr, char*, uint32_t, uint32_t*, void* user) {
+        inlay_surface_set_action_audit_hook(static_cast<InlaySurface*>(user), nullptr, nullptr);
+        return false;
+    };
+    inlay_surface_set_storage_hooks(surface, detach_audit, nullptr, nullptr, surface);
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "localStorage.getItem('detach');action('probe');function render(){return ui.text('new');}")) &&
+                    probe.audits == 1u && probe.actions == 1u,
+                "detaching the audit hook during a read cannot bypass the candidate's audit requirement");
+    ok &= check(inlay_surface_dispatch(surface, ETCH_STR_LIT("probe"), ETCH_STR_LIT("null")) &&
+                    probe.audits == 1u && probe.actions == 2u,
+                "the retained script sees the host's detached audit hook");
     uint32_t rebind = 0u;
     auto old_report = [](InlaySurface*, EtchStr, void* user) {
         *static_cast<uint32_t*>(user) += 5u;
@@ -1271,7 +1283,6 @@ function onCommand(n,s){s.command=n;}
         policy.require_approval = true;
         inlay_surface_set_action_policy(live, ETCH_STR_LIT("restricted"), &policy);
     };
-    inlay_surface_set_action_audit_hook(surface, nullptr, nullptr);
     ok &= check(inlay_surface_bind_action(surface, ETCH_STR_LIT("setup"), setup, &rebind) &&
                     inlay_surface_bind_action(surface, ETCH_STR_LIT("report"), old_report, &rebind) &&
                     inlay_surface_bind_action(surface, ETCH_STR_LIT("restricted"), old_report, &rebind) &&
@@ -1279,6 +1290,21 @@ function onCommand(n,s){s.command=n;}
                         "action('setup');action('report',{n:6});action('restricted');"
                         "function render(){return ui.text('rebound');}")) && rebind == 46u,
                 "staged actions resolve updated bindings and policy in commit order");
+    ok &= check(inlay_surface_bind_action(surface, ETCH_STR_LIT("report"), old_report, &rebind) &&
+                    inlay_surface_set_script(surface, ETCH_STR_LIT(R"JS(
+function onEvent(){
+  action('report',{toJSON(){ action('setup'); return {n:6}; }});
+}
+function render(){return ui.text('dispatch');}
+)JS")) && inlay_surface_dispatch(surface, ETCH_STR_LIT("run"), ETCH_STR_LIT("null")) && rebind == 46u,
+                "payload serialization can replace the binding before dispatch");
+    rebind = 0u;
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "action('setup\\0suffix');function render(){return ui.text('invalid');}")) && rebind == 0u,
+                "action names must match the entire string");
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "action({toString(){return 'setup';}});function render(){return ui.text('invalid');}")) && rebind == 0u,
+                "action names must be strings without conversion hooks");
     auto storage_get = [](EtchStr, char* out, uint32_t cap, uint32_t* length, void* user) {
         auto* live = static_cast<InlaySurface*>(user);
         const auto action = [](InlaySurface*, EtchStr, void*) {};
@@ -1295,7 +1321,7 @@ function onCommand(n,s){s.command=n;}
     ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(
                     "if(localStorage.getItem('lock')!=='0')throw Error('candidate changed host bindings');"
                     "function render(){return ui.text('ready');}")),
-                "storage query leaves borrowed host bindings and policy stable");
+                "storage query leaves host bindings and policy stable");
     etch_unregister_command(ctx, 390120u);
     etch_unregister_command(ctx, 390121u);
     etch_unregister_command(ctx, 390122u);
@@ -1819,12 +1845,29 @@ bool async_action_lifecycle(EtchContext* ctx, const InlaySurfaceDesc& desc, cons
     ok &= check(inlay_surface_set_script(surface, script) && !inlay_surface_stats(surface).has_error,
                 "successful replacement clears the candidate error");
 
-    ok &= check(inlay_surface_dispatch(surface, start, null_json), "start before closing");
+    auto policy = inlay_action_policy_default();
+    policy.required_keys_csv = ETCH_STR_LIT("id");
+    ok &= check(inlay_surface_set_action_policy(surface, name, &policy) &&
+                !inlay_surface_set_script(surface, ETCH_STR_LIT(
+                    "request('fetch',{id:1});request('fetch',{});function render(){return ui.text('invalid');}")) &&
+                inlay_surface_poll_async_action(surface).kind == INLAY_ASYNC_ACTION_NONE,
+                "a policy rejection discards earlier requests from the same load");
+    constexpr EtchStr request_on_load = ETCH_STR_LIT(
+        "request('fetch',{});function render(){return ui.text('requested');}");
+    ok &= check(inlay_surface_set_action_policy(surface, name, nullptr) &&
+                inlay_surface_set_script(surface, request_on_load), "removing the policy allows the replacement script");
     const auto before_close = inlay_surface_poll_async_action(surface);
+    ok &= check(before_close.kind == INLAY_ASYNC_ACTION_START && str_eq(before_close.name, "fetch") &&
+                str_eq(before_close.payload_json, "{}") &&
+                inlay_surface_poll_async_action(surface).kind == INLAY_ASYNC_ACTION_NONE,
+                "only the committed script publishes its request");
     inlay_surface_close_async_actions(surface);
     const auto after_close = inlay_surface_poll_async_action(surface);
     ok &= check(after_close.kind == INLAY_ASYNC_ACTION_CANCEL && after_close.request_id == before_close.request_id &&
                 !inlay_surface_allow_async_action(surface, name), "close cancels work and prevents new requests");
+    ok &= check(!inlay_surface_set_script(surface, request_on_load) &&
+                inlay_surface_poll_async_action(surface).kind == INLAY_ASYNC_ACTION_NONE,
+                "script replacement cannot reopen closed async actions");
     inlay_surface_destroy(surface);
     return ok;
 }
