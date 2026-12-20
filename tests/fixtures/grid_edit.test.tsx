@@ -34,7 +34,7 @@ test('fixed edges, keyboard range, validated edit, commit, cancel and undo',asyn
  await t.click({id:right.id});await t.settle();expect(grid.active.column).toBe(6);
  await t.key('Home');await t.key('ArrowRight');await t.key('ArrowDown',{shift:true});await t.settle();
  expect(grid.ranges).toEqual([{top:0,bottom:1,left:1,right:1}]);
- await t.key('F2');await t.settle();await t.key('a',{ctrl:true});await t.type(null,'Revised');await t.key('Enter');await t.settle();
+ await t.key('F2');await t.settle();await t.key('a',{primary:true});await t.type(null,'Revised');await t.key('Enter');await t.settle();
  expect((await t.get({id:'log'})).label).toBe('edit:name:Revised');
  await t.click({id:'sheet-undo'});await t.settle();expect(grid.values[1][0]).toBe('Name-1');
  await t.click({id:'sheet-redo'});await t.settle();expect(grid.values[1][0]).toBe('Revised');
@@ -42,7 +42,7 @@ test('fixed edges, keyboard range, validated edit, commit, cancel and undo',asyn
  expect((await t.find({id:'sheet-editor'})).found).toBeFalsy();
  await t.click({id:left.id});await t.click({role:'StaticText',text:'Name-2'},{shift:true});await t.settle();
  expect(grid.ranges).toEqual([{top:0,bottom:2,left:0,right:1}]);
- await t.click({id:right.id},{ctrl:true});await t.settle();expect(grid.ranges.length).toBe(2);
+ await t.click({id:right.id},{primary:true});await t.settle();expect(grid.ranges.length).toBe(2);
  await t.click({role:'StaticText',text:'Name-2'},{double:true});await t.settle();
  expect((await t.find({id:'sheet-editor'})).found).toBeTruthy();await t.click({id:'sheet-cancel'});await t.settle();
  const sheet=await t.get({id:'sheet'});
@@ -50,9 +50,9 @@ test('fixed edges, keyboard range, validated edit, commit, cancel and undo',asyn
  const start=position(await t.get({role:'StaticText',text:'Name-0'}));
  const end=position(await t.get({role:'StaticText',text:'4'}));
  await t.drag({id:'sheet'},start,end,9);await t.settle();expect(grid.ranges).toEqual([{top:0,bottom:3,left:1,right:2}]);
- await t.click({role:'StaticText',text:'Name-0'});await t.key('c',{ctrl:true});await t.key('ArrowDown');await t.key('v',{ctrl:true});await t.settle();
- expect(grid.values[1][0]).toBe('Name-0');await t.key('z',{ctrl:true});await t.settle();expect(grid.values[1][0]).toBe('Revised');
- await t.key('ArrowRight');await t.key('F2');await t.settle();await t.key('a',{ctrl:true});await t.type(null,'0');await t.key('Enter');await t.settle();
+ await t.click({role:'StaticText',text:'Name-0'});await t.key('c',{primary:true});await t.key('ArrowDown');await t.key('v',{primary:true});await t.settle();
+ expect(grid.values[1][0]).toBe('Name-0');await t.key('z',{primary:true});await t.settle();expect(grid.values[1][0]).toBe('Revised');
+ await t.key('ArrowRight');await t.key('F2');await t.settle();await t.key('a',{primary:true});await t.type(null,'0');await t.key('Enter');await t.settle();
  expect((await t.get({id:'sheet-error'})).label).toContain('invalid number');expect(grid.values[1][3]).toBe(2);
  await t.click({id:'sheet-cancel'});await t.settle();
  await t.click({id:right.id},{double:true});await t.settle();
@@ -61,9 +61,9 @@ test('fixed edges, keyboard range, validated edit, commit, cancel and undo',asyn
  await t.click({id:'sheet-pin'});await t.settle();expect(grid.columns[6].fixed).toBe(false);
  await t.click({id:'sheet-pin'});await t.settle();expect(grid.columns[1].key).toBe('status');
  await t.click({id:'sheet-pin'});await t.settle();expect(grid.columns[6].fixed).toBe('right');
- await t.click({role:'StaticText',text:'Name-0'});await t.key('End',{ctrl:true});await t.settle();expect(grid.active).toEqual({row:69,column:6});
+ await t.click({role:'StaticText',text:'Name-0'});await t.key('End',{primary:true});await t.settle();expect(grid.active).toEqual({row:69,column:6});
  expect((await t.find({role:'StaticText',text:'ID-69'})).found).toBeTruthy();
- await t.key('Home',{ctrl:true});await t.settle();
+ await t.key('Home',{primary:true});await t.settle();
 
  await t.click({role:'StaticText',text:'2026-03-12'},{double:true});await t.settle();
  await t.click({id:'sheet-editor'});await t.settle();

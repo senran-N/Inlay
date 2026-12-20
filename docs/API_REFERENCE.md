@@ -208,7 +208,7 @@ The command `inlay-dev test . --design --fix --matrix --trace --json` applies th
 
 Run `await t.audit([{query:{id:'go'},minSize:32},{query:{id:'label'},contrast:4.5}])` after settling the frame. The result contains findings with a query, code, suggested fix and available geometry or measurements. Use `expectAudit` to fail with the list. A query must identify one node. Size checks also move the pointer to the center and report the topmost ID if blocked. An F12 inspection shows pointer ownership and, when measurable, a clipping ancestor with edge overflow. Sample isolated contrast before hover-sensitive controls.
 
-See [real window recording](EDITING.md#real-window-recording) for `--record-session` and `--replay-session`. Use `t.click(query,{shift:true})`, `{ctrl:true}` or `{double:true}` for modified clicks.
+See [real window recording](EDITING.md#real-window-recording) for `--record-session` and `--replay-session`. Use `{primary:true}` with `t.click` or `t.key` for Command on Apple platforms and Ctrl elsewhere. Use `ctrl` or `super` for the physical modifiers. Clicks also accept `{double:true}`.
 
 `const steps = await t.record(async r => { await r.click({id:'go'}); await r.settle(); })` executes the actions and returns JSON-compatible steps. Use stable IDs, serial actions and synthetic data: typed text and composition are recorded literally. No file is written. Reset the application to the intended state before `await t.replay(steps)`. Errors identify the one-based step. This driver reproduces scripted actions and explicit audit assertions; application state, OS input and network responses require separate fixtures. See [the audit and replay fixture](../tests/fixtures/frontier_audit.test.tsx).
 

@@ -46,6 +46,7 @@ export function expect(actual) {
   };
 }
 const call = (...args) => request('__inlay_test', args.map(String));
+const modifiers = m => (m.shift ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.alt ? 4 : 0) | (m.super ? 8 : 0) | (m.primary ? 16 : 0);
 function query(op, q = {}) {
   if (typeof q === 'string') q = {text:q};
   const idKind = q.id === undefined ? '' : typeof q.id;
@@ -186,14 +187,14 @@ const driver = {
   },
   async click(q, mods = {}) {
     const b = await target(q);
-    return call('click', b.x + b.w / 2, b.y + b.h / 2, (mods.shift?1:0)|(mods.ctrl?2:0)|(mods.alt?4:0)|(mods.super?8:0),mods.double?2:1);
+    return call('click', b.x + b.w / 2, b.y + b.h / 2, modifiers(mods), mods.double ? 2 : 1);
   },
   preedit: (text, start = -1, length = 0) => call('preedit', text, start, length),
   async type(q, text) {
     if (q != null) await driver.click(q);
     return call('type', text);
   },
-  key: (name, mods = {}) => call('key', name, (mods.ctrl ? 1 : 0) | (mods.shift ? 2 : 0) | (mods.alt ? 4 : 0) | (mods.super ? 8 : 0)),
+  key: (name, mods = {}) => call('key', name, modifiers(mods)),
   async scroll(q, dx, dy, frames = 1) {
     const {id, bounds:b} = await get(q);
     return call('scroll', b.x + b.w / 2, b.y + b.h / 2, dx, dy, frames, id);
@@ -304,6 +305,11 @@ bool number(const char* s, double& out) {
     char* end = nullptr;
     out = std::strtod(s, &end);
     return end != s && *end == '\0' && std::isfinite(out) && std::isfinite(static_cast<float>(out));
+}
+
+uint16_t test_modifiers(uint32_t bits) {
+    // The low four bits use EtchKeyMod. Resolve the portable shortcut at replay time.
+    return static_cast<uint16_t>((bits & 15u) | ((bits & 16u) ? ETCH_MOD_PRIMARY : ETCH_MOD_NONE));
 }
 
 bool integer(const char* s, uint32_t lo, uint32_t hi, uint32_t& out) {
@@ -547,9 +553,9 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
     } else if (is("move", 3) && number(a[1], x) && number(a[2], y)) {
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
-    } else if (is("click", 5) && number(a[1], x) && number(a[2], y) && integer(a[3],0,15,count) &&
+    } else if (is("click", 5) && number(a[1], x) && number(a[2], y) && integer(a[3],0,31,count) &&
                (!std::strcmp(a[4],"1") || !std::strcmp(a[4],"2"))) {
-        h.frame.key_mods=static_cast<uint16_t>(count);
+        h.frame.key_mods = test_modifiers(count);
         h.frame.pointer_clicks=static_cast<uint8_t>(a[4][0]-'0');
         h.frame.pointer_pos = {float(x), float(y)};
         if (!step(h)) return false;
@@ -620,15 +626,17 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
             remaining -= n; p += n;
         }
         if (!step(h)) return false;
-    } else if (is("key", 3) && integer(a[2], 0, 15, count)) {
+    } else if (is("key", 3) && integer(a[2], 0, 31, count)) {
         SDL_Event ev = {};
         ev.type = SDL_EVENT_KEY_DOWN;
         ev.key.down = true;
         ev.key.key = key_code(a[1]);
         if (!ev.key.key) return SDL_SetError("unknown key '%s'", a[1]);
         ev.key.scancode = SDL_GetScancodeFromKey(ev.key.key, nullptr);
-        ev.key.mod = static_cast<SDL_Keymod>(((count & 1u) ? SDL_KMOD_CTRL : 0) | ((count & 2u) ? SDL_KMOD_SHIFT : 0) |
-            ((count & 4u) ? SDL_KMOD_ALT : 0) | ((count & 8u) ? SDL_KMOD_GUI : 0));
+        const uint16_t mods = test_modifiers(count);
+        ev.key.mod = static_cast<SDL_Keymod>(((mods & ETCH_MOD_CTRL) ? SDL_KMOD_CTRL : 0) |
+            ((mods & ETCH_MOD_SHIFT) ? SDL_KMOD_SHIFT : 0) | ((mods & ETCH_MOD_ALT) ? SDL_KMOD_ALT : 0) |
+            ((mods & ETCH_MOD_SUPER) ? SDL_KMOD_GUI : 0));
         etch_process_event(h.ctx, &ev);
         if (!step(h)) return false;
         ev.type = SDL_EVENT_KEY_UP;

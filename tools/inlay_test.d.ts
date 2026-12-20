@@ -22,6 +22,8 @@ declare module "inlay:test" {
     code:'missing'|'ambiguous'|'viewport'|'clipped'|'contrast'|'disabled'|'unnamed'|'size'|'blocked'};
   export type RecordedDriver = Pick<Driver, 'click'|'move'|'hover'|'key'|'scroll'|'drag'|'type'|'preedit'|'frame'|'settle'|'expectAudit'>;
   export type ReplayStep = {[K in keyof RecordedDriver]: [K, ...Parameters<RecordedDriver[K]>]}[keyof RecordedDriver];
+  /** primary selects Command on Apple platforms and Ctrl elsewhere. */
+  export type Modifiers = {shift?: boolean; ctrl?: boolean; alt?: boolean; super?: boolean; primary?: boolean};
   export interface Driver {
     audit(checks: readonly AuditCheck[]): Promise<AuditIssue[]>;
     expectAudit(checks: readonly AuditCheck[]): Promise<void>;
@@ -46,11 +48,11 @@ declare module "inlay:test" {
     dragBy(query: Query, dx: number, dy: number, steps?: number): Promise<Stats>;
     move(x: number, y: number): Promise<Stats>;
     hover(query: Query): Promise<Stats>;
-    click(query: Query, mods?: {shift?:boolean;ctrl?:boolean;alt?:boolean;super?:boolean;double?:boolean}): Promise<Stats>;
+    click(query: Query, mods?: Modifiers & {double?: boolean}): Promise<Stats>;
     /** SDL composition before commit; indices count Unicode code points. Empty text cancels. */
     preedit(text: string, start?: number, length?: number): Promise<Stats>;
     type(query: Query | null, text: string): Promise<Stats>;
-    key(name: string, mods?: {ctrl?: boolean; shift?: boolean; alt?: boolean; super?: boolean}): Promise<Stats>;
+    key(name: string, mods?: Modifiers): Promise<Stats>;
     scroll(query: Query, dx: number, dy: number, frames?: number): Promise<Stats>;
     /** Replace the test host’s native editor buffer. */
     setEditorText(text: string): Promise<Stats>;

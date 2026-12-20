@@ -134,7 +134,7 @@ jobs:
             cmake ninja-build pkg-config \
             libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
             libwebkitgtk-6.0-dev \
-            fonts-dejavu-core fonts-noto-core \
+            fonts-dejavu-core fonts-noto-core fonts-noto-cjk \
             libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
