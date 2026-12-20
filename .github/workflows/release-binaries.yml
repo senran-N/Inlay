@@ -381,7 +381,8 @@ jobs:
           PY
           patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN/inlay-runtime/linux/usr/lib' "$STAGE/bin/inlay-dev"
           for so in "$STAGE"/lib/*.so*; do
-            [ -f "$so" ] && patchelf --set-rpath '$ORIGIN' "$so" || true
+            [ -f "$so" ] || continue
+            patchelf --set-rpath '$ORIGIN' "$so"
           done
 
           mkdir -p dist
