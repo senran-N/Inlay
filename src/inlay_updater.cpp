@@ -140,7 +140,7 @@ struct StoreState {
     uint8_t pending = 1;
 };
 constexpr size_t manifest_bytes = 64;
-constexpr uint8_t store_magic[7] = {'I','N','L','A','Y','U','P'};
+constexpr uint8_t store_magic[] = {'I','N','L','A','Y','U','P',2};
 constexpr const char* slot_name[3] = {"inlay-release-a.bundle", "inlay-release-b.bundle", "inlay-release-c.bundle"};
 constexpr char manifest_name[] = "inlay-update.state";
 constexpr char lock_name[] = "inlay-update.lock";
@@ -218,7 +218,7 @@ struct InlayUpdateStore {
     char id[inlay_bundle::max_name_bytes]{};
     char *dir = nullptr, *manifest = nullptr, *slots[3] = {};
     void* selected = nullptr;
-    bool trial = false, failed = false;
+    bool failed = false;
 #if defined(_WIN32)
     HANDLE lock = INVALID_HANDLE_VALUE;
 #else
@@ -230,12 +230,9 @@ namespace {
 bool record(InlayUpdateStore& s, const StoreState& state) {
     uint8_t raw[manifest_bytes] = {};
     std::memcpy(raw, store_magic, sizeof store_magic);
-    // Keep the original on-disk layout whenever the classic A/B pair suffices.
-    // A legacy host must fail closed if the upgrade-only third slot is in use.
-    const bool classic = state.slot < 2 && state.pending == 1 - state.slot;
-    raw[7] = classic ? 1 : 2;
-    if (!classic) raw[10] = state.pending;
-    raw[8] = state.slot; raw[9] = state.phase;
+    raw[8] = state.slot;
+    raw[9] = state.phase;
+    raw[10] = state.pending;
     store_le64(raw + 16, state.current); store_le64(raw + 24, state.highest);
     if (!update_digest(raw, 32, raw + 32) || !replace_durable(s.dir, s.manifest, raw, sizeof raw)) {
         s.failed = true; // The OS may already have performed the rename.
@@ -279,15 +276,14 @@ bool load_state(InlayUpdateStore& s) {
     uint8_t raw[manifest_bytes]{}, digest[32]{};
     bool ok = io && SDL_GetIOSize(io) == sizeof raw && SDL_ReadIO(io, raw, sizeof raw) == sizeof raw;
     if (io) ok = SDL_CloseIO(io) && ok;
-    if (!ok || std::memcmp(raw, store_magic, sizeof store_magic) || raw[9] > Trial ||
+    if (!ok || std::memcmp(raw, store_magic, sizeof store_magic) ||
+        raw[8] >= 3 || raw[9] > Trial || raw[10] >= 3 || raw[10] == raw[8] ||
         !update_digest(raw, 32, digest) || !inlay_bundle::sha256_equal_ct(digest, raw + 32)) return false;
-    const bool legacy = raw[7] == 1;
-    if ((!legacy && raw[7] != 2) || raw[8] >= (legacy ? 2 : 3)) return false;
-    const uint8_t pending = legacy ? uint8_t(1 - raw[8]) : raw[10];
-    if (pending >= 3 || pending == raw[8]) return false;
-    s.state = {load_le64(raw + 16), load_le64(raw + 24), raw[8], StorePhase(raw[9]), pending};
-    return s.state.current > 0 && s.state.highest >= s.state.current &&
-           (s.state.phase == Stable || s.state.highest > s.state.current);
+    const StoreState state{load_le64(raw + 16), load_le64(raw + 24), raw[8], StorePhase(raw[9]), raw[10]};
+    if (!state.current || state.highest < state.current ||
+        (state.phase != Stable && state.highest == state.current)) return false;
+    s.state = state;
+    return true;
 }
 
 // Never overwrite a file referenced by the current manifest when both slots
@@ -523,7 +519,6 @@ extern "C" INLAY_API InlayUpdateSelection inlay_update_begin_ex(InlayUpdateStore
         if (read == SlotRead::Verified) {
             next.phase = Trial;
             if (!record(*s, next)) { *value = {}; return INLAY_UPDATE_SELECTION_FAILED; }
-            s->trial = true;
             return INLAY_UPDATE_SELECTION_TRIAL;
         }
         if (read == SlotRead::Invalid) {
@@ -542,11 +537,9 @@ extern "C" INLAY_API bool inlay_update_begin(InlayUpdateStore* s, InlayVerifiedB
 
 extern "C" INLAY_API bool inlay_update_confirm(InlayUpdateStore* s) {
     if (!s || s->failed || !s->selected) return false;
-    if (!s->trial) return true;
+    if (s->state.phase != Trial) return true;
     StoreState next = s->state;
     next.slot = s->state.pending; next.pending = s->state.slot; next.current = next.highest; next.phase = Stable;
-    if (!record(*s, next)) return false;
-    s->trial = false;
-    return true;
+    return record(*s, next);
 }
 

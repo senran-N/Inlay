@@ -117,7 +117,8 @@ int main(int argc, char** argv) {
     CHECK(inlay_update_stage(s, b, total));
     inlay_update_store_close(s);
     s = inlay_update_store_open(dir, &trust, nullptr, 0);
-    CHECK(s && inlay_update_begin(s, &v) && v.version == 2 && inlay_update_confirm(s));
+    CHECK(s && inlay_update_begin_ex(s, &v) == INLAY_UPDATE_SELECTION_TRIAL && v.version == 2);
+    CHECK(inlay_update_confirm(s) && inlay_update_confirm(s));
     CHECK(!inlay_update_stage(s, a, total) && !inlay_update_stage(s, b, total));
     CHECK(inlay_update_stage(s, c, total));
     inlay_update_store_close(s);
@@ -146,14 +147,9 @@ int main(int argc, char** argv) {
     s=inlay_update_store_open(upgrade,&trust,a,total);
     CHECK(s && inlay_update_begin(s,&v) && inlay_update_confirm(s));
     inlay_update_store_close(s);
-    // The common two-slot state stays byte-compatible with the original store.
-    // The packaged baseline and upgraded host share the same storage layout.
-    char* legacy = nullptr;
-    CHECK(SDL_asprintf(&legacy,"%s/inlay-update.state",upgrade)>0);
-    size_t legacy_size=0;
-    auto* legacy_data=static_cast<uint8_t*>(SDL_LoadFile(legacy,&legacy_size));
-    CHECK(legacy_data && legacy_size==64 && legacy_data[7]==1 && legacy_data[10]==0);
-    SDL_free(legacy_data); SDL_free(legacy);
+    s = inlay_update_store_open(upgrade, &trust, nullptr, 0);
+    CHECK(s && inlay_update_begin_ex(s, &v) == INLAY_UPDATE_SELECTION_STABLE && v.version == 1);
+    inlay_update_store_close(s);
     auto host2=trust; host2.minimum_version=2;
     CHECK(!inlay_update_store_open_ex(upgrade,&host2,nullptr,0,&status) && status==INLAY_UPDATE_OPEN_NEED_FACTORY);
     s=inlay_update_store_open_ex(upgrade,&host2,b,total,&status);
