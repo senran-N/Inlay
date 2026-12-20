@@ -1,12 +1,15 @@
 """Local MCP stdio bridge for one trusted Inlay project and inlay-dev binary."""
 import argparse
 import base64
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 PROTOCOLS = ('2025-11-25', '2025-06-18')
@@ -74,9 +77,25 @@ def invoke(binary, args, directory, timeout=15):
         return result
 
 
+@contextmanager
+def scratch_directory():
+    root = Path(tempfile.mkdtemp())
+    try:
+        yield root
+    finally:
+        # Windows can briefly keep the child process's working directory open.
+        for delay in (0.01, 0.05, 0.2, None):
+            try:
+                shutil.rmtree(root)
+                break
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) != 32 or delay is None:
+                    raise
+                time.sleep(delay)
+
+
 def load_api(binary):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+    with scratch_directory() as root:
         version = invoke(binary, ['--version'], root)
         if not version['ok'] or not version['diagnostics'].startswith('inlay-dev '):
             raise ValueError(f'Cannot identify inlay-dev: {version}')
@@ -121,8 +140,7 @@ def read_artifact(path, limit):
 
 
 def render(config, testing, view):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+    with scratch_directory() as root:
         png, trace = root / 'view.png', root / 'report.json'
         if testing:
             args = ['test', config.project, '--out-trace', trace, '--out-png', png]

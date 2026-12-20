@@ -1,6 +1,7 @@
 """Exercise MCP over stdio with a real inlay-dev and a headless GPU."""
 import base64
 import json
+import runpy
 from pathlib import Path
 import shutil
 import struct
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +17,32 @@ CLI = Path(sys.argv[1]).resolve()
 RENDERER = sys.argv[2] if len(sys.argv) > 2 else 'auto'
 SERVER = [sys.executable, ROOT / 'tools/inlay_mcp.py', '--inlay-dev', CLI]
 VIEW = {'width': 390, 'height': 640, 'theme': 'light', 'renderer': RENDERER}
+
+
+def check_scratch_cleanup():
+    scratch = runpy.run_path(str(ROOT / 'tools/inlay_mcp.py'))['scratch_directory']
+    busy = PermissionError('directory in use')
+    busy.winerror = 32
+    with tempfile.TemporaryDirectory() as parent:
+        with patch('tempfile.mkdtemp', return_value=parent), patch('time.sleep'), patch('shutil.rmtree') as cleanup:
+            cleanup.side_effect = [busy, None]
+            with scratch() as root:
+                assert root == Path(parent)
+            assert cleanup.call_count == 2
+            for error in (busy, PermissionError('denied')):
+                cleanup.reset_mock()
+                cleanup.side_effect = error
+                try:
+                    with scratch():
+                        pass
+                except PermissionError as exc:
+                    assert exc is error
+                else:
+                    raise AssertionError('persistent cleanup failure was ignored')
+                assert cleanup.call_count == (4 if error is busy else 1)
+
+
+check_scratch_cleanup()
 
 
 def request(key, method, **params):
