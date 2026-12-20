@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createDocument,openDocument,createTreeDocument,createSchema,fromHTML,RichBlocks,RichView} from '../src/modules/rich.mjs';
+import {createDocument,openDocument,createTreeDocument,createSchema,fromHTML,fromMarkdown,RichBlocks,RichView} from '../src/modules/rich.mjs';
 
 const rules={section:['paragraph'],paragraph:[]};
 const schema=createSchema({blocks:['section'],tree:{document:['section','paragraph'],...rules}});
@@ -53,6 +53,13 @@ for(const actor of ['a','z'])test('concurrent merge preserves a conflicting edit
     assert.match(a.html(),/>NEW</);assert.match(a.html(),/>C</);
     assert.equal(openDocument('c',a.serialize()).html(),a.html());
 });
+test('literal paragraph prefixes survive Markdown export',()=>{
+    const doc=createDocument('writer','1. apples\n  2. pears\n    code-shaped text\n  + note');
+    assert.deepEqual(fromMarkdown('reader',doc.markdown()).blocks(),doc.blocks());
+    const list=fromMarkdown('writer','1. apples\n  2. pears');
+    assert.deepEqual(fromMarkdown('reader',list.markdown()).blocks(),list.blocks());
+});
+
 test('literal table marker text survives HTML and Markdown export',()=>{
     const d=createDocument('a');d.insertObject(0,'table',[['\uE000','\uE0011x2\uE002text']]);
     assert.match(d.markdown(),/\uE000/);assert.match(d.html(),/\uE0011x2\uE002text/);

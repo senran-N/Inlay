@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {createGrid,createWindowedGrid} from '../src/modules/grid.mjs';
+import {createGrid,createWindowedGrid,readTSV} from '../src/modules/grid.mjs';
+
+test('copy preserves single empty cells and trailing empty rows without triggering fill',()=>{
+    const column=[{key:'text'}];
+    for(const values of [[['']], [['a'],['']], [['a'],[''],['']]]){
+        const source=createGrid(column,values);
+        const target=createGrid(column,values.map(()=>['old']));
+        source.select(values.length-1,0,true);
+        target.select(values.length-1,0,true);
+        const text=source.copy();
+        assert.notEqual(text,'');
+        assert.deepEqual(readTSV(text),values);
+        target.paste(text);
+        assert.deepEqual(target.values,values);
+    }
+    assert.deepEqual(readTSV('a\r\n'),[['a']]);
+});
 
 const columns=[{key:'name'},{key:'id',fixed:'left',readOnly:true}];
 const rows=({start,count})=>Array.from({length:count},(_,i)=>['item '+(start+i),start+i]);

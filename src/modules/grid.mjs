@@ -146,7 +146,7 @@ function gridPage({cols,order,band},rows,page) {
             const block=[];
             for(let r=a.top;r<=a.bottom;r++){
                 const row=[];for(let c=a.left;c<=a.right;c++)row.push(quote(String(at(r,c)??'')));
-                block.push(row.join('\t'));
+                block.push(row.join('\t') || '""');
             }
             return block.join('\n');
         }).join('\n');},

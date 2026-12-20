@@ -1516,7 +1516,7 @@ function toMarkdown(blocks){
         if(table)return (i&&!standaloneTable(blocks[i-1])?'\n':'')+markdownTable(table)+(i+1<blocks.length?'\n':'');
         if(b.type!=='ordered'&&prefixes[b.type]===undefined)throw Error('Unsupported Markdown block type: '+b.type);
         const prefix='  '.repeat(b.indent||0)+(b.type==='ordered'?`${++count}. `:prefixes[b.type]);
-        return prefix+b.runs.map(r=>{
+        const content=b.runs.map(r=>{
             const m=r.marks,keys=Object.keys(m);
             if(keys.length>1||m.color||m.highlight||m.underline||m.table||m.embed||m.image||
                 (keys.length&&/[\\*_~`\[\]<>#()>-]/.test(r.text))||(m.link&&/[()]/.test(m.link)))return htmlRun(r);
@@ -1525,6 +1525,11 @@ function toMarkdown(blocks){
             const mark=m.bold?'**':m.italic?'_':m.strikethrough?'~~':m.code?'`':'';
             return mark+t+mark;
         }).join('');
+        if(b.type==='paragraph'){
+            if(content.startsWith('    '))return prefix+'<span>    </span>'+content.slice(4);
+            return prefix+content.replace(/^( *\d+)\. /,'$1\\. ').replace(/^( *)\+ /,'$1\\+ ');
+        }
+        return prefix+content;
     }).join('\n');
 }
 function fromBlocks(actor,blocks,documentSchema=defaultSchema){
