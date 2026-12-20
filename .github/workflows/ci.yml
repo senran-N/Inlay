@@ -26,6 +26,9 @@ jobs:
       - name: Run formal invariant verifier
         run: python3 tools/verify_inlay_invariants.py
 
+      - name: Test shell installer against local archives
+        run: python3 tests/check_installers.py
+
       - name: Run mutation self-test
         run: python3 tools/verify_inlay_invariants.py --mutate-selftest
 
@@ -44,6 +47,10 @@ jobs:
           repository: ${{ github.repository_owner }}/Etch
           ref: ${{ inputs.etch_ref || 'main' }}
           path: Etch
+
+      - name: Test installers against local archives
+        working-directory: Inlay
+        run: python tests/check_installers.py
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1

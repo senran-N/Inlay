@@ -11,7 +11,7 @@ $NoModifyPath = ($env:INLAY_NO_MODIFY_PATH -eq '1')
 
 $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($Arch -ne 'X64' -and $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-    throw "No prebuilt Windows binary for architecture '$Arch'. Build from source: https://github.com/$Repo#build--verify"
+    throw "No prebuilt Windows binary for architecture '$Arch'. Build from source: https://github.com/$Repo#build-from-source--verify"
 }
 
 $Asset = 'inlay-windows-x64.zip'
@@ -34,7 +34,7 @@ try {
     Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $Sums -UseBasicParsing
 
     $Expected = $null
-    foreach ($line in (Get-Content $Sums)) {
+    foreach ($line in (Get-Content -LiteralPath $Sums)) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
             if ($Matches[2] -eq $Asset) {
                 $Expected = $Matches[1].ToLowerInvariant()
@@ -46,20 +46,49 @@ try {
         throw "$Asset not listed in SHA256SUMS.txt"
     }
 
-    $Actual = (Get-FileHash -Algorithm SHA256 -Path $Archive).Hash.ToLowerInvariant()
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected) {
         throw "SHA-256 mismatch for $Asset (expected $Expected, got $Actual)"
     }
 
     $Stage = Join-Path $TmpDir 'extract'
-    Expand-Archive -Path $Archive -DestinationPath $Stage -Force
+    Expand-Archive -LiteralPath $Archive -DestinationPath $Stage -Force
 
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($sub in @('bin', 'lib', 'share')) {
-        $dst = Join-Path $InstallDir $sub
-        if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+    if (-not (Test-Path -LiteralPath (Join-Path $Stage 'bin/inlay-dev.exe') -PathType Leaf)) {
+        throw "Missing bin/inlay-dev.exe in $Asset"
     }
-    Copy-Item -Recurse -Force (Join-Path $Stage '*') $InstallDir
+
+    # Only a fresh prefix or one claimed by this installer owns the release paths.
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    $Prefix = [IO.Directory]::CreateDirectory($InstallDir)
+    $Marker = Join-Path $InstallDir '.inlay-install'
+    $Owner = 'inlay-cli-v1'
+    $Refusal = "Refusing to replace files in $InstallDir. Set INLAY_INSTALL_DIR to an empty, dedicated directory."
+    if ($Prefix.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw $Refusal }
+    if ($Prefix.GetFileSystemInfos().Length) {
+        if (-not [IO.File]::Exists($Marker) -or
+            ([IO.File]::GetAttributes($Marker) -band [IO.FileAttributes]::ReparsePoint) -or
+            [IO.File]::ReadAllText($Marker) -cne $Owner) { throw $Refusal }
+    } else {
+        $Stream = [IO.File]::Open($Marker, [IO.FileMode]::CreateNew)
+        try { $Stream.Write([Text.Encoding]::ASCII.GetBytes($Owner), 0, $Owner.Length) }
+        finally { $Stream.Dispose() }
+    }
+
+    $Managed = @('bin', 'lib', 'share', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'llms.txt')
+    foreach ($item in $Prefix.GetFileSystemInfos()) {
+        if ($item.Name -in $Managed -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $Refusal }
+    }
+    foreach ($name in $Managed) {
+        $src = Join-Path $Stage $name
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $dst = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $dst) {
+            if ([IO.Directory]::Exists($dst)) { [IO.Directory]::Delete($dst, $true) }
+            else { [IO.File]::Delete($dst) }
+        }
+        Copy-Item -LiteralPath $src -Destination $InstallDir -Recurse
+    }
 
     $BinDir = Join-Path $InstallDir 'bin'
     if (-not $NoModifyPath) {
@@ -95,5 +124,5 @@ try {
     Write-Host "  inlay-dev run my-app"
 }
 finally {
-    if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir }
+    if (Test-Path -LiteralPath $TmpDir) { Remove-Item -LiteralPath $TmpDir -Recurse -Force }
 }

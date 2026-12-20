@@ -29,7 +29,7 @@ Install prebuilt inlay-dev CLI and native runtime templates.
 
 Options:
   --version <tag>    Release tag to install (default: latest)
-  --dir <path>       Install prefix (default: $HOME/.inlay)
+  --dir <path>       Dedicated install directory (default: $HOME/.inlay)
   --no-modify-path   Do not modify shell rc files
 EOF
       exit 0
@@ -53,7 +53,7 @@ case "$OS/$ARCH" in
     ;;
   *)
     printf 'inlay install: no prebuilt binary for %s/%s.\n' "$OS" "$ARCH" >&2
-    printf 'Build from source: https://github.com/%s#build--verify\n' "$REPO" >&2
+    printf 'Build from source: https://github.com/%s#build-from-source--verify\n' "$REPO" >&2
     exit 1
     ;;
 esac
@@ -104,14 +104,45 @@ STAGE="$TMP_DIR/extract"
 mkdir -p "$STAGE"
 tar -xzf "$ARCHIVE" -C "$STAGE"
 
-mkdir -p "$INSTALL_DIR"
-rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/share"
-cp -R "$STAGE/"* "$INSTALL_DIR/"
-chmod +x "$INSTALL_DIR/bin/inlay-dev"
-
-if [ "$OS" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
-  xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
+if [ ! -f "$STAGE/bin/inlay-dev" ] || [ -L "$STAGE/bin" ] || [ -L "$STAGE/bin/inlay-dev" ]; then
+  printf 'inlay install: missing regular bin/inlay-dev in %s\n' "$ASSET" >&2
+  exit 1
 fi
+chmod +x "$STAGE/bin/inlay-dev"
+
+# Only a fresh prefix or one claimed by this installer owns the release paths.
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
+esac
+while [ "$INSTALL_DIR" != / ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
+  INSTALL_DIR=${INSTALL_DIR%/}
+done
+refuse_prefix() {
+  printf 'inlay install: refusing to replace files in %s. Choose an empty, dedicated directory with --dir or INLAY_INSTALL_DIR.\n' "$INSTALL_DIR" >&2
+  exit 1
+}
+[ ! -L "$INSTALL_DIR" ] || refuse_prefix
+mkdir -p "$INSTALL_DIR"
+MARKER="$INSTALL_DIR/.inlay-install"
+OWNER='inlay-cli-v1'
+CONTENTS=$(ls -Aq "$INSTALL_DIR")
+if [ -n "$CONTENTS" ]; then
+  [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || refuse_prefix
+  printf '%s' "$OWNER" | cmp -s - "$MARKER" || refuse_prefix
+else
+  (set -C; printf '%s' "$OWNER" > "$MARKER")
+fi
+
+managed='bin lib share LICENSE THIRD_PARTY_NOTICES.md llms.txt'
+for name in $managed; do
+  [ ! -L "$INSTALL_DIR/$name" ] && [ ! -L "$STAGE/$name" ] || refuse_prefix
+done
+for name in $managed; do
+  [ -e "$STAGE/$name" ] || continue
+  rm -rf "$INSTALL_DIR/$name"
+  cp -R "$STAGE/$name" "$INSTALL_DIR/"
+done
 
 BIN_DIR="$INSTALL_DIR/bin"
 EXPORT_LINE="export PATH=\"${BIN_DIR}:\$PATH\""
