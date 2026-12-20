@@ -31,8 +31,7 @@ const draft = createDocument('client_1', 'Title\nNotes');
 draft.block(0, 5, 'heading');
 draft.format(6, 11, {italic:true});
 export function render() {
-  return <RichEditor id="draft" document={draft}
-    onChange={()=>localStorage.setItem('draft',draft.serialize())}/>;
+  return <RichEditor id="draft" document={draft}/>;
 }
 ```
 
@@ -44,22 +43,84 @@ export function render() {
 | Paragraphs | Ctrl/Cmd+0, 1 or 2 chooses body or a heading. The toolbar also offers quotes, ordered and bullet lists, code blocks and tasks. Enter continues a list; Enter in an empty item exits it. Click a task marker or use **完成** to change its state. |
 | Links | Select text and press Ctrl/Cmd+K. Inside a link the tool expands to that link. Only HTTP(S) and `mailto:` destinations are accepted. Use **阅读** to follow a link. |
 | Search | Ctrl/Cmd+F, type a literal phrase, then select a match with ↑/↓. **替换** replaces the selected match as one edit. Search is case-insensitive in the UI. `doc.search(query,true)` is case-sensitive. |
-| Objects | **更多** inserts local images or a table (tab-separated columns and newline-separated rows). An object occupies one selectable character in the body. Moving the caret beside it displays the actual image, table or host-provided `embed` renderer below the input. Edit or remove it there. The reading view renders objects in document order. |
+| Objects | **更多** inserts local images or a table (tab-separated columns and newline-separated rows). An object occupies one selectable character in the body. Moving the caret beside it displays the actual image, table or host-provided `embed` renderer below the input. Click a table cell to edit it directly. Add or remove its row or column from the editor bar. A conflicting change to the same cell keeps your draft visible instead of overwriting the other author. The layout view renders tables in document order; clicking a cell returns to the editor with that cell open. |
 | History and clipboard | Ctrl/Cmd+Z, Shift+Z or Y, X, C and V use the document's history and clipboard. Ctrl/Cmd+Shift+V pastes plain text with the destination's typing style. The touch and context menus use the same delegated actions. |
 
-Document operations use Unicode scalar indices with half-open ranges. `byteAt` / `indexAt` convert to and from UTF-8 offsets. `unitAt` / `indexFromUnit` convert JavaScript string offsets. At the `Input` level `onCaret`, `onEditCommand` and `selectInput` use UTF-8 bytes. `onReplace({start,end,text})` reports a replacement in the previous value, covering the edits in that input frame. It requires `onEditCommand`. Use `canUndo` and `canRedo` to enable the native menu items. These hooks supersede `externalHistory`. Rebuild native clients after updating Etch.
+Document operations use Unicode scalar indices with half-open ranges. `byteAt` / `indexAt` convert to and from UTF-8 offsets. `unitAt` / `indexFromUnit` convert JavaScript string offsets. At the `Input` level `onCaret`, `onEditCommand` and `selectInput` use UTF-8 bytes. `onReplace({start,end,text})` reports a replacement in the previous value, covering the edits in that input frame. It requires `onEditCommand`. Use `canUndo` and `canRedo` to enable the native menu items. Rebuild native clients after updating Etch.
 
 `replace`, `replaceRuns`, `pasteHTML`, `replaceMarkdown`, `clear`, `format`, `block` and `insertObject` each create a transaction. `copy` returns text, HTML and formatted runs; `replaceRuns` accepts an optional first paragraph type. `clipboardWriteRich(text,html)` and `clipboardReadHTML()` are registered alongside the plain clipboard APIs outside the sandbox. Windows uses UTF-8 byte offsets in CF_HTML; other platforms use SDL MIME. If formatted clipboard content cannot be imported, the toolbar reports the fallback and uses plain text. A failed write leaves a cut selection intact. The surface's input, script heap, text and update budgets still apply.
 
-`fromHTML` accepts a restricted fragment grammar: p, div, h1–h3, blockquote, pre, ul/ol with li (including `data-checked`), br, strong/b, em/i, u, s/del/strike, code, links, style spans, local assets and encoded object spans. Styles include hex and RGB colors and basic text decoration. No scripts, event handlers, arbitrary CSS or remote image fetches. Unsupported fragments throw on explicit import. `fromMarkdown` supports corresponding line prefixes, emphasis, strike, inline code, links and the inline HTML subset. It does not implement full CommonMark or Word formatting.
+## Import and export
 
-Use `serialize()` / `openDocument()` for lossless history. Rich archives and transport packets accept only schema 3. Old archives fail explicitly. The Editorial sample uses separate storage keys so earlier drafts remain untouched. Update all writers and relays together. A replacement carries its text once in `Run[]`. Every range uses `[firstId,count]`, including single scalars. Operations have an explicit `kind`: `replace`, `format` or `toggle`. A toggle targets a previous operation from the same actor. Archives include deleted text. Treat them as sensitive. `doc.version` changes on presence or content; `doc.revision` changes only for content. A subscriber receives `true` for content and `false` for presence.
+`fromHTML` accepts paragraphs, divs, h1 through h3, quotes, preformatted text, lists, line breaks, and plain-text tables. Inline markup includes strong, emphasis, underline, strike, code, links, style spans, local assets, and encoded objects. Styles support hex and RGB colors and basic text decoration. The importer rejects unsupported markup, nested cell markup, and ragged rows.
+
+`fromMarkdown` accepts block prefixes, emphasis, strike, inline code, pipe tables, and the supported inline HTML subset. Standalone plain-text tables export as HTML or GFM pipe tables. Tables with inline objects or formatting use encoded object spans.
+
+## Tables
+
+A table occupies one character at `at`. Its insertion operation identifies the table. Initial rows and columns use their seed indexes. Inserted rows and columns use operation IDs.
+
+- `editCells(at, changes)` updates the listed cells. Edit a merged cell through its anchor. Use this method to preserve row and column IDs. Replacing the object creates a new table.
+- `insertAxis(at, axis, index)` inserts before `index`. `deleteAxis` removes a row or column. Index zero stays in place. Split a merged region before deleting one of its rows or columns or inserting inside it.
+- `mergeCells(at, top, left, bottom, right)` joins the text in an inclusive rectangle. `splitCell(at, row, column)` leaves the joined text in the anchor and clears the other cells. Use undo to restore the original values.
+
+The grid stores `\uE001{rows}x{cols}\uE002{text}` in the top left cell and `\uE000` in covered cells. The editor escapes literal marker text. A concurrent edit to a covered cell cancels the merge and keeps the edited text visible. HTML preserves `rowspan` and `colspan`. Markdown keeps the anchor text and leaves covered cells blank.
+
+Etch lays out every anchor in a merged table. Tables without spans use virtualized rows. Drag a header divider to resize a column. Double-click to reset it or use the left and right arrow keys when the divider has focus.
+
+## Blocks and tree views
+
+Pass `createSchema({blocks, tree})` to `createDocument`, `fromHTML`, or `fromMarkdown`. The `tree` map lists allowed children for `document` and each parent type. Snapshots retain custom block names and nesting rules. `doc.tree()` uses indentation to find each block's parent.
+
+Use `doc.treeDocument()` for live structural edits. The view shares the document's operation log, clock, and undo history. `doc.nodeTree()` returns the tree with stable node IDs. Start a tree with `createTreeDocument(actor, schema, initialTree)`. Reopen it with `openDocument(actor, archive).treeDocument()`. Both views produce the same archive. Empty undo and redo stacks return `undefined`.
+
+`move(id, parent, index)` moves a subtree. Count the zero-based index after removing the node. `cut(id)` returns a detached subtree. `paste(clipboard, parent, index)` assigns fresh IDs. Replicas replay operations in clock and actor order. Missing dependencies stay pending across snapshots. Invalid schema changes reject the batch. If two authors change a block type and indentation at the same logical time, their edits can conflict. When each change is valid alone, the view keeps the block type and omits the conflicting indentation. Both operations stay in the log.
+
+For a separate snapshot, `treeFromRich(doc, actor)` copies the indented rich blocks. `richFromTree(tree, actor)` copies the tree back to rich blocks. Both preserve formatting, tables, images, and nesting rules. A node cannot contain an internal line break during conversion.
+
+### Reading and editing
+
+Set `height` on `RichView` to render visible blocks and nearby rows in a variable-height list. Omit it when the parent owns scrolling and you need the full block tree. `RichEditor` opens long documents in a preview. Click the preview to load and focus the native input. Typing past the preview threshold keeps the input active. Switching documents resets the choice.
+
+`RichEditor` accepts `blockTools`, `plugins`, and `nodeViews`. A block tool applies a schema block to the selected paragraphs. A plugin can add a toolbar button and a shortcut with `key`, `mod`, `shift`, and `alt`. Its `run(context)` receives the selection and the commands `replace`, `format`, `block`, `select`, and `notice`. See [native plugins](PLUGINS.md) for `ctx.native`.
+
+`RichEditor` and `RichView` pass `type`, `index`, `indent`, `text`, a copy of `runs`, and the document to `nodeViews[type]`. For editable custom nodes, render `<RichBlocks id="canvas" document={doc} nodeViews={{ callout: Card }} />`. Each custom block occupies a paragraph. Its view also receives `editable` and `update(text)`.
+
+`update(text)` changes the range between the common prefix and suffix. Formatting and objects outside that range survive. Use `doc.replaceRuns` for changes that include embedded objects. The editor records one transaction and calls `onChange`. Set `minBlockHeight`, `maxBlockHeight`, and `height` to bound the inputs and viewport.
+
+`doc.setIndent(from, to, level)` sets the selected paragraphs to a level between 0 and 8. Use `Ctrl+]` and `Ctrl+[` or the toolbar commands **增加缩进** and **减少缩进**. Enter continues the list. HTML stores `data-indent`. Markdown uses two spaces per level.
+
+## Archives and checkpoints
+
+Use `serialize()` and `openDocument(actor, archive)` for both document views. Schema 6 is required for archives and transport packets. Upgrade writers and relays together. The loader rejects other schemas. There is no conversion step.
+
+Keep the archive opaque. It groups consecutive clocks by writer, including separate groups for gaps. Short records preserve individual edits and undo targets. The public `operations()` method expands the entire history into independent objects. Use `serialize()` for storage and `connectDocument()` for incremental delivery. Reopening with the original actor restores that writer's undo position. A different actor sees the same content with its own history.
+
+Consecutive plain insertions can share a text slice and an offset table. Indexes and cursors still use the original character IDs. During replay, an insert immediately erased can be omitted from the view when no dependent edit or requested cursor needs its position. Its log records survive and a late remote child still attaches to it. See [Long paragraphs and history replay](../benchmarks/PARAGRAPHS-REPLAY.md) for the measured workloads.
+
+The editor updates visible text slices directly for ordinary replacements. It keeps the removed slices for local undo. A remote change invalidates the saved offsets. Out-of-order changes, hidden anchors, tables, and structural constraints can require a full replay. Closing and reopening a document restores its history from the log. Each repeated edit adds an operation, even when the visible text returns to the same value.
+
+Archives can contain deleted text. Treat them as sensitive. `compactDocument(doc)` has two outcomes:
+
+- For rich edits alone, it creates a fresh seed with visible blocks, marks, indentation, schema, and objects. This discards old operations, tombstones, and undo history.
+- If the log contains a structural operation, it returns the full archive. Replacing the seed would invalidate node IDs. This checkpoint retains deleted data.
+
+To change the room epoch:
+
+1. Pause writes and synchronize all replicas. Save a backup of the authoritative document.
+2. Call `compactDocument(doc)` and publish the archive with a new epoch.
+3. Have each client reopen the archive with its own actor ID. Clear old presence and discard packets from the previous epoch.
+4. Resume writes after all peers acknowledge the new epoch. Never merge a new seed into the previous log.
+
+`doc.version` changes on presence or content. `doc.revision` changes only on content. Subscribers receive `true` for content and `false` for presence.
 
 ## Collaboration
 
 Assign unique actor IDs per writer. All replicas start from identical seed content or a shared snapshot. Each change has a Lamport clock and an actor; inserted scalars have stable identities. Concurrent insertions are ordered by clock then actor. Formatting merges per attribute. Deletions keep anchors and local undo toggles the originating operation. `receive` validates a batch before installation, deduplicates operations, retains missing-parent operations and rejects ID conflicts. Remote selections are anchored to identities; unresolved endpoints remain pending. Presence is ephemeral.
 
-Use `connectDocument(doc, send)` for a packet channel. Deliver each incoming packet to `receive`, call `sync()` after connection or recovery, publish `cursor(anchor,head)` when selection changes, and call `close()` before disposal. `attachSocket(doc, socket, onError)` adapts a WebSocket with JSON messages. Create a fresh adapter on reconnect. The host owns authorization, TLS, actor ownership, quotas and storage. Relay packets only to other members of the same document. A host using Inlay's network API must enable networking and authorize its origin. No server is started by the SDK. A local edit sends one operation. A sync inventory uses inclusive `[actor,firstClock,lastClock]` intervals, ordered within each actor. Gaps stay separate. A reply exchanges the opposite inventory and each side sends only missing operations. A disconnected transport can call `sync()` after recovery; retain the local archive even on send failure. History and tombstones grow with edits; plan a coordinated snapshot reset for long-running rooms. LocalStorage has a host budget. Handle write failures and retain unsaved operations.
+Use `connectDocument(doc, send)` for a packet channel. Deliver each incoming packet to `receive`, call `sync()` after connection or recovery, publish `cursor(anchor,head)` when selection changes, and call `close()` before disposal. `attachSocket(doc, socket, onError)` adapts a WebSocket with JSON messages. Create a fresh adapter on reconnect. The host owns authorization, TLS, actor ownership, quotas and storage. Relay packets only to other members of the same document. A host using Inlay's network API must enable networking and authorize its origin. No server is started by the SDK. A local edit sends one operation. A sync inventory uses inclusive `[actor,firstClock,lastClock]` intervals, ordered within each actor. Gaps stay separate. A reply exchanges the opposite inventory and each side sends only missing operations. A disconnected transport can call `sync()` after recovery; retain the local archive even on send failure. History and tombstones grow with edits; plan a coordinated snapshot reset for long-running rooms. Each `localStorage` value can hold up to 65,536 UTF-8 bytes. The [Editorial example](../examples/editorial/README.md) reuses unchanged text and chunks. One index commits both drafts. A failed write leaves the previous pair selected and offers a retry. Earlier drafts still use space until you remove them. See [History storage and memory](../benchmarks/HISTORY-MEMORY.md) for the workloads and measured limits. Check the script heap and tick budgets with representative archives before choosing a checkpoint interval.
+
+`tests/collab_multiprocess_test.mjs` verifies convergence across four local processes under packet loss, reordering, duplication, and restarts. See the [Windows measurements](../benchmarks/NSH-COMPARISON.md) for test scope.
 
 ## Real window recording
 

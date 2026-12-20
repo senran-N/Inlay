@@ -44,6 +44,8 @@ export interface CheckboxProps extends CommonProps { size?:ControlSize;checked?:
 export interface ProgressProps extends CommonProps { value?:Reactive<_N0>;progress?:Reactive<_N0>;bindValue?:ReadSignal<_N0>|(()=>_N0);bindProgress?:ReadSignal<_N0>|(()=>_N0);min?:_N0;max?:_N0;trackColor?:_S;animated?:_B;indeterminate?:_B;showPercent?:_B;variant?:'bar'|'ring'|'circular';thickness?:_N0; }
 export type SliderProps = CommonProps & {
   size?:ControlSize;showValue?:boolean;min?:number;max?:number;step?:number;trackColor?:string;name?:string;required?:boolean;action?:ActionName;
+  fillColor?:string;hoverFillColor?:string;activeFillColor?:string;thumbColor?:string;hoverThumbColor?:string;activeThumbColor?:string;
+  thumbBorderColor?:string;focusRingColor?:string;trackHeight?:number;thumbSize?:number;trackRadius?:number;thumbRadius?:number;thumbBorderWidth?:number;
 } & ({range?:false;value?:Reactive<number>;bindValue?:ReadSignal<number>|(()=>number);defaultValue?:number;onChange?:Ev<number>;onChangeEnd?:Ev<number>} |
      {range:true;value:readonly [number,number];lowerLabel?:string;upperLabel?:string;onChange?:Ev<[number,number]>;onChangeEnd?:Ev<[number,number]>});
 export interface TextProps extends CommonProps {}
@@ -87,7 +89,12 @@ export type SelectProps = CommonProps & ChoiceChange & { size?:ControlSize;value
   name?:_S;required?:_B;onOpenChange?:Ev<_B>; };
 export interface OptionProps extends CommonProps { value?:_SN; }
 export interface MenuItemProps extends CommonProps { value?:_S;shortcut?:_S;icon?:IconName;iconId?:_N0;checked?:_B;danger?:_B;destructive?:_B;onSelect?:Ev<{index:_N0;value:_S;label:_S}>; }
-export interface TableProps extends CommonProps { columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B;fixed?:_B|'left'|'right'})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;sortColumn?:_N0;sortCol?:_N0;sortDesc?:_B;sortDescending?:_B;stickyHeader?:_B;striped?:_B;zebra?:_B;showColumnLines?:_B;columnLines?:_B;horizontalScroll?:_B;headerBg?:_S;zebraBg?:_S;hoverRowBg?:_S;selectedRowBg?:_S;onSort?:Ev<{column:_N0;key:_S;descending:_B}>;onRowClick?:Ev<{row:_N0}>;cellRanges?:{top:number;left:number;right:number;bottom:number}[];activeRow?:number;activeColumn?:number;onCellDrag?:Ev<{fromRow:number;fromColumn:number;first:boolean;row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>;onCellClick?:Ev<{row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>; }
+export interface TableSpanCell {
+  row:number; column:number; rowSpan?:number; colSpan?:number; text?:string; header?:boolean;
+}
+export interface TableProps extends CommonProps {
+  spanCells?:TableSpanCell[]; cellIdPrefix?:string;
+  columns?:(_S|{key?:_S;title?:_S;label?:_S;width?:_N0;minWidth?:_N0;maxWidth?:_N0;align?:'left'|'center'|'right';numeric?:_B;sortable?:_B;resizable?:_B;fixed?:_B|'left'|'right'})[];rows?:unknown[];headerHeight?:_N0;rowHeight?:_N0;cellPaddingX?:_N0;selectedRow?:_N0;sortColumn?:_N0;sortCol?:_N0;sortDesc?:_B;sortDescending?:_B;stickyHeader?:_B;striped?:_B;zebra?:_B;showColumnLines?:_B;columnLines?:_B;horizontalScroll?:_B;headerBg?:_S;zebraBg?:_S;hoverRowBg?:_S;selectedRowBg?:_S;onSort?:Ev<{column:_N0;key:_S;descending:_B}>;onRowClick?:Ev<{row:_N0}>;cellRanges?:{top:number;left:number;right:number;bottom:number}[];activeRow?:number;activeColumn?:number;onCellDrag?:Ev<{fromRow:number;fromColumn:number;first:boolean;row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>;onCellClick?:Ev<{row:number;column:number;key:string;shift:boolean;additive:boolean;doubleClick:boolean}>; }
 export interface TableRowProps extends CommonProps { selected?:_B; }
 export interface TableCellProps extends CommonProps { align?:'left'|'center'|'right';numeric?:_B; }
 export interface ModalProps extends CommonProps { open?:_B;headless?:_B;bare?:_B;onClose?:Ev<_B>; }
@@ -102,7 +109,7 @@ export interface InputProps extends CommonProps {
   type?:InputKind;inputKind?: InputKind;capitalization?:'none'|'sentences'|'words'|'letters';autocorrect?:_B;hideTouchHandles?:_B;
   name?:_S;value?:Reactive<_S>;defaultValue?:_S;placeholder?:_S;pattern?:_S;variant?:'default'|'bare'|'unstyled'|'ghost';bare?:_B;
   leadingIcon?:IconName|_N0;trailingIcon?:IconName|_N0;required?:_B;minLength?:_N0;maxLength?:_N0;error?:_S;
-  password?:_B;escapeBlurs?:_B;multiline?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;
+  password?:_B;escapeBlurs?:_B;multiline?:_B;wordWrap?:_B;autoGrow?: boolean;minHeight?:_N0;maxHeight?:_N0;readOnly?:_B;submitOnEnter?:_B;
   onReplace?:Ev<{start:number;end:number;text:string}>;
   canUndo?:boolean;canRedo?:boolean;onEditCommand?:Ev<{command:'copy'|'cut'|'paste'|'pastePlain'|'undo'|'redo'|'toggleTask';anchor:number;cursor:number}>;
   highlights?:{offset:_N0;length:_N0;bold?:boolean;italic?:boolean;underline?:boolean;strikethrough?:boolean;code?:boolean;heading?:1|2;marker?:number;object?:boolean;remoteCaret?:boolean;color?:_S;bg?:_S;borderColor?:_S;radius?:_N0;atomic?:_B}[];ghostText?:_S;ghostColor?:_S;acceptGhostOnTab?:_B;
@@ -163,6 +170,7 @@ type _ConsoleApi = {debug(...a:unknown[]):void;log(...a:unknown[]):void;info(...
 type _StorageApi = {readonly length:_N0;getItem(k:_S):_S|null;setItem(k:_S,v:_S):void;removeItem(k:_S):void;clear():void;key(i:_N0):_S|null};
 export interface Context<T> {defaultValue:T;Provider:(p:{value:T;render?:(v:T)=>_N;children?:((v:T)=>_N)|_N})=>_N;}
 declare function action(name:ActionName,payload?:unknown):_B;
+declare function invokeNativePlugin(name:string,permission:'read'|'write'|'execute'|'admin',command:string,input?:string):string;
 declare function request<T=unknown>(name:AsyncActionName,payload?:unknown):Promise<T>&{cancel():_B};
 declare function fuzzyMatch(p:_S,c:_S):{matched:_B;score:_N0;positions:_N0[]};
 declare function setUiZoom(z:_N0):_N0;

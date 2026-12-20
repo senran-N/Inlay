@@ -3879,7 +3879,22 @@ static void draw_node_contents(InlaySurface* s, uint32_t index, uint32_t parent,
         if (cold && cold->track_color.set) {
             sl.track_color = inlay_ui_resolve_color(cold->track_color, theme, sl.track_color);
         }
-        if (st.color.set) sl.fill_color = inlay_ui_resolve_color(st.color, theme, sl.fill_color);
+        if (extra && extra->slider_fill.set) sl.fill_color = inlay_ui_resolve_color(extra->slider_fill, theme, sl.fill_color);
+        else if (st.color.set) sl.fill_color = inlay_ui_resolve_color(st.color, theme, sl.fill_color);
+        if (extra) {
+            if (extra->slider_hover_fill.set) sl.hover_fill_color = inlay_ui_resolve_color(extra->slider_hover_fill, theme, sl.hover_fill_color);
+            if (extra->slider_active_fill.set) sl.active_fill_color = inlay_ui_resolve_color(extra->slider_active_fill, theme, sl.active_fill_color);
+            if (extra->slider_thumb.set) sl.thumb_color = inlay_ui_resolve_color(extra->slider_thumb, theme, sl.thumb_color);
+            if (extra->slider_hover_thumb.set) sl.hover_thumb_color = inlay_ui_resolve_color(extra->slider_hover_thumb, theme, sl.hover_thumb_color);
+            if (extra->slider_active_thumb.set) sl.active_thumb_color = inlay_ui_resolve_color(extra->slider_active_thumb, theme, sl.active_thumb_color);
+            if (extra->slider_border.set) sl.thumb_border_color = inlay_ui_resolve_color(extra->slider_border, theme, sl.thumb_border_color);
+            if (extra->slider_focus.set) sl.focus_ring_color = inlay_ui_resolve_color(extra->slider_focus, theme, sl.focus_ring_color);
+            if (extra->slider_style & SliderStyleTrackHeight) sl.track_height_px = extra->slider_track_h;
+            if (extra->slider_style & SliderStyleThumbSize) sl.thumb_size_px = extra->slider_thumb_size;
+            if (extra->slider_style & SliderStyleTrackRadius) sl.track_radius_px = extra->slider_track_radius;
+            if (extra->slider_style & SliderStyleThumbRadius) sl.thumb_radius_px = extra->slider_thumb_radius;
+            if (extra->slider_style & SliderStyleThumbBorderW) sl.thumb_border_width_px = extra->slider_border_w;
+        }
         const bool changed = etch_slider(&sl);
         if (changed) {
             if (sl_us) {

@@ -18,6 +18,7 @@ import org.libsdl.app.SDLActivity;
 public class InlayMobileActivity extends SDLActivity {
     private static boolean memoryCallbacksRegistered = false;
     private volatile Thread retiringSdlThread;
+    private float fontScale;
 
     @Override
     public void loadLibraries() {
@@ -59,6 +60,7 @@ public class InlayMobileActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        fontScale = getResources().getConfiguration().fontScale;
         configureEdgeToEdge();
         EtchBridge.attachKeyboardInsets(this);
         if (!memoryCallbacksRegistered) {
@@ -68,6 +70,17 @@ public class InlayMobileActivity extends SDLActivity {
         final View root = mLayout != null ? mLayout : getWindow().getDecorView();
         if (root != null) {
             EtchBridge.installAccessibilityDelegate(root);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        if (!mBrokenLibraries && config.fontScale != fontScale) {
+            fontScale = config.fontScale;
+            // SDL has no font-scale event. Its locale event makes Etch re-read
+            // Android text preferences and invalidate cached layout on the SDL thread.
+            SDLActivity.onNativeLocaleChanged();
         }
     }
 

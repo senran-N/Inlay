@@ -1,4 +1,5 @@
 #pragma once
+#include "inlay/inlay_plugin_c.h"
 #include "inlay_bundle_format.h"
 #include "inlay_internal.h"
 #include <SDL3/SDL_stdinc.h>
@@ -823,6 +824,11 @@ struct TableColSpec {
     bool numeric;
 };
 
+struct TableSpanCellSpec {
+    TextSlice text;
+    uint16_t row, column, row_span, col_span;
+    bool header;
+};
 struct TableSpec {
     uint32_t active_row, active_col, range_count, range_offset;
     uint32_t col_offset;
@@ -851,6 +857,9 @@ struct TableSpec {
     uint32_t on_cell_handler;
     TextSlice on_drag_action;
     uint32_t on_drag_handler;
+    uint32_t span_offset;
+    uint32_t span_count;
+    TextSlice cell_id_prefix;
 };
 
 struct TreeSpec {
@@ -1737,6 +1746,13 @@ enum CoreExtraFlags2 : uint16_t {
     Cef2DescribedBy    = 1u << 13,
     Cef2DefaultNum     = 1u << 14
 };
+enum SliderStyleBits : uint8_t {
+    SliderStyleTrackHeight  = 1u << 0,
+    SliderStyleThumbSize    = 1u << 1,
+    SliderStyleTrackRadius  = 1u << 2,
+    SliderStyleThumbRadius  = 1u << 3,
+    SliderStyleThumbBorderW = 1u << 4
+};
 
 struct MobileInputProps {
     EtchTextInputKind kind;
@@ -1788,6 +1804,10 @@ struct CoreNodeExtra {
     TextSlice a11y_description;
     uint8_t a11y_role;
     bool has_a11y_role;
+    uint8_t slider_style;
+    ColorRef slider_fill, slider_thumb, slider_hover_fill, slider_active_fill, slider_hover_thumb, slider_active_thumb;
+    ColorRef slider_border, slider_focus;
+    float slider_track_h, slider_thumb_size, slider_track_radius, slider_thumb_radius, slider_border_w;
 };
 
 enum SignalBindingKind : uint8_t {
@@ -1864,6 +1884,7 @@ struct SignalBinding {
     X(TableSpec,            table_specs,         table_spec_count,         table_spec_cap) \
     X(TableColSpec,         table_cols,          table_col_count,          table_col_cap) \
     X(TextSlice,            table_cells,         table_cell_count,         table_cell_cap) \
+    X(TableSpanCellSpec,    table_span_cells,    table_span_cell_count,    table_span_cell_cap) \
     X(TreeSpec,             tree_specs,          tree_spec_count,          tree_spec_cap) \
     X(TreeItemSpec,         tree_item_specs,     tree_item_spec_count,     tree_item_spec_cap) \
     X(MenuSpec,             menu_specs,          menu_spec_count,          menu_spec_cap) \
@@ -2385,11 +2406,16 @@ struct StaticPropsCacheEntry {
     uint8_t valid;
 };
 
+struct ElementAliasEntry { uint32_t hash; uint32_t eid; };
+
 struct SurfaceStorage {
     InlaySurface pub; // Must remain first member (pointer-interconvertible with InlaySurface*).
+    InlayPluginHost* plugin_host = nullptr;
     double last_hmr_check_ms;
     SplitSyncEntry split_sync[16];
     uint32_t split_sync_count;
+    ElementAliasEntry* element_aliases;
+    uint32_t element_alias_count, element_alias_cap;
     IndetPhaseSlot indet_slots[16];
     uint32_t indet_slot_count;
     HoverTrackEntry* hover_track;
@@ -2581,6 +2607,16 @@ inline SurfaceStorage* inlay_ui_ext(InlaySurface* s) noexcept {
 
 inline const SurfaceStorage* inlay_ui_ext(const InlaySurface* s) noexcept {
     return reinterpret_cast<const SurfaceStorage*>(s);
+}
+
+inline uint32_t inlay_ui_lookup_element_alias(const InlaySurface* s, uint32_t hash) noexcept {
+    if (!s || !hash) return 0u;
+    const SurfaceStorage* e = inlay_ui_ext(s);
+    for (uint32_t i = e->element_alias_count; i > 0u; --i) {
+        const auto& entry = e->element_aliases[i - 1u];
+        if (entry.hash == hash) return entry.eid;
+    }
+    return 0u;
 }
 
 inline void inlay_ui_reset_rebuild_pools(RebuildTreePools& p) noexcept {

@@ -592,6 +592,8 @@ INLAY_API InlaySurfaceActivity inlay_surface_activity(const InlaySurface*);
 INLAY_API EtchStr inlay_surface_error(const InlaySurface*);
 /* Native nodes/text survive until the next script/state/event evaluation. */
 INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface*,uint32_t* count);
+/* Resolve a string element id, including ids of native widget sub-elements such as table cells and resizers. */
+INLAY_API uint32_t inlay_surface_resolve_element_id(const InlaySurface*,const char* id);
 /* Built-in declarative DevTools / F12 Node Inspector overlay.
    Call inlay_surface_inspector_overlay inside the active Etch frame after inlay_surface_view. */
 INLAY_API void inlay_surface_set_inspector_open(InlaySurface*,bool open);

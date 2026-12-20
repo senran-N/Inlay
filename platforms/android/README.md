@@ -35,7 +35,9 @@ In Debug builds, `platforms/shared/mobile_host.cpp` checks `INLAY_DEV_SERVER_URL
 
 ## Activity recreation
 
-Android may recreate the Activity during startup or while the app is in use, for example when the system font size changes. The host starts a new SDL surface and loads the packaged app again. Component state such as a `useState` counter starts fresh; persist data the user expects to keep. This is not a process-restart or saved-session guarantee.
+The host handles a system font-size change in the running Activity. Etch reads the new text scale and lays out the current UI again. Other configuration changes can still cause Android to recreate the Activity. A new SDL surface reloads the bundle and starts component state afresh. Persist data that must survive recreation or process death.
+
+Run `python platforms/android/tests/test_font_scale.py` to check the manifest without a device. Add `--evidence /path/to/run` to check the counter and text bounds in saved Sensor Monitor UI dumps.
 
 To verify the lifecycle on a **disposable x86_64 emulator**, build the template with `examples/sensor-monitor` as its bundle and install it. Point the test at a dedicated local adb server, not a personal device:
 
@@ -44,7 +46,9 @@ python platforms/android/tests/recreate_smoke.py --adb /path/to/adb \
   --port 15079 --serial emulator-5586 --output /tmp/inlay-recreate-new
 ```
 
-The test taps the real counter, changes the guest font scale, verifies that the Activity returns in the same process and responds again, then restores the guest setting. It does not relaunch the app after changing the scale.
+The test stops the app and clears guest logs before the run. It taps the counter, changes the guest font scale and restores the setting on exit. The Activity must stay in the foreground in the same process. The counter text must resize, keep its value of 1 and reach 2 on the next tap.
+
+To exercise actual Activity recreation separately, build a test copy with `fontScale` removed from `android:configChanges` in `app/src/main/AndroidManifest.xml`. Install that APK and repeat the command with `--expect-recreation` and a fresh output directory. This mode requires destruction, creation and a bundle reload in the same process, followed by a working tap. Neither mode restarts the app after changing the scale.
 
 ## Android Back
 
@@ -52,7 +56,7 @@ The host first lets Etch and the Inlay surface handle Back. A nested `Navigation
 
 Portal web history is an app choice: use its reported `canGoBack` and request its `navAction` from the app's Back handler when appropriate. The host doesn't navigate an unrelated WebView.
 
-To check on a disposable API 36 emulator with a conventional launcher, package `examples/sensor-monitor` and install the APK, then run:
+To check on a disposable API 33 or API 36 x86_64 emulator with a conventional launcher, package `examples/sensor-monitor` and install the APK, then run:
 
 ```sh
 python platforms/android/tests/back_smoke.py --adb /path/to/adb --port 15079 \

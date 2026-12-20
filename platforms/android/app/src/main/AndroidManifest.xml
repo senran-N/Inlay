@@ -25,7 +25,7 @@
 
         <activity
             android:name="org.inlay.mobile.InlayMobileActivity"
-            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustNothing">

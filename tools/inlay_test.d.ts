@@ -43,6 +43,7 @@ declare module "inlay:test" {
     expectContrast(query: Query, minimum?: number): Promise<number>;
     /** Endpoints measured as fractions of the element bounds, from top left. */
     drag(query: Query, from: [number,number], to: [number,number], steps?: number): Promise<Stats>;
+    dragBy(query: Query, dx: number, dy: number, steps?: number): Promise<Stats>;
     move(x: number, y: number): Promise<Stats>;
     hover(query: Query): Promise<Stats>;
     click(query: Query, mods?: {shift?:boolean;ctrl?:boolean;alt?:boolean;super?:boolean;double?:boolean}): Promise<Stats>;
@@ -53,6 +54,7 @@ declare module "inlay:test" {
     scroll(query: Query, dx: number, dy: number, frames?: number): Promise<Stats>;
     /** Replace the test host’s native editor buffer. */
     setEditorText(text: string): Promise<Stats>;
+    metric(name: string, value: unknown): Promise<unknown>;
     stats(): Promise<Stats>;
   }
   export function test(name: string, fn: (driver: Driver) => void | Promise<void>): void;

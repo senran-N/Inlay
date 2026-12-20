@@ -1,4 +1,5 @@
 #include "inlay_dts.h"
+#include "inlay/inlay_plugin_c.h"
 #include "inlay_ui_internal.h"
 #if defined(INLAY_ENABLE_SCRIPT) && INLAY_ENABLE_SCRIPT
 #include <SDL3/SDL_keycode.h>
@@ -254,6 +255,70 @@ bool check_action_authorized_impl(InlaySurface* s, EtchStr name, EtchStr payload
     }
     if (req_approval) return false;
     return true;
+}
+
+JSValue js_invoke_native_plugin(JSContext* js, JSValueConst, int argc, JSValueConst* argv) {
+    auto* s = static_cast<InlaySurface*>(JS_GetContextOpaque(js));
+    if (!s) return JS_ThrowTypeError(js, "No active Inlay surface");
+    if (argc < 3) return JS_ThrowTypeError(js, "invokeNativePlugin requires name, permission and command");
+    if (ext(s)->host_surface) return unavailable_during_load(js, "invokeNativePlugin");
+    InlayPluginHost* host = ext(s)->plugin_host;
+    if (!host) return JS_ThrowTypeError(js, "Native plugin host is not attached");
+    size_t name_len = 0, permission_len = 0, command_len = 0, input_len = 0;
+    const char* name = JS_ToCStringLen(js, &name_len, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    const char* permission_text = JS_ToCStringLen(js, &permission_len, argv[1]);
+    if (!permission_text) { JS_FreeCString(js, name); return JS_EXCEPTION; }
+    const char* command = JS_ToCStringLen(js, &command_len, argv[2]);
+    if (!command) { JS_FreeCString(js, permission_text); JS_FreeCString(js, name); return JS_EXCEPTION; }
+    const char* input = nullptr;
+    if (argc > 3 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3])) {
+        input = JS_ToCStringLen(js, &input_len, argv[3]);
+        if (!input) { JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name); return JS_EXCEPTION; }
+    }
+    uint32_t required = 0u;
+    if (permission_len == 4u && std::memcmp(permission_text, "read", 4u) == 0) required = INLAY_PLUGIN_PERM_READ;
+    else if (permission_len == 5u && std::memcmp(permission_text, "write", 5u) == 0) required = INLAY_PLUGIN_PERM_WRITE;
+    else if (permission_len == 7u && std::memcmp(permission_text, "execute", 7u) == 0) required = INLAY_PLUGIN_PERM_EXECUTE;
+    else if (permission_len == 5u && std::memcmp(permission_text, "admin", 5u) == 0) required = INLAY_PLUGIN_PERM_ADMIN;
+    if (!required) {
+        if (input) JS_FreeCString(js, input);
+        JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name);
+        return JS_ThrowTypeError(js, "Native plugin permission must be read, write, execute or admin");
+    }
+    if (name_len > UINT32_MAX || command_len > UINT32_MAX || input_len > UINT32_MAX) {
+        if (input) JS_FreeCString(js, input);
+        JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name);
+        return JS_ThrowTypeError(js, "Native plugin argument is too large");
+    }
+    constexpr uint32_t kBridgeOutputCap = 65536u;
+    char* output = static_cast<char*>(std::malloc(kBridgeOutputCap));
+    if (!output) {
+        if (input) JS_FreeCString(js, input);
+        JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name);
+        return JS_ThrowTypeError(js, "Native plugin output buffer unavailable");
+    }
+    InlayPluginSlice name_slice{name, static_cast<uint32_t>(name_len)};
+    InlayPluginSlice command_slice{command, static_cast<uint32_t>(command_len)};
+    InlayPluginSlice input_slice{input ? input : "", static_cast<uint32_t>(input_len)};
+    uint32_t written = 0u;
+    const InlayPluginStatus status = inlay_plugin_invoke(host, name_slice, required, command_slice, input_slice,
+                                                         output, kBridgeOutputCap, &written);
+    JSValue result = JS_EXCEPTION;
+    if (status == INLAY_PLUGIN_OK) result = JS_NewStringLen(js, output, written);
+    else {
+        const char* why = status == INLAY_PLUGIN_DENIED ? "permission denied"
+            : status == INLAY_PLUGIN_NOT_FOUND ? "plugin not found"
+            : status == INLAY_PLUGIN_LIMIT ? "plugin input or output limit reached"
+            : status == INLAY_PLUGIN_BUSY ? "plugin call is reentrant"
+            : status == INLAY_PLUGIN_PLUGIN_ERROR ? "plugin handler failed"
+            : status == INLAY_PLUGIN_NO_MEMORY ? "plugin host out of memory" : "invalid plugin request";
+        result = JS_ThrowTypeError(js, "Native plugin: %s", why);
+    }
+    std::free(output);
+    if (input) JS_FreeCString(js, input);
+    JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name);
+    return result;
 }
 
 struct ActionEffect {
@@ -650,6 +715,7 @@ uint32_t resolve_js_element_id(const InlaySurface* s, JSContext* js, JSValueCons
             return found;
         }
     }
+    if (const uint32_t alias = inlay_ui_lookup_element_alias(target, raw_id)) return alias;
     return s->desc.sandbox ? 0u : raw_id;
 }
 
@@ -3083,6 +3149,7 @@ void inlay_ui_install_host_globals(InlaySurface* s, JSValueConst global) {
     JS_SetPropertyStr(s->js, global, "getUiZoom",
                       JS_NewCFunction(s->js, js_get_ui_zoom, "getUiZoom", 0));
     JS_SetPropertyStr(s->js, global, "__inlay_rich_offsets", JS_NewCFunction(s->js, js_rich_offsets, "__inlay_rich_offsets", 1));
+    JS_SetPropertyStr(s->js, global, "invokeNativePlugin", JS_NewCFunction(s->js, js_invoke_native_plugin, "invokeNativePlugin", 4));
     JS_SetPropertyStr(s->js, global, "selectInput", JS_NewCFunction(s->js, js_select_input, "selectInput", 3));
     JS_SetPropertyStr(s->js, global, "focusElement",
                       JS_NewCFunction(s->js, js_focus_element, "focusElement", 1));
@@ -4207,6 +4274,12 @@ void inlay_ui_destroy_transient_state(InlaySurface* s) noexcept {
 // ============================================================================
 
 extern "C" {
+
+INLAY_API bool inlay_surface_set_plugin_host(InlaySurface* s, InlayPluginHost* host) {
+    if (!s) return false;
+    ext(s)->plugin_host = host;
+    return true;
+}
 INLAY_API InlaySurface* inlay_surface_create(EtchContext* context, const InlaySurfaceDesc* desc) {
     InlaySurfaceDesc d = inlay_surface_desc_default();
     if (desc && !inlay_read_abi_struct(desc, &d)) return nullptr;
@@ -4280,6 +4353,9 @@ INLAY_API void inlay_surface_destroy(InlaySurface* s) {
     inlay_ui_clear_context(s);
     SDL_free(storage->action_policies);
     SDL_free(storage->async_actions);
+    SDL_free(storage->element_aliases);
+    storage->element_aliases = nullptr;
+    storage->element_alias_count = storage->element_alias_cap = 0u;
     SDL_free(storage->async_action_names);
     SDL_free(storage->bootstrap_bc);
     SDL_free(storage->bootstrap_globals_bc);
@@ -4570,6 +4646,7 @@ INLAY_API void inlay_surface_view(InlaySurface* s, const InlaySurfaceViewDesc* i
     WidgetEvents events = {};
     {
         auto* stg = ext(s);
+        stg->element_alias_count = 0u;
         const uint32_t need = s->tree.node_capacity > s->tree.node_count ? s->tree.node_capacity : s->tree.node_count;
         if (need > stg->node_drawn_cap) {
             if (inlay_grow_pod(stg->node_drawn_ids, stg->node_drawn_cap, need, 256u, s->desc.max_nodes)) {
@@ -4725,6 +4802,20 @@ INLAY_API EtchStr inlay_surface_error(const InlaySurface* s) {
     if (!s) return {};
     return (s->stats.has_error || ext(s)->reload_error || ext(s)->runtime_error)
         ? EtchStr{s->error, static_cast<uint32_t>(std::strlen(s->error)), true} : EtchStr{};
+}
+
+INLAY_API uint32_t inlay_surface_resolve_element_id(const InlaySurface* s, const char* id) {
+    if (!s || !id || !*id) return 0u;
+    const size_t n = std::strlen(id);
+    const uint32_t raw = inlay_fnv1a_32(id, n, 2166136261u);
+    const uint32_t rid = raw ? raw : 1u;
+    const SurfaceStorage* e = inlay_ui_ext(s);
+    if (s->tree.node_count > 0u && e->last_view_id != 0u) {
+        uint32_t index = INLAY_UI_NONE;
+        const uint32_t found = find_rendered_node_rec(s, 0u, e->last_view_id, rid, 0u, &index);
+        if (found) return found;
+    }
+    return inlay_ui_lookup_element_alias(s, rid);
 }
 
 INLAY_API const InlayUiNode* inlay_surface_nodes(const InlaySurface* s, uint32_t* count) {

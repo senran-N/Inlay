@@ -1,3 +1,4 @@
+#include <inlay/inlay_plugin_c.h>
 #include <inlay/inlay_c.h>
 #include <inlay/inlay_cards_c.h>
 #include <inlay/inlay_terminal_c.h>
@@ -50,6 +51,7 @@ static bool read_c99_model_row(uint32_t index,InlayModelRow* out_row,void* user)
  return true;
 }
 int main(void) {
+ if(inlay_surface_set_plugin_host(NULL,NULL) || inlay_surface_resolve_element_id(NULL,"missing")) return 1;
  if(inlay_abi_version()!=2u || inlay_abi_version()!=INLAY_ABI_VERSION ||
     etch_abi_version()!=2u || etch_abi_version()!=ETCH_ABI_VERSION ||
     strcmp(INLAY_VERSION_STRING,"0.3.0")!=0)return 1;

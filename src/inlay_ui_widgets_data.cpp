@@ -544,6 +544,38 @@ bool parse_virtual_list_widget(InlaySurface* s, JSValueConst props, bool has_pro
     return true;
 }
 
+static bool validate_span_coverage(InlaySurface* s, const TableSpec& spec) {
+    const size_t count = size_t(spec.row_count) * spec.col_count;
+    if (count > 4u * 1024u * 1024u) {
+        JS_ThrowRangeError(s->js, "Table: span grid is too large. Page the table.");
+        return false;
+    }
+    const size_t bytes = (count + 7u) / 8u;
+    const bool frame = etch_frame_in_progress(s->etch);
+    auto* bits = static_cast<uint8_t*>(frame ? etch_frame_arena_alloc(s->etch, bytes, 1u) : js_malloc(s->js, bytes));
+    if (!bits) {
+        if (frame) JS_ThrowInternalError(s->js, "Table: no space for span grid. Page the table.");
+        return false;
+    }
+    std::memset(bits, 0, bytes);
+    for (uint32_t i = 0; i < spec.span_count; ++i) {
+        const auto& cell = s->tree.table_span_cells[spec.span_offset + i];
+        for (uint32_t y = cell.row; y < uint32_t(cell.row) + cell.row_span; ++y) {
+            for (uint32_t x = cell.column; x < uint32_t(cell.column) + cell.col_span; ++x) {
+                const size_t at = size_t(y) * spec.col_count + x;
+                const auto mask = uint8_t(1u << (at % 8u));
+                if (bits[at / 8u] & mask) {
+                    if (!frame) js_free(s->js, bits);
+                    JS_ThrowRangeError(s->js, "Table: spanCells overlap at row %u, column %u. Omit covered cells.", y, x);
+                    return false;
+                }
+                bits[at / 8u] |= mask;
+            }
+        }
+    }
+    if (!frame) js_free(s->js, bits);
+    return true;
+}
 bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
                         NodeStyle& st) {
     const uint32_t idx = inlay_ui_alloc_pool(s, s->tree.table_specs, s->tree.table_spec_count,
@@ -712,9 +744,91 @@ bool parse_table_widget(InlaySurface* s, JSValueConst props, bool has_props,
             }
             spec.horizontal_scroll = true;
         }
+        spec.cell_id_prefix = inlay_ui_string_slice_prop(s, props, "cellIdPrefix");
+        const JSValue span_v = JS_GetPropertyStr(s->js, props, "spanCells");
+        if (!JS_IsUndefined(span_v) && !JS_IsNull(span_v) && (!JS_IsArray(span_v) || !spec.col_count)) {
+            JS_FreeValue(s->js, span_v);
+            if (!JS_HasException(s->js)) JS_ThrowTypeError(s->js, "Table: spanCells needs columns and an array of anchors");
+            return false;
+        }
+        if (JS_IsArray(span_v)) {
+            uint32_t raw_spans = 0u;
+            if (!read_array_length(s, span_v, &raw_spans) || !raw_spans) {
+                JS_FreeValue(s->js, span_v);
+                if (!JS_HasException(s->js)) JS_ThrowRangeError(s->js, "Table: omit spanCells or supply at least one anchor");
+                return false;
+            }
+            if (raw_spans > kTableCellHardCap) {
+                JS_FreeValue(s->js, span_v);
+                JS_ThrowRangeError(s->js, "Table: too many spanCells. Page the table.");
+                return false;
+            }
+            const uint32_t span_off = inlay_ui_alloc_pool(
+                s, s->tree.table_span_cells, s->tree.table_span_cell_count, s->tree.table_span_cell_cap,
+                raw_spans, kTableCellHardCap);
+            if (span_off == INLAY_UI_NONE) {
+                JS_FreeValue(s->js, span_v);
+                return false;
+            }
+            bool ok = true;
+            uint32_t max_row = 0u;
+            for (uint32_t i = 0u; i < raw_spans && ok; ++i) {
+                const JSValue cv = JS_GetPropertyUint32(s->js, span_v, i);
+                TableSpanCellSpec cell = {};
+                uint32_t row = 0u, column = 0u, row_span = 1u, col_span = 1u;
+                if (!JS_IsObject(cv) || JS_IsNull(cv)) { ok = false; }
+                else {
+                    const bool got_row = inlay_ui_opt_uint_prop(s, cv, "row", INT16_MAX - 1u, &row);
+                    const bool got_col = !JS_HasException(s->js) && inlay_ui_opt_uint_prop(s, cv, "column", uint32_t(ETCH_MAX_TABLE_COLUMNS) - 1u, &column);
+                    if (!got_row || !got_col || JS_HasException(s->js)) { ok = false; }
+                    if (ok) {
+                        inlay_ui_opt_uint_prop(s, cv, "rowSpan", UINT16_MAX, &row_span);
+                        if (!JS_HasException(s->js)) inlay_ui_opt_uint_prop(s, cv, "colSpan", UINT16_MAX, &col_span);
+                        if (JS_HasException(s->js)) ok = false;
+                    }
+                    if (ok && (!row_span || !col_span || column >= spec.col_count || column + col_span > spec.col_count)) ok = false;
+                    if (ok) {
+                        const JSValue tv = JS_GetPropertyStr(s->js, cv, "text");
+                        if (JS_IsUndefined(tv) || JS_IsNull(tv)) cell.text = {};
+                        else cell.text = inlay_ui_copy_text_slice(s, tv);
+                        JS_FreeValue(s->js, tv);
+                        if (JS_HasException(s->js)) ok = false;
+                        cell.header = inlay_ui_bool_prop(s, cv, "header");
+                        cell.row = uint16_t(row);
+                        cell.column = uint16_t(column);
+                        cell.row_span = uint16_t(row_span);
+                        cell.col_span = uint16_t(col_span);
+                        if (uint32_t(row) + row_span > max_row) max_row = uint32_t(row) + row_span;
+                    }
+                }
+                JS_FreeValue(s->js, cv);
+                if (ok) s->tree.table_span_cells[span_off + i] = cell;
+            }
+            if (ok && max_row > 0u && max_row <= 65535u) {
+                spec.span_offset = span_off;
+                spec.span_count = raw_spans;
+                spec.row_count = max_row;
+                spec.zebra = false;
+                spec.show_column_lines = false;
+                ok = !JS_HasException(s->js);
+            } else ok = false;
+            if (!ok) {
+                JS_FreeValue(s->js, span_v);
+                if (!JS_HasException(s->js)) JS_ThrowRangeError(s->js, "Table: supply in-bounds anchors with positive rowSpan and colSpan");
+                return false;
+            }
+        }
+        JS_FreeValue(s->js, span_v);
+        if (JS_HasException(s->js) || (spec.span_count && !validate_span_coverage(s, spec))) return false;
+
         // Parse rows (array of arrays or array of objects keyed by col.key).
         if (spec.col_count > 0u) {
             const JSValue rows_v = JS_GetPropertyStr(s->js, props, "rows");
+            if (spec.span_count && !JS_IsUndefined(rows_v) && !JS_IsNull(rows_v)) {
+                JS_FreeValue(s->js, rows_v);
+                if (!JS_HasException(s->js)) JS_ThrowTypeError(s->js, "Table: choose either rows or spanCells");
+                return false;
+            }
             if (JS_IsArray(rows_v)) {
                 uint32_t raw_rows = 0u;
                 if (read_array_length(s, rows_v, &raw_rows) && raw_rows > 0u) {
@@ -1292,7 +1406,7 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
 
         const bool sticky_hdr = spec.sticky_header;
         const float cell_pad_x = spec.cell_padding_x;
-        const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
+    const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
         const bool dark = inlay_is_dark_theme(theme);
 
         auto outer = etch_box_desc_default();
@@ -1564,6 +1678,123 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
         cols[c].sortable = !disabled && cs.sortable;
     }
 
+    const EtchStr prefix = inlay_ui_slice(s, spec.cell_id_prefix);
+    auto* storage = inlay_ui_ext(s);
+    const uint32_t prefix_hash = inlay_fnv1a_32(prefix.chars, prefix.length);
+    if (prefix.length && !inlay_grow_pod(storage->element_aliases, storage->element_alias_cap,
+            storage->element_alias_count + spec.span_count + 2u * spec.col_count, 128u, 3u * kTableCellHardCap)) {
+        inlay_ui_record_error(s, "Table: too many element IDs. Page the table or omit cellIdPrefix.");
+        return;
+    }
+    auto register_headers = [&]() {
+        if (!prefix.length) return;
+        for (uint32_t c = 0; c < spec.col_count; ++c) {
+            char suffix[32];
+            const int n = std::snprintf(suffix, sizeof suffix, "-resizer-%u", c);
+            if (cols[c].resizable) {
+                const uint32_t hash = inlay_fnv1a_32(suffix, size_t(n), prefix_hash);
+                storage->element_aliases[storage->element_alias_count++] = {hash ? hash : 1u, etch_id_index(cols[c].id, 0x7600u)};
+            }
+            if (!spec.span_count) {
+                const int len = std::snprintf(suffix, sizeof suffix, "-header-%u", c);
+                const uint32_t hash = inlay_fnv1a_32(suffix, size_t(len), prefix_hash);
+                storage->element_aliases[storage->element_alias_count++] = {hash ? hash : 1u, etch_id_index(cols[c].id, 0x7601u)};
+            }
+        }
+    };
+    if (spec.span_count > 0u) {
+        auto* spans = static_cast<EtchTableSpan*>(etch_frame_arena_alloc(s->etch,
+            size_t(spec.span_count) * sizeof(EtchTableSpan), alignof(EtchTableSpan)));
+        if (!spans) {
+            inlay_ui_record_error(s, "Table: span storage exhausted; reduce the cell count");
+            return;
+        }
+        const uint32_t alias_start = storage->element_alias_count;
+        for (uint32_t i = 0u; i < spec.span_count; ++i) {
+            const auto& sc = s->tree.table_span_cells[spec.span_offset + i];
+            char suffix[32];
+            const int n = std::snprintf(suffix, sizeof suffix, "-c%u-%u", unsigned(sc.row), unsigned(sc.column));
+            const uint32_t hash = inlay_fnv1a_32(suffix, size_t(n), prefix_hash);
+            const uint32_t local = hash ? hash : 1u;
+            spans[i] = {etch_id_index(id, local), sc.row, sc.column, sc.row_span, sc.col_span};
+            if (prefix.length) storage->element_aliases[storage->element_alias_count++] = {local, spans[i].id};
+        }
+        const EtchColor clear{};
+        auto td = etch_table_desc_default();
+        td.id = id;
+        td.columns = cols;
+        td.column_count = spec.col_count;
+        td.item_count = spec.row_count;
+        td.span_row_count = spec.row_count;
+        td.header_height_px = spec.header_height_px;
+        td.row_height_px = spec.row_height_px;
+        td.cell_padding_x = 0.f;
+        td.width = inlay_ui_resolve_sizing(s, st, cold, false, etch_sizing_grow(0.f, 0.f));
+        td.height = inlay_ui_resolve_sizing(s, st, cold, true, etch_sizing_fit(0.f, 0.f));
+        td.padding = etch_padding_all(0.f);
+        td.background = clear;
+        td.header_background = clear;
+        td.zebra_color = clear;
+        td.hover_row_color = clear;
+        td.selected_row_color = clear;
+        td.border_color = clear;
+        td.border_width = 0.f;
+        td.radius = etch_corners_all(0.f);
+        td.show_scrollbar = false;
+        td.show_column_lines = false;
+        td.horizontal_scroll = false;
+        td.keyboard_navigation = false;
+        td.spans = spans;
+        td.span_count = spec.span_count;
+        if (!etch_begin_table(&td).opened) {
+            storage->element_alias_count = alias_start;
+            inlay_ui_record_error(s, "Table: cannot lay out spanCells. Remove overlapping spans or page the table.");
+            return;
+        }
+        register_headers();
+        const bool clickable = !disabled && has_event(spec.on_cell_action, spec.on_cell_handler);
+        for (uint32_t i = 0u; i < spec.span_count; ++i) {
+            const auto& sc = s->tree.table_span_cells[spec.span_offset + i];
+            auto cd = etch_table_span_cell_desc_default();
+            cd.index = i;
+            cd.padding = etch_padding_all(8.f);
+            cd.min_height = spec.header_height_px;
+            cd.background = clear;
+            cd.border_color = theme.border_subtle;
+            cd.border_width = 1.f;
+            cd.hover_background = clear;
+            cd.clickable = clickable;
+            const EtchTableSpanCellInfo info = etch_table_begin_span_cell(&cd);
+            if (!info.id) continue;
+            const EtchTypeMetrics role = etch_type_metrics(sc.header ? ETCH_TYPE_CAPTION : ETCH_TYPE_BODY);
+            auto tx = etch_text_desc_default();
+            tx.font_size_px = role.size;
+            tx.font_id = role.face;
+            tx.color = theme.text_primary;
+            tx.wrap = true;
+            tx.ellipsis = false;
+            EtchStr text = inlay_ui_frame_text(s, inlay_ui_slice(s, sc.text));
+            if (text.length == 0u) text = ETCH_STR_LIT(" ");
+            etch_text(text, &tx);
+            etch_table_end_span_cell();
+            if (clickable && info.clicked) {
+                const EtchStr key = inlay_ui_slice(s, s->tree.table_cols[spec.col_offset + info.column].key);
+                auto jb = frame_json_begin(s->etch, frame_json_cap(key.length, 256u));
+                frame_json_lit(jb, "{\"row\":"); frame_json_u32(jb, info.row);
+                frame_json_lit(jb, ",\"column\":"); frame_json_u32(jb, info.column);
+                frame_json_lit(jb, ",\"key\":"); frame_json_quoted(jb, key);
+                frame_json_lit(jb, ",\"shift\":"); frame_json_bool(jb, (etch_key_mods() & ETCH_MOD_SHIFT) != 0);
+                frame_json_lit(jb, ",\"additive\":"); frame_json_bool(jb, (etch_key_mods() & ETCH_MOD_PRIMARY) != 0);
+                frame_json_lit(jb, ",\"doubleClick\":"); frame_json_bool(jb, info.double_clicked);
+                frame_json_lit(jb, "}");
+                queue_slice_event(s, events, spec.on_cell_action, spec.on_cell_handler, frame_json_finish(jb));
+            }
+        }
+        etch_end_table();
+        if (!disabled && cold) inlay_ui_dispatch_dnd_and_keys(s, cold, id, events);
+        return;
+    }
+
     const float cell_font_px = (st.flags & NfHasSize) && st.font_size > 0.f ? st.font_size : 13.f;
     const float auto_h = std::fmin(
         420.f,
@@ -1626,6 +1857,11 @@ void draw_table_widget(InlaySurface* s, const InlayUiNode& node, const NodeStyle
     }
 
     const EtchTableResult request = etch_begin_table(&td);
+    if (!request.opened) {
+        inlay_ui_record_error(s, "Table: unable to open table. Check the column constraints and nesting depth.");
+        return;
+    }
+    register_headers();
     EtchTableResult res = request;
     if (controlled && (res.sort_column != td.default_sort_column || res.sort_descending != td.default_sort_descending)) {
         // A header click is a request. Keep displayed rows bound to the props even

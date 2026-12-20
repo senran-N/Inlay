@@ -60,6 +60,45 @@ void action(InlaySurface *surface, EtchStr payload, void *user) {
     if (payload.length)
         inlay_surface_set_state_json(surface, ETCH_STR_LIT("{\"count\":9}"));
 }
+bool span_table_lifetime(EtchContext* ctx, const InlaySurfaceDesc& desc) {
+    auto* surface = inlay_surface_create(ctx, &desc);
+    if (!surface) return false;
+    auto view = inlay_surface_view_desc_default();
+    view.id = etch_id("span-test");
+    view.width_px = 320;
+    view.height_px = 180;
+    auto frame = etch_frame_desc_default();
+    frame.viewport_w = 320;
+    frame.viewport_h = 180;
+    auto draw = [&]() {
+        etch_begin_frame(ctx, &frame);
+        inlay_surface_view(surface, &view);
+        etch_end_frame(ctx);
+    };
+    bool ok = check(inlay_surface_set_script(surface, ETCH_STR_LIT(
+        "function render(){return ui.table({id:'t',columns:['A','B'],cellIdPrefix:'sheet',"
+        "spanCells:[{row:0,column:0,colSpan:2,text:'merged'}]});}")), "load merged table");
+    draw();
+    const uint32_t id = inlay_surface_resolve_element_id(surface, "sheet-c0-0");
+    ok &= check(id && inlay_surface_resolve_element_id(surface, "sheet-resizer-0"), "resolve table children");
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+        "function render(){return ui.table({columns:['A'],rows:[['B']],spanCells:[{row:0,column:0}]});}")),
+        "reject mixed rows and spanCells");
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+        "function render(){return ui.table({columns:['A','B'],spanCells:["
+        "{row:0,column:0,colSpan:2},{row:0,column:1}]});}")), "reject overlapping spans before commit");
+    ok &= check(!inlay_surface_set_script(surface, ETCH_STR_LIT(
+        "function render(){return ui.table({columns:['A'],spanCells:[{row:32767,column:0}]});}")),
+        "reject unrepresentable span row");
+    ok &= check(inlay_surface_resolve_element_id(surface, "sheet-c0-0") == id, "failed replacement keeps live aliases");
+    ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT("function render(){return ui.text('gone');}")),
+                "remove merged table");
+    ok &= check(!inlay_surface_resolve_element_id(surface, "sheet-c0-0"), "discard aliases on script replacement");
+    draw();
+    ok &= check(!inlay_surface_resolve_element_id(surface, "sheet-resizer-0"), "discard aliases on redraw");
+    inlay_surface_destroy(surface);
+    return ok;
+}
 bool reactive_controls(EtchContext *ctx, const InlaySurfaceDesc &desc) {
     auto *surface = inlay_surface_create(ctx, &desc);
     if (!surface)
@@ -13170,6 +13209,7 @@ int main(int argc, char **argv) {
     bool ok = silent_media_types(context, functional_desc);
     ok &= sortable_interactions(context, functional_desc, nullptr);
     ok &= test_picker_semantics(context);
+    ok &= span_table_lifetime(context, functional_desc);
     ok &= reactive_controls(context, functional_desc);
     ok &= mapped_reload(context, functional_desc);
     ok &= test_mobile_bundle(context, functional_desc);

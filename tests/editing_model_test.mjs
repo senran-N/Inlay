@@ -101,8 +101,8 @@ console.log('PASS 300 reference edits, invalid fragments, import/export, 72000-s
     for(const bad of [[['root',2]],[['seed:1:0',-1]],[['seed:1:0',0.5]],[['seed:1:8',Number.MAX_SAFE_INTEGER]]])
         assert.throws(()=>d.receive([{actor:'z',clock:20,kind:'format',ranges:bad,format:{italic:true}}]));
     assert.equal(before,d.serialize());
-    for(const schema of [1,2,4])assert.throws(()=>openDocument('author',JSON.stringify({schema,operations:[]})),/schema/);
-    assert.equal(JSON.parse(before).schema,3);
+    for(const schema of [1,2,3,4,5,7])assert.throws(()=>openDocument('author',JSON.stringify({schema,operations:[]})),/schema/);
+    assert.equal(JSON.parse(before).schema,6);
     assert.throws(()=>d.receive([{actor:'z',clock:20,kind:'format',ranges:['seed:1:1'],format:{bold:true}}]),/interval/);
 }
 console.log('PASS interval overlaps, remote children, invalid ranges, rejected old schemas and selective undo');
@@ -129,9 +129,9 @@ console.log('PASS interval overlaps, remote children, invalid ranges, rejected o
     assert.equal(source.serialize(),peer.serialize());
     const stable=source.serialize();
     for(const packet of [{kind:'ops',ops:[]},{kind:'sync',schema:2,seen:[]},
-        {kind:'sync',schema:3,seen:[['a',1,20],['a',19,21]]},
-        {kind:'sync',schema:3,seen:[['a',-1,5]]},
-        {kind:'ops',schema:3,ops:[{actor:'old',clock:4,ids:[],after:'root',text:'X',marks:{}}]}])
+        {kind:'sync',schema:6,seen:[['a',1,20],['a',19,21]]},
+        {kind:'sync',schema:6,seen:[['a',-1,5]]},
+        {kind:'ops',schema:6,ops:[{actor:'old',clock:4,ids:[],after:'root',text:'X',marks:{}}]}])
         assert.throws(()=>a.receive(packet));
     assert.equal(source.serialize(),stable);
     b.close();a.close();a.close();
@@ -152,4 +152,4 @@ console.log('PASS interval overlaps, remote children, invalid ranges, rejected o
     const before=d.serialize();op.runs[0].text='changed';assert.equal(d.serialize(),before);
     assert.equal(openDocument('new',before).text,large);
 }
-console.log('PASS schema 3, sparse reconnect, operation isolation, Unicode piece offsets and single-copy runs');
+console.log('PASS schema 6, sparse reconnect, operation isolation, Unicode piece offsets and single-copy runs');

@@ -2306,6 +2306,7 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
     JS_SetContextOpaque(s->js, s);
 
     inlay_ui_commit_staged_pools(s, st);
+    live_ext->element_alias_count = 0u;
     s->tree.cur_eb_key = {};
 
     // Preserve measured @container widths on live surface; merge built_bucket updates & new entries from staged.

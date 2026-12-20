@@ -18,6 +18,7 @@
 #endif
 
 #include "../src/inlay_bundle_format.h"
+#include "../src/inlay_internal.h"
 #include "../src/inlay_dts.h"
 #include "../src/inlay_utility.h"
 #include "inlay_check_program.h"
@@ -41,6 +42,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+namespace inlay_private_io {
+bool replace(const char*, const char*, const void*, size_t);
+bool missing(const char*);
+} // namespace inlay_private_io
 
 struct DevBundler;
 int dev_bundler_manifest(const char* config, bool package, const char* release_permissions);
@@ -363,11 +369,14 @@ struct StorageEntry {
     uint32_t val_len;
 };
 
+enum class StorageMode { Memory, Disk, ReadOnly };
+
 struct DiskStorage {
     StorageEntry* entries;
     uint32_t count;
     uint32_t cap;
-    bool persist_to_disk;
+    SDL_PathInfo source;
+    StorageMode mode;
     char dir_path[kPathCap];
     char file_path[kPathCap];
 };
@@ -382,47 +391,6 @@ void disk_storage_free(DiskStorage* ds) noexcept {
     ds->entries = nullptr;
     ds->count = 0u;
     ds->cap = 0u;
-}
-
-bool disk_storage_upsert_mem(DiskStorage* ds, const char* key, uint32_t klen,
-                             const char* val, uint32_t vlen) noexcept {
-    if (!ds || !key || klen == 0u || klen > kMaxStorageKeyBytes || vlen > kMaxStorageValBytes) {
-        return false;
-    }
-    for (uint32_t i = 0u; i < ds->count; ++i) {
-        if (ds->entries[i].key_len == klen && std::memcmp(ds->entries[i].key, key, klen) == 0) {
-            auto* nv = static_cast<char*>(SDL_malloc(size_t(vlen) + 1u));
-            if (!nv) return false;
-            if (vlen > 0u) std::memcpy(nv, val, vlen);
-            nv[vlen] = '\0';
-            SDL_free(ds->entries[i].val);
-            ds->entries[i].val = nv;
-            ds->entries[i].val_len = vlen;
-            return true;
-        }
-    }
-    if (ds->count >= kMaxStorageEntries) return false;
-    if (ds->count == ds->cap) {
-        uint32_t ncap = ds->cap ? ds->cap * 2u : 16u;
-        if (ncap > kMaxStorageEntries) ncap = kMaxStorageEntries;
-        auto* mem = static_cast<StorageEntry*>(SDL_realloc(ds->entries, size_t(ncap) * sizeof(StorageEntry)));
-        if (!mem) return false;
-        ds->entries = mem;
-        ds->cap = ncap;
-    }
-    auto* nk = static_cast<char*>(SDL_malloc(size_t(klen) + 1u));
-    auto* nv = static_cast<char*>(SDL_malloc(size_t(vlen) + 1u));
-    if (!nk || !nv) {
-        SDL_free(nk);
-        SDL_free(nv);
-        return false;
-    }
-    std::memcpy(nk, key, klen);
-    nk[klen] = '\0';
-    if (vlen > 0u) std::memcpy(nv, val, vlen);
-    nv[vlen] = '\0';
-    ds->entries[ds->count++] = {nk, klen, nv, vlen};
-    return true;
 }
 
 bool json_append_escaped(ByteBuf* out, const char* s, uint32_t len) noexcept {
@@ -451,176 +419,118 @@ bool json_append_escaped(ByteBuf* out, const char* s, uint32_t len) noexcept {
     return byte_buf_putc(out, '"');
 }
 
-bool disk_storage_save(const DiskStorage* ds) noexcept {
-    if (!ds || !ds->persist_to_disk || !ds->file_path[0]) return true;
-    if (ds->dir_path[0]) SDL_CreateDirectory(ds->dir_path);
+bool disk_storage_unchanged(const DiskStorage* ds) noexcept {
+    if (ds->source.type == SDL_PATHTYPE_NONE) return inlay_private_io::missing(ds->file_path);
+    SDL_PathInfo current = {};
+    return SDL_GetPathInfo(ds->file_path, &current) && current.type == SDL_PATHTYPE_FILE &&
+           current.size == ds->source.size && current.modify_time == ds->source.modify_time;
+}
 
+// Serialize the proposed slot and count before changing the live entries.
+bool disk_storage_save(DiskStorage* ds, uint32_t slot, const StorageEntry& replacement, uint32_t count) noexcept {
+    if (ds->mode == StorageMode::Memory) return true;
     ByteBuf out = {};
     bool ok = byte_buf_lit(&out, "{\n");
-    for (uint32_t i = 0u; i < ds->count && ok; ++i) {
-        ok &= byte_buf_lit(&out, "  ");
-        ok &= json_append_escaped(&out, ds->entries[i].key, ds->entries[i].key_len);
-        ok &= byte_buf_lit(&out, ": ");
-        ok &= json_append_escaped(&out, ds->entries[i].val, ds->entries[i].val_len);
-        ok &= byte_buf_lit(&out, (i + 1u < ds->count) ? ",\n" : "\n");
+    for (uint32_t i = 0u; i < count && ok; ++i) {
+        const auto& entry = i == slot ? replacement : ds->entries[i];
+        ok = byte_buf_lit(&out, "  ") && json_append_escaped(&out, entry.key, entry.key_len) &&
+             byte_buf_lit(&out, ": ") && json_append_escaped(&out, entry.val, entry.val_len) &&
+             byte_buf_lit(&out, (i + 1u < count) ? ",\n" : "\n");
     }
-    ok &= byte_buf_lit(&out, "}\n");
-    if (ok && out.data) {
-        char tmp_path[kPathCap] = {};
-        const int n = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ds->file_path);
-        if (n > 0 && static_cast<size_t>(n) < sizeof(tmp_path) &&
-            SDL_SaveFile(tmp_path, out.data, out.len)) {
-            if (!SDL_RenamePath(tmp_path, ds->file_path)) {
-                SDL_RemovePath(tmp_path);
-                ok = SDL_SaveFile(ds->file_path, out.data, out.len);
-            }
-        } else {
-            ok = SDL_SaveFile(ds->file_path, out.data, out.len);
-        }
+    ok = ok && byte_buf_lit(&out, "}\n");
+    ok = ok && disk_storage_unchanged(ds) &&
+         inlay_private_io::replace(ds->dir_path, ds->file_path, out.data, out.len);
+    if (ok && (!SDL_GetPathInfo(ds->file_path, &ds->source) || ds->source.size != out.len)) {
+        ds->mode = StorageMode::ReadOnly;
     }
     byte_buf_free(&out);
     return ok;
 }
 
-int hex_digit_val(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
+bool disk_storage_upsert(DiskStorage* ds, EtchStr key, EtchStr value) noexcept {
+    if (!key.chars || !key.length || key.length > kMaxStorageKeyBytes || value.length > kMaxStorageValBytes ||
+        (!value.chars && value.length) || std::memchr(key.chars, 0, key.length) ||
+        (value.length && std::memchr(value.chars, 0, value.length)) || !inlay_is_valid_utf8(key.chars, key.length) ||
+        !inlay_is_valid_utf8(value.chars, value.length)) return false;
+
+    uint32_t i = 0u;
+    while (i < ds->count && (ds->entries[i].key_len != key.length ||
+           std::memcmp(ds->entries[i].key, key.chars, key.length) != 0)) ++i;
+    const bool insert = i == ds->count;
+    const uint32_t count = ds->count + (insert ? 1u : 0u);
+    if (!inlay_grow_pod(ds->entries, ds->cap, count, 16u, kMaxStorageEntries)) return false;
+
+    char* nk = insert ? static_cast<char*>(SDL_malloc(size_t(key.length) + 1u)) : ds->entries[i].key;
+    auto* nv = static_cast<char*>(SDL_malloc(size_t(value.length) + 1u));
+    if (insert && nk) {
+        std::memcpy(nk, key.chars, key.length);
+        nk[key.length] = '\0';
+    }
+    if (nv) {
+        if (value.length) std::memcpy(nv, value.chars, value.length);
+        nv[value.length] = '\0';
+    }
+    const StorageEntry next{nk, key.length, nv, value.length};
+    if (!nk || !nv || !disk_storage_save(ds, i, next, count)) {
+        if (insert) SDL_free(nk);
+        SDL_free(nv);
+        return false;
+    }
+    if (!insert) SDL_free(ds->entries[i].val);
+    ds->entries[i] = next;
+    ds->count = count;
+    return true;
 }
 
-bool json_append_utf8(ByteBuf* out, uint32_t cp) noexcept {
-    if (cp < 0x80u) {
-        return byte_buf_putc(out, static_cast<char>(cp));
+bool disk_storage_parse(DiskStorage* pending, InlayJsonScanner json) noexcept {
+    if (!json.consume('{')) return false;
+    if (!json.consume('}')) {
+        char key[kMaxStorageKeyBytes + 1u];
+        auto* value = static_cast<char*>(SDL_malloc(kMaxStorageValBytes + 1u));
+        if (!value) return false;
+        bool ok = true;
+        do {
+            uint32_t klen = 0u, vlen = 0u;
+            bool truncated = false;
+            const uint32_t before = pending->count;
+            ok = json.parse_string_buf(key, sizeof(key), &klen, &truncated) && !truncated && json.consume(':') &&
+                 json.parse_string_buf(value, kMaxStorageValBytes + 1u, &vlen, &truncated) && !truncated &&
+                 disk_storage_upsert(pending, {key, klen, true}, {value, vlen, true}) && pending->count > before;
+        } while (ok && json.consume(','));
+        SDL_free(value);
+        if (!ok || !json.consume('}')) return false;
     }
-    if (cp < 0x800u) {
-        const char b[2] = {
-            static_cast<char>(0xC0u | (cp >> 6)),
-            static_cast<char>(0x80u | (cp & 0x3Fu))
-        };
-        return byte_buf_append(out, b, 2u);
-    }
-    if (cp < 0x10000u) {
-        const char b[3] = {
-            static_cast<char>(0xE0u | (cp >> 12)),
-            static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)),
-            static_cast<char>(0x80u | (cp & 0x3Fu))
-        };
-        return byte_buf_append(out, b, 3u);
-    }
-    if (cp <= 0x10FFFFu) {
-        const char b[4] = {
-            static_cast<char>(0xF0u | (cp >> 18)),
-            static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)),
-            static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)),
-            static_cast<char>(0x80u | (cp & 0x3Fu))
-        };
-        return byte_buf_append(out, b, 4u);
-    }
-    return false;
+    json.skip_ws();
+    return json.pos == json.len;
 }
 
-bool json_parse_string(const char* s, size_t len, size_t* io_pos, ByteBuf* out) noexcept {
-    size_t p = *io_pos;
-    if (p >= len || s[p] != '"') return false;
-    ++p;
-    out->len = 0u;
-    if (out->data) out->data[0] = '\0';
-    while (p < len) {
-        const char c = s[p++];
-        if (c == '"') {
-            *io_pos = p;
-            return true;
-        }
-        if (c == '\\') {
-            if (p >= len) return false;
-            const char e = s[p++];
-            switch (e) {
-                case '"':  if (!byte_buf_putc(out, '"'))  return false; break;
-                case '\\': if (!byte_buf_putc(out, '\\')) return false; break;
-                case '/':  if (!byte_buf_putc(out, '/'))  return false; break;
-                case 'b':  if (!byte_buf_putc(out, '\b')) return false; break;
-                case 'f':  if (!byte_buf_putc(out, '\f')) return false; break;
-                case 'n':  if (!byte_buf_putc(out, '\n')) return false; break;
-                case 'r':  if (!byte_buf_putc(out, '\r')) return false; break;
-                case 't':  if (!byte_buf_putc(out, '\t')) return false; break;
-                case 'u': {
-                    if (p + 4u > len) return false;
-                    uint32_t cp = 0u;
-                    for (int k = 0; k < 4; ++k) {
-                        const int d = hex_digit_val(s[p++]);
-                        if (d < 0) return false;
-                        cp = (cp << 4) | static_cast<uint32_t>(d);
-                    }
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6u <= len &&
-                        s[p] == '\\' && s[p + 1u] == 'u') {
-                        uint32_t lo = 0u;
-                        bool lo_ok = true;
-                        for (int k = 0; k < 4; ++k) {
-                            const int d = hex_digit_val(s[p + 2u + size_t(k)]);
-                            if (d < 0) { lo_ok = false; break; }
-                            lo = (lo << 4) | static_cast<uint32_t>(d);
-                        }
-                        if (lo_ok && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                            p += 6u;
-                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
-                        }
-                    }
-                    if (!json_append_utf8(out, cp)) return false;
-                    break;
-                }
-                default: return false;
-            }
-        } else {
-            if (!byte_buf_putc(out, c)) return false;
-        }
-    }
-    return false;
-}
+bool disk_storage_load(DiskStorage* ds, const char* root) noexcept {
+    ds->mode = StorageMode::ReadOnly;
+    if (!join_path(root, ".inlay", ds->dir_path, sizeof(ds->dir_path)) ||
+        !join_path(ds->dir_path, "storage.json", ds->file_path, sizeof(ds->file_path)) ||
+        !SDL_CreateDirectory(ds->dir_path)) return false;
 
-void disk_storage_load(DiskStorage* ds) noexcept {
-    if (!ds || !ds->persist_to_disk || !ds->file_path[0]) return;
-    size_t len = 0u;
-    auto* raw = static_cast<char*>(SDL_LoadFile(ds->file_path, &len));
-    if (!raw || len == 0u) {
+    DiskStorage pending = {};
+    SDL_PathInfo info = {};
+    if (!inlay_private_io::missing(ds->file_path)) {
+        if (!SDL_GetPathInfo(ds->file_path, &info) || info.type != SDL_PATHTYPE_FILE ||
+            !info.size || info.size > UINT32_MAX) return false;
+        size_t len = 0u;
+        auto* raw = static_cast<char*>(SDL_LoadFile(ds->file_path, &len));
+        const bool ok = raw && len == info.size && disk_storage_parse(&pending, {raw, uint32_t(len)});
         SDL_free(raw);
-        return;
-    }
-    size_t p = 0u;
-    auto skip_ws = [&]() noexcept {
-        while (p < len && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-    };
-    ByteBuf kbuf = {};
-    ByteBuf vbuf = {};
-    skip_ws();
-    if (p < len && raw[p] == '{') {
-        ++p;
-        while (p < len) {
-            skip_ws();
-            if (p >= len || raw[p] == '}') break;
-            if (!json_parse_string(raw, len, &p, &kbuf)) break;
-            skip_ws();
-            if (p >= len || raw[p] != ':') break;
-            ++p;
-            skip_ws();
-            if (!json_parse_string(raw, len, &p, &vbuf)) break;
-            if (kbuf.len > 0u && kbuf.len <= kMaxStorageKeyBytes && vbuf.len <= kMaxStorageValBytes) {
-                disk_storage_upsert_mem(ds, kbuf.data ? kbuf.data : "",
-                                        static_cast<uint32_t>(kbuf.len),
-                                        vbuf.data ? vbuf.data : "",
-                                        static_cast<uint32_t>(vbuf.len));
-            }
-            skip_ws();
-            if (p < len && raw[p] == ',') {
-                ++p;
-                continue;
-            }
-            break;
+        if (!ok) {
+            disk_storage_free(&pending);
+            return false;
         }
     }
-    byte_buf_free(&kbuf);
-    byte_buf_free(&vbuf);
-    SDL_free(raw);
+    disk_storage_free(ds);
+    ds->entries = pending.entries;
+    ds->count = pending.count;
+    ds->cap = pending.cap;
+    ds->source = info;
+    ds->mode = StorageMode::Disk;
+    return true;
 }
 
 bool storage_hook_get(EtchStr key, char* out_buf, uint32_t cap, uint32_t* out_len, void* user) {
@@ -644,24 +554,22 @@ bool storage_hook_get(EtchStr key, char* out_buf, uint32_t cap, uint32_t* out_le
 
 bool storage_hook_set(EtchStr key, EtchStr value, void* user) {
     auto* ds = static_cast<DiskStorage*>(user);
-    if (!ds || !key.chars || key.length == 0u) return false;
-    if (!disk_storage_upsert_mem(ds, key.chars, key.length,
-                                 value.chars ? value.chars : "", value.length)) {
-        return false;
-    }
-    return disk_storage_save(ds);
+    return ds && ds->mode != StorageMode::ReadOnly && disk_storage_upsert(ds, key, value);
 }
 
 bool storage_hook_remove(EtchStr key, void* user) {
     auto* ds = static_cast<DiskStorage*>(user);
-    if (!ds || !key.chars || key.length == 0u) return false;
+    if (!ds || ds->mode == StorageMode::ReadOnly || !key.chars || !key.length) return false;
     for (uint32_t i = 0u; i < ds->count; ++i) {
         if (ds->entries[i].key_len == key.length &&
             std::memcmp(ds->entries[i].key, key.chars, key.length) == 0) {
+            const uint32_t last = ds->count - 1u;
+            if (!disk_storage_save(ds, i, ds->entries[last], last)) return false;
             SDL_free(ds->entries[i].key);
             SDL_free(ds->entries[i].val);
-            ds->entries[i] = ds->entries[--ds->count];
-            return disk_storage_save(ds);
+            if (i != last) ds->entries[i] = ds->entries[last];
+            ds->count = last;
+            return true;
         }
     }
     return true;
@@ -2968,10 +2876,10 @@ bool init_host(DevHost* host, const HostOptions& opts) noexcept {
 
     // Wire localStorage: disk-backed for interactive local projects, in-memory for --demo / --headless.
     if (host->watch_disk && !host->headless && !opts.record_session) {
-        host->storage.persist_to_disk = true;
-        (void)join_path(host->watcher.project_root, ".inlay", host->storage.dir_path, sizeof(host->storage.dir_path));
-        (void)join_path(host->storage.dir_path, "storage.json", host->storage.file_path, sizeof(host->storage.file_path));
-        disk_storage_load(&host->storage);
+        if (!disk_storage_load(&host->storage, host->watcher.project_root)) {
+            std::fprintf(stderr, "inlay-dev: localStorage is read-only. Check or repair %s/.inlay/storage.json and restart.\n",
+                         host->watcher.project_root);
+        }
         inlay_surface_set_storage_hooks_ex(host->surface, storage_hook_get, storage_hook_set,
                                            storage_hook_remove, storage_hook_keys, &host->storage);
     }
@@ -3490,6 +3398,77 @@ bool test_check(bool cond, const char* label) noexcept {
     return cond;
 }
 
+bool test_disk_storage(const char* dir) noexcept {
+    char root[kPathCap] = {};
+    char name[64] = {};
+    SDL_snprintf(name, sizeof(name), ".storage-test-%" SDL_PRIu64, SDL_GetPerformanceCounter());
+    DiskStorage ds = {};
+    char tmp[kPathCap] = {};
+    if (!join_path(dir, name, root, sizeof(root)) || !inlay_private_io::missing(root) ||
+        !disk_storage_load(&ds, root) || !join_path(ds.dir_path, "storage.json.incomplete", tmp, sizeof(tmp)) ||
+        !SDL_CreateDirectory(tmp)) return false;
+
+    constexpr char old[] = " {\"draft\":\"old\\ntext\", \"other\":\"\\u4e2d\"} \r\n";
+    const EtchStr draft = ETCH_STR_LIT("draft");
+    const EtchStr other = ETCH_STR_LIT("other");
+    const EtchStr extra = ETCH_STR_LIT("extra");
+    auto reads = [&](EtchStr key, const char* expected) {
+        char value[32] = {};
+        uint32_t len = 0u;
+        return storage_hook_get(key, value, sizeof(value), &len, &ds) && len == std::strlen(expected) &&
+               std::memcmp(value, expected, len) == 0;
+    };
+    auto unchanged = [&]() {
+        return storage_hook_keys(nullptr, 0u, &ds) == 2u && reads(draft, "old\ntext") && reads(other, "\xe4\xb8\xad") &&
+               !storage_hook_get(extra, nullptr, 0u, nullptr, &ds) && file_content_equals(ds.file_path, old, sizeof(old) - 1u);
+    };
+    bool ok = test_check(SDL_SaveFile(ds.file_path, old, sizeof(old) - 1u) && disk_storage_load(&ds, root) && unchanged(),
+                         "load existing localStorage including escaped values");
+    // A directory at the temporary path blocks file creation even with elevated privileges.
+    ok &= test_check(!storage_hook_set(draft, ETCH_STR_LIT("new"), &ds) && unchanged(), "failed update keeps old draft");
+    ok &= test_check(!storage_hook_set(extra, ETCH_STR_LIT("new"), &ds) && unchanged(), "failed insert leaves no key");
+    ok &= test_check(!storage_hook_remove(draft, &ds) && unchanged(), "failed removal keeps both keys");
+    ok &= test_check(SDL_RemovePath(tmp) && SDL_SaveFile(tmp, "partial", 7u),
+                     "simulate an interrupted storage write before retry");
+#if defined(_WIN32)
+    // Deny replacement while still allowing a direct write to the original file.
+    wchar_t path[kPathCap] = {};
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ds.file_path, -1, path, int(kPathCap));
+    HANDLE held = n ? CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+    ok &= test_check(held != INVALID_HANDLE_VALUE && !storage_hook_set(draft, ETCH_STR_LIT("blocked"), &ds) && unchanged(),
+                     "failed replacement preserves the open draft");
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+#endif
+    ok &= test_check(storage_hook_set(draft, ETCH_STR_LIT("saved"), &ds) &&
+                     storage_hook_set(extra, ETCH_STR_LIT(""), &ds) && storage_hook_remove(other, &ds),
+                     "retry localStorage writes after disk recovery");
+    disk_storage_free(&ds);
+    ok &= test_check(disk_storage_load(&ds, root) && storage_hook_keys(nullptr, 0u, &ds) == 2u &&
+                     reads(draft, "saved") && reads(extra, ""), "reopen saved localStorage after disk recovery");
+    ok &= test_check(SDL_SaveFile(ds.file_path, "{", 1u) && !storage_hook_remove(draft, &ds) &&
+                     reads(draft, "saved") && file_content_equals(ds.file_path, "{", 1u),
+                     "refuse to overwrite a file truncated during editing");
+
+    const char* bad_files[] = {"", "{\"draft\":\"partial\"", "{\"draft\":\"partial\",}", "{}garbage",
+                               "{\"draft\":\"bad\nline\"}", "{\"draft\":\"\\ud800\"}", "{\"draft\":\"x\\u0000y\"}", "{\"draft\":\"\xff\"}",
+                               "{\"draft\":\"ab\",\"draft\":\"cd\"}"};
+    for (const char* bad : bad_files) {
+        const size_t len = std::strlen(bad);
+        ok &= test_check(SDL_SaveFile(ds.file_path, bad, len) && !disk_storage_load(&ds, root) &&
+                         !storage_hook_set(draft, ETCH_STR_LIT("overwrite"), &ds) && !storage_hook_remove(draft, &ds) &&
+                         reads(draft, "saved") && file_content_equals(ds.file_path, bad, len),
+                         "invalid localStorage stays untouched and cannot replace a loaded draft");
+    }
+    ok &= test_check(SDL_RemovePath(ds.file_path) && disk_storage_load(&ds, root) &&
+                     storage_hook_set(draft, ETCH_STR_LIT("first"), &ds) && storage_hook_remove(draft, &ds) &&
+                     disk_storage_load(&ds, root) && storage_hook_keys(nullptr, 0u, &ds) == 0u,
+                     "first save and removal of the last key leave a readable empty object");
+    disk_storage_free(&ds);
+    ok &= SDL_RemovePath(ds.file_path) && SDL_RemovePath(ds.dir_path) && SDL_RemovePath(root);
+    return ok;
+}
+
 int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
     if (!dir_arg || !dir_arg[0]) {
         std::fprintf(stderr, "inlay-dev --self-test requires a target directory\n");
@@ -3541,6 +3520,8 @@ int cmd_self_test(const char* dir_arg, const char* gpu_driver) noexcept {
         }
     }
     if (!ok) return 1;
+
+    if (!test_check(test_disk_storage(dir), "disk-backed localStorage recovery")) return 1;
 
     // 2. Boot headless engine on <dir>, verify multi-file ESM import & initial headless PNG.
     HostOptions opts = {};
@@ -4124,11 +4105,19 @@ bool dev_register_test_entry(InlaySurface* surface, const char* path) noexcept {
 }
 
 char* dev_decode_json_string(EtchStr json, size_t* pos) noexcept {
-    ByteBuf buffer = {};
-    if (json_parse_string(json.chars, json.length, pos, &buffer) && buffer.len == std::strlen(buffer.data ? buffer.data : ""))
-        return buffer.data ? buffer.data : SDL_strdup("");
-    byte_buf_free(&buffer);
-    return nullptr;
+    if (*pos >= json.length) return nullptr;
+    InlayJsonScanner scan{json.chars, json.length, uint32_t(*pos)};
+    const auto cap = json.length - scan.pos;
+    char* text = static_cast<char*>(SDL_malloc(cap));
+    uint32_t length = 0;
+    bool truncated = false;
+    if (!text || !scan.parse_string_buf(text, cap, &length, &truncated) || truncated ||
+        std::memchr(text, 0, length) || !inlay_is_valid_utf8(text, length)) {
+        SDL_free(text);
+        return nullptr;
+    }
+    *pos = scan.pos;
+    return text;
 }
 
 int main(int argc, char** argv) {

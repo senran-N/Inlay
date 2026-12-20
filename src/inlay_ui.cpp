@@ -2981,6 +2981,42 @@ void parse_style(InlaySurface* s, JSValueConst props, InlayUiKind kind,
         if (read_number_prop(s, props, "step", &mv, true)) {
             if (auto* c = inlay_ui_ensure_cold(s, st)) { c->step = mv; st.flags2 |= Nf2HasStep; }
         }
+        if (kind == INLAY_UI_SLIDER) {
+            ColorRef fill_c{}, thumb_c{}, hfill_c{}, afill_c{}, hthumb_c{}, athumb_c{}, border_c{}, focus_c{};
+            float th = 0.f, ts = 0.f, tr = 0.f, thr = 0.f, bw = 0.f;
+            const bool has_fill = parse_color_prop(s, props, "fillColor", &fill_c);
+            const bool has_thumb = parse_color_prop(s, props, "thumbColor", &thumb_c);
+            const bool has_hfill = parse_color_prop(s, props, "hoverFillColor", &hfill_c);
+            const bool has_afill = parse_color_prop(s, props, "activeFillColor", &afill_c);
+            const bool has_hthumb = parse_color_prop(s, props, "hoverThumbColor", &hthumb_c);
+            const bool has_athumb = parse_color_prop(s, props, "activeThumbColor", &athumb_c);
+            const bool has_border = parse_color_prop(s, props, "thumbBorderColor", &border_c);
+            const bool has_focus = parse_color_prop(s, props, "focusRingColor", &focus_c);
+            const bool has_th = inlay_ui_opt_number_prop(s, props, "trackHeight", &th, false, 2.0, 64.0);
+            const bool has_ts = inlay_ui_opt_number_prop(s, props, "thumbSize", &ts, false, 4.0, 64.0);
+            const bool has_tr = inlay_ui_opt_number_prop(s, props, "trackRadius", &tr, false, 0.0, 64.0);
+            const bool has_thr = inlay_ui_opt_number_prop(s, props, "thumbRadius", &thr, false, 0.0, 64.0);
+            const bool has_bw = inlay_ui_opt_number_prop(s, props, "thumbBorderWidth", &bw, false, 0.0, 16.0);
+            if (has_fill || has_thumb || has_hfill || has_afill || has_hthumb || has_athumb || has_border || has_focus ||
+                has_th || has_ts || has_tr || has_thr || has_bw || s->tree.node_extra_idx[node_index] != INLAY_UI_NONE) {
+                if (auto* cx = ensure_core_extra(s, node_index)) {
+                    cx->slider_fill = has_fill ? fill_c : ColorRef{};
+                    cx->slider_thumb = has_thumb ? thumb_c : ColorRef{};
+                    cx->slider_hover_fill = has_hfill ? hfill_c : ColorRef{};
+                    cx->slider_active_fill = has_afill ? afill_c : ColorRef{};
+                    cx->slider_hover_thumb = has_hthumb ? hthumb_c : ColorRef{};
+                    cx->slider_active_thumb = has_athumb ? athumb_c : ColorRef{};
+                    cx->slider_border = has_border ? border_c : ColorRef{};
+                    cx->slider_focus = has_focus ? focus_c : ColorRef{};
+                    cx->slider_style = 0u;
+                    if (has_th) { cx->slider_style |= SliderStyleTrackHeight; cx->slider_track_h = th; }
+                    if (has_ts) { cx->slider_style |= SliderStyleThumbSize; cx->slider_thumb_size = ts; }
+                    if (has_tr) { cx->slider_style |= SliderStyleTrackRadius; cx->slider_track_radius = tr; }
+                    if (has_thr) { cx->slider_style |= SliderStyleThumbRadius; cx->slider_thumb_radius = thr; }
+                    if (has_bw) { cx->slider_style |= SliderStyleThumbBorderW; cx->slider_border_w = bw; }
+                }
+            }
+        }
         if (kind == INLAY_UI_PROGRESS) {
             const bool anim = inlay_ui_bool_prop(s, props, "animated");
             const bool indet = inlay_ui_bool_prop(s, props, "indeterminate");
@@ -5050,6 +5086,8 @@ void inlay_ui_dispatch_due_timers(InlaySurface* s, double current) {
 extern "C" {
 INLAY_API InlaySurface* inlay_surface_create(EtchContext*, const InlaySurfaceDesc*) { return nullptr; }
 INLAY_API void inlay_surface_destroy(InlaySurface*) {}
+INLAY_API bool inlay_surface_set_plugin_host(InlaySurface*, InlayPluginHost*) { return false; }
+INLAY_API uint32_t inlay_surface_resolve_element_id(const InlaySurface*, const char*) { return 0u; }
 INLAY_API bool inlay_surface_set_script(InlaySurface*, EtchStr) { return false; }
 INLAY_API bool inlay_surface_load_bundle(InlaySurface*, const void*, size_t) { return false; }
 INLAY_API bool inlay_surface_load_bundle_file(InlaySurface*, const char*) { return false; }

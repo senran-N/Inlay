@@ -1,4 +1,5 @@
 import {createGrid,DataGrid} from 'inlay:grid';
+import {readDrafts,saveDrafts} from './drafts';
 import {createDocument,openDocument,connectDocument,RichEditor,RichView} from 'inlay:rich';
 
 const inventory=createGrid([
@@ -10,9 +11,8 @@ const inventory=createGrid([
   i+4,'2026-12-'+(12+i%18),['林','苏','陆'][i%3],'核对图注与页码',
 ]));
 const initial='海岸的四季\n六月，潮水从礁石上退去。潮池里还留着一小片天。\n“海边的钟，每天慢五十分钟。”\n核对潮汐表的日期\n确认照片的拍摄时间';
-function read(actor:string){
-  const stored=localStorage.getItem('rich:3:'+actor);
-  if(stored)return openDocument(actor,stored);
+function read(actor:string,stored?:string){
+  if(stored!==undefined)return openDocument(actor,stored);
   const doc=createDocument(actor,initial);
   if(actor==='lin'){
     doc.block(0,1,'title');
@@ -26,24 +26,26 @@ function read(actor:string){
   return doc;
 }
 function workspace(){
-  const a=read('lin'),b=read('su');
+  const drafts=readDrafts(localStorage);
+  const a=read('lin',drafts?.[0]),b=read('su',drafts?.[1]);
   let online=true;
   const links:ReturnType<typeof connectDocument>[]=[];
   links.push(connectDocument(a,packet=>{if(online)links[1].receive(packet);}));
   links.push(connectDocument(b,packet=>{if(online)links[0].receive(packet);}));
   const sync=()=>links[0].sync();
   sync();
-  const docs=[a,b],saved=[-1,-1],snapshots=['',''],versions=[-1,-1];
+  const docs=[a,b],snapshots=['',''],versions=[-1,-1];
   function snapshot(i:number){
     const doc=docs[i];
-    if(versions[i]!==doc.revision){snapshots[i]=doc.serialize();versions[i]=doc.revision;}
+    if(versions[i]!==doc.revision){
+      const text=doc.serialize(),peer=snapshots[1-i];
+      snapshots[i]=text===peer?peer:text;
+      versions[i]=doc.revision;
+    }
     return snapshots[i];
   }
   return {docs,consistent:()=>snapshot(0)===snapshot(1),setOnline:(v:boolean)=>{online=v;if(v)sync();},save(){
-    docs.forEach((doc,i)=>{
-      if(saved[i]===doc.revision)return;
-      localStorage.setItem('rich:3:'+doc.actor,snapshot(i));saved[i]=doc.revision;
-    });
+    saveDrafts(localStorage,snapshot(0),snapshot(1));
   },cursor:(i:number,anchor:number,head:number)=>{links[i].cursor(anchor,head);}};
 }
 export function render(){
@@ -52,7 +54,11 @@ export function render(){
   const [,refresh]=useState(0);
   const i=tab===2?1:0,doc=room.docs[i],peer=room.docs[1-i];
   const point=doc.cursors()[0];
-  const save=()=>{room.save();refresh(n=>n+1);};
+  const [unsaved,warn]=useState(false);
+  const save=()=>{
+    try{room.save();warn(false);}catch{warn(true);}
+    refresh(n=>n+1);
+  };
   return <Col cls="w-full h-full bg-surface p-5 gap-4">
     <Row cls="w-full items-center gap-3">
       <Text cls="type-heading text-fg">合刊</Text>
@@ -63,6 +69,10 @@ export function render(){
     <Row cls="w-full gap-2 items-center">
       {['稿件表','林的文稿','苏的文稿'].map((label,n)=><Button id={'page'+n} key={label} variant={tab===n?'primary':'ghost'} onClick={()=>choose(n)}>{label}</Button>)}
     </Row>
+    {unsaved?<Row cls="w-full gap-2 items-center">
+      <Text id="unsaved" cls="type-caption text-danger">保存失败，修改仍在内存中。请勿关闭窗口。</Text>
+      <Button id="retry-save" onClick={save}>重试保存</Button>
+    </Row>:null}
     <Scroll cls="w-full flex-1 min-h-0"><Col cls="w-full gap-3">
     {tab===0?<>
       <Text id="message" cls="type-caption text-secondary">{note}</Text>

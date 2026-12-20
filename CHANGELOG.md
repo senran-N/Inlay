@@ -8,6 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Share offset tables across consecutive plain character inserts. Replay preserves operation IDs, skips erased leaves without outside references and resolves hidden peer cursors together. Long wrapped ASCII paragraphs benefit from the companion Etch update.
+
+- Reject local edits that would leave a mixed rich and tree archive unreadable. Removing a subtree now removes all descendant IDs. Concurrent table edits stay visible when a merge conflicts.
+- Rich documents and tree views share one operation log. Use `doc.treeDocument()` for live edits or `treeFromRich` and `richFromTree` for snapshots. Snapshot conversion preserves formatting, images, and tables.
+- `createSchema` defines custom blocks and allowed children. Use `RichBlocks` for editable block views. `RichEditor` accepts block tools, shortcuts, and plugins.
+- Breaking change. Rich and tree documents share one schema 6 archive and packet version. Use `openDocument(actor, archive).treeDocument()` for a tree. Use `editCells` to change a table in place. All writers and relays must use the same version.
+- Group consecutive operation clocks by writer. Store short text edits and undo targets directly. Reopening an ordered edit suffix builds the visible text once and preserves undo, redo and character IDs. Older archives and packets are rejected.
+- Editorial shares matching draft text and reuses unchanged storage chunks. It commits both drafts together and offers a retry when storage fails. The development host commits the in-memory update after the file replacement succeeds. It protects invalid storage files against overwrites.
+- Merge and split cells in `RichEditor`. Etch lays out merged cells and handles column resizing. HTML preserves spans. Markdown leaves covered cells blank.
+- Ordinary edits update the affected text slices and retain deleted slices for undo. Sparse formatting skips plain paragraphs. The undo and redo commands share a single history cursor.
+- With `height` set, `RichView` builds blocks for visible and nearby rows on demand. Long documents open in a preview. Typing past the preview threshold keeps the editor active. Click to focus the native editor.
+- `compactDocument` removes history from rich-only checkpoints. Documents with structural edits retain the full log so node references stay valid.
+- Use `createWindowedGrid` to load editable pages. Selection, validation, commits, and undo use global row numbers.
+- Style the slider track, fill, thumb, border, and focus ring. Set hover and active colors independently.
+- Hosts can grant native C plugins specific capabilities. Calls require a committed script. Plugins cannot unregister or destroy their host from a callback. `invokeNativePlugin()` and `ctx.native()` use the same dispatch checks and output limits.
+- The local MCP server exposes type declarations, previews, and interaction tests.
+- Android keeps the current activity and its state when the system font scale changes.
+- The [Windows comparison](benchmarks/NSH-COMPARISON.md) reports process time, peak working set, and button latency. The test uses a desktop viewport and omits the fixed wait in NSH standard input mode.
+
 ## [0.3.0] - 2026-12-18
 
 Developer preview for Etch 0.3.0 (`INLAY_ABI_VERSION = 2`, `ETCH_ABI_VERSION = 2`). Rebuild the SDK and host together. Rich archives and peers must use schema 3.

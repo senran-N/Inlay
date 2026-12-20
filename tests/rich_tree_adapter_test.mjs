@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {createSchema,createDocument,compactDocument,treeFromRich,richFromTree,openDocument,createTreeDocument} from '../src/modules/rich.mjs';
+const schema=createSchema({blocks:['section','callout'],tree:{document:['section','paragraph','callout'],section:['callout'],callout:['paragraph'],paragraph:[]}});
+const rich=createDocument('writer','根\n子\n孙',schema);
+rich.block(0,1,'section');rich.block(2,3,'callout');rich.setIndent(2,3,1);rich.block(4,5,'paragraph');rich.setIndent(4,5,2);
+const tree=treeFromRich(rich,'mover');
+assert.equal(tree.tree()[0].type,'section');assert.equal(tree.tree()[0].children[0].text,'子');assert.equal(tree.tree()[0].children[0].children[0].text,'孙');
+const back=richFromTree(tree,'reader');
+assert.deepEqual(back.blocks(),rich.blocks());assert.deepEqual(back.schema(),rich.schema());
+assert.deepEqual(richFromTree(openDocument('r',tree.serialize()).treeDocument(),'r2').blocks(),rich.blocks());
+const marked=createDocument('m','bold');marked.format(0,4,{bold:true});
+const markedTree=treeFromRich(marked,'x');assert.equal(markedTree.tree()[0].runs[0].marks.bold,true);
+assert.deepEqual(richFromTree(markedTree,'y').blocks(),marked.blocks());
+const table=createDocument('t','x');table.insertObject(1,'table',[['A'],['B']]);
+assert.deepEqual(richFromTree(treeFromRich(table,'x'),'y').blocks(),table.blocks());
+const nl=createDocument('n','a\nb');nl.setIndent(2,3,1);assert.equal(treeFromRich(nl,'ok-test').tree().length,1);
+const importTree=createTreeDocument('it',createSchema({blocks:[]}),[{type:'paragraph',text:'a\nb'}]);assert.throws(()=>richFromTree(importTree,'bad'),/line break/);
+console.log('PASS rich and TreeNode snapshot adapters preserve nested blocks, schema, marks and tables and reject line breaks in nodes');

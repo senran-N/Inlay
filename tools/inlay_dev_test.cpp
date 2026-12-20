@@ -174,6 +174,11 @@ const driver = {
     };
     return call('drag', ...coords(from), ...coords(to), steps);
   },
+  async dragBy(q, dx, dy, steps = 8) {
+    const b = await driver.expectInViewport(q);
+    const x = b.x + b.w / 2, y = b.y + b.h / 2;
+    return call('drag', x, y, x + dx, y + dy, steps);
+  },
   move: (x, y) => call('move', x, y),
   async hover(q) {
     const b = await target(q);
@@ -197,6 +202,7 @@ const driver = {
     if (typeof text !== 'string' || text.includes('\0')) throw Error('editor text must be a string without NUL');
     return call('editorText', text);
   },
+  metric: (name, value) => call('metric', String(name), typeof value === 'string' ? value : JSON.stringify(value)),
   stats: () => call('stats')
 };
 export const click = driver.click, type = driver.type, scroll = driver.scroll;
@@ -308,6 +314,52 @@ bool integer(const char* s, uint32_t lo, uint32_t hi, uint32_t& out) {
     return true;
 }
 
+void sort_doubles(double* values, uint32_t count) noexcept {
+    for (uint32_t gap = count / 2u; gap > 0u; gap /= 2u) {
+        for (uint32_t i = gap; i < count; ++i) {
+            const double v = values[i];
+            uint32_t j = i;
+            while (j >= gap && values[j - gap] > v) { values[j] = values[j - gap]; j -= gap; }
+            values[j] = v;
+        }
+    }
+}
+struct Distribution { double p50, p95, p99; };
+
+double phase_sum(const EtchFrameTraceSample& s) noexcept {
+    return s.layout_us + s.text_shape_us + s.prim_build_us + s.gpu_upload_us + s.gpu_submit_us;
+}
+
+bool input_frame(const EtchFrameTraceSample& s) noexcept {
+    constexpr uint32_t input = ETCH_REDRAW_POINTER | ETCH_REDRAW_WHEEL | ETCH_REDRAW_KEY | ETCH_REDRAW_TEXT;
+    return !(s.reasons & ETCH_REDRAW_INITIAL) && ((s.reasons & input) || s.callbacks || s.state_writes);
+}
+
+Distribution distribution(double* values, uint32_t count) noexcept {
+    if (!count) return {};
+    sort_doubles(values, count);
+    auto percentile = [&](double q) {
+        const double pos = double(count - 1u) * q;
+        const uint32_t lo = static_cast<uint32_t>(pos);
+        const uint32_t hi = lo + 1u < count ? lo + 1u : lo;
+        return values[lo] + (values[hi] - values[lo]) * (pos - lo);
+    };
+    return {percentile(0.50), percentile(0.95), percentile(0.99)};
+}
+
+bool write_frame_samples(SDL_IOStream* report, const EtchContext* ctx) {
+    if (!SDL_IOprintf(report, ",\"frame_samples\":[")) return false;
+    const uint32_t count = etch_trace_sample_count(ctx);
+    for (uint32_t i = 0; i < count; ++i) {
+        EtchFrameTraceSample s{};
+        if (!etch_trace_get_sample(ctx, i, &s) || !SDL_IOprintf(report,
+            "%s{\"frame\":%llu,\"input_frame\":%s,\"layout_us\":%.6f,\"update_cpu_us\":%.6f,\"frame_total_us\":%.6f,\"phase_sum_us\":%.6f}",
+            i ? "," : "", static_cast<unsigned long long>(s.frame_index), input_frame(s) ? "true" : "false",
+            s.layout_us, s.update_cpu_us, s.frame_total_us, phase_sum(s))) return false;
+    }
+    return SDL_WriteU8(report, ']');
+}
+
 bool record(Host& h, const char* name, bool pass, const char* message) {
     if (!h.json) std::printf("%s %s%s%s\n", pass ? "PASS" : "FAIL", name, *message ? " — " : "", message);
     if ((h.passed || h.failed) && !SDL_WriteU8(h.results, ',')) return false;
@@ -345,6 +397,7 @@ bool find(Host& h, char** args, SDL_IOStream* io, bool all) {
         uint32_t count = 0;
         const InlayUiNode* nodes = inlay_surface_nodes(h.surface, &count);
         if (count) filter = element_id(nodes, count, 0, h.view.id, etch_id(args[4]));
+        if (!filter) filter = inlay_surface_resolve_element_id(h.surface, args[4]);
     } else if (by_id) return SDL_SetError("invalid node id type");
 
     uint32_t count = etch_automation_find_nodes(h.ctx, &query, nullptr, 0, nullptr);
@@ -431,6 +484,11 @@ bool action(Host& h, char** a, unsigned argc, SDL_IOStream* io) {
     const auto start_activity = inlay_surface_activity(h.surface);
     const uint32_t start_frame = h.frames;
     if (is("viewport", 1)) return SDL_IOprintf(io, "{\"width\":%u,\"height\":%u}", h.frame.viewport_w, h.frame.viewport_h) > 0;
+    if (is("metric", 3)) {
+        std::fprintf(stderr, "[inlay-metric] %s=%s\n", a[1], a[2] ? a[2] : "");
+        std::fflush(stderr);
+        return SDL_IOprintf(io, "{}") > 0;
+    }
     if (is("contrast", 5)) {
         auto desc = etch_read_pixels_desc_default();
         desc.frame_width = h.frame.viewport_w;
@@ -770,6 +828,27 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
         SDL_free(paths);
     } else if (h.results) record(h, path ? path : "arguments", false, setup_error ? setup_error : SDL_GetError());
 
+    Distribution work{}, update{}, total{};
+    const uint32_t samples = opts.trace && h.ctx ? etch_trace_sample_count(h.ctx) : 0u;
+    if (samples) {
+        auto* values = static_cast<double*>(SDL_malloc(3u * size_t(samples) * sizeof(double)));
+        if (!values) record(h, path, false, "could not allocate trace samples");
+        else {
+            uint32_t frames = 0, inputs = 0;
+            for (uint32_t i = 0; i < samples; ++i) {
+                EtchFrameTraceSample s{};
+                if (!etch_trace_get_sample(h.ctx, i, &s)) continue;
+                values[frames++] = phase_sum(s);
+                if (!input_frame(s)) continue;
+                values[samples + inputs] = s.update_cpu_us;
+                values[2u * samples + inputs++] = s.frame_total_us;
+            }
+            work = distribution(values, frames);
+            update = distribution(values + samples, inputs);
+            total = distribution(values + 2u * samples, inputs);
+            SDL_free(values);
+        }
+    }
     EtchTracePercentiles pct = {};
     if (opts.trace && h.ctx && h.frames && !etch_trace_compute_percentiles(h.ctx, &pct))
         record(h, path, false, "could not compute frame trace percentiles");
@@ -785,6 +864,9 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
             "\"ok\":%s,\"renderer\":\"%s\",\"passed\":%u,\"failed\":%u,\"total_frames\":%u,"
             "\"event_callbacks\":%llu,\"list_refills\":%llu,\"driver_requests\":%u,\"js_ticks\":%llu,\"idle_js_ticks\":%llu,\"slow_ticks\":%llu,\"node_count\":%u,\"draw_call_count\":%u,"
             "\"layout_p50_us\":%.3f,\"layout_p95_us\":%.3f,\"layout_p99_us\":%.3f,"
+            "\"frame_work_p50_us\":%.3f,\"frame_work_p95_us\":%.3f,\"frame_work_p99_us\":%.3f,"
+            "\"update_cpu_p50_us\":%.3f,\"update_cpu_p95_us\":%.3f,\"update_cpu_p99_us\":%.3f,"
+            "\"frame_total_p50_us\":%.3f,\"frame_total_p95_us\":%.3f,\"frame_total_p99_us\":%.3f,"
             "\"gpu_p50_us\":%.3f,\"gpu_p95_us\":%.3f,\"gpu_p99_us\":%.3f,"
             "\"peak_working_set_bytes\":%llu,\"peak_vram_bytes\":%llu,\"tests\":[",
             width, height, light ? "light" : "dark", opts.reduced ? "true" : "false",
@@ -792,9 +874,11 @@ int run_test_view(const TestOptions& opts, const TestView& view, const EtchConte
             static_cast<unsigned long long>(h.activity.event_callbacks), static_cast<unsigned long long>(h.activity.list_refills),
             h.driver_requests, static_cast<unsigned long long>(h.ticks), static_cast<unsigned long long>(h.idle_ticks),
             static_cast<unsigned long long>(h.slow_ticks), h.nodes, h.last_draw_calls, pct.layout_p50_us, pct.layout_p95_us, pct.layout_p99_us,
+            work.p50, work.p95, work.p99, update.p50, update.p95, update.p99, total.p50, total.p95, total.p99,
             pct.gpu_p50_us, pct.gpu_p95_us, pct.gpu_p99_us, static_cast<unsigned long long>(pct.peak_working_set_bytes),
             static_cast<unsigned long long>(pct.peak_vram_bytes)) &&
-            (!len || SDL_WriteIO(report, stream_data(h.results), len) == len) && SDL_IOprintf(report, "]}\n");
+            (!len || SDL_WriteIO(report, stream_data(h.results), len) == len) && SDL_WriteU8(report, ']') &&
+            (!opts.trace || write_frame_samples(report, h.ctx)) && SDL_IOprintf(report, "}\n");
         if (wrote) {
             const auto size = static_cast<size_t>(SDL_GetIOSize(report));
             if (dest && SDL_WriteIO(dest, stream_data(report), size) != size) {

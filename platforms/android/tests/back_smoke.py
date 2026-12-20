@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Back end to end with Sensor Monitor or the back-routing bundle on a disposable API 36 AVD."""
+"""Verify Back end to end with Sensor Monitor or the back-routing bundle on a disposable API 33/36 AVD."""
 import argparse
 import json
 from pathlib import Path
@@ -34,12 +34,27 @@ def verify(a):
         require(len(top) <= 1, f"Expected one resumed Activity: {top}")
         return top[0].strip() if top else ""
 
+    def parse_hierarchy(xml):
+        start = xml.find("<?xml")
+        end = xml.rfind("</hierarchy>")
+        require(start >= 0 and end >= start, "No hierarchy XML in UI dump.")
+        return ET.fromstring(xml[start:end + len("</hierarchy>")])
+
     def inspect(stage):
         name = "/data/local/tmp/inlay-back-tree.xml"
-        sh("uiautomator", "dump", name)
-        xml = sh("cat", name)
+        for _ in range(5):
+            try:
+                sh("rm", "-f", name)
+                sh("uiautomator", "dump", name)
+                xml = sh("cat", name)
+                tree = parse_hierarchy(xml)
+                break
+            except (RuntimeError, subprocess.SubprocessError, ET.ParseError):
+                time.sleep(.8)
+        else:
+            raise RuntimeError("uiautomator dump did not produce a hierarchy.")
         (a.output / (stage + ".xml")).write_text(xml, encoding="utf-8")
-        return {n.get("content-desc"): n for n in ET.fromstring(xml).iter("node")
+        return {n.get("content-desc"): n for n in tree.iter("node")
                 if n.get("package") == APP and n.get("content-desc")}
 
     sizes = re.findall(r"(\d+)x(\d+)", sh("wm", "size"))
@@ -52,21 +67,35 @@ def verify(a):
     def launcher_icon():
         # The OS checks the actual caller is HOME. A shell-started MAIN/LAUNCHER
         # intent does not get Android's root-task background/resume behavior.
-        for _ in range(3):
+        for attempt in range(6):
             name = "/data/local/tmp/inlay-launcher.xml"
-            sh("uiautomator", "dump", name)
-            nodes = ET.fromstring(sh("cat", name)).iter("node")
+            for _retry in range(4):
+                try:
+                    sh("rm", "-f", name)
+                    sh("uiautomator", "dump", name)
+                    xml = sh("cat", name)
+                    nodes = list(parse_hierarchy(xml).iter("node"))
+                    break
+                except (RuntimeError, subprocess.SubprocessError, ET.ParseError):
+                    time.sleep(.8)
+            else:
+                raise RuntimeError("Cannot read launcher hierarchy.")
+            (a.output / (f"launcher-{attempt}.xml")).write_text(xml, encoding="utf-8")
             icon = next((n for n in nodes if n.get("package") == home and
-                         (n.get("text") == "Inlay Mobile" or n.get("content-desc") == "Inlay Mobile")), None)
+                         any("inlay mobile" in (n.get(label) or "").lower()
+                             for label in ("text", "content-desc"))), None)
             if icon is not None:
                 tap(icon)
                 return
-            sh("input", "swipe", str(w//2), str(h*4//5), str(w//2), str(h//4), "330")
-            time.sleep(.65)
+            try:
+                sh("input", "swipe", str(w//2), str(h*4//5), str(w//2), str(h//5), "360")
+            except (RuntimeError, subprocess.SubprocessError):
+                pass
+            time.sleep(1.0)
         raise RuntimeError("Cannot find the installed app icon in the guest launcher.")
 
     def wait_for_app():
-        end = time.monotonic() + 12
+        end = time.monotonic() + 30
         while time.monotonic() < end:
             if APP + "/" in foreground():
                 return
@@ -75,7 +104,8 @@ def verify(a):
 
     result = {"mode": "key", "bundle": a.bundle, "steps": []}
     require(sh("getprop", "ro.kernel.qemu") == "1" and sh("getprop", "sys.boot_completed") == "1"
-            and sh("getprop", "ro.build.version.sdk") == "36", "Expected a running disposable API 36 emulator.")
+            and sh("getprop", "ro.build.version.sdk") in ("33", "36"),
+            "Expected a running disposable API 33 or API 36 emulator.")
     home = sh("cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN",
               "-c", "android.intent.category.HOME").splitlines()[-1].split("/")[0]
     require("." in home and APP != home, "Could not identify the guest launcher.")
@@ -86,7 +116,7 @@ def verify(a):
         sh("logcat", "-c")
         launcher_icon()
         wait_for_app()
-        until = time.monotonic() + 30
+        until = time.monotonic() + 60
         while "Loaded packaged app.inlaybundle" not in sh("logcat", "-d", "-s", "SDL/APP:I", "*:S"):
             require(time.monotonic() < until, "The app's packaged bundle did not load.")
             time.sleep(.3)
