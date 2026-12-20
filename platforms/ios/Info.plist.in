@@ -51,6 +51,6 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Used in Debug builds to connect to inlay-dev serve for wireless TSX hot reload.</string>
+    <string>When configured, this debug build connects to inlay-dev serve on your local network once at startup to download the app bundle.</string>
 </dict>
 </plist>

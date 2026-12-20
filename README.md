@@ -1,11 +1,8 @@
 # Inlay
 
-**Inlay** is the declarative UI and native rich-content layer built strictly on [**Etch**](../Etch)'s public C99 ABI (`<etch/etch_c.h>`). It lets desktop applications author high-aesthetic, zero-Electron interfaces in TypeScript/TSX with instant hot reload, alongside streaming Markdown/GFM, native TeX math, Mermaid diagrams, and on-demand WebView portals.
+Inlay renders TypeScript and TSX through [Etch](https://github.com/senran-N/Etch)'s public C99 API. It includes a hot reload server, a streaming Markdown viewer, TeX and Mermaid renderers, and optional WebView portals.
 
-- **New here?** Jump into the [**5-Minute Quickstart**](docs/QUICKSTART.md).
-- **Try the live playground**: `inlay-dev --demo` (press `F12` for the live Node Inspector, `Ctrl+Shift+L` to toggle Light/Dark).
-
----
+Start with the [quickstart](docs/QUICKSTART.md) or run `inlay-dev --demo`. Press F12 to inspect a node and Ctrl+Shift+L to switch themes.
 
 ## Your first TSX app
 
@@ -48,22 +45,15 @@ flowchart TB
     Rich --> Etch
 ```
 
-### Two Core Pillars
+### State and host services
 
-1. **Declarative TSX & Transactional HMR (`inlay_ui` + `inlay-dev`)**:
-   - Built-in zero-dependency TypeScript/TSX transpiler and sandboxed QuickJS-NG VM (no filesystem or network globals; opt-in origin-scoped networking via `<inlay/inlay_net_c.h>` and opt-in host-authorized device capabilities via `Inlay::inlay_extra` / `<inlay/inlay_extra_c.h>`, both `OFF` by default) with automatic `.inlay/inlay-env.d.ts` IntelliSense generation, opt-in fine-grained signals (`createSignal`, `bindText`, `bindValue`), and staged HMR that snapshots `useState`/`useReducer` as a shared data graph and preserves router history and live state on syntax/runtime errors.
-   - Composable headless controls (`<Tabs>`, `<Select>`, `<DropdownMenu>`, `<Table>`, `<InputGroup>`, `<Dialog>`, `<Sheet>`, `<Swipeable>`, `<VirtualList>`, `<Sortable>`, `<Calendar>`, `<DatePicker>`, `<TimeField>`, `<Video>`, `<Router>`/`<Route>`/`<Outlet>`/`<Link to>`, `<Presence>`, `<SelectionGroup>`, `<SafeArea>`, `<PullToRefresh>`, `<BottomTabBar>`, `<NavigationStack>`), utility-class cascades (`hover:`, `dark:`, `group-hover:`, `focus-within:`, `@container`, `col-start-*`/`row-start-*`/`grid-flow-dense`, `p-safe`/`pt-safe`/`pb-safe`, `pb-keyboard`, `touch-target`), and a dual-mode 2D GPU `<Canvas>` escape hatch.
-   - Typed C/C++ interop via synchronous `action(name, payload)`, cancellable async `request(name, payload)`, million-row `InlayModel` bindings, `EtchTextBuffer` `<CodeEditor>`, zero-copy `<Terminal>` backed by the built-in VT100/xterm + native ConPTY/POSIX PTY engine (`<inlay/inlay_terminal_c.h>`), and custom native `<Slot>` views.
-2. **Zero-Browser Rich Content (`inlay_doc`, `inlay_math`, `inlay_diagram`, `inlay_portal`)**:
-   - **Streaming Markdown & GFM (`InlayDoc`)**: Incremental CommonMark/GFM parser (`md4c`) with UTF-8 boundary carry, prefix freezing, sticky-bottom LLM streaming, virtualized long documents, cross-block selection, and HTML5 clipboard/export.
-   - **Native TeX Math & Mermaid Diagrams**: Frame-arena TeX math typesetter (inline/display math, matrices, radicals, stretchy delimiters) and Sugiyama/Mermaid diagram layout & renderer (flowcharts, sequence, state, class, ER, gantt, gitGraph, mindmap, timeline). Gantt schedules support `YYYY-MM-DD`, `after` references to earlier tasks, and `excludes` for weekends, weekdays or specific dates. Exclusions extend durations, but explicit end dates stay fixed.
-   - **Windowless Portals (`InlayPortal`)**: C99 backend vtable with native underlay support on Windows (WebView2), macOS (`WKWebView`), iOS/iPadOS (`WKWebView`), Android (`android.webkit.WebView`), and Linux (`WebKitGTK`).
+Each `InlaySurface` owns its script runtime, router history and native widget caches. A reload evaluates the replacement script in a separate VM. The live tree keeps handling events if staging fails. After a successful swap, the new editor and diff callbacks receive the visible range once. Further notifications require a range change.
 
----
+The host supplies documents, text buffers and plugins through the public binding functions. Detach borrowed objects before destroying them. Network access and device extensions require explicit build options and host authorization. See [native plugins](docs/PLUGINS.md) and [editing](docs/EDITING.md).
 
-## Quickstart (Zero C++ Toolchain Required for TSX Apps)
+## Install the CLI
 
-Install the prebuilt `inlay-dev` CLI (includes native packaging runtimes):
+The installer uses `$HOME/.inlay`. Choose a new or empty directory with `INLAY_INSTALL_DIR` if the existing directory has no `.inlay-install` marker. Upgrades replace the packaged `bin`, `lib`, `share`, license, notices and `llms.txt`. Keep personal files outside those paths.
 
 ```bash
 # macOS (Apple Silicon) / Linux (x86_64)
@@ -109,7 +99,7 @@ Preview and packaged apps use an integrated borderless title bar by default. See
 
 ## Build From Source & Verify
 
-Inlay builds with **CMake 3.24+** and **Ninja**. Use Etch **0.3.0** with ABI 2. If an older installed SDK is selected, configure with `-DCMAKE_DISABLE_FIND_PACKAGE_Etch=ON` to use the matching sibling checkout. If CMake cannot find the package, it builds the sibling `../Etch` checkout instead. For a release build, check out the same release tag in both repositories.
+Use CMake 3.24 or newer and Ninja. This preview requires Etch ABI 2 with `etch_table_begin_span_cell` (introduced in `bbb6f3d`). The desktop and iOS checks use `ba97e34`. The initial 0.3.0 checkout lacks this API. CMake looks for an installed SDK first, then the sibling `../Etch`. Set `-DCMAKE_DISABLE_FIND_PACKAGE_Etch=ON` to use the sibling checkout explicitly.
 
 For the Windows release configuration, run these commands from an x64 developer shell with Git and HarfBuzz available. Reuse the same SDK if you built Etch first. Pass your vcpkg toolchain to the Inlay configure step if needed.
 
@@ -135,14 +125,14 @@ ctest --test-dir build --output-on-failure
 ```
 
 Useful binaries built in `build/`:
-- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), signed desktop app packager (`package`, `keygen`, `sign [--delta-from]`), mobile `.inlaybundle` packer (`bundle`), wireless mobile HMR server (`serve`), and showcase (`--demo`).
+- `inlay-dev`: Standalone TSX HMR host, project scaffolder (`init`), `.d.ts` sync (`types`), signed desktop app packager (`package`, `keygen`, `sign [--delta-from]`), mobile `.inlaybundle` packer (`bundle`), mobile bundle server (`serve`), and demo (`--demo`). The stock mobile host downloads once on startup. Continuous refresh requires a custom host.
 - `inlay-release`: Authenticated desktop release runner supporting crash-recoverable 3-slot updates (`--update-store`, `--stage-update`, `--update-port`) and durable private JS `localStorage` (`--app-data`).
 - `cromma_workbench_demo`: Integrated C++ workbench combining streaming docs, math, diagrams, terminal, shader surface, and portal.
 - `inlay_document`: Standalone headless Markdown, TeX math, and Mermaid renderer.
 
 ### Mobile & Browser Templates (Android, Apple iOS/iPadOS & WebGPU)
 
-- **Android (Vulkan + Gradle + NDK r29)**: See [platforms/android/README.md](platforms/android/README.md) (`InlayMobileActivity`, `EtchBridge`, `InlayPortalHost`, edge-to-edge safe areas, `.inlaybundle` asset loading, and `adb reverse` wireless HMR).
+- **Android (Vulkan + Gradle + NDK r29)**: See [platforms/android/README.md](platforms/android/README.md) (`InlayMobileActivity`, `EtchBridge`, `InlayPortalHost`, edge-to-edge safe areas, `.inlaybundle` asset loading, and `adb reverse` for local previews).
 - **Apple iOS / iPadOS (Metal + Xcode/CMake)**: See [platforms/ios/README.md](platforms/ios/README.md) (120Hz ProMotion `Info.plist`, QuickJS-NG zero-JIT App Store runtime, CoreText, VoiceOver, and `WKWebView` underlay portal).
 - **Browser Preview (Emscripten + WebGPU + JSPI)**: See [platforms/web/README.md](platforms/web/README.md) (static `inlay-web.zip` export with native `<Router>` hash-history synchronization).
 
