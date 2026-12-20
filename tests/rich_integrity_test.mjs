@@ -105,6 +105,22 @@ test('concurrent edits of a merge anchor do not erase its neighbor',()=>{
     assert.deepEqual(a.marksAt(0).table,[['NEW','B','C']]);assert.equal(a.html(),b.html());
 });
 
+test('replacement validates the same text it stores and leaves invalid edits unpublished',()=>{
+    const doc=createDocument('a','old'),before=doc.serialize();
+    for(const text of [null,false,0,'x\0y','\ud800','a\udc00','\ud800x','\ud800\ud800']){
+        assert.throws(()=>doc.replace(0,3,text),RangeError);
+        assert.throws(()=>doc.replaceRuns(0,3,[{text,marks:{}}]),RangeError);
+        assert.throws(()=>doc.receive([{actor:'b',clock:1,kind:'replace',after:'root',ranges:[],runs:[{text,marks:{}}]}]),RangeError);
+        assert.equal(doc.serialize(),before);
+    }
+    let reads=0;
+    doc.replaceRuns(0,2,[{get text(){return ++reads===1?'文字😀':'\0';},marks:{}}],'quote');
+    assert.equal(doc.text,'文字😀d');
+    assert.equal(openDocument('b',doc.serialize()).text,doc.text);
+    doc.replace(0,4,'');
+    assert.equal(doc.text,'');
+});
+
 test('paragraph boundaries follow edits, Unicode scalars and trailing empty lines',()=>{
     const doc=createDocument('a','😀\n\n中\nlast\n');
     const original=doc.nodeTree().map(n=>n.id);

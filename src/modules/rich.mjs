@@ -53,7 +53,7 @@ const defaultSchema=createSchema();
 const boolMarks=['bold','italic','underline','strikethrough','code'];
 const safeLink=v=>typeof v==='string' && /^(https?:\/\/|mailto:)[^\s<>"']+$/i.test(v);
 const chars=s=>Array.from(s);
-const validText=s=>typeof s==='string'&&!/[\u0000\ud800-\udfff]/u.test(s);
+const validText=s=>typeof s==='string'&&s.isWellFormed()&&!s.includes('\0');
 const copy=v=>JSON.parse(JSON.stringify(v));
 function attributes(attrs, allowed=defaultSchema.names){
     check(attrs && typeof attrs==='object' && !Array.isArray(attrs),'Expected formatting object');
@@ -221,6 +221,17 @@ function replayOps(log,added=[],anchors=[]){
 const treeKindSet=new Set(['insert','remove','move','paste']);
 const isTreeKind=kind=>treeKindSet.has(kind);
 const clockOK=n=>Number.isSafeInteger(n)&&n>0&&n<Number.MAX_SAFE_INTEGER;
+function validatedRuns(runs,allowed){
+    check(Array.isArray(runs),'Expected text runs');
+    return Array.from(runs,r=>{
+        const text=r?.text;
+        check(validText(text)&&text.length,'Invalid text run');
+        const marks=attributes(r.marks,allowed);
+        const count=['table','image','embed'].filter(k=>marks[k]).length;
+        check(!count||(count===1&&text==='\ufffc'),'Objects must occupy one replacement character');
+        return {text,marks:Object.keys(marks).length?marks:plain};
+    });
+}
 function validateAny(o, allowed, treeEntry){
     return isTreeKind(o?.kind)?validateTreeOp(o, treeEntry):validate(o, allowed);
 }
@@ -276,14 +287,7 @@ function validate(o, allowed=defaultSchema.names){
         return {...base,ranges,format};
     }
     check(prior(o.after),'Forward or cyclic insertion');
-    check(Array.isArray(o.runs),'Expected replacement runs');
-    const runs=o.runs.map(r=>{
-        check(r&&validText(r.text)&&r.text.length,'Invalid text run');
-        const marks=attributes(r.marks,allowed);
-        const count=['table','image','embed'].filter(k=>marks[k]).length;
-        check(!count||(count===1&&r.text==='\ufffc'),'Objects must occupy one replacement character');
-        return {text:r.text,marks:Object.keys(marks).length?marks:plain};
-    });
+    const runs=validatedRuns(o.runs,allowed);
     const op={...base,ranges,after:o.after,runs};
     if(own(o,'paragraph')){
         const p=o.paragraph;
@@ -812,7 +816,7 @@ function findTreeNode(nodes,id){
 }
 const internals=new WeakMap();
 export function createDocument(actor,initial='',documentSchema=defaultSchema){
-    check(actorOK(actor)&&actor!=='seed'&&validText(initial),'Invalid replica or initial text');
+    check(actorOK(actor)&&actor!=='seed'&&typeof initial==='string','Invalid replica or initial text');
     check(documentSchema&&documentSchema.blocks&&documentSchema.names instanceof Set,'Expected a schema from createSchema');
     const allowedBlocks=documentSchema.blocks,allowed=documentSchema.names,allowedTree=documentSchema.tree??null;
     const treeEntry=treeSchema(documentSchema);
@@ -971,9 +975,16 @@ export function createDocument(actor,initial='',documentSchema=defaultSchema){
         changed(true,candidate);
         return added.size;
     }
-    function local(data,from=0,to=0){
+    function local(data,from=0,to=0,firstBlock){
         const o=validateAny({...data,actor,clock:clock+1},allowed,treeEntry);
         const v=current();
+        if(firstBlock){
+            const line=lineAt(v,paragraphIndex(v,from));
+            if(from===line.start && (to>=doc.paragraph(from).end || o.runs.some(r=>r.text.includes('\n')))){
+                check(allowed.has(firstBlock),'Invalid paragraph patch');
+                o.paragraph={id:line.id,type:firstBlock};
+            }
+        }
         if(o.kind==='replace'&&o.runs.length){
             const added=o.runs.reduce((n,r)=>n+runIndex(r).byte,0);
             check(v.bytes+added-offsetAt(v,to,false)+offsetAt(v,from,false)<1048576,
@@ -1157,14 +1168,7 @@ export function createDocument(actor,initial='',documentSchema=defaultSchema){
             return {text:v.text.slice(offsetAt(v,from,true),offsetAt(v,to,true)),html:toHTML(selected),runs:copy(flatten(selected))};
         },
         replaceRuns(from,to,runs,firstBlock){
-            check(Array.isArray(runs)&&runs.every(r=>r&&validText(r.text)),'Invalid formatted runs');
-            const data={kind:'replace',ranges:range(from,to),after:boundary(from),runs};
-            if(firstBlock){
-                const v=current(),line=lineAt(v,paragraphIndex(v,from));
-                if(from===line.start && (to>=doc.paragraph(from).end || runs.some(r=>r.text.includes('\n'))))
-                    data.paragraph={id:line.id,type:firstBlock};
-            }
-            return local(data,from,to);
+            return local({kind:'replace',ranges:range(from,to),after:boundary(from),runs},from,to,firstBlock);
         },
         pasteHTML(from,to,html){
             const blocks=parseHTML(html);check(blocks.some(b=>b.runs.length)||blocks.length>1,'Empty HTML fragment');
@@ -1197,7 +1201,7 @@ export function createDocument(actor,initial='',documentSchema=defaultSchema){
         resolve,
         marksAt(i){return copy(marksOf(current(),i));},
         replace(from,to,text,marks={}){
-            check(validText(text),'Invalid replacement text');
+            check(typeof text==='string','Invalid replacement text');
             return doc.replaceRuns(from,to,text?[{text,marks}]:[]);
         },
         format(from,to,attrs){check(to>from,'Select text to format');return local({kind:'format',ranges:range(from,to),format:attrs});},
@@ -1912,14 +1916,7 @@ function treeSchema(schema){
     return {schema,tree:Object.freeze(loose)};
 }
 function treeRuns(runs,names){
-    if(runs===undefined)return undefined;
-    check(Array.isArray(runs),'Expected tree runs');
-    return runs.map(r=>{
-        check(r&&validText(r.text)&&r.text.length,'Invalid tree run');
-        const marks=attributes(r.marks,names),count=['table','image','embed'].filter(k=>marks[k]).length;
-        check(!count||(count===1&&r.text==='\ufffc'),'Objects must occupy one replacement character');
-        return {text:r.text,marks};
-    });
+    return runs===undefined?undefined:validatedRuns(runs,names);
 }
 function treeShape(nodes,parentType,entry){
     const allowed=parentType===null?entry.schema.blocks:entry.tree[parentType];
