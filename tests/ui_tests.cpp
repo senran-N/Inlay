@@ -96,6 +96,12 @@ bool span_table_lifetime(EtchContext* ctx, const InlaySurfaceDesc& desc) {
     ok &= check(!inlay_surface_resolve_element_id(surface, "sheet-c0-0"), "discard aliases on script replacement");
     draw();
     ok &= check(!inlay_surface_resolve_element_id(surface, "sheet-resizer-0"), "discard aliases on redraw");
+    ok &= check(inlay_surface_set_script(surface, ETCH_STR_LIT(
+        "function render(){return ui.hoverCard({id:'help'},ui.text('Trigger'),ui.text('Details'));}")),
+        "load hover card");
+    draw();
+    const EtchRect trigger = etch_element_bounds(inlay_surface_resolve_element_id(surface, "help"));
+    ok &= check(trigger.w > 0 && trigger.h > 0, "resolve the visible hover card trigger");
     inlay_surface_destroy(surface);
     return ok;
 }
@@ -3010,6 +3016,27 @@ function render(s) {
     ok &= check(inlay_surface_bind_text_buffer(s, source_name, nullptr), "unbind native editor buffer");
     step();
     ok &= check(!etch_find_a11y_node(editor_id, &editor_node, ctx, nullptr), "unmounted editor releases reference");
+    ok &= check(inlay_surface_bind_text_buffer(s, source_name, buffer), "bind buffer for range callbacks");
+    const EtchStr ranges = ETCH_STR_LIT(
+        "function render(s){return <Col>"
+        "<CodeEditor id='ed' buffer='source' width={300} height={80} "
+        "onVisibleRangeChange={r=>{s.ed=(s.ed||0)+1}}/>"
+        "<DiffView id='diff' width={300} height={80} oldText='a' newText='b' "
+        "onVisibleRangeChange={r=>{s.diff=(s.diff||0)+1}}/>"
+        "</Col>;}");
+    const auto check_ranges = [&](const char* editor, const char* diff) {
+        step();
+        step();
+        const auto json = inlay_surface_state_json(s);
+        return json.chars && std::strstr(json.chars, editor) && std::strstr(json.chars, diff);
+    };
+    ok &= check(inlay_surface_set_script(s, ranges) && check_ranges("\"ed\":1", "\"diff\":1"),
+                "first visible ranges arrive once");
+    ok &= check(!inlay_surface_set_script(s, ETCH_STR_LIT("throw Error('discard')")) &&
+                check_ranges("\"ed\":1", "\"diff\":1"), "failed reload leaves subscriptions unchanged");
+    ok &= check(inlay_surface_set_script(s, ranges) && check_ranges("\"ed\":2", "\"diff\":2"),
+                "replacement callbacks receive the current ranges once");
+    ok &= check(inlay_surface_bind_text_buffer(s, source_name, nullptr), "release range callback buffer");
     etch_destroy_text_buffer(buffer);
     ok &= check(inlay_surface_set_script(s, ETCH_STR_LIT(
         "function render(){return ui.col({},...Array.from({length:20},(_,i)=>"
@@ -6947,6 +6974,55 @@ function render(st) {
                         "dynamic Presence finishes exit and retires snapshot with 0 JS ticks");
             inlay_surface_destroy(s);
         }
+    }
+
+    // Shift the memo's text base, then replay the controls from the compact exit snapshot.
+    for (int loading = 0; loading < 2; ++loading) {
+        auto *s = inlay_surface_create(ctx, nullptr);
+        if (!s) return check(false, "snapshot controls surface create");
+        static const char script[] = R"JS(
+const Controls = memo(function Controls(p) {
+  return <Col width={320}>
+    <Slider id="price" range value={[20, 80]} max={100} lowerLabel="Floor" upperLabel="Ceiling" />
+    <Select id="cities" open={true} loading={p.loading} emptyText="No cities" loadingText="Finding cities" />
+    <Text>Choose your city for local prices including tax and shipping.</Text>
+  </Col>;
+});
+function render(st) {
+  return <Col>
+    <Text>{st.shift ? 'Search filters' : 'Seed'}</Text>
+    <Presence id="snapshot_controls">{!st.hide && <Controls loading={!!st.loading} />}</Presence>
+  </Col>;
+}
+)JS";
+        auto step = make_step(s);
+        const auto has_label = [&](EtchA11yRole role, const char *label) {
+            for (uint32_t i = 0; i < etch_a11y_node_count(ctx, nullptr); ++i) {
+                EtchA11yNode node = {};
+                if (etch_get_a11y_node(i, &node, ctx, nullptr) && node.role == role && str_eq(node.label, label))
+                    return true;
+            }
+            return false;
+        };
+        const char *status = loading ? "Finding cities" : "No cities";
+        ok &= check(inlay_surface_set_state_json(s, loading ? ETCH_STR_LIT("{\"loading\":true}") : ETCH_STR_LIT("{}")) &&
+                    inlay_surface_set_script(s, ETCH_STR_LIT(script)), "mount snapshot controls");
+        const auto reused = inlay_surface_memo_reused_nodes(s);
+        ok &= check(inlay_surface_set_state_json(s, loading ? ETCH_STR_LIT("{\"shift\":true,\"loading\":true}")
+                                                            : ETCH_STR_LIT("{\"shift\":true}")) &&
+                    inlay_surface_memo_reused_nodes(s) > reused, "reuse native controls after prefix grows");
+        for (int i = 0; i < 6; ++i) step();
+        ok &= check(has_label(ETCH_A11Y_SLIDER, "Floor") && has_label(ETCH_A11Y_SLIDER, "Ceiling"),
+                    "memo preserves both range thumb labels");
+        ok &= check(has_label(ETCH_A11Y_STATUS, status), "memo preserves Select status");
+        ok &= check(inlay_surface_set_state_json(s, ETCH_STR_LIT("{\"hide\":true}")), "unmount snapshot controls");
+        step();
+        ok &= check(has_label(ETCH_A11Y_SLIDER, "Floor") && has_label(ETCH_A11Y_SLIDER, "Ceiling"),
+                    "Presence exit preserves both range thumb labels");
+        ok &= check(has_label(ETCH_A11Y_STATUS, status), "Presence exit preserves Select status");
+        ok &= check(has_label(ETCH_A11Y_STATIC_TEXT, "Choose your city for local prices including tax and shipping."),
+                    "Presence reserves enough bytes for text following the controls");
+        inlay_surface_destroy(s);
     }
 
     // ------------------------------------------------------------------------

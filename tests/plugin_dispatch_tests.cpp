@@ -51,6 +51,15 @@ int main() {
         "function onEvent(){action('report',[invokeNativePlugin('echo','read','x'),"
         "invokeNativePlugin('echo','read','x',null),invokeNativePlugin('echo','read','x','')].join('|'));}";
     ok &= check(run_script(surface, empty, state) && std::strstr(state.report, "echo:|echo:|echo:"), "optional inputs");
+    const char* non_string =
+        "function render(){return ui.text('arguments');}"
+        "function onEvent(){let coerced=false, rejected=0;"
+        "for(let i=0;i<4;i++){const args=['echo','read','x',''];"
+        "args[i]={toString(){coerced=true;return 'echo';}};"
+        "try{invokeNativePlugin(...args);}catch(e){if(e instanceof TypeError)rejected++;}}"
+        "action('report',String(rejected)+':'+coerced);}";
+    ok &= check(run_script(surface, non_string, state) && std::strstr(state.report, "4:false"),
+                "plugin arguments must be strings without implicit conversion");
     const char* denied =
         "let shown='';"
         "function render(){return ui.text({id:'plugin-result'},shown);}function onEvent(){"

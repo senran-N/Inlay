@@ -2307,6 +2307,9 @@ static bool load_staged(InlaySurface* s, EtchStr effective, const char* filename
 
     inlay_ui_commit_staged_pools(s, st);
     live_ext->element_alias_count = 0u;
+    // The new VM owns new subscriptions even when the native viewport is unchanged.
+    for (uint32_t i = 0; i < s->editor_scroll_state_count; ++i) s->editor_scroll_states[i].range_reported = false;
+    for (uint32_t i = 0; i < s->diff_cache_count; ++i) s->diff_cache[i].reported_visible = false;
     s->tree.cur_eb_key = {};
 
     // Preserve measured @container widths on live surface; merge built_bucket updates & new entries from staged.
@@ -2369,7 +2372,6 @@ static bool load_script(InlaySurface* s, EtchStr script, const char* filename, b
         inlay_ui_sync_state_json(s);
     }
 
-    // Transpile JSX cleanly when enabled (zero-copy fast-path if no JSX candidate).
     if (!pretranspiled && !s->desc.disable_jsx && script.length > 0u) {
         char jsx_err[1024] = {};
         size_t jsx_len = 0u;
@@ -3095,19 +3097,10 @@ uint32_t inlay_ui_splice_memo_native(InlaySurface* s, uint32_t memo_key, uint32_
 
     for (uint32_t i = 0u; i < hit->extra_count; ++i) {
         CoreNodeExtra cx = src_extras[i];
-        cx.dbl_action = memo_abs_slice(cx.dbl_action, base_text);
-        cx.rclick_action = memo_abs_slice(cx.rclick_action, base_text);
-        cx.password_text = memo_abs_slice(cx.password_text, base_text);
-        cx.submit_action = memo_abs_slice(cx.submit_action, base_text);
-        cx.field_name = memo_abs_slice(cx.field_name, base_text);
-        cx.form_reset_key = memo_abs_slice(cx.form_reset_key, base_text);
-        cx.editor_ghost_text = memo_abs_slice(cx.editor_ghost_text, base_text);
-        cx.field_error = memo_abs_slice(cx.field_error, base_text);
-        cx.field_pattern = memo_abs_slice(cx.field_pattern, base_text);
-        cx.default_val_str = memo_abs_slice(cx.default_val_str, base_text);
-        cx.slot_props_json = memo_abs_slice(cx.slot_props_json, base_text);
-        cx.a11y_label = memo_abs_slice(cx.a11y_label, base_text);
-        cx.a11y_description = memo_abs_slice(cx.a11y_description, base_text);
+        for (const auto& field : kCoreSnapshotTextFields) {
+            auto& slice = cx.*field.member;
+            slice = memo_abs_slice(slice, base_text);
+        }
         s->tree.core_extras[base_extra + i] = cx;
     }
 
@@ -3212,20 +3205,8 @@ void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t mem
                 cx.tab_badge.len > 0u || cx.navigation_actions != INLAY_UI_NONE) {
                 return;
             }
-            if (!memo_slice_in_range(cx.dbl_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.rclick_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.password_text, text_start, text_end) ||
-                !memo_slice_in_range(cx.submit_action, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_name, text_start, text_end) ||
-                !memo_slice_in_range(cx.form_reset_key, text_start, text_end) ||
-                !memo_slice_in_range(cx.editor_ghost_text, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_error, text_start, text_end) ||
-                !memo_slice_in_range(cx.field_pattern, text_start, text_end) ||
-                !memo_slice_in_range(cx.default_val_str, text_start, text_end) ||
-                !memo_slice_in_range(cx.slot_props_json, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_label, text_start, text_end) ||
-                !memo_slice_in_range(cx.a11y_description, text_start, text_end)) {
-                return;
+            for (const auto& field : kCoreSnapshotTextFields) {
+                if (!memo_slice_in_range(cx.*field.member, text_start, text_end)) return;
             }
         }
     }
@@ -3261,19 +3242,10 @@ void inlay_ui_store_memo_native(InlaySurface* s, uint32_t memo_key, uint32_t mem
     }
     for (uint32_t i = 0u; i < extra_count; ++i) {
         CoreNodeExtra cx = s->tree.core_extras[extra_start + i];
-        cx.dbl_action = memo_rel_slice(cx.dbl_action, text_start);
-        cx.rclick_action = memo_rel_slice(cx.rclick_action, text_start);
-        cx.password_text = memo_rel_slice(cx.password_text, text_start);
-        cx.submit_action = memo_rel_slice(cx.submit_action, text_start);
-        cx.field_name = memo_rel_slice(cx.field_name, text_start);
-        cx.form_reset_key = memo_rel_slice(cx.form_reset_key, text_start);
-        cx.editor_ghost_text = memo_rel_slice(cx.editor_ghost_text, text_start);
-        cx.field_error = memo_rel_slice(cx.field_error, text_start);
-        cx.field_pattern = memo_rel_slice(cx.field_pattern, text_start);
-        cx.default_val_str = memo_rel_slice(cx.default_val_str, text_start);
-        cx.slot_props_json = memo_rel_slice(cx.slot_props_json, text_start);
-        cx.a11y_label = memo_rel_slice(cx.a11y_label, text_start);
-        cx.a11y_description = memo_rel_slice(cx.a11y_description, text_start);
+        for (const auto& field : kCoreSnapshotTextFields) {
+            auto& slice = cx.*field.member;
+            slice = memo_rel_slice(slice, text_start);
+        }
         dst_extras[i] = cx;
     }
     for (uint32_t i = 0u; i < node_count; ++i) {

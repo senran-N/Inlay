@@ -152,59 +152,53 @@ def verify_timer_slot_aba_bfs(check_id_on_dispatch: bool = True) -> tuple[bool, 
 def parse_core_extra_reloc_fields(internal_h_src: str) -> list[tuple[str, str]]:
     block = extract_brace_block(internal_h_src, r"struct\s+CoreNodeExtra\s*\{")
     fields: list[tuple[str, str]] = []
-    for line in block.splitlines():
-        line = line.strip()
-        m = re.match(r"^(TextSlice|uint32_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", line)
-        if not m:
-            continue
-        ftype, fname = m.group(1), m.group(2)
-        if ftype == "TextSlice" or fname.endswith("_handler") or fname == "navigation_actions":
-            fields.append((ftype, fname))
+    for ftype, names in re.findall(r"\b(TextSlice|uint32_t)\s+([^;]+);", block):
+        for name in names.split(","):
+            fname = name.split("=", 1)[0].strip()
+            if ftype == "TextSlice" or fname.endswith("_handler") or fname == "navigation_actions":
+                fields.append((ftype, fname))
     return fields
 
 
 def verify_relocation_completeness(
     fields: list[tuple[str, str]],
+    snapshot_members: list[str],
+    plan_body: str,
     store_memo_body: str,
     splice_memo_body: str,
     presence_body: str,
 ) -> tuple[bool, int, str]:
-    if not fields:
-        return False, 0, "COUNTEREXAMPLE: parsed 0 relocatable fields from CoreNodeExtra"
-    if not store_memo_body or not splice_memo_body or not presence_body:
-        return False, 0, "COUNTEREXAMPLE: missing store_memo_native, splice_memo_native, or capture_presence_snapshot body"
+    expected = collections.Counter(name for kind, name in fields if kind == "TextSlice")
+    actual = collections.Counter(snapshot_members)
+    if not expected or expected != actual:
+        return False, len(fields), f"COUNTEREXAMPLE: missing {expected - actual}, extra {actual - expected} snapshot members"
+
+    def checks_loop(body: str, statement: str) -> bool:
+        compact = re.sub(r"\s+", "", body)
+        return "for(constauto&field:kCoreSnapshotTextFields){" + statement + "}" in compact
+
+    binding = "auto&slice=cx.*field.member;"
+    for operation, body, statement in (
+        ("memo bounds", store_memo_body, "if(!memo_slice_in_range(cx.*field.member,text_start,text_end))return;"),
+        ("memo save", store_memo_body, binding + "slice=memo_rel_slice(slice,text_start);"),
+        ("memo replay", splice_memo_body, binding + "slice=memo_abs_slice(slice,base_text);"),
+        ("presence size", plan_body, "if(field.keep_on_exit)pl.text_bytes+=(cx->*field.member).len;"),
+        ("presence copy", presence_body, binding + "slice=field.keep_on_exit?copy_slice(slice):TextSlice{};"),
+    ):
+        if not checks_loop(body, statement):
+            return False, len(fields), f"COUNTEREXAMPLE: incomplete {operation} loop over snapshot fields"
 
     if not re.search(r"st\.boundary_slot\s*!=\s*0u", store_memo_body):
-        return False, len(fields), "COUNTEREXAMPLE: inlay_ui_store_memo_native missing st.boundary_slot != 0u guard"
-
+        return False, len(fields), "COUNTEREXAMPLE: missing memo boundary slot guard"
     for ftype, fname in fields:
-        esc = re.escape(fname)
-        rejected_in_store = bool(
-            re.search(rf"cx\.{esc}\s*!=\s*INLAY_UI_NONE", store_memo_body)
-            or re.search(rf"cx\.{esc}\.len\s*>\s*0u", store_memo_body)
-        )
-        relocated_in_memo = bool(
-            re.search(rf"memo_slice_in_range\(\s*cx\.{esc}\b", store_memo_body)
-            and re.search(rf"cx\.{esc}\s*=\s*memo_rel_slice\(\s*cx\.{esc}\b", store_memo_body)
-            and re.search(rf"cx\.{esc}\s*=\s*memo_abs_slice\(\s*cx\.{esc}\b", splice_memo_body)
-        )
         if ftype == "TextSlice":
-            if not (rejected_in_store or relocated_in_memo):
-                return False, len(fields), (
-                    f"COUNTEREXAMPLE: CoreNodeExtra::{fname} (TextSlice) neither rejected nor relocated in memo cache"
-                )
-        else:
-            if not rejected_in_store:
-                return False, len(fields), (
-                    f"COUNTEREXAMPLE: CoreNodeExtra::{fname} ({ftype}) not rejected in inlay_ui_store_memo_native"
-                )
-
+            continue
+        esc = re.escape(fname)
+        if not re.search(rf"cx\.{esc}\s*!=\s*INLAY_UI_NONE", store_memo_body):
+            return False, len(fields), f"COUNTEREXAMPLE: memo accepts CoreNodeExtra::{fname}"
         if not re.search(rf"\bcx\.{esc}\s*=", presence_body):
-            return False, len(fields), (
-                f"COUNTEREXAMPLE: CoreNodeExtra::{fname} ({ftype}) not cleared or relocated in capture_presence_snapshot"
-            )
-
-    return True, len(fields), f"VERIFIED all {len(fields)} CoreNodeExtra fields + boundary_slot across memo & presence"
+            return False, len(fields), f"COUNTEREXAMPLE: presence retains CoreNodeExtra::{fname}"
+    return True, len(fields), f"VERIFIED {len(fields)} CoreNodeExtra fields and boundary_slot across memo and presence"
 
 
 def model_replay_scroll_delta_py(
@@ -712,6 +706,8 @@ class RepoSources:
     timer_id_guard: bool
     haptic_fixed: bool
     core_extra_fields: list[tuple[str, str]]
+    snapshot_members: list[str]
+    plan_body: str
     store_memo_body: str
     splice_memo_body: str
     presence_body: str
@@ -802,6 +798,8 @@ def inspect_repo_sources(repo_root: pathlib.Path) -> RepoSources:
         timer_id_guard=timer_id_guard,
         haptic_fixed=haptic_fixed,
         core_extra_fields=core_extra_fields,
+        snapshot_members=re.findall(r"&CoreNodeExtra::(\w+)", extract_brace_block(internal_h, r"kCoreSnapshotTextFields\[\]\s*=")),
+        plan_body=extract_brace_block(draw_src, r"uint32_t\s+collect_presence_plan\s*\("),
         store_memo_body=store_memo_body,
         splice_memo_body=splice_memo_body,
         presence_body=presence_body,
@@ -879,7 +877,7 @@ def main() -> int:
 
         fields_mut = src.core_extra_fields + [("TextSlice", "synthetic_unrelocated")]
         ok4a, _, m4a = verify_relocation_completeness(
-            fields_mut,
+            fields_mut, src.snapshot_members, src.plan_body,
             src.store_memo_body,
             src.splice_memo_body,
             src.presence_body,
@@ -888,12 +886,20 @@ def main() -> int:
 
         store_no_eb = re.sub(r"if\s*\(\s*st\.boundary_slot\s*!=\s*0u\s*\)\s*return\s*;", "", src.store_memo_body)
         ok4b, _, m4b = verify_relocation_completeness(
-            src.core_extra_fields,
+            src.core_extra_fields, src.snapshot_members, src.plan_body,
             store_no_eb,
             src.splice_memo_body,
             src.presence_body,
         )
         mutations.append(("reloc-boundary-slot", ok4b, m4b))
+        for name, members, plan in (
+            ("reloc-paired-field", [f for f in src.snapshot_members if f != "upper_label"], src.plan_body),
+            ("reloc-missing-size", src.snapshot_members, src.plan_body.replace("cx->*field.member", "cx->lower_label")),
+        ):
+            ok, _, msg = verify_relocation_completeness(
+                src.core_extra_fields, members, plan, src.store_memo_body, src.splice_memo_body, src.presence_body
+            )
+            mutations.append((name, ok, msg))
 
         ok5a, _, m5a = verify_model_scroll_replay(handle_move=False, check_wrap=True, clamp_move_dst=True)
         mutations.append(("model-no-move", ok5a, m5a))
@@ -983,7 +989,7 @@ def main() -> int:
         checks.append(("[3] HMR haptic isolation:        ", False, "COUNTEREXAMPLE: js_mobile_helper(MobileHaptic) missing host_surface guard"))
 
     ok, _, msg = verify_relocation_completeness(
-        src.core_extra_fields,
+        src.core_extra_fields, src.snapshot_members, src.plan_body,
         src.store_memo_body,
         src.splice_memo_body,
         src.presence_body,

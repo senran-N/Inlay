@@ -976,9 +976,9 @@ uint32_t collect_presence_plan(PresPlan& pl, uint32_t first_orig, uint32_t depth
         }
         if (const CoreNodeExtra* cx = get_core_extra(pl.s, orig)) {
             ++pl.extra_count;
-            pl.text_bytes += cx->field_name.len + cx->form_reset_key.len + cx->editor_ghost_text.len +
-                             cx->field_error.len +
-                             cx->slot_props_json.len + cx->tab_badge.len;
+            for (const auto& field : kCoreSnapshotTextFields) {
+                if (field.keep_on_exit) pl.text_bytes += (cx->*field.member).len;
+            }
         }
         if (nd.first_child != INLAY_UI_NONE) {
             pl.first_child_out[ni] = collect_presence_plan(pl, nd.first_child, depth + 1u);
@@ -1145,21 +1145,10 @@ void capture_presence_snapshot(InlaySurface* s, uint32_t element_id, uint32_t fi
             cx.submit_handler = INLAY_UI_NONE;
             cx.invalid_handler = INLAY_UI_NONE;
             cx.long_press_handler = INLAY_UI_NONE;
-            cx.dbl_action = {};
-            cx.rclick_action = {};
-            cx.submit_action = {};
-            cx.long_press_action = {};
-            cx.password_text = {};
-            cx.field_name = copy_slice(cx.field_name);
-            cx.form_reset_key = copy_slice(cx.form_reset_key);
-            cx.editor_ghost_text = copy_slice(cx.editor_ghost_text);
-            cx.field_error = copy_slice(cx.field_error);
-            cx.field_pattern = {};
-            cx.default_val_str = {};
-            cx.tab_badge = copy_slice(cx.tab_badge);
-            cx.a11y_label = {};
-            cx.a11y_description = {};
-            cx.slot_props_json = copy_slice(cx.slot_props_json);
+            for (const auto& field : kCoreSnapshotTextFields) {
+                auto& slice = cx.*field.member;
+                slice = field.keep_on_exit ? copy_slice(slice) : TextSlice{};
+            }
             if (cx.navigation_actions != INLAY_UI_NONE) {
                 uint32_t mapped = INLAY_UI_NONE;
                 for (uint32_t ni = 0u; ni < pl.node_count; ++ni) {

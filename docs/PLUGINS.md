@@ -23,6 +23,6 @@ function onEvent() {
 }
 ```
 
-The permission must be `read`, `write`, `execute`, or `admin`. An omitted or null input sends zero bytes. Invalid requests and failed calls throw `TypeError`. The bridge enforces both its output limit and the host's limit.
+Pass primitive strings for the plugin name, permission, command and any non-null input. The permission must be `read`, `write`, `execute`, or `admin`. An omitted or null input sends zero bytes. Invalid requests and failed calls throw `TypeError`. The bridge enforces both its output limit and the host's limit.
 
 `RichEditor` plugins use `ctx.native(name, permission, command, input)`. The bridge rejects calls during script loading and hot reload so a failed load cannot change native state. Without scripting, host attachment returns `false`. Native C calls still work.

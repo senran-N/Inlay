@@ -7,9 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
-// Zero-dependency line-preserving JSX -> __jsx(...) transpiler (src/inlay_ui_jsx.cpp).
-// Fast-path: returns true with *out_len == 0 when no JSX syntax candidate is present
-// (caller executes src directly with zero copy/allocation overhead).
+// An output length of zero tells the caller to run the original source.
 bool inlay_jsx_transpile(const char* src, size_t src_len,
                          const char* filename,
                          char** io_buf, size_t* io_cap, size_t* out_len,
@@ -1808,6 +1806,33 @@ struct CoreNodeExtra {
     ColorRef slider_fill, slider_thumb, slider_hover_fill, slider_active_fill, slider_hover_thumb, slider_active_thumb;
     ColorRef slider_border, slider_focus;
     float slider_track_h, slider_thumb_size, slider_track_radius, slider_thumb_radius, slider_border_w;
+};
+
+// Memo replays a live subtree. An exiting Presence only retains display data.
+struct CoreSnapshotTextField {
+    TextSlice CoreNodeExtra::*member;
+    bool keep_on_exit;
+};
+inline constexpr CoreSnapshotTextField kCoreSnapshotTextFields[] = {
+    {&CoreNodeExtra::dbl_action, false},
+    {&CoreNodeExtra::rclick_action, false},
+    {&CoreNodeExtra::password_text, false},
+    {&CoreNodeExtra::submit_action, false},
+    {&CoreNodeExtra::select_empty, true},
+    {&CoreNodeExtra::select_pending, true},
+    {&CoreNodeExtra::lower_label, true},
+    {&CoreNodeExtra::upper_label, true},
+    {&CoreNodeExtra::field_name, true},
+    {&CoreNodeExtra::form_reset_key, true},
+    {&CoreNodeExtra::editor_ghost_text, true},
+    {&CoreNodeExtra::field_error, true},
+    {&CoreNodeExtra::field_pattern, false},
+    {&CoreNodeExtra::default_val_str, false},
+    {&CoreNodeExtra::slot_props_json, true},
+    {&CoreNodeExtra::long_press_action, false},
+    {&CoreNodeExtra::tab_badge, true},
+    {&CoreNodeExtra::a11y_label, false},
+    {&CoreNodeExtra::a11y_description, false},
 };
 
 enum SignalBindingKind : uint8_t {

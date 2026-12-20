@@ -262,6 +262,10 @@ JSValue js_invoke_native_plugin(JSContext* js, JSValueConst, int argc, JSValueCo
     if (!s) return JS_ThrowTypeError(js, "No active Inlay surface");
     if (argc < 3) return JS_ThrowTypeError(js, "invokeNativePlugin requires name, permission and command");
     if (ext(s)->host_surface) return unavailable_during_load(js, "invokeNativePlugin");
+    const bool has_input = argc > 3 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3]);
+    if (!JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]) ||
+        (has_input && !JS_IsString(argv[3])))
+        return JS_ThrowTypeError(js, "Native plugin arguments must be strings");
     InlayPluginHost* host = ext(s)->plugin_host;
     if (!host) return JS_ThrowTypeError(js, "Native plugin host is not attached");
     size_t name_len = 0, permission_len = 0, command_len = 0, input_len = 0;
@@ -272,7 +276,7 @@ JSValue js_invoke_native_plugin(JSContext* js, JSValueConst, int argc, JSValueCo
     const char* command = JS_ToCStringLen(js, &command_len, argv[2]);
     if (!command) { JS_FreeCString(js, permission_text); JS_FreeCString(js, name); return JS_EXCEPTION; }
     const char* input = nullptr;
-    if (argc > 3 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3])) {
+    if (has_input) {
         input = JS_ToCStringLen(js, &input_len, argv[3]);
         if (!input) { JS_FreeCString(js, command); JS_FreeCString(js, permission_text); JS_FreeCString(js, name); return JS_EXCEPTION; }
     }
@@ -666,6 +670,9 @@ uint32_t find_rendered_node_rec(const InlaySurface* s, uint32_t idx, uint32_t pa
     const uint32_t eid = etch_id_index(parent_id, n.id);
     if (n.id == target_raw_id) {
         if (out_node_idx) *out_node_idx = idx;
+        const auto* storage = ext(s);
+        if (storage->drawn_tree_rev == s->tree_revision && idx < storage->node_drawn_cap && storage->node_drawn_ids[idx])
+            return storage->node_drawn_ids[idx];
         return eid;
     }
     for (uint32_t ch = n.first_child; ch != INLAY_UI_NONE; ch = s->tree.nodes[ch].next_sibling) {
